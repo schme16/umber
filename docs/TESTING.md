@@ -58,6 +58,17 @@ UMBER_IMPORT_FILES=$PWD/target/env/swatches.png scripts/capture.sh scripts/captu
 `scripts/godot-check.gd` loads everything in that project's `res://models` with a headless Godot
 and prints which texture fills each material slot.
 
+Add decals… takes its folder from `UMBER_DECALS_DIR`, and `UMBER_DECAL_LIBRARY` points Your
+decals at a scratch folder so a run never adds to (or removes from) the real one. The same
+import runs without a window as `umber --import-decals <folder>`:
+
+```bash
+UMBER_DECALS_DIR=~/Downloads/decals UMBER_DECAL_LIBRARY=$PWD/target/decal-lib \
+    scripts/capture.sh scripts/captures/decal-pack.sh
+UMBER_DECAL_SHEET=/tmp/sheet.png UMBER_DECAL_ONLY="Road cracks;Manhole cover" \
+    cargo test --release decal_sheet -- --ignored   # built-ins on one sheet, lit
+```
+
 Project files need the same for the save dialog, and a recovery folder of their own so a run
 never offers your real unsaved work back (or throws it away). `UMBER_SAVE_PATH` and
 `UMBER_RECOVERY_DIR` preset them. Ctrl+Q stands in for the window's close button, since Xvfb has
