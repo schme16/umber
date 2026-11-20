@@ -65,6 +65,9 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
+        // Ctrl+C, X and V arrive as keys, so they copy and paste paint even with nothing on
+        // the system clipboard; text fields get them back through the app (see handle_shortcuts).
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 

@@ -28,6 +28,7 @@ Linux only for now. You need a Vulkan driver.
 | Tools | Tool rail on the left | B E S G C D W I |
 | Paint | Left drag with Brush or Eraser | |
 | Select part of the model | Select tool: drag a rectangle or ellipse, click with the wand, or paint with quick select. Shift adds, Ctrl takes away; painting stays inside | W, Ctrl+A, Ctrl+D, Ctrl+Shift+I |
+| Copy, cut and paste | Copy or cut what you can see of the selection; paste puts it back over the same spot to drag, size and turn, and a click away (or Enter) sets it down | Ctrl+C, Ctrl+X, Ctrl+V |
 | Paint a layer's mask | **Edit** beside **Mask** in the layer's settings, or its mask badge in the list: every tool then paints the mask | M |
 | Fill a UV island | Click with Fill (Shift + click: the whole material) | |
 | Pick colour and material | Click with the Colour picker | |

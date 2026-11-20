@@ -45,6 +45,8 @@ struct Dab {
 const MODE_PAINT: u32 = 0u;
 const MODE_ERASE: u32 = 1u;
 const MODE_FILL: u32 = 2u;
+// Erase everywhere the selection allows, as a fill does: for Cut.
+const MODE_CLEAR: u32 = 3u;
 const TILE: u32 = 256u;
 
 @group(0) @binding(0) var<uniform> s: Stroke;
@@ -262,7 +264,7 @@ fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
 fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
     let mode = u32(s.viewport.w);
     var m = textureLoad(stroke, texel).r;
-    if (mode == MODE_FILL) {
+    if (mode == MODE_FILL || mode == MODE_CLEAR) {
         let t = s.shape.y;
         return select(-1.0, t, t > m);
     }
@@ -366,7 +368,7 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let bm = textureLoad(base_mat, texel, 0);
     let bv = textureLoad(base_cov, texel, 0);
     var o: LayerOut;
-    if (u32(s.viewport.w) == MODE_ERASE) {
+    if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
         o.mat = bm;
@@ -409,7 +411,7 @@ fn fs_mask(i: UvOut) -> @location(0) vec4<f32> {
     // With a texture, its brightness is the grey, and see-through parts leave the mask alone.
     let grey = select(s.colour.r, dot(k.colour.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), u32(s.tex.x) != 0u);
     var v = mix(b, grey, m * k.colour.a);
-    if (u32(s.viewport.w) == MODE_ERASE) {
+    if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         // Erasing a mask brings the layer back.
         v = mix(b, 1.0, m);
     }

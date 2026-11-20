@@ -204,6 +204,8 @@ impl Kind {
 pub enum Source {
     BuiltIn(Kind),
     File(PathBuf),
+    /// What was last copied or cut from a layer; the number tells one copy from the next.
+    Pasted(u32),
 }
 
 impl Default for Source {
@@ -217,6 +219,7 @@ impl Source {
         match self {
             Source::BuiltIn(k) => k.name().to_owned(),
             Source::File(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            Source::Pasted(_) => "Pasted piece".to_owned(),
         }
     }
 }
@@ -227,8 +230,27 @@ pub fn pixels(source: &Source) -> anyhow::Result<Pixels> {
     match source {
         Source::BuiltIn(k) => Ok(built_in(*k)),
         Source::File(p) => crate::brush_texture::load_file(p),
+        Source::Pasted(n) => {
+            let clip = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+            match &*clip {
+                Some((k, px)) if k == n => Ok(px.clone()),
+                _ => Err(anyhow::anyhow!("it was copied in an earlier session")),
+            }
+        }
     }
 }
+
+/// What Copy or Cut took last, and its number.
+static CLIPBOARD: std::sync::Mutex<Option<(u32, Pixels)>> = std::sync::Mutex::new(None);
+
+/// Keep `px` as the piece to paste, and return the source that places it.
+pub fn copy(px: Pixels) -> Source {
+    let mut clip = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let n = clip.as_ref().map_or(1, |(k, _)| k + 1);
+    *clip = Some((n, px));
+    Source::Pasted(n)
+}
+
 
 /// A small picture for the picker and the pointer, the whole decal fitted in a square, still
 /// see-through where it is.

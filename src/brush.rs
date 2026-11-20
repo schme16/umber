@@ -45,6 +45,8 @@ pub enum Mode {
     Paint = 0,
     Erase = 1,
     Fill = 2,
+    /// A fill that erases: everything the selection allows, at once.
+    Clear = 3,
 }
 
 /// What a stroke lays down.
@@ -545,7 +547,8 @@ impl BrushEngine {
             along: view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()),
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
-        if paint.mode != Mode::Fill {
+        let whole = matches!(paint.mode, Mode::Fill | Mode::Clear);
+        if !whole {
             self.ensure_distance(device, queue, mesh, view, size);
         }
 
@@ -575,7 +578,7 @@ impl BrushEngine {
             ],
         });
 
-        let chunks: Vec<&[Dab]> = if paint.mode == Mode::Fill { vec![&[]] } else { dabs.chunks(DABS_PER_PASS).collect() };
+        let chunks: Vec<&[Dab]> = if whole { vec![&[]] } else { dabs.chunks(DABS_PER_PASS).collect() };
         for chunk in chunks {
             u.target[2] = chunk.len() as f32;
             queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
@@ -583,7 +586,7 @@ impl BrushEngine {
                 queue.write_buffer(&self.dabs, 0, bytemuck::cast_slice(chunk));
             }
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("brush") });
-            let timer = crate::stats::timestamps(if paint.mode == Mode::Fill { "Fill" } else { "Brush dabs" });
+            let timer = crate::stats::timestamps(if whole { "Fill" } else { "Brush dabs" });
             {
                 let attachments: Vec<_> = active
                     .views

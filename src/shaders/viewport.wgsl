@@ -184,3 +184,27 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 
     return with_selection(with_mask(aces(color * g.misc.x), i.uv), i.uv, i.clip.xy);
 }
+
+// ---------------------------------------------------------------- where each pixel lands
+
+struct UvIdOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) material: u32,
+};
+
+/// The texture set comes in as the instance number, so one buffer of draws covers them all.
+@vertex
+fn vs_uv_id(v: VsIn, @builtin(instance_index) material: u32) -> UvIdOut {
+    var o: UvIdOut;
+    o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
+    o.uv = v.uv;
+    o.material = material;
+    return o;
+}
+
+/// UV and texture set under each pixel; alpha 1 where the model is.
+@fragment
+fn fs_uv_id(i: UvIdOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(i.uv, f32(i.material), 1.0);
+}

@@ -322,6 +322,17 @@ struct StrokeState {
 
 /// A decal being placed. It is painted onto the layer for real, and painted afresh whenever it
 /// moves or its settings change, until it's set down (one undo step) or removed.
+/// A piece copied from a layer, to paste as a decal laid on from the view.
+struct Clipboard {
+    source: decal::Source,
+    /// Model units across its longer side, so it pastes the size it was.
+    size: f32,
+    /// Where its middle was on screen, so it pastes back over the same spot.
+    at: Pos2,
+    /// Colour, roughness, metalness, height: which it had any of.
+    channels: [bool; 4],
+}
+
 /// What a decal being placed paints into: a layer's paint, or its mask.
 enum Painted {
     Layer(Rc<texset::PaintPixels>),
@@ -498,6 +509,12 @@ pub struct UmberApp {
     marquee: Option<(Pos2, Pos2, Combine)>,
     /// A quick select stroke: its texture set, the map it paints, and what it will do.
     quick: Option<(usize, Rc<Mask>, Combine)>,
+    /// What Copy or Cut took last.
+    clipboard: Option<Clipboard>,
+    /// The tool to go back to once a pasted piece is set down.
+    pasting: Option<Tool>,
+    /// The viewport as last drawn, in points, and pixels per point.
+    view: (Rect, f32),
     brush: BrushSettings,
     pen: PenInput,
     pen_open: bool,
@@ -642,6 +659,9 @@ impl UmberApp {
             mask_alone: false,
             marquee: None,
             quick: None,
+            clipboard: None,
+            pasting: None,
+            view: (Rect::NOTHING, 1.0),
             brush: remembered_brush(&tips),
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
@@ -1514,6 +1534,25 @@ impl UmberApp {
         let undo = commands::COMMANDS.iter().find(|c| c.cmd == Cmd::Undo).expect("undo is a command");
         let (events, focused, z_down) = ctx.input(|i| (i.events.clone(), i.focused, i.key_down(egui::Key::Z)));
         let mut pressed: Vec<(egui::Key, egui::Modifiers)> = Vec::new();
+        // Clipboard keys come through as keys (see main.rs); a text field being typed in gets
+        // them as the clipboard requests it listens for instead.
+        if typing {
+            for e in &events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = e
+                    && modifiers.command_only()
+                {
+                    let cmd = match key {
+                        egui::Key::C => Some(egui::ViewportCommand::RequestCopy),
+                        egui::Key::X => Some(egui::ViewportCommand::RequestCut),
+                        egui::Key::V => Some(egui::ViewportCommand::RequestPaste),
+                        _ => None,
+                    };
+                    if let Some(cmd) = cmd {
+                        ctx.send_viewport_cmd(cmd);
+                    }
+                }
+            }
+        }
         for e in &events {
             let egui::Event::Key { key, pressed: down, repeat, modifiers, .. } = e else { continue };
             if !typing && undo.keys.iter().any(|k| k.matches(*key, *modifiers)) && *down {
@@ -1534,7 +1573,7 @@ impl UmberApp {
         for (key, mods) in pressed {
             let Some(c) = commands::COMMANDS.iter().find(|c| c.keys.iter().any(|k| k.matches(key, mods))) else { continue };
             let k = c.keys.iter().find(|k| k.matches(key, mods)).expect("just matched");
-            if typing && (!k.ctrl || matches!(c.cmd, Cmd::Undo | Cmd::Redo)) {
+            if typing && (!k.ctrl || matches!(c.cmd, Cmd::Undo | Cmd::Redo | Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll)) {
                 continue;
             }
             // While the palette or the sheet is up, only the keys with Ctrl (and ? to close the sheet) work.
@@ -1579,6 +1618,9 @@ impl UmberApp {
                 Some("Nothing is selected. The Select tool picks part of the model".into())
             }
             Cmd::MaskFromSelection if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::Copy | Cmd::Cut | Cmd::Paste if model.is_none() => no_model(),
+            Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
+            Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::LayerUp if set.is_some_and(|s| s.selected + 1 >= s.layers.len()) => Some("It's the top layer already".into()),
             Cmd::LayerDown if set.is_some_and(|s| s.selected == 0) => Some("It's the bottom layer already".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
@@ -1678,6 +1720,9 @@ impl UmberApp {
             Cmd::Deselect => self.deselect(),
             Cmd::InvertSelection => self.invert_selection(),
             Cmd::MaskFromSelection => self.mask_from_selection(),
+            Cmd::Copy => self.copy_selection(false),
+            Cmd::Cut => self.copy_selection(true),
+            Cmd::Paste => self.paste(),
             Cmd::BrushSmaller if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size / 1.15).max(0.002),
             Cmd::BrushBigger if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size * 1.15).min(2.0),
             Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).max(1.0),
@@ -1966,6 +2011,7 @@ impl UmberApp {
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point();
+        self.view = (rect, ppp);
 
         // Navigation: right, middle or a pen's extra button drag turns the model, Shift pans. For
         // pen-only use, holding Alt or Space turns a left drag into one too (Huion's driver can
@@ -3110,6 +3156,166 @@ impl UmberApp {
         set.dirty = true;
     }
 
+    // ---------------------------------------------------------------- copy and paste
+
+    /// Take what you can see of the selection (or the whole layer, with none) on the selected
+    /// paint layer, as a picture with its height, roughness and metal, ready to paste. With
+    /// `cut`, clear it from the layer as well.
+    fn copy_selection(&mut self, cut: bool) {
+        self.set_down_decal();
+        let (rect, ppp) = self.view;
+        let set = self.active_set;
+        let Some(s) = self.sets.get(set) else { return };
+        let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let aspect = rect.width() / rect.height().max(1.0);
+        let params = FrameParams {
+            view: self.camera.view(),
+            proj: self.camera.projection(aspect),
+            eye: self.camera.eye(),
+            light_yaw: 0.0,
+            view_mode: ViewMode::Lit,
+            exposure: 1.0,
+            overlay: Overlay::Off,
+        };
+        let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let n = texset::SIZE as usize;
+        let selected = s.selection.as_ref().map(|x| x.bytes.clone());
+        let (_, colour) = texset::read_level(device, queue, &pixels.color, 0, 4);
+        let (_, mat) = texset::read_level(device, queue, &pixels.mat, 0, 8);
+        let (_, cov) = texset::read_level(device, queue, &pixels.cov, 0, 4);
+        let texel = |uv: [f32; 2]| {
+            let t = |v: f32| ((v.rem_euclid(1.0) * n as f32) as usize).min(n - 1);
+            t(uv[1]) * n + t(uv[0])
+        };
+        // How much of each pixel comes along: selected, and painted in some channel.
+        let weight = |p: &Option<([f32; 2], usize)>| -> Option<(usize, f32)> {
+            let (uv, on) = (*p)?;
+            if on != set {
+                return None;
+            }
+            let t = texel(uv);
+            let sel = selected.as_ref().map_or(1.0, |b| b[t] as f32 / 255.0);
+            let painted = colour[t * 4 + 3].max(cov[t * 4]).max(cov[t * 4 + 1]).max(cov[t * 4 + 2]) as f32 / 255.0;
+            let k = sel * painted;
+            (k > 0.004).then_some((t, k))
+        };
+        let w = size[0] as usize;
+        let (mut lo, mut hi) = ([usize::MAX; 2], [0usize; 2]);
+        for (i, p) in uvs.iter().enumerate() {
+            if weight(p).is_some() {
+                let (x, y) = (i % w, i / w);
+                lo = [lo[0].min(x), lo[1].min(y)];
+                hi = [hi[0].max(x), hi[1].max(y)];
+            }
+        }
+        if lo[0] == usize::MAX {
+            let what = if selected.is_some() { "the selection, where you can see it" } else { "this layer, where you can see it" };
+            self.toast = Some((format!("Nothing is painted in {what}, so there's nothing to copy."), self.now));
+            return;
+        }
+        let (bw, bh) = (hi[0] - lo[0] + 1, hi[1] - lo[1] + 1);
+        let f16 = |b: &[u8]| texset::f16_to_f32(b[0], b[1]);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut rgba = vec![0u8; bw * bh * 4];
+        let mut surface = vec![0u8; bw * bh * 4];
+        let mut channels = [false; 4];
+        for y in 0..bh {
+            for x in 0..bw {
+                let o = (y * bw + x) * 4;
+                surface[o..o + 4].copy_from_slice(&[128, 128, 0, 255]);
+                let Some((t, k)) = weight(&uvs[(lo[1] + y) * w + lo[0] + x]) else { continue };
+                rgba[o..o + 3].copy_from_slice(&colour[t * 4..t * 4 + 3]);
+                rgba[o + 3] = byte(k);
+                let m = &mat[t * 8..t * 8 + 8];
+                let c = &cov[t * 4..t * 4 + 4];
+                surface[o] = if c[2] > 0 { byte(f16(&m[4..6])) } else { 128 };
+                surface[o + 1] = byte(f16(&m[0..2]));
+                surface[o + 2] = byte(f16(&m[2..4]));
+                channels[0] |= colour[t * 4 + 3] > 0;
+                channels[1] |= c[0] > 0;
+                channels[2] |= c[1] > 0;
+                channels[3] |= c[2] > 0;
+            }
+        }
+        // Its size on the model: pixels to model units at the depth of its middle.
+        let centre = rect.min + egui::vec2((lo[0] + bw / 2) as f32, (lo[1] + bh / 2) as f32) / ppp;
+        let depth_at = self
+            .surface_at(centre, rect)
+            .map(|(p, ..)| p)
+            .or_else(|| uvs.iter().position(|p| weight(p).is_some()).and_then(|i| self.surface_at(rect.min + egui::vec2((i % w) as f32, (i / w) as f32) / ppp, rect).map(|(p, ..)| p)))
+            .unwrap_or(self.camera.target);
+        let vp = params.proj * params.view;
+        let ndc = vp.project_point3(depth_at);
+        let inv = vp.inverse();
+        let one_px = (inv.project_point3(ndc + glam::Vec3::new(2.0 / size[0] as f32, 0.0, 0.0)) - inv.project_point3(ndc)).length();
+        let span = bw.max(bh) as f32 * one_px;
+        let image = |rgba| mesh::Image { width: bw as u32, height: bh as u32, rgba };
+        let px = brush_texture::Pixels { colour: image(rgba), height: image(surface), rough_map: channels[1], metal_map: channels[2], found: vec!["colour", "height", "roughness", "metal"] };
+        let source = decal::copy(px);
+        self.clipboard = Some(Clipboard { source, size: span, at: centre, channels });
+        let key = commands::key_label(Cmd::Paste).unwrap_or_default();
+        if cut {
+            self.clear_selected(set);
+            self.toast = Some((format!("Cut. {key} puts it back where it was, ready to drag somewhere else."), self.now));
+        } else {
+            self.toast = Some((format!("Copied what you can see of it. {key} pastes a copy over it, ready to drag somewhere else."), self.now));
+        }
+    }
+
+    /// Erase everything selected on the selected layer of `set`, as one undo step.
+    fn clear_selected(&mut self, set: usize) {
+        self.history.record_stack_changes(&mut self.sets);
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(s) = self.sets.get(set) else { return };
+        let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
+        let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        let cam = brush::View { view_proj: glam::Mat4::IDENTITY, eye: glam::Vec3::ZERO, size: [1, 1], along: None };
+        self.brush_engine.set_selection(s.selection.as_ref().map(|x| x.mask.view()));
+        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+        let paint = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, ..self.paint_values() };
+        self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
+        if let Some(tiles) = self.brush_engine.end(device, queue) {
+            self.history.push(Change::Pixels { set, tiles });
+        }
+        self.sets[set].dirty = true;
+    }
+
+    /// Put down what was copied, over the spot it came from, as a decal laid on from the view:
+    /// drag, size and turn it, then set it down.
+    fn paste(&mut self) {
+        let Some(clip) = &self.clipboard else { return };
+        let (source, size, at, channels) = (clip.source.clone(), clip.size, clip.at, clip.channels);
+        self.set_down_decal();
+        // The piece goes wherever it's dragged, so the selection it came from lets go.
+        self.deselect();
+        let back = if self.tool == Tool::Decal { Tool::Brush } else { self.tool };
+        self.tool = Tool::Decal;
+        let model = self.model_size();
+        let b = &mut self.brush;
+        b.decal = source;
+        b.decal_size = (size / model).clamp(0.002, 2.0);
+        b.decal_turn = 0.0;
+        b.decal_from_view = true;
+        b.decal_count = 1;
+        b.decal_size_varies = 0.0;
+        b.decal_turn_varies = 0.0;
+        b.decal_opacity = 1.0;
+        b.decal_depth = 1.0;
+        b.decal_channels = channels;
+        self.sync_decal_picture();
+        let (rect, _) = self.view;
+        self.place_decal(at, rect, false);
+        if self.decal.is_none() {
+            // Where it came from has turned out of view: put it in the middle instead.
+            self.place_decal(rect.center(), rect, false);
+        }
+        self.pasting = self.decal.is_some().then_some(back);
+        let set_down = commands::key_label(Cmd::SetDownDecal).unwrap_or_default();
+        self.toast = Some((format!("Drag it where you want it, a corner to size it, the knob to turn it. {set_down} sets it down, Esc takes it away."), self.now));
+    }
+
     // ---------------------------------------------------------------- decals
 
     /// Where a point on the model lands on screen, in points, with the camera as it is now.
@@ -3157,7 +3363,10 @@ impl UmberApp {
                 if let decal::Source::File(path) = &source {
                     self.tips.remember_decal(path, path.exists());
                 }
-                self.toast = Some((format!("Couldn't place {} as a decal: {e}", source.name()), self.now));
+                // A piece copied in an earlier session is simply gone.
+                if !matches!(source, decal::Source::Pasted(_)) {
+                    self.toast = Some((format!("Couldn't place {} as a decal: {e}", source.name()), self.now));
+                }
                 self.brush.decal = decal::Source::default();
                 if source != self.brush.decal {
                     self.sync_decal_picture();
@@ -3266,6 +3475,11 @@ impl UmberApp {
             if let Some(st) = self.decal.as_mut() {
                 st.grip = Some((grip, pos, placed, grip == decal::Grip::Move));
             }
+            return;
+        }
+        // A click away from a pasted piece sets it down, rather than pasting another.
+        if self.pasting.is_some() && self.decal.is_some() {
+            self.set_down_decal();
             return;
         }
         self.place_decal(pos, rect, true);
@@ -3423,17 +3637,24 @@ impl UmberApp {
             .collect()
     }
 
-    /// Keep the decal being placed as it is now, as one undo step.
+    /// Keep the decal being placed as it is now, as one undo step. A pasted piece goes back to
+    /// the tool that was in use before.
     fn set_down_decal(&mut self) {
         let Some(st) = self.decal.take() else { return };
         if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
             self.history.push(Change::Pixels { set: st.set, tiles });
+        }
+        if let Some(tool) = self.pasting.take() {
+            self.tool = tool;
         }
     }
 
     /// Take away the decal being placed, leaving the layer as it was.
     fn remove_decal(&mut self) {
         let Some(st) = self.decal.take() else { return };
+        if let Some(tool) = self.pasting.take() {
+            self.tool = tool;
+        }
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
         if let Some(set) = self.sets.get_mut(st.set) {
             set.dirty = true;
@@ -3460,6 +3681,10 @@ impl UmberApp {
         let same_layer = self.active_set == st.set
             && self.sets.get(st.set).and_then(|s| s.selected_layer()).is_some_and(|l| st.target.is(l, self.mask_mode));
         if self.tool != Tool::Decal || self.workspace != Workspace::Paint || !same_layer || self.unwrap_job.is_some() {
+            if self.tool != Tool::Decal {
+                // Another tool was picked: keep it rather than going back to the one before.
+                self.pasting = None;
+            }
             self.set_down_decal();
         }
     }

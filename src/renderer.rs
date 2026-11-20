@@ -76,6 +76,8 @@ struct Targets {
 
 pub struct ViewportRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// Draws each pixel's UV and texture set, for reading back.
+    uv_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     material_layout: wgpu::BindGroupLayout,
@@ -199,6 +201,43 @@ impl ViewportRenderer {
             cache: None,
         });
 
+        let uv_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("uv id layout"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            ..Default::default()
+        });
+        let uv_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("uv id pipeline"),
+            layout: Some(&uv_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_uv_id"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_uv_id"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -226,7 +265,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { pipeline, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
@@ -360,6 +399,81 @@ impl ViewportRenderer {
         }
         rs.queue.submit([encoder.finish()]);
         targets.egui_id
+    }
+
+    /// The UV and texture set under every pixel of a `size` view, row by row: `None` where
+    /// the model isn't. Reads back from the GPU, so it's for one-off actions like copying.
+    pub fn uvs_on_screen(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams) -> Vec<Option<([f32; 2], usize)>> {
+        let Some(mesh) = &self.mesh else { return Vec::new() };
+        let device = &rs.device;
+        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
+        let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+        let make = |label, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+        };
+        let color = make("uv id", wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let depth = make("uv id depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let g = Globals {
+            view_proj: (p.proj * p.view).to_cols_array_2d(),
+            cam_pos: p.eye.extend(1.0).to_array(),
+            key_dir: [0.0; 4],
+            fill_dir: [0.0; 4],
+            params: [0.0; 4],
+            misc: [1.0, 0.0, 0.0, 0.0],
+        };
+        rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("uv id") });
+        {
+            let cv = color.create_view(&Default::default());
+            let dv = depth.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("uv id"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &cv,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &dv,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.uv_pipeline);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+            for (range, set) in &mesh.submeshes {
+                pass.draw_indexed(range.clone(), 0, *set as u32..*set as u32 + 1);
+            }
+        }
+        rs.queue.submit([enc.finish()]);
+        let row = size[0] * 16;
+        let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uv id read"),
+            size: padded as u64 * size[1] as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            color.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(size[1]) } },
+            extent,
+        );
+        rs.queue.submit([enc.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let mapped = buffer.slice(..).get_mapped_range().expect("mapped");
+        let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+        for y in 0..size[1] as usize {
+            let line: &[f32] = bytemuck::cast_slice(&mapped[y * padded as usize..y * padded as usize + row as usize]);
+            out.extend(line.chunks_exact(4).map(|t| (t[3] > 0.5).then(|| ([t[0], t[1]], t[2] as usize))));
+        }
+        out
     }
 
     fn ensure_targets(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2]) {
