@@ -298,32 +298,26 @@ fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
     return false;
 }
 
-/// How much of the brush reaches this texel this frame, as an updated stroke value.
-/// Returns -1 when no dab touches it.
-fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
-    let mode = u32(s.viewport.w);
-    var m = textureLoad(stroke, texel).r;
-    if (mode == MODE_FILL || mode == MODE_CLEAR) {
-        let t = s.shape.y;
-        return select(-1.0, t, t > m);
-    }
-
-    let cp = s.view_proj * vec4<f32>(placed(i), 1.0);
+/// How much of this frame's dabs reach a texel placed at `at` on screen (its point on the
+/// model, `world`, facing `n`), starting from stroke value `m`: the new value, and 1 if any dab
+/// touched it.
+fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32) -> vec2<f32> {
+    var m = m_in;
+    let cp = s.view_proj * vec4<f32>(at, 1.0);
     if (cp.w <= 0.0) {
-        return -1.0;
+        return vec2<f32>(m_in, 0.0);
     }
     let ndc = cp.xy / cp.w;
     let px = vec2<f32>((ndc.x * 0.5 + 0.5) * s.viewport.x, (0.5 - ndc.y * 0.5) * s.viewport.y);
     if (px.x < -1.0 || px.y < -1.0 || px.x > s.viewport.x + 1.0 || px.y > s.viewport.y + 1.0) {
-        return -1.0;
+        return vec2<f32>(m_in, 0.0);
     }
 
     // Fade out where the surface turns away, so paint doesn't smear along grazing faces.
-    let n = normalize(i.normal);
-    let toward = select(normalize(s.eye.xyz - i.world), s.along.xyz, s.along.w > 0.5 && !flat());
+    let toward = select(normalize(s.eye.xyz - world), s.along.xyz, s.along.w > 0.5 && !flat());
     let facing = select(smoothstep(0.03, 0.18, abs(dot(n, toward))), 1.0, flat());
     if (facing <= 0.0) {
-        return -1.0;
+        return vec2<f32>(m_in, 0.0);
     }
 
     let hard = clamp(s.shape.x, 0.0, 0.98);
@@ -358,8 +352,8 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
         }
         if (!checked) {
             // Only the first dab that reaches the texel pays for the visibility test.
-            if (!visible(i.world, px)) {
-                return -1.0;
+            if (!visible(world, px)) {
+                return vec2<f32>(m_in, 0.0);
             }
             checked = true;
         }
@@ -373,7 +367,34 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
             touched = true;
         }
     }
-    return select(-1.0, m, touched);
+    return vec2<f32>(m, select(0.0, 1.0, touched));
+}
+
+/// How much of the brush reaches this texel this frame, as an updated stroke value.
+/// Returns -1 when no dab touches it.
+fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
+    let mode = u32(s.viewport.w);
+    var m = textureLoad(stroke, texel).r;
+    if (mode == MODE_FILL || mode == MODE_CLEAR) {
+        let t = s.shape.y;
+        return select(-1.0, t, t > m);
+    }
+
+    let n = normalize(i.normal);
+    var r = reach(placed(i), i.world, n, m, fp);
+    // Symmetry: the texel also takes paint laid on its mirror image across the model's middle.
+    let axis = u32(s.material.w + 0.5);
+    if (axis > 0u && !flat()) {
+        var w = i.world;
+        var nn = n;
+        w[axis - 1u] = 2.0 * s.eye.w - w[axis - 1u];
+        nn[axis - 1u] = -nn[axis - 1u];
+        let r2 = reach(w, w, nn, r.x, fp);
+        if (r2.y > 0.5) {
+            r = vec2<f32>(r2.x, 1.0);
+        }
+    }
+    return select(-1.0, r.x, r.y > 0.5);
 }
 
 fn mark_tile(texel: vec2<i32>) {

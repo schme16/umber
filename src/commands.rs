@@ -5,7 +5,7 @@
 
 use egui::Key;
 
-use crate::app::{Tool, UnwrapMethod, Workspace};
+use crate::app::{Axis, Tool, UnwrapMethod, Workspace};
 use crate::camera::{Pivot, Turning};
 use crate::renderer::{LightPreset, ViewMode};
 use crate::selection::Shape;
@@ -72,6 +72,7 @@ pub enum Cmd {
     LoadEnvironment,
     Turntable,
     FlatView,
+    Mirror(Axis),
     Workspace(Workspace),
     Unwrap(UnwrapMethod),
     Repack,
@@ -263,6 +264,9 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Light(LightPreset::Dramatic), "Dramatic light", G::View, &[], "lighting low strong rim moody contrast", "A low, strong key with a bright rim and little fill, to check height and edges"),
     c(Cmd::Light(LightPreset::Soft), "Soft light", G::View, &[], "lighting overcast even flat diffuse", "Overcast: light from everywhere, few shadows, to judge colour"),
     c(Cmd::LoadEnvironment, "Load HDRI environment…", G::View, &[], "hdr exr panorama skybox ibl image based lighting reflection", "Light the model from an HDR panorama, the way a game scene would"),
+    c(Cmd::Mirror(Axis::X), "Mirror across X", G::Brush, &[], "symmetry symmetric mirror both sides left right", "Paint the other side too, mirrored left to right across the model's middle"),
+    c(Cmd::Mirror(Axis::Y), "Mirror across Y", G::Brush, &[], "symmetry symmetric mirror top bottom up down", "Paint the other side too, mirrored top to bottom"),
+    c(Cmd::Mirror(Axis::Z), "Mirror across Z", G::Brush, &[], "symmetry symmetric mirror front back", "Paint the other side too, mirrored front to back"),
     c(Cmd::FlatView, "Texture view", G::View, &[key(Key::Tab)], "flat 2d uv texture unwrapped paint layout square image", "Lay the texture out flat and paint, fill and select on it; again to stand the model back up"),
     c(Cmd::Turntable, "Turntable", G::View, &[key(Key::T)], "spin model rotate turn around orbit showcase present spinning", "Turn the model slowly round, to look it over"),
     c(Cmd::View(ViewMode::Lit), "Lit view", G::View, &[], "lighting shaded render pbr material", "See the model lit, as it will look in the game"),
@@ -476,6 +480,7 @@ mod tests {
         ("skybox", Cmd::LoadEnvironment),
         ("spin the model", Cmd::Turntable),
         ("paint in 2d", Cmd::FlatView),
+        ("symmetry", Cmd::Mirror(Axis::X)),
         ("flat texture", Cmd::FlatView),
         ("light", Cmd::LightingPanel),
         ("sunlight", Cmd::Light(LightPreset::Outdoor)),

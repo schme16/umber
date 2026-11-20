@@ -233,6 +233,8 @@ struct BrushSettings {
     decal_gap: f32,
     /// Laid on facing the way you look, rather than facing out of the surface.
     decal_from_view: bool,
+    /// Paint the other side too, mirrored across the model's middle.
+    mirror: Option<Axis>,
     /// How the Select tool picks, and what a new pick does to the selection there.
     select_shape: selection::Shape,
     select_combine: selection::Combine,
@@ -291,6 +293,7 @@ impl Default for BrushSettings {
             decal_count: 1,
             decal_gap: 1.0,
             decal_from_view: false,
+            mirror: None,
             select_shape: selection::Shape::Rectangle,
             select_combine: selection::Combine::New,
             feather: 0.0,
@@ -325,6 +328,24 @@ struct StrokeState {
 
 /// A decal being placed. It is painted onto the layer for real, and painted afresh whenever it
 /// moves or its settings change, until it's set down (one undo step) or removed.
+/// A direction across the model, for symmetry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    fn index(self) -> usize {
+        match self {
+            Axis::X => 0,
+            Axis::Y => 1,
+            Axis::Z => 2,
+        }
+    }
+}
+
 /// Image files that can become layers or brush textures.
 const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "tga"];
 
@@ -1870,6 +1891,7 @@ impl UmberApp {
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some(),
+            Cmd::Mirror(axis) => self.brush.mirror == Some(axis),
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
@@ -1936,6 +1958,7 @@ impl UmberApp {
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
             Cmd::FlatView => self.toggle_flat(),
+            Cmd::Mirror(axis) => self.brush.mirror = if self.brush.mirror == Some(axis) { None } else { Some(axis) },
             Cmd::FillNewLayer => self.fill_new_layer(),
             Cmd::ImportImages => self.import_dialog(),
             Cmd::Turntable => self.turntable = !self.turntable,
@@ -2688,6 +2711,11 @@ impl UmberApp {
             square: false,
             source: None,
             smear: false,
+            mirror: self.brush.mirror.and_then(|axis| {
+                let (lo, hi) = self.mesh.as_ref()?.bounds();
+                let k = axis.index();
+                Some((k as u32 + 1, (lo[k] + hi[k]) * 0.5))
+            }),
         }
     }
 
@@ -3452,6 +3480,7 @@ impl UmberApp {
             square: self.brush.select_shape == Shape::Rectangle,
             source: None,
             smear: false,
+            mirror: None,
         };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.brush_engine.set_selection(None);
@@ -4967,6 +4996,17 @@ impl UmberApp {
         }
         widgets::vdivider(ui, 24.0);
         self.reach_controls(ui, false);
+        widgets::vdivider(ui, 24.0);
+        let mut on = self.brush.mirror.is_some();
+        let tip = format!("{}\nPaint the other side too, mirrored across the model's middle", commands::tip(Cmd::Mirror(Axis::X)));
+        if widgets::chip(ui, "Mirror", &mut on).on_hover_text(tip).clicked() {
+            self.brush.mirror = on.then_some(Axis::X);
+        }
+        if let Some(mut axis) = self.brush.mirror {
+            if widgets::segmented(ui, &mut axis, &[(Axis::X, "X"), (Axis::Y, "Y"), (Axis::Z, "Z")], 28.0) {
+                self.brush.mirror = Some(axis);
+            }
+        }
     }
 
     /// Whether strokes (or fills) reach everything under them or keep to one face.

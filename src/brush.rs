@@ -78,6 +78,8 @@ pub struct Paint {
     pub source: Option<[f32; 2]>,
     /// Smear the source along `source` rather than copying it from there.
     pub smear: bool,
+    /// Paint the mirror image too: across x (1), y (2) or z (3) = the plane given.
+    pub mirror: Option<(u32, f32)>,
 }
 
 /// How the grain is laid on.
@@ -536,10 +538,10 @@ impl BrushEngine {
         let size = [view.size[0].max(1), view.size[1].max(1)];
         let mut u = Uniforms {
             view_proj: view.view_proj.to_cols_array_2d(),
-            eye: view.eye.extend(1.0).to_array(),
+            eye: view.eye.extend(paint.mirror.map_or(0.0, |(_, plane)| plane)).to_array(),
             target: [size[0] as f32, size[1] as f32, 0.0, paint.mode as u32 as f32],
             colour: [paint.colour[0], paint.colour[1], paint.colour[2], 1.0],
-            material: [paint.material[0], paint.material[1], paint.material[2], 0.0],
+            material: [paint.material[0], paint.material[1], paint.material[2], paint.mirror.map_or(0.0, |(axis, _)| axis as f32)],
             channels: paint.channels.map(|c| if c { 1.0 } else { 0.0 }),
             shape: {
                 let maps = if paint.decal {
@@ -763,7 +765,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
     }
 
     #[test]
