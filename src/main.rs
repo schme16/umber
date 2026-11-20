@@ -11,6 +11,7 @@ mod decal;
 mod export;
 mod formats;
 mod generators;
+mod graph;
 mod help;
 mod history;
 mod maps;

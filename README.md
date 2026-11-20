@@ -41,6 +41,7 @@ Linux only for now. You need a Vulkan driver.
 | Pattern generator | **Pattern generator…** (palette): bricks, planks, tiles, hexagons, stones, noise, stripes, checker, dots, tuned with a few sliders and two colours; paint with it or fill a new layer | |
 | Tablet layout | The tool wheel opens round the pointer (put Q on an express key or pen button); \\ folds the panels away; **Interface: small / normal / large / extra large** in the palette | Q, \\ |
 | Change a key | ? opens the shortcut sheet: click a key, press the new one (Backspace takes it away); **Every command** lists the ones without keys | ? |
+| Build a material | Materials workspace, **Build your own…**: wire noise, patterns and starter materials through mixes and levels into the material's colour, roughness, metal and height; paint with it or fill a layer | |
 | Lighting | The sun button on the view bar: Studio, Outdoor, Dramatic or Soft, or light from an HDR panorama shown behind the model; a floor shadow | T turns the model round |
 | Bake mesh maps | **Bake** under Mesh maps in the UV workspace: occlusion (darkens creases in the material), curvature, thickness and normals; a layer's mask can come **From…** its Edges, Crevices or Thin parts | |
 | Materials | The colour circles, Texture: steel, rust, wood, leather and ten more paint colour, height, roughness and metal at once; **Fill a new layer** (or **New material layer**) covers the model, or just the selection | |

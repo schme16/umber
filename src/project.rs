@@ -136,6 +136,8 @@ pub struct Settings {
     pub baked: Option<bool>,
     /// Edges marked as seams, by their ends.
     pub seams: Vec<[[f32; 3]; 2]>,
+    /// The material graph being built.
+    pub graph: Option<crate::graph::Graph>,
     pub exposure: Option<f32>,
     /// The file the model was first opened from.
     pub model_path: Option<PathBuf>,

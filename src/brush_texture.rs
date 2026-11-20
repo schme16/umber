@@ -45,6 +45,8 @@ pub enum Source {
     Material(crate::materials::Material),
     /// A pattern drawn from settings (see [`crate::generators`]).
     Generated(crate::generators::Generator),
+    /// A material built in the node graph (see [`crate::graph`]).
+    Graph(crate::graph::Graph),
     /// The base colour texture of one of the model's materials.
     Model(usize),
     File(PathBuf),
@@ -56,6 +58,7 @@ impl Source {
             Source::Pattern(p) => p.name().to_owned(),
             Source::Material(m) => m.name().to_owned(),
             Source::Generated(g) => g.name(),
+            Source::Graph(_) => "Material from the graph".to_owned(),
             Source::Model(i) => materials.get(*i).map_or_else(|| "Model texture".to_owned(), |m| format!("{} (from the model)", m.name)),
             Source::File(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
         }

@@ -20,6 +20,7 @@ use crate::export;
 use crate::maps;
 use crate::materials;
 use crate::generators;
+use crate::graph;
 use crate::help::{self, Tip};
 use glam::Vec3;
 use crate::history::{Applied, Change, History};
@@ -640,6 +641,13 @@ pub struct UmberApp {
     adjust_open: bool,
     /// The tool wheel, open round this point.
     radial: Option<Pos2>,
+    /// The material graph being built in the Materials workspace, and whether it's showing
+    /// (rather than the library).
+    graph: graph::Graph,
+    graph_open: bool,
+    /// A wire being dragged from a node's output.
+    graph_wire: Option<(usize, usize)>,
+    graph_preview: Option<(graph::Graph, egui::TextureHandle)>,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
     /// Clicking the model marks and clears seams (in the UV workspace).
@@ -809,6 +817,10 @@ impl UmberApp {
             radial: None,
             stretch_map: None,
             seams: Default::default(),
+            graph: graph::Graph::default(),
+            graph_open: false,
+            graph_wire: None,
+            graph_preview: None,
             marking_seams: false,
             seam_drag: None,
             seam_last: None,
@@ -1553,6 +1565,9 @@ impl UmberApp {
         self.shadow = s.shadow.unwrap_or(self.shadow);
         self.bake_pending = s.baked.unwrap_or(false);
         self.seams = s.seams.iter().map(|[a, b]| unwrap::edge_key(*a, *b)).collect();
+        if let Some(g) = s.graph.filter(|g| g.output().is_some()) {
+            self.graph = g;
+        }
         if let Some(path) = s.env_path.filter(|p| p.is_file()) {
             self.load_environment(&path);
             self.env_on = s.env_on.unwrap_or(true);
@@ -1596,6 +1611,7 @@ impl UmberApp {
             shadow: Some(self.shadow),
             baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
             seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
+            graph: Some(self.graph.clone()),
             exposure: Some(self.exposure),
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
@@ -3165,6 +3181,7 @@ impl UmberApp {
             Source::Pattern(p) => Ok(brush_texture::pattern(*p)),
             Source::Material(m) => Ok(materials::pixels(*m)),
             Source::Generated(g) => Ok(generators::pixels(g)),
+            Source::Graph(g) => Ok(g.render(512)),
             Source::Model(i) => {
                 let img = self.mesh.as_ref().and_then(|m| m.materials.get(*i)).and_then(|m| m.base_color_texture.clone());
                 img.map(brush_texture::Pixels::from_image).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
@@ -6315,7 +6332,212 @@ impl UmberApp {
 
     fn workspace_placard(&mut self, ctx: &egui::Context, vp: Rect) {
         if self.workspace == Workspace::Materials {
-            self.material_library(ctx, vp);
+            if self.graph_open {
+                self.graph_editor(ctx, vp);
+            } else {
+                self.material_library(ctx, vp);
+            }
+        }
+    }
+
+    /// The material graph: nodes wired into a material, previewed, then painted or filled.
+    fn graph_editor(&mut self, ctx: &egui::Context, vp: Rect) {
+        if self.graph_preview.as_ref().is_none_or(|(g, _)| *g != self.graph) {
+            let px = self.graph.render(96);
+            let t = self.ctx.load_texture("graph preview", brush_texture::thumbnail(&px.colour, 96), egui::TextureOptions::LINEAR);
+            self.graph_preview = Some((self.graph.clone(), t));
+        }
+        let area = Rect::from_min_max(vp.min + egui::vec2(92.0, 16.0), egui::pos2(vp.right() - 352.0 - 16.0, vp.bottom() - 80.0));
+        let (mut back, mut paint, mut fill, mut add, mut remove) = (false, false, false, None, None);
+        let mut connect = None;
+        let mut unplug = None;
+        egui::Area::new(egui::Id::unique("graph editor")).order(Order::Foreground).fixed_pos(area.min).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(area.width() - 24.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Material graph").font(theme::semibold(15.0)));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Add").color(TEXT_3));
+                    for (k, n) in graph::Node::palette().into_iter().enumerate() {
+                        if widgets::button(ui, &n.name(), false, 26.0).clicked() {
+                            add = Some(k);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        back = widgets::button(ui, "Library", false, 26.0).on_hover_text("Back to the starter materials").clicked();
+                    });
+                });
+                ui.add_space(6.0);
+                let canvas_h = (area.height() - 120.0).max(240.0);
+                let (canvas, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::hover());
+                ui.painter().rect_filled(canvas, CornerRadius::same(10), SEG_BG);
+                let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0);
+                // Socket positions as laid out this frame: (node, slot, is_output) -> point.
+                let mut sockets: Vec<((usize, usize, bool), Pos2, graph::Kind)> = Vec::new();
+                let hover = ui.input(|i| i.pointer.hover_pos());
+                for i in 0..self.graph.nodes.len() {
+                    let at = Pos2::new(self.graph.nodes[i].at[0], self.graph.nodes[i].at[1]) + origin;
+                    let w = 170.0;
+                    let node = self.graph.nodes[i].node.clone();
+                    let body = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
+                        ui.set_width(w);
+                        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, if node == graph::Node::Output { ACCENT_SOFT_LINE } else { PANEL_LINE })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                            ui.set_width(w - 20.0);
+                            let (head, head_resp) = ui.allocate_exact_size(egui::vec2(w - 20.0, 20.0), Sense::drag());
+                            ui.painter().text(head.left_center(), Align2::LEFT_CENTER, node.name(), theme::medium(13.0), TEXT);
+                            if node != graph::Node::Output {
+                                let x = Rect::from_center_size(head.right_center() - egui::vec2(8.0, 0.0), Vec2::splat(16.0));
+                                let xr = ui.interact(x, ui.scope_id().with(("graph_x", i)), Sense::click());
+                                ui.painter().text(x.center(), Align2::CENTER_CENTER, icons::X, theme::icon_font(11.0), if xr.hovered() { TEXT } else { TEXT_3 });
+                                if xr.on_hover_text("Remove this node").clicked() {
+                                    remove = Some(i);
+                                }
+                            }
+                            if head_resp.dragged() {
+                                let d = head_resp.drag_delta();
+                                self.graph.nodes[i].at[0] += d.x;
+                                self.graph.nodes[i].at[1] += d.y;
+                            }
+                            for (k, (name, kind)) in node.inputs().iter().enumerate() {
+                                let (row, _) = ui.allocate_exact_size(egui::vec2(w - 20.0, 18.0), Sense::hover());
+                                ui.painter().text(row.left_center() + egui::vec2(6.0, 0.0), Align2::LEFT_CENTER, *name, egui::FontId::proportional(12.0), TEXT_2);
+                                sockets.push(((i, k, false), row.left_center() - egui::vec2(10.0, 0.0), *kind));
+                            }
+                            for (k, (name, kind)) in node.outputs().iter().enumerate() {
+                                let (row, _) = ui.allocate_exact_size(egui::vec2(w - 20.0, 18.0), Sense::hover());
+                                ui.painter().text(row.right_center() - egui::vec2(6.0, 0.0), Align2::RIGHT_CENTER, *name, egui::FontId::proportional(12.0), TEXT_2);
+                                sockets.push(((i, k, true), row.right_center() + egui::vec2(10.0, 0.0), *kind));
+                            }
+                            // Settings.
+                            match &mut self.graph.nodes[i].node {
+                                graph::Node::Colour(c) => {
+                                    let mut col = Color32::from_rgb(c[0], c[1], c[2]);
+                                    if widgets::colour_button(ui, &mut col) {
+                                        *c = [col.r(), col.g(), col.b()];
+                                    }
+                                }
+                                graph::Node::Value(v) => {
+                                    ui.add(egui::Slider::new(v, 0.0..=1.0).show_value(true));
+                                }
+                                graph::Node::Noise { scale, detail, seed } => {
+                                    ui.add(egui::Slider::new(scale, 1..=32).text("size"));
+                                    ui.add(egui::Slider::new(detail, 1..=8).text("detail"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Levels { low, high } => {
+                                    ui.add(egui::Slider::new(low, 0.0..=1.0).text("low"));
+                                    ui.add(egui::Slider::new(high, 0.0..=1.0).text("high"));
+                                }
+                                graph::Node::Pattern(g) => {
+                                    let mut kind = g.kind;
+                                    egui::ComboBox::from_id_salt(("graph_pattern", i)).selected_text(kind.name()).width(w - 24.0).show_ui(ui, |ui| {
+                                        for k in generators::Kind::ALL {
+                                            ui.selectable_value(&mut kind, k, k.name());
+                                        }
+                                    });
+                                    if kind != g.kind {
+                                        *g = kind.starter();
+                                    }
+                                    let mut count = g.count as f32;
+                                    ui.add(egui::Slider::new(&mut count, 1.0..=32.0).text("across"));
+                                    g.count = count.round() as u32;
+                                }
+                                graph::Node::Material(m) => {
+                                    egui::ComboBox::from_id_salt(("graph_material", i)).selected_text(m.name()).width(w - 24.0).show_ui(ui, |ui| {
+                                        for k in materials::Material::ALL {
+                                            ui.selectable_value(m, k, k.name());
+                                        }
+                                    });
+                                }
+                                graph::Node::Output => {
+                                    if let Some((_, t)) = &self.graph_preview {
+                                        ui.add(egui::Image::new((t.id(), Vec2::splat(96.0))).corner_radius(6));
+                                    }
+                                }
+                                graph::Node::Mix | graph::Node::Invert => {}
+                            }
+                        });
+                    });
+                    let _ = body;
+                }
+                // Sockets and wires.
+                let p = ui.painter_at(canvas);
+                let wire = |a: Pos2, b: Pos2, c: Color32| {
+                    let dx = ((b.x - a.x).abs() * 0.5).max(40.0);
+                    p.add(egui::epaint::CubicBezierShape::from_points_stroke([a, a + egui::vec2(dx, 0.0), b - egui::vec2(dx, 0.0), b], false, Color32::TRANSPARENT, Stroke::new(2.0, c)));
+                };
+                let pos_of = |key: (usize, usize, bool)| sockets.iter().find(|(k, ..)| *k == key).map(|(_, p, _)| *p);
+                for l in &self.graph.links {
+                    if let (Some(a), Some(b)) = (pos_of((l.from.0, l.from.1, true)), pos_of((l.to.0, l.to.1, false))) {
+                        wire(a, b, ACCENT);
+                    }
+                }
+                for (key, at, kind) in &sockets {
+                    let fill = if *kind == graph::Kind::Colour { Color32::from_rgb(0xd8, 0x9a, 0x50) } else { Color32::from_rgb(0x9a, 0xa4, 0xb0) };
+                    p.circle(*at, 5.0, fill, Stroke::new(1.5, PANEL));
+                    let r = ui.interact(Rect::from_center_size(*at, Vec2::splat(16.0)), ui.scope_id().with(("socket", key.0, key.1, key.2)), Sense::drag());
+                    if r.drag_started() {
+                        if key.2 {
+                            self.graph_wire = Some((key.0, key.1));
+                        } else if let Some(l) = self.graph.links.iter().find(|l| l.to == (key.0, key.1)).copied() {
+                            // Dragging off an input picks its wire back up.
+                            unplug = Some((key.0, key.1));
+                            self.graph_wire = Some(l.from);
+                        }
+                    }
+                }
+                if let Some(from) = self.graph_wire {
+                    if let (Some(a), Some(h)) = (pos_of((from.0, from.1, true)), hover) {
+                        wire(a, h, TEXT_2);
+                    }
+                    if ui.input(|i| !i.pointer.primary_down()) {
+                        if let Some(h) = hover
+                            && let Some((key, ..)) = sockets.iter().find(|(k, at, _)| !k.2 && (*at - h).length() < 12.0)
+                        {
+                            connect = Some((from, (key.0, key.1)));
+                        }
+                        self.graph_wire = None;
+                    }
+                }
+                // Below the canvas, whatever the nodes did to the layout.
+                let row = Rect::from_min_size(egui::pos2(canvas.left(), canvas.bottom() + 8.0), egui::vec2(canvas.width(), 34.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                    ui.horizontal(|ui| {
+                        paint = widgets::button(ui, "Paint with it", false, 32.0).clicked();
+                        fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                        hint(ui, "Drag from an output to an input to wire them; drag a wire off an input to unplug it.");
+                    });
+                });
+                ui.allocate_space(egui::vec2(canvas.width(), 34.0));
+            });
+        });
+        if let Some(to) = unplug {
+            self.graph.links.retain(|l| l.to != to);
+        }
+        if let Some((from, to)) = connect {
+            self.graph.connect(from, to);
+        }
+        if let Some(k) = add {
+            let n = graph::Node::palette().swap_remove(k);
+            let count = self.graph.nodes.len() as f32;
+            self.graph.nodes.push(graph::Placed { node: n, at: [40.0 + 24.0 * (count % 6.0), 340.0 + 10.0 * (count % 4.0)] });
+        }
+        if let Some(i) = remove {
+            self.graph.remove(i);
+        }
+        if back {
+            self.graph_open = false;
+        }
+        if paint || fill {
+            self.choose_texture(Source::Graph(self.graph.clone()));
+            if fill {
+                self.fill_new_layer();
+            } else {
+                self.workspace = Workspace::Paint;
+                self.tool = Tool::Brush;
+            }
         }
     }
 
@@ -6371,10 +6593,11 @@ impl UmberApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         generator = widgets::button(ui, "Pattern generator…", false, 34.0).on_hover_text(commands::get(Cmd::Generator).about).clicked();
+                        if widgets::button(ui, "Build your own…", false, 34.0).on_hover_text("Wire noise, patterns and materials together in the material graph").clicked() {
+                            self.graph_open = true;
+                        }
                     });
                 });
-                ui.add_space(6.0);
-                hint(ui, "A node graph for building your own materials comes later.");
             });
         });
         if let Some(src) = chosen {
