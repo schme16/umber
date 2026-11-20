@@ -128,6 +128,11 @@ pub struct Settings {
     pub model_path: Option<PathBuf>,
     pub export_dir: Option<PathBuf>,
     pub export_size: Option<u32>,
+    /// Texture maps on their own: where they went, how they're packed and named.
+    pub maps_dir: Option<PathBuf>,
+    pub maps_preset: Option<crate::maps::Preset>,
+    pub maps_format: Option<crate::maps::Format>,
+    pub maps_template: Option<String>,
     /// Only in a recovery file: the project it is unsaved work on, if it was ever saved.
     pub project_path: Option<PathBuf>,
 }

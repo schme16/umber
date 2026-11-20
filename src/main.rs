@@ -10,6 +10,7 @@ mod decal;
 mod export;
 mod help;
 mod history;
+mod maps;
 mod icons;
 mod mesh;
 mod pen;

@@ -37,6 +37,12 @@ UMBER_EXPORT_DIR=$PWD/target/godot-test/models scripts/capture.sh scripts/captur
 UMBER_EXPORT_DIR=$PWD/target/godot-test/models scripts/capture.sh scripts/captures/export-fbx.sh some.fbx
 ```
 
+Texture maps on their own (Export maps) take `UMBER_MAPS_DIR` the same way:
+
+```bash
+UMBER_MAPS_DIR=$PWD/target/maps-test scripts/capture.sh scripts/captures/maps-export.sh
+```
+
 `scripts/godot-check.gd` loads everything in that project's `res://models` with a headless Godot
 and prints which texture fills each material slot.
 

@@ -16,6 +16,7 @@ use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
 use crate::export;
+use crate::maps;
 use crate::help::{self, Tip};
 use glam::Vec3;
 use crate::history::{Applied, Change, History};
@@ -397,6 +398,13 @@ struct ExportJob {
     result: mpsc::Receiver<anyhow::Result<()>>,
 }
 
+/// Texture maps on their own being written on a worker thread.
+struct MapsJob {
+    plan: maps::Plan,
+    done: Arc<AtomicU32>,
+    result: mpsc::Receiver<anyhow::Result<()>>,
+}
+
 /// A project save running on a worker thread.
 struct SaveJob {
     path: PathBuf,
@@ -585,6 +593,12 @@ pub struct UmberApp {
     export_dir: Option<PathBuf>,
     /// One of [`export::SIZES`].
     export_size: u32,
+    maps_dir: Option<PathBuf>,
+    maps_preset: maps::Preset,
+    maps_format: maps::Format,
+    /// File names, with {model}, {material} and {map} filled in.
+    maps_template: String,
+    maps_job: Option<MapsJob>,
     export_job: Option<ExportJob>,
     /// What the last export wrote, and when.
     last_export: Option<(String, f64)>,
@@ -704,6 +718,11 @@ impl UmberApp {
             // Scripted captures set this, since a folder picker would open on the real desktop.
             export_dir: std::env::var_os("UMBER_EXPORT_DIR").map(PathBuf::from),
             export_size: export::SIZES[0],
+            maps_dir: None,
+            maps_preset: maps::Preset::Godot,
+            maps_format: maps::Format::Png,
+            maps_template: maps::DEFAULT_TEMPLATE.to_owned(),
+            maps_job: None,
             export_job: None,
             last_export: None,
             project_path: None,
@@ -899,6 +918,69 @@ impl UmberApp {
         Some(export::Plan::new(dir, &mesh.name, &names))
     }
 
+    fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
+        let mesh = self.mesh.as_ref()?;
+        let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+        Some(maps::Plan::new(dir, &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format))
+    }
+
+    /// Texture maps on their own: ask where each time (starting at the last place), then read
+    /// the maps back and write them on a worker thread.
+    fn export_maps(&mut self) {
+        if self.maps_job.is_some() || self.mesh.is_none() {
+            return;
+        }
+        let start = self.maps_dir.clone().or_else(|| self.export_dir.clone()).or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
+        let mut dialog = self.dialog().set_title(format!("Export {} maps to which folder?", self.maps_preset.name()));
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        let dir = match std::env::var_os("UMBER_MAPS_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => match dialog.pick_folder() {
+                Some(d) => d,
+                None => return,
+            },
+        };
+        self.maps_dir = Some(dir.clone());
+        let Some(plan) = self.maps_plan(&dir) else { return };
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        for set in &mut self.sets {
+            self.compositor.update(device, queue, set);
+        }
+        let raws: Vec<maps::Raw> = self.sets.iter().map(|s| maps::read(device, queue, s, self.export_size)).collect();
+        let done = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (job_plan, job_done) = (plan.clone(), done.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(maps::write(&job_plan, &raws, &job_done));
+        });
+        self.maps_job = Some(MapsJob { plan, done, result: rx });
+    }
+
+    fn poll_maps(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.maps_job else { return };
+        let outcome = match job.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("The export stopped unexpectedly")),
+        };
+        let job = self.maps_job.take().expect("checked above");
+        self.toast = Some((
+            match outcome {
+                Ok(()) => format!("Wrote {} {} maps to {}.", job.plan.files.len(), self.maps_preset.name(), home_relative(&job.plan.dir)),
+                Err(e) => {
+                    log::error!("{e:#}");
+                    format!("{e:#}")
+                }
+            },
+            self.now,
+        ));
+    }
+
     /// The top bar's button and Ctrl+E: the first time it asks where, after that it just goes.
     fn export_to_godot(&mut self) {
         if self.export_job.is_some() {
@@ -1081,9 +1163,64 @@ impl UmberApp {
                     if go {
                         self.export_to_godot();
                     }
+                    panel_divider(ui);
+                    self.maps_section(ui, has_uvs);
                 });
             });
         });
+    }
+
+    /// The Export panel's second half: just the texture maps, packed for an engine.
+    fn maps_section(&mut self, ui: &mut egui::Ui, has_uvs: bool) {
+        ui.label(egui::RichText::new("Texture maps only").font(theme::semibold(14.0)));
+        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above.").color(TEXT_2));
+        ui.add_space(8.0);
+        widgets::caps_label(ui, "Packed for");
+        ui.add_space(4.0);
+        egui::ComboBox::from_id_salt("maps_preset").selected_text(self.maps_preset.name()).width(ui.available_width()).show_ui(ui, |ui| {
+            for p in maps::Preset::ALL {
+                ui.selectable_value(&mut self.maps_preset, p, p.name()).on_hover_text(p.about());
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(self.maps_preset.about()).color(TEXT_3));
+        ui.add_space(8.0);
+        widgets::caps_label(ui, "Format");
+        ui.add_space(4.0);
+        let formats = maps::Format::ALL.map(|f| (f, f.name()));
+        widgets::segmented_fill(ui, &mut self.maps_format, &formats, 32.0);
+        if self.maps_format == maps::Format::Exr {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("32-bit float: bigger files, and height keeps every step.").color(TEXT_3));
+        }
+        ui.add_space(8.0);
+        widgets::caps_label(ui, "File names");
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut self.maps_template).font(theme::mono(12.0)).desired_width(f32::INFINITY))
+            .on_hover_text("{model}, {material} and {map} are filled in. With one material, {material} drops out");
+        if let Some(mesh) = &self.mesh {
+            let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+            let plan = maps::Plan::new(Path::new(""), &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
+            ui.add_space(4.0);
+            for (_, _, f) in plan.files.iter().take(6) {
+                ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(TEXT_2));
+            }
+            if plan.files.len() > 6 {
+                ui.label(egui::RichText::new(format!("and {} more", plan.files.len() - 6)).color(TEXT_3));
+            }
+        }
+        ui.add_space(8.0);
+        match self.maps_job.as_ref().map(|j| j.done.load(Ordering::Relaxed) as f32 / j.plan.files.len().max(1) as f32) {
+            Some(fraction) => {
+                ui.label(egui::RichText::new(format!("Writing maps… {}", pct(fraction))).color(TEXT_2));
+            }
+            None => {
+                let c = commands::get(Cmd::ExportMaps);
+                if ui.add_enabled_ui(has_uvs, |ui| widgets::button_full(ui, "Export maps…", false, 36.0)).inner.on_hover_text(c.about).clicked() {
+                    self.export_maps();
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- open and save
@@ -1219,6 +1356,14 @@ impl UmberApp {
         if let Some(size) = s.export_size.filter(|s| export::SIZES.contains(s)) {
             self.export_size = size;
         }
+        if s.maps_dir.is_some() {
+            self.maps_dir = s.maps_dir;
+        }
+        self.maps_preset = s.maps_preset.unwrap_or(self.maps_preset);
+        self.maps_format = s.maps_format.unwrap_or(self.maps_format);
+        if let Some(t) = s.maps_template.filter(|t| !t.trim().is_empty()) {
+            self.maps_template = t;
+        }
     }
 
     fn settings(&self) -> project::Settings {
@@ -1238,6 +1383,10 @@ impl UmberApp {
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
             export_size: Some(self.export_size),
+            maps_dir: self.maps_dir.clone(),
+            maps_preset: Some(self.maps_preset),
+            maps_format: Some(self.maps_format),
+            maps_template: Some(self.maps_template.clone()),
             project_path: None,
         }
     }
@@ -1603,6 +1752,9 @@ impl UmberApp {
             Cmd::Export if model.is_none() => no_model(),
             Cmd::Export if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
+            Cmd::ExportMaps if model.is_none() => no_model(),
+            Cmd::ExportMaps if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
+            Cmd::ExportMaps if self.maps_job.is_some() => Some("Already writing maps".into()),
             Cmd::Undo if self.decal.is_none() && !self.history.can_undo() => Some("Nothing to undo".into()),
             Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() => Some("No decal is being placed. Click the model with the Decal tool to place one".into()),
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
@@ -1703,6 +1855,7 @@ impl UmberApp {
                 self.save(true);
             }
             Cmd::Export => self.export_to_godot(),
+            Cmd::ExportMaps => self.export_maps(),
             Cmd::ExportFolder => {
                 self.pick_export_dir();
             }
@@ -5272,6 +5425,7 @@ impl eframe::App for UmberApp {
         }
         self.poll_unwrap(&ctx);
         self.poll_export(&ctx);
+        self.poll_maps(&ctx);
         self.poll_saves(&ctx);
         self.sync_brush_tip();
         self.settle_mask_mode();
