@@ -15,6 +15,7 @@ mod graph;
 mod help;
 mod history;
 mod maps;
+mod library;
 mod materials;
 mod icons;
 mod mesh;

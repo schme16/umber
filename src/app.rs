@@ -21,6 +21,7 @@ use crate::maps;
 use crate::materials;
 use crate::generators;
 use crate::graph;
+use crate::library;
 use crate::help::{self, Tip};
 use glam::Vec3;
 use crate::history::{Applied, Change, History};
@@ -648,6 +649,10 @@ pub struct UmberApp {
     /// A wire being dragged from a node's output.
     graph_wire: Option<(usize, usize)>,
     graph_preview: Option<(graph::Graph, egui::TextureHandle)>,
+    /// Your own materials (graphs saved by name), and the name being typed to save one.
+    my_materials: Vec<library::Saved>,
+    save_name: Option<String>,
+    focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
     /// Clicking the model marks and clears seams (in the UV workspace).
@@ -821,6 +826,9 @@ impl UmberApp {
             graph_open: false,
             graph_wire: None,
             graph_preview: None,
+            my_materials: library::load(),
+            save_name: None,
+            focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
             seam_last: None,
@@ -2119,6 +2127,13 @@ impl UmberApp {
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
+            Cmd::SaveMaterial => {
+                self.workspace = Workspace::Materials;
+                self.graph_open = true;
+                let name = self.my_materials.iter().find(|m| m.graph == self.graph).map(|m| m.name.clone()).unwrap_or_default();
+                self.save_name = Some(name);
+                self.focus_save_name = true;
+            }
             Cmd::MarkSeams => {
                 self.marking_seams = !self.marking_seams;
                 if self.marking_seams {
@@ -6377,6 +6392,7 @@ impl UmberApp {
         let area = Rect::from_min_max(vp.min + egui::vec2(92.0, 16.0), egui::pos2(vp.right() - 352.0 - 16.0, vp.bottom() - 80.0));
         let (mut back, mut paint, mut fill, mut add, mut remove) = (false, false, false, None, None);
         let mut shader = false;
+        let (mut save_open, mut save_now, mut save_cancel) = (false, false, false);
         let mut connect = None;
         let mut unplug = None;
         egui::Area::new(egui::Id::unique("graph editor")).order(Order::Foreground).fixed_pos(area.min).show(ctx, |ui| {
@@ -6535,10 +6551,36 @@ impl UmberApp {
                     ui.horizontal(|ui| {
                         paint = widgets::button(ui, "Paint with it", false, 32.0).clicked();
                         fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
-                        hint(ui, "Drag from an output to an input to wire them; drag a wire off an input to unplug it.");
+                        if self.save_name.is_none() {
+                            hint(ui, "Drag from an output to an input to wire them; drag a wire off an input to unplug it.");
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::button(ui, "Export as Godot shader…", false, 32.0).on_hover_text(commands::get(Cmd::ExportGraphShader).about).clicked() {
                                 shader = true;
+                            }
+                            match &mut self.save_name {
+                                None => {
+                                    if widgets::button(ui, "Save to library…", false, 32.0).on_hover_text("Keep this material on the Materials shelf, in every project").clicked() {
+                                        save_open = true;
+                                    }
+                                }
+                                Some(name) => {
+                                    if widgets::button(ui, "Cancel", false, 32.0).clicked() {
+                                        save_cancel = true;
+                                    }
+                                    let ok = !name.trim().is_empty();
+                                    if ui.add_enabled_ui(ok, |ui| widgets::button(ui, "Save", true, 32.0)).inner.clicked() {
+                                        save_now = true;
+                                    }
+                                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("Name it").desired_width(200.0).min_size(egui::vec2(0.0, 28.0)));
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ok {
+                                        save_now = true;
+                                    }
+                                    if self.focus_save_name {
+                                        r.request_focus();
+                                        self.focus_save_name = false;
+                                    }
+                                }
                             }
                         });
                     });
@@ -6566,6 +6608,24 @@ impl UmberApp {
         if shader {
             self.export_graph_shader();
         }
+        if save_open {
+            // Offer the name it was saved under, if this graph came off the shelf.
+            let name = self.my_materials.iter().find(|m| m.graph == self.graph).map(|m| m.name.clone()).unwrap_or_default();
+            self.save_name = Some(name);
+            self.focus_save_name = true;
+        }
+        if save_cancel {
+            self.save_name = None;
+        }
+        if save_now && let Some(name) = self.save_name.take() {
+            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone() };
+            let msg = match library::save(&saved) {
+                Ok(()) => format!("Saved {} to your materials.", saved.name),
+                Err(e) => format!("Couldn't save the material: {e:#}"),
+            };
+            self.my_materials = library::load();
+            self.toast = Some((msg, self.now));
+        }
         if paint || fill {
             self.choose_texture(Source::Graph(self.graph.clone()));
             if fill {
@@ -6582,6 +6642,7 @@ impl UmberApp {
     fn material_library(&mut self, ctx: &egui::Context, vp: Rect) {
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
         let (mut chosen, mut paint, mut fill, mut generator) = (None, false, false, false);
+        let (mut edit, mut forget) = (None, None);
         let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
@@ -6617,15 +6678,62 @@ impl UmberApp {
                     });
                     ui.add_space(6.0);
                 }
+                if !self.my_materials.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Yours").font(theme::medium(13.0)).color(TEXT_2));
+                    ui.add_space(4.0);
+                    let mine = self.my_materials.clone();
+                    for row in mine.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for m in row {
+                                let src = Source::Graph(m.graph.clone());
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                                    if let Some(t) = self.texture_thumb(&src) {
+                                        egui::Image::new((t.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
+                                    }
+                                    let on = self.brush.texture.as_ref() == Some(&src);
+                                    if on {
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                    }
+                                    ui.add(egui::Label::new(egui::RichText::new(&m.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate()).on_hover_text(&m.name);
+                                    let resp = resp.on_hover_text("Right-click (or hold) to edit or remove it");
+                                    if widgets::tapped(&resp) {
+                                        chosen = Some(src);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Edit in the graph").clicked() {
+                                            edit = Some(m.graph.clone());
+                                            ui.close();
+                                        }
+                                        if ui.button("Remove from your materials").clicked() {
+                                            forget = Some(m.name.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let picked = self.brush.texture.clone().filter(|s| matches!(s, Source::Material(_)));
+                    let picked = self.brush.texture.clone().filter(|s| matches!(s, Source::Material(_) | Source::Graph(_)));
                     ui.add_enabled_ui(picked.is_some(), |ui| {
                         paint = widgets::button(ui, "Paint with it", false, 34.0).clicked();
                         fill = widgets::button(ui, "Fill a new layer", true, 34.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
                     });
                     if let Some(p) = &picked {
-                        ui.label(egui::RichText::new(p.name(&names)).color(TEXT_3));
+                        let saved = match p {
+                            Source::Graph(g) => self.my_materials.iter().find(|m| m.graph == *g).map(|m| m.name.clone()),
+                            _ => None,
+                        };
+                        ui.label(egui::RichText::new(saved.unwrap_or_else(|| p.name(&names))).color(TEXT_3));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         generator = widgets::button(ui, "Pattern generator…", false, 34.0).on_hover_text(commands::get(Cmd::Generator).about).clicked();
@@ -6650,6 +6758,16 @@ impl UmberApp {
         if generator {
             self.workspace = Workspace::Paint;
             self.run(Cmd::Generator);
+        }
+        if let Some(g) = edit {
+            self.graph = g;
+            self.graph_open = true;
+        }
+        if let Some(name) = forget {
+            if let Err(e) = library::remove(&name) {
+                self.toast = Some((format!("Couldn't remove {name}: {e:#}"), self.now));
+            }
+            self.my_materials = library::load();
         }
     }
 

@@ -484,7 +484,7 @@ pub struct Tips {
     path: Option<PathBuf>,
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("UMBER_CONFIG_DIR") {
         return Some(PathBuf::from(dir));
     }
