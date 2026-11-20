@@ -126,6 +126,15 @@ fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
         // Linear, so the grey on screen is the grey painted.
         return vec4<f32>(vec3<f32>(pow(shown, 2.2)), 1.0);
     }
+    if (how == 3u) {
+        // Blue, green, yellow, red as the value rises.
+        let t = o.r;
+        let heat = select(
+            mix(vec3<f32>(0.05, 0.2, 0.9), vec3<f32>(0.1, 0.8, 0.2), t * 3.0),
+            select(mix(vec3<f32>(0.1, 0.8, 0.2), vec3<f32>(0.95, 0.85, 0.1), t * 3.0 - 1.0), mix(vec3<f32>(0.95, 0.85, 0.1), vec3<f32>(0.9, 0.1, 0.05), t * 3.0 - 2.0), t > 0.6667),
+            t > 0.3333);
+        return vec4<f32>(mix(c, heat, 0.6), 1.0);
+    }
     return vec4<f32>(mix(c, vec3<f32>(0.75, 0.06, 0.04), (1.0 - shown) * 0.6), 1.0);
 }
 

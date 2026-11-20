@@ -20,6 +20,8 @@ pub enum ViewMode {
     Colour = 1,
     UvCheck = 2,
     Normals = 3,
+    /// Lit, with the UVs' stretch over it as a heat map.
+    Stretch = 4,
 }
 
 #[repr(C)]
@@ -142,6 +144,8 @@ pub enum Overlay {
     Tint = 1,
     /// The mask alone, in grey: white shows the layer, black hides it.
     Alone = 2,
+    /// A heat map over the model: blue where the value is low, through green and yellow to red.
+    Heat = 3,
 }
 
 struct GpuMesh {

@@ -301,6 +301,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::View(ViewMode::Lit), "Lit view", G::View, &[], "lighting shaded render pbr material", "See the model lit, as it will look in the game"),
     c(Cmd::View(ViewMode::Colour), "Colour view", G::View, &[], "albedo base unlit flat diffuse color", "See only the base colour, without lighting"),
     c(Cmd::View(ViewMode::UvCheck), "UV checker view", G::View, &[], "checker grid stretch distortion", "Cover the model in a checker to show how its UVs stretch"),
+    c(Cmd::View(ViewMode::Stretch), "Stretch view", G::View, &[], "uv stretch distortion heat map heatmap squash", "Colour the model by how much its UVs stretch the texture: blue none, red badly"),
     c(Cmd::View(ViewMode::Normals), "Normals view", G::View, &[], "normal bumps", "Show which way each part of the surface faces"),
     c(Cmd::Stats, "Frame and GPU stats", G::View, &[key(Key::F3)], "fps performance profiler frame time speed slow lag debug overlay hud gpu cpu memory vram triangles draw calls", "Show how long each frame takes, and where the time and memory go"),
     c(Cmd::Workspace(Workspace::Paint), "Paint workspace", G::View, &[], "painting layers", "The brush, layers and colour"),

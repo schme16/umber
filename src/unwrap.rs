@@ -559,6 +559,46 @@ pub fn health(mesh: &Mesh, material: usize) -> Health {
 }
 
 /// Long axis over short axis of the ellipse a circle on the surface becomes in UV space.
+/// Each triangle's stretch drawn into its place in the UV square, `size` across: red is
+/// 0 (none) to 255 (2.5 to 1 or worse), alpha 255 where a triangle is, a texel either side of
+/// the edges too so seams don't show.
+pub fn stretch_map(mesh: &Mesh, ranges: &[std::ops::Range<u32>], size: u32) -> Vec<u8> {
+    let n = size as usize;
+    let mut out = vec![0u8; n * n * 4];
+    for r in ranges {
+        for tri in (r.start / 3)..(r.end / 3) {
+            let idx = &mesh.indices[tri as usize * 3..tri as usize * 3 + 3];
+            let p = [0, 1, 2].map(|k| Vec3::from(mesh.vertices[idx[k] as usize].pos));
+            let q = [0, 1, 2].map(|k| Vec2::from(mesh.vertices[idx[k] as usize].uv));
+            let s = stretch_of(p, q);
+            let v = (((s - 1.0) / 1.5).clamp(0.0, 1.0) * 255.0) as u8;
+            let t = q.map(|u| u * size as f32);
+            let lo = t[0].min(t[1]).min(t[2]).floor() - 1.0;
+            let hi = t[0].max(t[1]).max(t[2]).ceil() + 1.0;
+            let den = (t[1] - t[0]).perp_dot(t[2] - t[0]);
+            if den.abs() < 1e-9 {
+                continue;
+            }
+            for y in (lo.y.max(0.0) as usize)..(hi.y.min(size as f32) as usize) {
+                for x in (lo.x.max(0.0) as usize)..(hi.x.min(size as f32) as usize) {
+                    let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    // Inside, or within a texel of an edge.
+                    let w = [(t[1] - c).perp_dot(t[2] - c), (t[2] - c).perp_dot(t[0] - c), (t[0] - c).perp_dot(t[1] - c)].map(|a| a / den);
+                    let len = [(t[2] - t[1]).length(), (t[0] - t[2]).length(), (t[1] - t[0]).length()];
+                    let near = (0..3).all(|k| w[k] * den.abs() / len[k].max(1e-6) > -1.0);
+                    if near {
+                        let o = (y * n + x) * 4;
+                        if out[o + 3] == 0 || v > out[o] {
+                            out[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn stretch_of(p: [Vec3; 3], q: [Vec2; 3]) -> f32 {
     // The triangle in its own plane.
     let e1 = p[1] - p[0];

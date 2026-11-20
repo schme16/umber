@@ -640,6 +640,8 @@ pub struct UmberApp {
     adjust_open: bool,
     /// The tool wheel, open round this point.
     radial: Option<Pos2>,
+    /// The UV stretch map shown by the Stretch view, and the mesh and material it's for.
+    stretch_map: Option<((u64, usize), Rc<Mask>)>,
     /// The pattern generator's panel, with the settings being tried and a preview of them.
     generator: Option<generators::Generator>,
     generator_preview: Option<(generators::Generator, egui::TextureHandle)>,
@@ -795,6 +797,7 @@ impl UmberApp {
             generator: None,
             generator_preview: None,
             radial: None,
+            stretch_map: None,
             flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -1429,7 +1432,7 @@ impl UmberApp {
             self.secondary = colour(c);
         }
         self.active_set = s.active_set.min(self.sets.len().saturating_sub(1));
-        let modes = [ViewMode::Lit, ViewMode::Colour, ViewMode::UvCheck, ViewMode::Normals];
+        let modes = [ViewMode::Lit, ViewMode::Colour, ViewMode::UvCheck, ViewMode::Normals, ViewMode::Stretch];
         if let Some(mode) = modes.into_iter().find(|m| format!("{m:?}") == s.view_mode) {
             self.view_mode = mode;
         }
@@ -2504,15 +2507,17 @@ impl UmberApp {
             view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
             flat: self.flat_params(rect),
             overlay: match (self.mask_mode, self.mask_alone) {
+                (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
                 (false, _) => Overlay::Off,
                 (true, false) => Overlay::Tint,
                 (true, true) => Overlay::Alone,
             },
         };
+        let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
         let shown = if self.mask_mode {
             self.sets.get(self.active_set).and_then(|s| s.selected_layer()).and_then(|l| l.mask.as_ref().map(|m| (self.active_set, m, l.mask_invert)))
         } else {
-            None
+            stretch.as_ref().map(|m| (self.active_set, m, false))
         };
         self.renderer.sync(&self.rs.device, &self.sets, shown);
         let drawing = std::time::Instant::now();
@@ -2808,6 +2813,22 @@ impl UmberApp {
         let (rect, _) = self.view;
         let across = (rect.width().min(rect.height()) - 120.0).max(100.0);
         self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
+    }
+
+    /// The active material's UV stretch as a map, worked out once per layout.
+    fn stretch_overlay(&mut self) -> Option<Rc<Mask>> {
+        let key = (self.mesh_generation, self.active_set);
+        if let Some((k, m)) = &self.stretch_map
+            && *k == key
+        {
+            return Some(m.clone());
+        }
+        let mesh = self.mesh.as_ref()?;
+        let draw = self.renderer.mesh_draw(self.active_set)?;
+        let rgba = unwrap::stretch_map(mesh, &draw.ranges, texset::SIZE);
+        let m = Rc::new(Mask::upload(&self.rs.device, &self.rs.queue, &rgba));
+        self.stretch_map = Some((key, m.clone()));
+        Some(m)
     }
 
     /// How the model is lit this frame.
@@ -5804,6 +5825,7 @@ impl UmberApp {
                                 (ViewMode::Colour, "Colour"),
                                 (ViewMode::UvCheck, "UV check"),
                                 (ViewMode::Normals, "Normals"),
+                                (ViewMode::Stretch, "Stretch"),
                             ],
                             36.0,
                         );
