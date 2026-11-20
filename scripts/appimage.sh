@@ -31,7 +31,7 @@ Terminal=false
 StartupWMClass=umber
 Categories=Graphics;3DGraphics;
 Keywords=uv;unwrap;texture;paint;pbr;godot;
-MimeType=application/x-umber;model/gltf-binary;model/gltf+json;model/obj;application/x-tgif;model/x-fbx;
+MimeType=application/x-umber;model/gltf-binary;model/gltf+json;model/obj;application/x-tgif;model/x-fbx;model/stl;application/sla;model/x-ply;
 DESKTOP
 cp "$DIR/umber.desktop" "$DIR/usr/share/applications/umber.desktop"
 cat > "$DIR/AppRun" <<'APPRUN'

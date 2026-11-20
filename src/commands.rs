@@ -186,7 +186,7 @@ use Group as G;
 
 pub const COMMANDS: &[Command] = &[
     // File
-    c(Cmd::Open, "Open…", G::File, &[ctrl(Key::O)], "load import model project file fbx gltf glb obj mesh", "Open a model (glTF, OBJ, FBX) or an .umber project"),
+    c(Cmd::Open, "Open…", G::File, &[ctrl(Key::O)], "load import model project file fbx gltf glb obj stl ply scan mesh", "Open a model (glTF, OBJ, FBX, STL, PLY) or an .umber project"),
     c(Cmd::Save, "Save", G::File, &[ctrl(Key::S)], "keep store write project umber", "Save the model, every layer and your settings to one .umber file"),
     c(Cmd::SaveAs, "Save as…", G::File, &[ctrl_shift(Key::S)], "copy rename new project umber", "Save to a new .umber file, and keep working on that one"),
     c(Cmd::Export, "Export to Godot", G::File, &[ctrl(Key::E)], "glb gltf textures maps output engine game send write", "Write a .glb, a Godot material and its texture maps"),

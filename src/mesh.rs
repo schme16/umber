@@ -249,7 +249,7 @@ pub struct Hit {
     pub bary: [f32; 3],
 }
 
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "fbx"];
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "fbx", "stl", "ply"];
 
 pub fn load(path: &Path) -> Result<Mesh> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -257,6 +257,8 @@ pub fn load(path: &Path) -> Result<Mesh> {
         "glb" | "gltf" => load_gltf(path),
         "obj" => load_obj(path),
         "fbx" => load_fbx(path),
+        "stl" => crate::formats::load_stl(path),
+        "ply" => crate::formats::load_ply(path),
         other => bail!("Umber can't open .{other} files yet. Supported: {}", SUPPORTED_EXTENSIONS.join(", ")),
     }
     .with_context(|| format!("Couldn't open {}", path.display()))?;
@@ -612,7 +614,7 @@ fn fbx_texture(tex: &ufbx::Texture, dir: &Path) -> Option<Image> {
 }
 
 /// Area-weighted smooth normals. `indices` are local to `verts`.
-fn compute_normals(verts: &mut [Vertex], indices: &[u32]) {
+pub(crate) fn compute_normals(verts: &mut [Vertex], indices: &[u32]) {
     let mut acc = vec![Vec3::ZERO; verts.len()];
     for tri in indices.chunks_exact(3) {
         let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];

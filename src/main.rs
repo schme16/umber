@@ -9,6 +9,7 @@ mod camera;
 mod commands;
 mod decal;
 mod export;
+mod formats;
 mod help;
 mod history;
 mod maps;

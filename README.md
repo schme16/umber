@@ -24,7 +24,7 @@ Linux only for now. You need a Vulkan driver.
 | Pan | Shift + right or middle drag | |
 | Zoom | Scroll | |
 | Frame the model | | F |
-| Open a model | Drop a file on the window | Ctrl+O |
+| Open a model (glTF, OBJ, FBX, STL, PLY) | Drop a file on the window | Ctrl+O |
 | Tools | Tool rail on the left | B E S G C D W I |
 | Paint | Left drag with Brush or Eraser | |
 | Select part of the model | Select tool: drag a rectangle or ellipse, click with the wand, or paint with quick select. Shift adds, Ctrl takes away; painting stays inside | W, Ctrl+A, Ctrl+D, Ctrl+Shift+I |

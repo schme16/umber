@@ -47,7 +47,7 @@ Terminal=false
 StartupWMClass=umber
 Categories=Graphics;3DGraphics;
 Keywords=uv;unwrap;texture;paint;pbr;godot;
-MimeType=application/x-umber;model/gltf-binary;model/gltf+json;model/obj;application/x-tgif;model/x-fbx;
+MimeType=application/x-umber;model/gltf-binary;model/gltf+json;model/obj;application/x-tgif;model/x-fbx;model/stl;application/sla;model/x-ply;
 EOF
 
 # .umber projects as a file type of their own, opened by Umber; models offer it under Open with.
