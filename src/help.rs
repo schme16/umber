@@ -381,6 +381,8 @@ struct Prefs {
     recent_textures: Vec<PathBuf>,
     /// Image files used as brush tips, newest first.
     recent_stamps: Vec<PathBuf>,
+    /// Image files placed as decals, newest first.
+    recent_decals: Vec<PathBuf>,
     /// The F3 stats overlay was open when Umber last closed.
     stats_open: bool,
     /// How the camera turns, pans and zooms.
@@ -459,6 +461,7 @@ impl Tips {
         self.prefs = Prefs {
             recent_textures: std::mem::take(&mut self.prefs.recent_textures),
             recent_stamps: std::mem::take(&mut self.prefs.recent_stamps),
+            recent_decals: std::mem::take(&mut self.prefs.recent_decals),
             stats_open: self.prefs.stats_open,
             camera: self.prefs.camera,
             last_folder: self.prefs.last_folder.take(),
@@ -531,6 +534,21 @@ impl Tips {
         if keep {
             self.prefs.recent_stamps.insert(0, path.to_owned());
             self.prefs.recent_stamps.truncate(8);
+        }
+        self.write();
+    }
+
+    pub fn recent_decals(&self) -> &[PathBuf] {
+        &self.prefs.recent_decals
+    }
+
+    /// Put an image placed as a decal first among the recent ones, or drop it (`keep` false)
+    /// when it couldn't be read.
+    pub fn remember_decal(&mut self, path: &std::path::Path, keep: bool) {
+        self.prefs.recent_decals.retain(|p| p != path);
+        if keep {
+            self.prefs.recent_decals.insert(0, path.to_owned());
+            self.prefs.recent_decals.truncate(8);
         }
         self.write();
     }

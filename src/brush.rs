@@ -48,7 +48,7 @@ pub enum Mode {
 }
 
 /// What a stroke lays down.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Paint {
     pub mode: Mode,
     /// sRGB colour, 0..1. For masks only red counts (the grey value).
@@ -66,10 +66,13 @@ pub struct Paint {
     pub stamped: bool,
     /// The stroke shows through the grain (see [`BrushEngine::set_grain`]).
     pub grain: Option<GrainPaint>,
+    /// One dab lays the decal (see [`BrushEngine::set_decal`]) across its square, in place of
+    /// the colour, the texture and the tip.
+    pub decal: bool,
 }
 
 /// How the grain is laid on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GrainPaint {
     /// Size of one repeat in model units.
     pub tile: f32,
@@ -78,7 +81,7 @@ pub struct GrainPaint {
 }
 
 /// How the brush texture is laid on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TexturePaint {
     pub projection: crate::brush_texture::Projection,
     /// Size of one repeat: model units (surface), UV units (UV) or physical pixels (view).
@@ -94,6 +97,9 @@ pub struct View {
     pub eye: Vec3,
     /// Viewport size in physical pixels.
     pub size: [u32; 2],
+    /// Projecting straight along this direction (towards the eye), as a decal does, rather
+    /// than spreading out from the eye.
+    pub along: Option<Vec3>,
 }
 
 /// The mesh to draw: shared buffers and the index ranges of the texture set being painted.
@@ -124,6 +130,7 @@ struct Uniforms {
     shape: [f32; 4],
     tex: [f32; 4],
     tip: [f32; 4],
+    along: [f32; 4],
 }
 
 struct Active {
@@ -160,11 +167,16 @@ pub struct BrushEngine {
     texture: (wgpu::TextureView, wgpu::TextureView),
     /// Whether the texture's roughness and metalness replace the brush's own.
     texture_maps: [bool; 2],
+    /// The decal's colour and surface, and whether its roughness and metalness maps paint.
+    decal: (wgpu::TextureView, wgpu::TextureView),
+    decal_maps: [bool; 2],
     /// The tip's stamp and the grain; a white texel while they're unused.
     stamp: wgpu::TextureView,
     grain: wgpu::TextureView,
     white: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    /// Clamped at the edges, for decals.
+    edge_sampler: wgpu::Sampler,
     active: Option<Active>,
 }
 
@@ -238,6 +250,12 @@ impl BrushEngine {
                 },
                 filterable(11),
                 filterable(12),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: frag,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -357,6 +375,14 @@ impl BrushEngine {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        let edge_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("decal"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
 
         Self {
             layout,
@@ -372,12 +398,15 @@ impl BrushEngine {
             base,
             dist: None,
             no_dist: texture("no distance", DIST_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
+            decal: (plain.colour.clone(), plain.height.clone()),
+            decal_maps: [false; 2],
             texture: (plain.colour, plain.height),
             texture_maps: [false; 2],
             stamp: white_view.clone(),
             grain: white_view.clone(),
             white: white_view,
             sampler,
+            edge_sampler,
             active: None,
         }
     }
@@ -386,6 +415,17 @@ impl BrushEngine {
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
+    }
+
+    /// The picture a decal lays down when [`Paint::decal`] is set.
+    pub fn set_decal(&mut self, decal: &crate::brush_texture::GpuTexture) {
+        self.decal = (decal.colour.clone(), decal.height.clone());
+        self.decal_maps = decal.maps;
+    }
+
+    /// Whether the decal's roughness and metalness replace the brush's own.
+    pub fn decal_maps(&self) -> [bool; 2] {
+        self.decal_maps
     }
 
     /// The stamp dabs lay down when [`Paint::stamped`] is set: greyscale, white paints.
@@ -429,6 +469,34 @@ impl BrushEngine {
         self.active = Some(Active { mask, targets, views });
     }
 
+    /// Put the target back as it was when the stroke started and clear the stroke, keeping it
+    /// open: a decal being moved is painted afresh each time. Undo still covers everywhere it
+    /// has been.
+    pub fn restart(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(active) = &self.active else { return };
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke restart") });
+        for ((tex, _), (base, _)) in active.targets.iter().zip(&self.base) {
+            enc.copy_texture_to_texture(base.as_image_copy(), tex.as_image_copy(), tex.size());
+        }
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear stroke"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.stroke_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        queue.submit([enc.finish()]);
+    }
+
+    /// Drop the stroke and put the target back as it was, leaving no undo step.
+    pub fn cancel(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.restart(device, queue);
+        self.active = None;
+    }
+
     /// Lay `dabs` (or, in fill mode, the whole of `mesh`) into the active stroke.
     pub fn paint(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshDraw<'_>, view: &View, paint: &Paint, dabs: &[Dab]) {
         if self.active.is_none() {
@@ -443,17 +511,26 @@ impl BrushEngine {
             material: [paint.material[0], paint.material[1], paint.material[2], 0.0],
             channels: paint.channels.map(|c| if c { 1.0 } else { 0.0 }),
             shape: {
-                let maps = if paint.texture.is_some() { self.texture_maps } else { [false; 2] };
+                let maps = if paint.decal {
+                    self.decal_maps
+                } else if paint.texture.is_some() {
+                    self.texture_maps
+                } else {
+                    [false; 2]
+                };
                 [paint.hardness, paint.fill_opacity, maps[0] as u32 as f32, maps[1] as u32 as f32]
             },
             tex: match paint.texture {
+                _ if paint.decal => [4.0, 1.0, 1.0, 0.0],
                 Some(t) => [t.projection.code() as f32, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
                 None => [0.0, 1.0, 1.0, 0.0],
             },
             tip: {
                 let (repeat, depth) = paint.grain.map_or((1.0, 0.0), |g| (1.0 / g.tile.max(1e-6), g.depth.clamp(0.0, 1.0)));
-                [paint.stamped as u32 as f32, crate::brush_tip::TIP as f32, repeat, depth]
+                let tip = if paint.decal { 2.0 } else { paint.stamped as u32 as f32 };
+                [tip, crate::brush_tip::TIP as f32, repeat, depth]
             },
+            along: view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()),
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         if paint.mode != Mode::Fill {
@@ -463,6 +540,7 @@ impl BrushEngine {
         // A fill never reads the distance buffer, but the bind group still needs a texture there.
         let dist = self.dist.as_ref().map(|d| &d.color).unwrap_or(&self.no_dist);
         let active = self.active.as_ref().expect("checked above");
+        let ink = if paint.decal { (&self.decal.0, &self.decal.1) } else { (&self.texture.0, &self.texture.1) };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("brush"),
             layout: &self.layout,
@@ -475,11 +553,12 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.base[1].1) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.base[2].1) },
                 wgpu::BindGroupEntry { binding: 7, resource: self.tiles.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.texture.0) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.texture.1) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.stamp) },
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.grain) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.edge_sampler) },
             ],
         });
 
@@ -642,11 +721,11 @@ mod tests {
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
         let eye = Vec3::new(0.0, 0.0, 3.0);
         let view_proj = Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-        (vb, ib, View { view_proj, eye, size: [256, 256] })
+        (vb, ib, View { view_proj, eye, size: [256, 256], along: None })
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false }
     }
 
     #[test]
@@ -695,6 +774,50 @@ mod tests {
             assert_eq!(read_texel(&device, &queue, &pixels.color, bare, mid, 4)[3], 0, "turn {turn:?}: the black half doesn't");
             brush.end(&device, &queue).expect("painted").restore(&device, &queue);
         }
+    }
+
+    #[test]
+    fn a_decal_lands_its_picture_and_moving_it_leaves_nothing_behind() {
+        let (device, queue) = gpu();
+        let (vb, ib, _) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let pixels = texset::PaintPixels::new(&device);
+        let mut brush = BrushEngine::new(&device, &queue);
+        // 8 x 8: the left half opaque red, the right half see-through.
+        let rgba = (0..64).flat_map(|i| if i % 8 < 4 { [255, 0, 0, 255] } else { [0, 0, 255, 0] }).collect();
+        let px = crate::brush_texture::Pixels::from_image(crate::mesh::Image { width: 8, height: 8, rgba });
+        brush.set_decal(&crate::brush_texture::GpuTexture::upload(&device, &queue, &px));
+        let decal = Paint { decal: true, colour: [0.0, 1.0, 0.0], ..paint() };
+        // A texel of the square at a point on it (the quad's UVs run x right, y down).
+        let texel = |x: f32, y: f32| (((x + 1.0) * 0.5 * SIZE as f32) as u32, ((1.0 - y) * 0.5 * SIZE as f32) as u32);
+        let alpha = |x: f32, y: f32| {
+            let (u, v) = texel(x, y);
+            read_texel(&device, &queue, &pixels.color, u, v, 4)
+        };
+
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        let at = crate::decal::Placed::new(Vec3::ZERO, Vec3::Z, Vec3::Y, 1.0, 0.0, 1.0);
+        brush.paint(&device, &queue, &mesh, &at.view(4.0), &decal, &[crate::decal::Placed::dab(1.0)]);
+        assert_eq!(alpha(-0.25, 0.0), vec![255, 0, 0, 255], "the picture's red, not the brush colour");
+        assert_eq!(alpha(0.25, 0.0)[3], 0, "its see-through half lays nothing");
+        assert_eq!(alpha(-0.75, 0.0)[3], 0, "nothing outside it");
+
+        // Slid right: painted afresh, and the old spot is clean again.
+        brush.restart(&device, &queue);
+        let moved = at.moved_to(Vec3::new(0.5, 0.0, 0.0), Vec3::Z);
+        brush.paint(&device, &queue, &mesh, &moved.view(4.0), &decal, &[crate::decal::Placed::dab(1.0)]);
+        assert_eq!(alpha(-0.25, 0.0)[3], 0, "the old spot is clean");
+        assert_eq!(alpha(0.25, 0.0)[3], 255, "the new spot is painted");
+
+        let undo = brush.end(&device, &queue).expect("it painted");
+        undo.restore(&device, &queue);
+        assert_eq!(alpha(0.25, 0.0)[3], 0, "one undo takes it all back");
+
+        // Removing one leaves the layer as it was.
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &at.view(4.0), &decal, &[crate::decal::Placed::dab(1.0)]);
+        brush.cancel(&device, &queue);
+        assert_eq!(alpha(-0.25, 0.0)[3], 0, "removed");
     }
 
     #[test]
@@ -819,6 +942,28 @@ mod tests {
         let mid = SIZE / 2;
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "hidden middle stays clean");
         assert_eq!(read_texel(&device, &queue, &pixels.color, 40, 40, 4)[3], 255, "visible corner painted");
+        brush.end(&device, &queue);
+    }
+
+    #[test]
+    fn a_decal_stops_at_the_first_surface_it_meets() {
+        let (device, queue) = gpu();
+        // The painted square at z = 0, and a smaller one (not painted) just in front of its middle.
+        let v = |x: f32, y: f32, z: f32| Vertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], uv: [(x + 1.0) * 0.5, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(-1.0, -1.0, 0.0), v(1.0, -1.0, 0.0), v(1.0, 1.0, 0.0), v(-1.0, 1.0, 0.0), v(-0.3, -0.3, 0.5), v(0.3, -0.3, 0.5), v(0.3, 0.3, 0.5), v(-0.3, 0.3, 0.5)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let pixels = texset::PaintPixels::new(&device);
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        let at = crate::decal::Placed::new(Vec3::ZERO, Vec3::Z, Vec3::Y, 1.6, 0.0, 1.0);
+        brush.paint(&device, &queue, &mesh, &at.view(4.0), &Paint { decal: true, ..paint() }, &[crate::decal::Placed::dab(1.0)]);
+        let mid = SIZE / 2;
+        assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "hidden middle stays clean");
+        let edge = (SIZE as f32 * 0.25) as u32;
+        assert_eq!(read_texel(&device, &queue, &pixels.color, edge, mid, 4)[3], 255, "the rest of it lands");
         brush.end(&device, &queue);
     }
 

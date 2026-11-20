@@ -25,9 +25,12 @@ struct Stroke {
     // Brush texture: projection (0 none, 1 surface, 2 UV, 3 view), repeats per unit, then the
     // cosine and sine of its rotation.
     tex: vec4<f32>,
-    // Tip: stamped (0 round, 1 stamp), the stamp's size in texels, then the grain's repeats per
-    // unit and its depth (0 is no grain).
+    // Tip: stamped (0 round, 1 stamp, 2 a decal's solid square), the stamp's size in texels,
+    // then the grain's repeats per unit and its depth (0 is no grain).
     tip: vec4<f32>,
+    // Projecting straight along one direction (a decal) rather than from the eye: the
+    // direction towards the eye, then 1 when it applies.
+    along: vec4<f32>,
 };
 
 struct Dab {
@@ -57,6 +60,7 @@ const TILE: u32 = 256u;
 @group(0) @binding(10) var brush_sampler: sampler;
 @group(0) @binding(11) var tip_stamp: texture_2d<f32>;
 @group(0) @binding(12) var grain_tex: texture_2d<f32>;
+@group(0) @binding(13) var edge_sampler: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -126,6 +130,10 @@ fn ink(i: UvOut) -> Ink {
     let v = vec2<f32>((ndc.x * 0.5 + 0.5) * s.viewport.x, (0.5 - ndc.y * 0.5) * s.viewport.y) * rep;
     let dvx = dpdx(v);
     let dvy = dpdy(v);
+    // A decal is one picture across the first dab's square.
+    let d = dab_square(v / rep, dabs[0]) * 0.5 + vec2<f32>(0.5);
+    let ddx = dpdx(d);
+    let ddy = dpdy(d);
 
     var k: Ink;
     k.colour = vec4<f32>(s.colour.rgb, 1.0);
@@ -147,6 +155,13 @@ fn ink(i: UvOut) -> Ink {
         k = ink_at(u, dux, duy);
     } else if (mode == 3u) {
         k = ink_at(v, dvx, dvy);
+    } else if (mode == 4u) {
+        // Clamped at the edges, so the far side of the picture never bleeds round.
+        k.colour = textureSampleGrad(brush_colour, edge_sampler, d, ddx, ddy);
+        let surface = textureSampleGrad(brush_height, edge_sampler, d, ddx, ddy);
+        k.height = surface.r;
+        k.rough = surface.g;
+        k.metal = surface.b;
     }
     return k;
 }
@@ -158,6 +173,27 @@ fn ink_height(k: Ink) -> f32 {
         return s.material.z;
     }
     return clamp(0.5 + (k.height - 0.5) * (s.material.z - 0.5) * 2.0, 0.0, 1.0);
+}
+
+/// Where a point on screen falls in a dab's own square, turned to the dab's angle: -1..1 across
+/// it, or further out when it misses.
+fn dab_square(px: vec2<f32>, dab: Dab) -> vec2<f32> {
+    let rel = px - dab.center_axis.xy;
+    let axis = dab.center_axis.zw;
+    let perp = vec2<f32>(-axis.y, axis.x);
+    let along = dot(rel, axis) / max(dab.params.y, 0.05);
+    let across = dot(rel, perp);
+    let local = axis * along + perp * across;
+    let turn = dab.turn.xy;
+    return vec2<f32>(dot(local, turn), dot(local, vec2<f32>(-turn.y, turn.x))) / max(dab.params.x, 0.5);
+}
+
+/// How far `world` is from the eye: straight-line, or for a decal, along its direction.
+fn eye_distance(world: vec3<f32>) -> f32 {
+    if (s.along.w > 0.5) {
+        return dot(s.eye.xyz - world, s.along.xyz);
+    }
+    return distance(world, s.eye.xyz);
 }
 
 /// Where `world` lands on screen, in viewport pixels.
@@ -202,7 +238,7 @@ fn through_grain(m: f32, g: f32) -> f32 {
 /// in the distance buffer at the four pixels around where it lands.
 fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
     let size = vec2<i32>(textureDimensions(dist));
-    let d = distance(world, s.eye.xyz);
+    let d = eye_distance(world);
     let tol = d * 0.004 + 1e-5;
     let p0 = vec2<i32>(floor(px - vec2<f32>(0.5)));
     for (var k = 0; k < 4; k++) {
@@ -236,13 +272,15 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
 
     // Fade out where the surface turns away, so paint doesn't smear along grazing faces.
     let n = normalize(i.normal);
-    let facing = smoothstep(0.03, 0.18, abs(dot(n, normalize(s.eye.xyz - i.world))));
+    let toward = select(normalize(s.eye.xyz - i.world), s.along.xyz, s.along.w > 0.5);
+    let facing = smoothstep(0.03, 0.18, abs(dot(n, toward)));
     if (facing <= 0.0) {
         return -1.0;
     }
 
     let hard = clamp(s.shape.x, 0.0, 0.98);
     let stamped = s.tip.x > 0.5;
+    let solid = s.tip.x > 1.5;
     var touched = false;
     var checked = false;
     let count = u32(s.viewport.z);
@@ -255,13 +293,11 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
         // Undo the tilt's squash, so the dab is round again.
         let along = dot(rel, axis) / max(dab.params.y, 0.05);
         let across = dot(rel, perp);
-        var falloff = 0.0;
+        var falloff = 1.0;
         var tc = vec2<f32>(0.0);
         if (stamped) {
             // Into the stamp's own square, turned to the dab's angle.
-            let local = axis * along + perp * across;
-            let turn = dab.turn.xy;
-            tc = vec2<f32>(dot(local, turn), dot(local, vec2<f32>(-turn.y, turn.x))) / radius;
+            tc = dab_square(px, dab);
             if (max(abs(tc.x), abs(tc.y)) >= 1.0) {
                 continue;
             }
@@ -279,7 +315,7 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
             }
             checked = true;
         }
-        if (stamped) {
+        if (stamped && !solid) {
             let lod = log2(max(fp * s.tip.y / (2.0 * radius), 1.0));
             falloff = textureSampleLevel(tip_stamp, brush_sampler, tc * 0.5 + 0.5, lod).r;
         }
@@ -390,5 +426,5 @@ fn vs_dist(v: VsIn) -> DistOut {
 
 @fragment
 fn fs_dist(i: DistOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(distance(i.world, s.eye.xyz), 0.0, 0.0, 0.0);
+    return vec4<f32>(eye_distance(i.world), 0.0, 0.0, 0.0);
 }

@@ -46,6 +46,8 @@
 - `src/texset.rs` + `src/shaders/composite.wgsl`: texture sets, the layer model, the compute
   compositor (one blend pass per layer, then resolve to colour / material / normal maps with
   mips), and tiled undo snapshots
+- `src/decal.rs`: decals: the built-in pictures, where a placed decal sits on the surface, its
+  own straight-down view for painting, and its handles on screen
 - `src/history.rs`: undo and redo (whole-stack snapshots for layer edits, tiles for pixels)
 - `scripts/capture.sh`: screenshots and videos on a hidden Xvfb display (see docs/TESTING.md)
 
@@ -117,12 +119,20 @@ with the pen, see it lit, export to Godot.
   eraser on a fill layer, the mask, the UV and Export workspaces), with **No more tips**, and
   **Show tips again** in the palette. Holding Space (or Alt) turns a left drag into an orbit, for
   pens whose button sends Space; tools switch on the pen's press rather than its release.
+- **Decals and stamps.** Done 2026-11-20. The Decal tool (D) places a picture on the model: a
+  rivet, bolt, screw or bullet hole that comes with Umber, or any image (a texture set brings its
+  height, roughness and metal). It lands where you click, facing out from the surface, and stays
+  live: drag it to slide it over the model, a corner to size it, the knob to turn it (Shift keeps
+  to 15°), and it repaints as you go. Tap to stamp another; Enter or any other tool sets it down
+  as one undo step, Escape or Ctrl+Z takes it away. It paints straight down the surface's normal
+  rather than from the camera, so it lands the same from any angle and stops at whatever is in
+  front of it. Each new one can vary in size and turn, for scattered rivets or bullet holes.
 
 ## Later milestones
 
 - UV workspace: seams, LSCM unwrap from seams, packing, straighten, pin, stretch heatmap.
-- Smart layers: curvature/AO/edge generators, fill layers from materials, decals,
-  clone stamp, smudge, symmetry.
+- Smart layers: curvature/AO/edge generators, fill layers from materials, clone stamp, smudge,
+  symmetry.
 - Material graph: node-based PBR on GPU compute; bake to maps, or export a live
   `.gdshader` for Godot.
 - Pattern and texture generators (bricks, planks, tiles, noise, rust, grime).

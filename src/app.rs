@@ -14,6 +14,7 @@ use crate::brush_texture::{self, Projection, Source};
 use crate::brush_tip::{self, Grain};
 use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
+use crate::decal;
 use crate::export;
 use crate::help::{self, Tip};
 use glam::Vec3;
@@ -124,7 +125,7 @@ impl Tool {
     }
 
     fn shows_brush_cursor(self) -> bool {
-        !matches!(self, Tool::Fill | Tool::Picker)
+        !matches!(self, Tool::Fill | Tool::Picker | Tool::Decal)
     }
 
     /// Tools that paint strokes.
@@ -134,7 +135,7 @@ impl Tool {
 
     /// Tools on the rail that don't work yet.
     fn later(self) -> bool {
-        matches!(self, Tool::Smudge | Tool::Clone | Tool::Decal)
+        matches!(self, Tool::Smudge | Tool::Clone)
     }
 }
 
@@ -200,6 +201,22 @@ struct BrushSettings {
     tip: brush_tip::Tip,
     /// Spacing, scatter, jitter and grain.
     dynamics: brush_tip::Dynamics,
+    /// What the Decal tool places.
+    decal: decal::Source,
+    /// Across its longer side, as a share of the model's size.
+    decal_size: f32,
+    /// Degrees.
+    decal_turn: f32,
+    decal_opacity: f32,
+    /// How much each newly placed decal varies: up to this share smaller, and up to this share
+    /// of a half turn either way.
+    decal_size_varies: f32,
+    decal_turn_varies: f32,
+    /// Colour, roughness, metalness, height: decals keep their own, so a rivet keeps its
+    /// height whatever the brush paints.
+    decal_channels: [bool; 4],
+    /// How deep the picture's bumps go: 1 as its height map has them, 0 flat.
+    decal_depth: f32,
 }
 
 /// The brush the last session left, else the default one. A project opened later brings its own.
@@ -238,6 +255,14 @@ impl Default for BrushSettings {
             edge_angle: 40.0,
             tip: brush_tip::Tip::Round,
             dynamics: brush_tip::Dynamics::default(),
+            decal: decal::Source::default(),
+            decal_size: 0.06,
+            decal_turn: 0.0,
+            decal_opacity: 1.0,
+            decal_size_varies: 0.0,
+            decal_turn_varies: 0.0,
+            decal_channels: [true; 4],
+            decal_depth: 1.0,
         }
     }
 }
@@ -263,6 +288,28 @@ struct StrokeState {
     /// Which way the stroke is heading on screen (a unit vector), smoothed, for tips that
     /// follow it.
     heading: Vec2,
+}
+
+/// A decal being placed. It is painted onto the layer for real, and painted afresh whenever it
+/// moves or its settings change, until it's set down (one undo step) or removed.
+struct DecalState {
+    set: usize,
+    /// The layer it paints, to notice when another is chosen.
+    pixels: Rc<texset::PaintPixels>,
+    /// The work and the mesh it was placed on.
+    document: u64,
+    generation: u64,
+    /// Where it sits. Its size and turn come from the brush settings, times its own variety.
+    at: decal::Placed,
+    /// Its share of the variety: times the size, and radians added to the turn.
+    size_k: f32,
+    turn_j: f32,
+    /// What it was last painted as: placement, paint, strength and picture. Picking another
+    /// picture changes the one being placed.
+    painted: Option<(decal::Placed, brush::Paint, f32, decal::Source)>,
+    /// A drag on it in progress: what was grabbed, where the press was, how it sat then, and
+    /// whether it's still a tap inside it (one that lets go without moving stamps another).
+    grip: Option<(decal::Grip, Pos2, decal::Placed, bool)>,
 }
 
 /// An unwrap or repack running on a worker thread.
@@ -405,6 +452,17 @@ pub struct UmberApp {
     tip_thumbs: Vec<(brush_tip::Tip, egui::TextureHandle)>,
     /// The brush tip popover is open.
     tip_open: bool,
+    /// The decal being placed, if one is.
+    decal: Option<DecalState>,
+    /// The decal picture on the GPU: its thumbnail, its width over height, and whether it has
+    /// a height map.
+    decal_picture: Option<(decal::Source, egui::TextureHandle, f32, bool)>,
+    decal_thumbs: Vec<(decal::Source, egui::TextureHandle)>,
+    /// The decal picture popover is open.
+    decal_open: bool,
+    /// Where the next decal would land under the pointer: the pointer and camera it was worked
+    /// out for, and the answer.
+    decal_ghost: Option<(Pos2, glam::Mat4, Option<decal::Placed>)>,
     stroke: Option<StrokeState>,
     /// UV island of every triangle, worked out the first time the fill tool needs it.
     islands: Option<Vec<u32>>,
@@ -525,6 +583,11 @@ impl UmberApp {
             brush_grain: Grain::None,
             tip_thumbs: Vec::new(),
             tip_open: false,
+            decal: None,
+            decal_picture: None,
+            decal_thumbs: Vec::new(),
+            decal_open: false,
+            decal_ghost: None,
             thumbs_generation: 0,
             stroke: None,
             islands: None,
@@ -1119,6 +1182,7 @@ impl UmberApp {
 
     /// Ctrl+S, or with `choose` Ctrl+Shift+S. Returns whether a save is now running.
     fn save(&mut self, choose: bool) -> bool {
+        self.set_down_decal();
         if self.mesh.is_none() {
             self.toast = Some(("Open a model first; then there's something to save.".into(), self.now));
             return false;
@@ -1332,6 +1396,8 @@ impl UmberApp {
         if self.closing || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        // A decal being placed counts as work, so closing asks about it.
+        self.set_down_decal();
         if self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.pending.is_none() {
@@ -1402,6 +1468,8 @@ impl UmberApp {
             }
             match self.unavailable(c.cmd) {
                 None => self.run(c.cmd),
+                // Enter and Escape with no decal being placed: nothing to say.
+                Some(_) if matches!(c.cmd, Cmd::SetDownDecal | Cmd::RemoveDecal) => {}
                 Some(why) => self.toast = Some((format!("{}: {why}.", c.name.trim_end_matches('…')), self.now)),
             }
         }
@@ -1421,7 +1489,8 @@ impl UmberApp {
             Cmd::Export if model.is_none() => no_model(),
             Cmd::Export if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
-            Cmd::Undo if !self.history.can_undo() => Some("Nothing to undo".into()),
+            Cmd::Undo if self.decal.is_none() && !self.history.can_undo() => Some("Nothing to undo".into()),
+            Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() => Some("No decal is being placed. Click the model with the Decal tool to place one".into()),
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
             Cmd::NewPaintLayer | Cmd::NewFillLayer if set.is_none() => no_model(),
@@ -1450,6 +1519,10 @@ impl UmberApp {
             Cmd::Tool(t) => self.tool == t,
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
+            Cmd::PaintColour if self.tool == Tool::Decal => b.decal_channels[0],
+            Cmd::PaintRough if self.tool == Tool::Decal => b.decal_channels[1],
+            Cmd::PaintMetal if self.tool == Tool::Decal => b.decal_channels[2],
+            Cmd::PaintHeight if self.tool == Tool::Decal => b.decal_channels[3],
             Cmd::PaintColour => b.paint_colour,
             Cmd::PaintRough => b.paint_rough,
             Cmd::PaintMetal => b.paint_metal,
@@ -1467,6 +1540,36 @@ impl UmberApp {
     }
 
     fn run(&mut self, cmd: Cmd) {
+        // A decal being placed is set down before anything that changes the work, saves it or
+        // sends it anywhere. Undo takes it away instead.
+        let keeps_decal = matches!(
+            cmd,
+            Cmd::Undo
+                | Cmd::RemoveDecal
+                | Cmd::Tool(Tool::Decal)
+                | Cmd::BrushSmaller
+                | Cmd::BrushBigger
+                | Cmd::SwapColours
+                | Cmd::ColourPanel
+                | Cmd::PaintColour
+                | Cmd::PaintRough
+                | Cmd::PaintMetal
+                | Cmd::PaintHeight
+                | Cmd::DecalPicture
+                | Cmd::Frame
+                | Cmd::CameraSettings
+                | Cmd::TurnAbout(_)
+                | Cmd::Turning(_)
+                | Cmd::ZoomToCursor
+                | Cmd::SpinOnFlick
+                | Cmd::View(_)
+                | Cmd::Stats
+                | Cmd::Palette
+                | Cmd::Shortcuts
+        );
+        if !keeps_decal {
+            self.set_down_decal();
+        }
         match cmd {
             Cmd::Open => self.open_dialog(),
             Cmd::Save => {
@@ -1481,9 +1584,12 @@ impl UmberApp {
             }
             // Goes through handle_close like the window's close button.
             Cmd::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::Undo if self.decal.is_some() => self.remove_decal(),
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
             Cmd::Tool(t) => self.tool = t,
+            Cmd::BrushSmaller if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size / 1.15).max(0.002),
+            Cmd::BrushBigger if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size * 1.15).min(2.0),
             Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).max(1.0),
             Cmd::BrushBigger => self.brush.size = (self.brush.size * 1.15).min(1000.0),
             Cmd::SwapColours => std::mem::swap(&mut self.primary, &mut self.secondary),
@@ -1506,6 +1612,14 @@ impl UmberApp {
                 self.tip_open = true;
             }
             Cmd::OpenBrushTip => self.open_brush_tip(),
+            Cmd::DecalPicture => {
+                self.workspace = Workspace::Paint;
+                self.tool = Tool::Decal;
+                self.decal_open = true;
+            }
+            Cmd::OpenDecal => self.open_decal(),
+            Cmd::SetDownDecal => self.set_down_decal(),
+            Cmd::RemoveDecal => self.remove_decal(),
             Cmd::ReachAll => self.brush.stroke_reach = Reach::All,
             Cmd::ReachFace => self.brush.stroke_reach = Reach::Face,
             Cmd::PenSettings => {
@@ -1515,6 +1629,10 @@ impl UmberApp {
                     self.tool = Tool::Brush;
                 }
                 self.pen_open = true;
+            }
+            Cmd::PaintColour | Cmd::PaintRough | Cmd::PaintMetal | Cmd::PaintHeight if self.tool == Tool::Decal => {
+                let i = [Cmd::PaintColour, Cmd::PaintRough, Cmd::PaintMetal, Cmd::PaintHeight].iter().position(|c| *c == cmd).unwrap_or(0);
+                self.brush.decal_channels[i] = !self.brush.decal_channels[i];
             }
             Cmd::PaintColour => self.brush.paint_colour = !self.brush.paint_colour,
             Cmd::PaintRough => self.brush.paint_rough = !self.brush.paint_rough,
@@ -1837,13 +1955,13 @@ impl UmberApp {
         if self.stroke.is_some() && (!primary_down || !in_paint) {
             self.end_stroke();
         }
-        let cam = brush::View { view_proj: proj * view, eye: self.camera.eye(), size };
+        let cam = brush::View { view_proj: proj * view, eye: self.camera.eye(), size, along: None };
         let has_uvs = self.mesh.as_ref().is_some_and(|m| m.has_uvs);
         let painting = std::time::Instant::now();
         if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
-        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open {
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open {
             if let Some(origin) = origin {
                 match self.tool {
                     t if t.strokes() => {
@@ -1853,12 +1971,16 @@ impl UmberApp {
                     }
                     Tool::Fill => self.fill_at(origin, rect, shift, &cam),
                     Tool::Picker => self.pick_at(origin, rect),
+                    Tool::Decal => self.decal_press(origin, rect),
                     t if t.later() => self.toast = Some((format!("{} comes later, with smart layers.", t.name()), self.now)),
                     _ => {}
                 }
             }
         } else if self.stroke.is_some() {
             self.stroke_frame(&moves, rect, ppp, &cam);
+        }
+        if self.decal.is_some() {
+            self.decal_frame(hover, primary_down, shift, rect);
         }
         self.stats.cpu("Painting", painting.elapsed());
 
@@ -1891,7 +2013,18 @@ impl UmberApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
         } else if self.workspace == Workspace::Paint && self.mesh.is_some() && !nav_drag && response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            let grip = if self.tool == Tool::Decal { self.decal_hover_grip(hover, rect) } else { None };
+            ui.ctx().set_cursor_icon(match grip {
+                Some(decal::Grip::Move) => egui::CursorIcon::Move,
+                Some(decal::Grip::Corner(i)) if i % 2 == 0 => egui::CursorIcon::ResizeNwSe,
+                Some(decal::Grip::Corner(_)) => egui::CursorIcon::ResizeNeSw,
+                Some(decal::Grip::Turn) => if primary_down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab },
+                None => egui::CursorIcon::Crosshair,
+            });
+        }
+        if self.workspace == Workspace::Paint && self.tool == Tool::Decal && self.mesh.is_some() {
+            let ghost_at = if hand || nav_drag || !response.hovered() || self.decal_open { None } else { hover };
+            self.decal_overlay(ui.painter(), rect, ghost_at);
         }
 
         // While turning, a small brass dot marks what the model turns about.
@@ -2049,6 +2182,7 @@ impl UmberApp {
                 tile: Projection::Surface.tile(self.model_size(), 1.0) * 0.5 * b.dynamics.grain_scale,
                 depth: b.dynamics.grain_depth,
             }),
+            decal: false,
         }
     }
 
@@ -2283,13 +2417,13 @@ impl UmberApp {
             Some(())
         };
         match self.tool {
-            Tool::Brush | Tool::Fill if !is_paint => {
+            Tool::Brush | Tool::Fill | Tool::Decal if !is_paint => {
                 self.add_layer(false);
                 let name = self.sets[self.active_set].selected_layer().map(|l| l.name.clone()).unwrap_or_default();
                 self.toast = Some((format!("Added {name} to paint on, so the fill layer below stays as it is."), now));
                 Some((false, base))
             }
-            Tool::Brush | Tool::Fill => Some((false, base)),
+            Tool::Brush | Tool::Fill | Tool::Decal => Some((false, base)),
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
             Tool::Eraser => {
                 ensure_mask(set)?;
@@ -2567,6 +2701,365 @@ impl UmberApp {
         self.brush.height = texset::f16_to_f32(m[4], m[5]);
     }
 
+    // ---------------------------------------------------------------- decals
+
+    /// Where a point on the model lands on screen, in points, with the camera as it is now.
+    fn to_screen(&self, rect: Rect) -> impl Fn(Vec3) -> Option<Pos2> + use<> {
+        let vp = self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view();
+        move |w: Vec3| {
+            let c = vp * w.extend(1.0);
+            if c.w <= 1e-6 {
+                return None;
+            }
+            let ndc = c.truncate() / c.w;
+            Some(egui::pos2(rect.left() + (ndc.x + 1.0) * 0.5 * rect.width(), rect.top() + (1.0 - ndc.y) * 0.5 * rect.height()))
+        }
+    }
+
+    /// The surface point under `pos` and its normal, turned to face the camera.
+    fn surface_at(&self, pos: Pos2, rect: Rect) -> Option<(Vec3, Vec3, mesh::Hit)> {
+        let (origin, dir) = self.ray(pos, rect);
+        let mesh = self.mesh.as_ref()?;
+        let hit = mesh.raycast(origin, dir)?;
+        let n = mesh.normal_at(&hit);
+        Some((origin + dir * hit.t, if n.dot(dir) > 0.0 { -n } else { n }, hit))
+    }
+
+    /// Load the decal picture the settings ask for, if it isn't already. One that can't be read
+    /// falls back to the rivet.
+    fn sync_decal_picture(&mut self) {
+        let source = self.brush.decal.clone();
+        if self.decal_picture.as_ref().is_some_and(|(s, _, _, _)| *s == source) {
+            return;
+        }
+        match decal::pixels(&source) {
+            Ok(px) => {
+                let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
+                self.brush_engine.set_decal(&gpu);
+                let thumb = self.ctx.load_texture("decal picture", decal::thumbnail(&px.colour, 64), egui::TextureOptions::LINEAR);
+                let aspect = px.colour.width as f32 / px.colour.height.max(1) as f32;
+                let height = px.found.iter().any(|f| f.starts_with("height"));
+                if let decal::Source::File(path) = &source {
+                    self.tips.remember_decal(path, true);
+                }
+                self.decal_picture = Some((source, thumb, aspect, height));
+            }
+            Err(e) => {
+                if let decal::Source::File(path) = &source {
+                    self.tips.remember_decal(path, path.exists());
+                }
+                self.toast = Some((format!("Couldn't place {} as a decal: {e}", source.name()), self.now));
+                self.brush.decal = decal::Source::default();
+                if source != self.brush.decal {
+                    self.sync_decal_picture();
+                }
+            }
+        }
+    }
+
+    /// Place `source` from now on.
+    fn choose_decal(&mut self, source: decal::Source) {
+        if source == self.brush.decal {
+            return;
+        }
+        self.brush.decal = source.clone();
+        self.sync_decal_picture();
+        // Say what a texture set brought.
+        if let (Some((s, ..)), decal::Source::File(_)) = (&self.decal_picture, &source)
+            && *s == source
+            && let Ok(px) = decal::pixels(&source)
+            && !px.found.is_empty()
+        {
+            self.toast = Some((format!("Placing {}: {}.", source.name(), px.found.join(", ")), self.now));
+        }
+    }
+
+    fn open_decal(&mut self) {
+        let start = self.tips.recent_decals().first().and_then(|p| p.parent()).map(Path::to_owned);
+        let mut dialog = self.dialog().set_title("Place an image as a decal").add_filter("Images", &["png", "jpg", "jpeg"]);
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.workspace = Workspace::Paint;
+            self.tool = Tool::Decal;
+            self.choose_decal(decal::Source::File(path));
+        }
+    }
+
+    /// The picker's thumbnail for a decal picture, made the first time it's asked for.
+    fn decal_thumb(&mut self, source: &decal::Source) -> Option<egui::TextureHandle> {
+        if let Some((_, t)) = self.decal_thumbs.iter().find(|(s, _)| s == source) {
+            return Some(t.clone());
+        }
+        let px = decal::pixels(source).ok()?;
+        let t = self.ctx.load_texture("decal thumb", decal::thumbnail(&px.colour, 96), egui::TextureOptions::LINEAR);
+        self.decal_thumbs.push((source.clone(), t.clone()));
+        Some(t)
+    }
+
+    /// What a decal lays down: the picture, with its own channels and the brush's material
+    /// values where the picture has no map. Height only comes from a picture that has some.
+    fn decal_paint(&self) -> brush::Paint {
+        let mut channels = self.brush.decal_channels;
+        channels[3] &= self.decal_has_height();
+        let base = self.paint_values();
+        // The shader scales a picture's bumps by how far the height is from flat (0.5).
+        let material = [base.material[0], base.material[1], 0.5 + self.brush.decal_depth * 0.5];
+        brush::Paint { mode: brush::Mode::Paint, channels, material, texture: None, stamped: false, grain: None, decal: true, ..base }
+    }
+
+    fn decal_has_height(&self) -> bool {
+        self.decal_picture.as_ref().is_some_and(|(.., h)| *h)
+    }
+
+    /// Which channels the decal paints.
+    fn decal_channel_toggles(&mut self, ui: &mut egui::Ui) {
+        widgets::caps_label(ui, "Paints");
+        let has_height = self.decal_has_height();
+        let c = &mut self.brush.decal_channels;
+        widgets::chip(ui, "Colour", &mut c[0]).on_hover_text("The decal paints its colours");
+        widgets::chip(ui, "Rough", &mut c[1]).on_hover_text("The decal paints roughness: from its roughness map, or the Roughness slider");
+        widgets::chip(ui, "Metal", &mut c[2]).on_hover_text("The decal paints metalness: from its metal map, or the Metalness slider");
+        ui.add_enabled_ui(has_height, |ui| widgets::chip(ui, "Height", &mut c[3]))
+            .inner
+            .on_hover_text("The decal paints its bumps")
+            .on_disabled_hover_text("This picture has no height map. Pick any map of a texture set to bring its height");
+    }
+
+    /// A decal's placement with its size and turn as the settings now give them.
+    fn decal_placed(&self, st: &DecalState) -> decal::Placed {
+        let b = &self.brush;
+        let aspect = self.decal_picture.as_ref().map_or(1.0, |(_, _, a, _)| *a);
+        decal::Placed { size: self.model_size() * b.decal_size * st.size_k, turn: b.decal_turn.to_radians() + st.turn_j, aspect, ..st.at }
+    }
+
+    /// The handles of the decal being placed, on screen.
+    fn decal_handles(&self, rect: Rect) -> Option<decal::Handles> {
+        let st = self.decal.as_ref()?;
+        decal::Handles::new(&self.decal_placed(st), self.to_screen(rect))
+    }
+
+    /// What a press at `pos` would take hold of on the decal being placed.
+    fn decal_hover_grip(&self, pos: Option<Pos2>, rect: Rect) -> Option<decal::Grip> {
+        if let Some((grip, ..)) = self.decal.as_ref().and_then(|st| st.grip) {
+            return Some(grip);
+        }
+        self.decal_handles(rect)?.grip_at(pos?)
+    }
+
+    /// A press with the Decal tool: take hold of the decal being placed, or set it down and
+    /// place a new one under the pointer, which follows the pointer until it lets go.
+    fn decal_press(&mut self, pos: Pos2, rect: Rect) {
+        if let (Some(grip), Some(st)) = (self.decal_handles(rect).and_then(|h| h.grip_at(pos)), self.decal.as_ref()) {
+            let placed = self.decal_placed(st);
+            if let Some(st) = self.decal.as_mut() {
+                st.grip = Some((grip, pos, placed, grip == decal::Grip::Move));
+            }
+            return;
+        }
+        self.place_decal(pos, rect, true);
+    }
+
+    /// Set down the decal being placed and place a new one at `pos`, following the pointer
+    /// while it stays down when `follow` is set.
+    fn place_decal(&mut self, pos: Pos2, rect: Rect, follow: bool) {
+        self.set_down_decal();
+        if self.sets.len() > 1 {
+            self.activate_set_at(pos, rect);
+        }
+        let Some((point, normal, _)) = self.surface_at(pos, rect) else { return };
+        self.sync_decal_picture();
+        self.history.record_stack_changes(&mut self.sets);
+        let Some((false, _)) = self.prepare_layer() else { return };
+        self.history.record_stack_changes(&mut self.sets);
+        let set = self.active_set;
+        let Some(layer) = self.sets[set].selected_layer() else { return };
+        let Some(pixels) = layer.pixels.clone() else { return };
+        if !layer.visible {
+            self.toast = Some((format!("{} is hidden, so you won't see this decal until you show it.", layer.name), self.now));
+        }
+        self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&pixels));
+        let b = &self.brush;
+        let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
+        let size_k = 1.0 - b.decal_size_varies.clamp(0.0, 0.9) * j.next();
+        let turn_j = b.decal_turn_varies.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
+        let at = decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, 1.0, 0.0, 1.0);
+        let mut st = DecalState { set, pixels, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None };
+        if follow {
+            st.grip = Some((decal::Grip::Move, pos, self.decal_placed(&st), false));
+        }
+        self.decal = Some(st);
+    }
+
+    /// Each frame with a decal being placed: follow a drag on it, and paint it afresh when it or
+    /// its settings changed.
+    fn decal_frame(&mut self, hover: Option<Pos2>, down: bool, shift: bool, rect: Rect) {
+        let Some(st) = self.decal.as_ref() else { return };
+        if let Some((grip, from, was, tap)) = st.grip {
+            if !down {
+                if let Some(st) = self.decal.as_mut() {
+                    st.grip = None;
+                }
+                // A tap inside it stamps another there, so rows can be close together.
+                if tap {
+                    self.place_decal(from, rect, false);
+                }
+            } else if let Some(pos) = hover {
+                if tap && pos.distance(from) > 4.0
+                    && let Some((.., t)) = self.decal.as_mut().and_then(|st| st.grip.as_mut())
+                {
+                    *t = false;
+                }
+                if tap && pos.distance(from) <= 4.0 {
+                    self.repaint_decal();
+                    return;
+                }
+                let screen = self.to_screen(rect);
+                let centre = screen(was.at).unwrap_or(from);
+                match grip {
+                    decal::Grip::Move => {
+                        if let Some((point, normal, _)) = self.surface_at(centre + (pos - from), rect)
+                            && let Some(st) = self.decal.as_mut()
+                        {
+                            st.at = was.moved_to(point, normal);
+                        }
+                    }
+                    decal::Grip::Corner(_) => {
+                        let k = (pos - centre).length() / (from - centre).length().max(1.0);
+                        let size_k = self.decal.as_ref().map_or(1.0, |s| s.size_k);
+                        let size = was.size * k / (self.model_size() * size_k).max(1e-6);
+                        self.brush.decal_size = size.clamp(0.002, 2.0);
+                    }
+                    decal::Grip::Turn => {
+                        let delta = (pos - centre).angle() - (from - centre).angle();
+                        // Screen angles run clockwise; seen from behind, the turn runs the other way.
+                        let facing = was.normal.dot(self.camera.eye() - was.at) >= 0.0;
+                        let turn = was.turn + if facing { -delta } else { delta };
+                        let turn_j = self.decal.as_ref().map_or(0.0, |s| s.turn_j);
+                        let mut deg = (turn - turn_j).to_degrees();
+                        if shift {
+                            // Shift keeps to steps of 15 degrees.
+                            deg = (deg / 15.0).round() * 15.0;
+                        }
+                        self.brush.decal_turn = (deg + 180.0).rem_euclid(360.0) - 180.0;
+                    }
+                }
+            }
+        }
+        self.repaint_decal();
+    }
+
+    /// Paint the decal being placed afresh, if it or what it paints changed since last time.
+    fn repaint_decal(&mut self) {
+        let Some(st) = self.decal.as_ref() else { return };
+        let placed = self.decal_placed(st);
+        let paint = self.decal_paint();
+        let strength = self.brush.decal_opacity.clamp(0.0, 1.0);
+        let picture = self.decal_picture.as_ref().map_or_else(decal::Source::default, |(s, ..)| s.clone());
+        let now = Some((placed, paint, strength, picture));
+        if st.painted == now {
+            return;
+        }
+        let set = st.set;
+        let view = placed.view(self.model_size() * 2.0);
+        if let Some(draw) = self.renderer.mesh_draw(set) {
+            let (device, queue) = (&self.rs.device, &self.rs.queue);
+            self.brush_engine.restart(device, queue);
+            self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]);
+            self.sets[set].dirty = true;
+        }
+        if let Some(st) = self.decal.as_mut() {
+            st.painted = now;
+        }
+    }
+
+    /// Keep the decal being placed as it is now, as one undo step.
+    fn set_down_decal(&mut self) {
+        let Some(st) = self.decal.take() else { return };
+        if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
+            self.history.push(Change::Pixels { set: st.set, tiles });
+        }
+    }
+
+    /// Take away the decal being placed, leaving the layer as it was.
+    fn remove_decal(&mut self) {
+        let Some(st) = self.decal.take() else { return };
+        self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+        if let Some(set) = self.sets.get_mut(st.set) {
+            set.dirty = true;
+        }
+    }
+
+    /// Set the decal down once something else happens: another tool, workspace, layer or
+    /// material, or new work. On work that's gone, it's simply dropped.
+    fn settle_decal(&mut self) {
+        let Some(st) = self.decal.as_ref() else { return };
+        if st.document != self.document || st.generation != self.mesh_generation {
+            self.decal = None;
+            self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+            return;
+        }
+        let same_layer = self.active_set == st.set
+            && self.sets.get(st.set).and_then(|s| s.selected_layer()).and_then(|l| l.pixels.as_ref()).is_some_and(|p| Rc::ptr_eq(p, &st.pixels));
+        if self.tool != Tool::Decal || self.workspace != Workspace::Paint || !same_layer || self.unwrap_job.is_some() {
+            self.set_down_decal();
+        }
+    }
+
+    /// The decal being placed, outlined with its handles, and a faint picture of the next one
+    /// under the pointer at `ghost`.
+    fn decal_overlay(&mut self, p: &egui::Painter, rect: Rect, ghost: Option<Pos2>) {
+        let light = Color32::from_rgb(0xf4, 0xf2, 0xee);
+        let shadow = Stroke::new(3.0, Color32::from_black_alpha(110));
+        let handles = self.decal_handles(rect);
+        if let Some(h) = &handles {
+            p.add(egui::Shape::closed_line(h.corners.to_vec(), shadow));
+            p.add(egui::Shape::closed_line(h.corners.to_vec(), Stroke::new(1.5, light)));
+            p.line_segment([h.top, h.knob], shadow);
+            p.line_segment([h.top, h.knob], Stroke::new(1.5, light));
+            for c in h.corners {
+                let r = Rect::from_center_size(c, Vec2::splat(9.0));
+                p.rect(r, CornerRadius::same(2), light, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Outside);
+            }
+            p.circle(h.knob, 6.0, ACCENT, Stroke::new(1.5, Color32::from_black_alpha(160)));
+            p.circle(h.centre, 2.5, light, Stroke::new(1.0, Color32::from_black_alpha(160)));
+        }
+
+        // The next decal, faintly, where a click would put it.
+        let Some(pos) = ghost else { return };
+        if handles.is_some_and(|h| h.grip_at(pos).is_some()) || self.decal.as_ref().is_some_and(|s| s.grip.is_some()) {
+            return;
+        }
+        self.sync_decal_picture();
+        let key = self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view();
+        let placed = match self.decal_ghost {
+            Some((at, k, placed)) if at == pos && k == key => placed,
+            _ => {
+                let b = &self.brush;
+                let aspect = self.decal_picture.as_ref().map_or(1.0, |(_, _, a, _)| *a);
+                let placed = self.surface_at(pos, rect).map(|(point, normal, _)| {
+                    decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, self.model_size() * b.decal_size, b.decal_turn.to_radians(), aspect)
+                });
+                self.decal_ghost = Some((pos, key, placed));
+                placed
+            }
+        };
+        let (Some(placed), Some((_, thumb, aspect, _))) = (placed, &self.decal_picture) else { return };
+        let Some(h) = decal::Handles::new(&placed, self.to_screen(rect)) else { return };
+        // The thumbnail fits the picture in a square: use just the picture's part of it.
+        let (u, v) = if *aspect >= 1.0 { (0.5, 0.5 / aspect) } else { (0.5 * aspect, 0.5) };
+        let uvs = [egui::pos2(0.5 - u, 0.5 - v), egui::pos2(0.5 + u, 0.5 - v), egui::pos2(0.5 + u, 0.5 + v), egui::pos2(0.5 - u, 0.5 + v)];
+        let mut mesh = egui::Mesh::with_texture(thumb.id());
+        let tint = Color32::from_white_alpha(150);
+        for (c, uv) in h.corners.iter().zip(uvs) {
+            mesh.vertices.push(egui::epaint::Vertex { pos: *c, uv, color: tint });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        p.add(egui::Shape::mesh(mesh));
+        p.add(egui::Shape::closed_line(h.corners.to_vec(), Stroke::new(1.0, light.gamma_multiply(0.5))));
+    }
+
     // ---------------------------------------------------------------- floating panels
 
     fn tool_rail(&mut self, ctx: &egui::Context, vp: Rect) {
@@ -2641,19 +3134,32 @@ impl UmberApp {
                         "Turn on Height in the brush bar to paint it"
                     };
 
-                    let maps = if self.texture_paint().is_some() { self.brush_engine.texture_maps() } else { [false; 2] };
+                    let decal = self.tool == Tool::Decal;
+                    let maps = if decal {
+                        self.brush_engine.decal_maps()
+                    } else if self.texture_paint().is_some() {
+                        self.brush_engine.texture_maps()
+                    } else {
+                        [false; 2]
+                    };
+                    let height_tip = if decal { "How deep the decal's bumps go; 0.50 is flat. Turn on Height in the brush bar to paint them" } else { height_tip };
                     let b = &mut self.brush;
+                    let on = if decal { b.decal_channels } else { [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height] };
                     for (on, map, label, value, tip) in [
-                        (b.paint_rough, maps[0], "Roughness", &mut b.rough, "Turn on Rough in the brush bar to paint it"),
-                        (b.paint_metal, maps[1], "Metalness", &mut b.metal, "Turn on Metal in the brush bar to paint it"),
-                        (b.paint_height, false, "Height", &mut b.height, height_tip),
+                        (on[1], maps[0], "Roughness", &mut b.rough, "Turn on Rough in the brush bar to paint it"),
+                        (on[2], maps[1], "Metalness", &mut b.metal, "Turn on Metal in the brush bar to paint it"),
+                        (on[3], decal, "Height", &mut b.height, height_tip),
                     ] {
                         if map {
                             // The texture's own map paints this; the slider has nothing to say.
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(label).color(TEXT_2));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let text = if on { "From the texture" } else { "Off (Rough/Metal in the brush bar)" };
+                                    let text = match (on, decal) {
+                                        (true, true) => "From the decal",
+                                        (true, false) => "From the texture",
+                                        (false, _) => "Off (Rough/Metal in the brush bar)",
+                                    };
                                     ui.label(egui::RichText::new(text).color(TEXT_3));
                                 });
                             });
@@ -2789,14 +3295,166 @@ impl UmberApp {
                             hint(ui, "Shift+click fills the whole material");
                         }
                         Tool::Picker => hint(ui, "Click the model to pick up its colour and material"),
+                        Tool::Decal => self.decal_controls(ui, one_row),
                         _ => hint(ui, "Comes later, with smart layers"),
                     }
                 });
                 if strokes && !one_row {
                     ui.horizontal(|ui| self.brush_toggles(ui));
                 }
+                if self.tool == Tool::Decal && !one_row {
+                    ui.horizontal(|ui| self.decal_actions(ui));
+                }
             });
         });
+    }
+
+    /// The Decal tool's row of the brush bar: picture, size, turn, opacity, then what it
+    /// paints and what to do with the one being placed (on a second row when narrow).
+    fn decal_controls(&mut self, ui: &mut egui::Ui, one_row: bool) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(8), RAISED);
+        if let Some((_, thumb, _, _)) = &self.decal_picture {
+            let inner = rect.shrink(3.0);
+            egui::Image::new((thumb.id(), inner.size())).paint_at(ui, inner);
+        }
+        let line = if self.decal_open { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, TEXT_3) } else { Stroke::new(1.0, PANEL_LINE) };
+        p.rect_stroke(rect, CornerRadius::same(8), line, egui::StrokeKind::Inside);
+        let tip = format!("Decal: {}\n{}", self.brush.decal.name(), commands::get(Cmd::DecalPicture).about);
+        if widgets::tapped(&resp.on_hover_text(tip)) {
+            self.decal_open = !self.decal_open;
+        }
+        if self.decal_open {
+            self.decal_popover(ui.ctx(), rect);
+        }
+        // Size moves in doublings, so a rivet and a whole-side logo are both easy to reach.
+        let b = &mut self.brush;
+        let mut doublings = b.decal_size.max(0.002).log2();
+        ui.scope(|ui| slider_with_value(ui, "Size", &mut doublings, -8.0..=0.0, 110.0, |v| pct(v.exp2())))
+            .response
+            .on_hover_text("Across its longer side, as a share of the model's size. Drag a corner to size it on the model");
+        b.decal_size = doublings.exp2();
+        ui.scope(|ui| slider_with_value(ui, "Turn", &mut b.decal_turn, -180.0..=180.0, 80.0, |v| format!("{v:.0}°")))
+            .response
+            .on_hover_text("Drag the knob above it to turn it on the model; Shift keeps to steps of 15°");
+        slider_with_value(ui, "Opacity", &mut b.decal_opacity, 0.0..=1.0, 64.0, pct);
+        if one_row {
+            widgets::vdivider(ui, 24.0);
+            self.decal_actions(ui);
+        }
+    }
+
+    /// What the decal paints, and setting down or removing the one being placed.
+    fn decal_actions(&mut self, ui: &mut egui::Ui) {
+        self.decal_channel_toggles(ui);
+        widgets::vdivider(ui, 24.0);
+        if self.decal.is_some() {
+            let set_down = commands::get(Cmd::SetDownDecal);
+            if widgets::button(ui, "Set down", true, 28.0).on_hover_text(format!("{}\n{}", commands::tip(Cmd::SetDownDecal), set_down.about)).clicked() {
+                self.run(Cmd::SetDownDecal);
+            }
+            let remove = commands::get(Cmd::RemoveDecal);
+            if widgets::button(ui, "Remove", false, 28.0).on_hover_text(format!("{}\n{}", commands::tip(Cmd::RemoveDecal), remove.about)).clicked() {
+                self.run(Cmd::RemoveDecal);
+            }
+            hint(ui, "Drag it, a corner or the knob to move, size and turn it. Tap to stamp another");
+        } else {
+            hint(ui, "Click the model to place it, and keep clicking to stamp more");
+        }
+    }
+
+    /// Decal pictures, recent decal images, a tile that opens another, and how each new one
+    /// varies.
+    fn decal_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let w = 296.0;
+        let popover = egui::Area::new(egui::Id::unique("decal_popover")).order(Order::Foreground).fixed_pos(button.left_bottom() + egui::vec2(-14.0, 18.0)).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    widgets::caps_label(ui, "Decal");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                            self.decal_open = false;
+                        }
+                    });
+                });
+                self.decal_grid(ui, w);
+                ui.label(egui::RichText::new(self.brush.decal.name()).color(TEXT_2));
+                hint(ui, "A PNG with a see-through background places just its shape. Pick any map of a texture set and its height, roughness and metal come too");
+                ui.add_space(6.0);
+                let b = &mut self.brush;
+                if self.decal_picture.as_ref().is_some_and(|(.., h)| *h) {
+                    widgets::caps_label(ui, "Bumps");
+                    ui.add_space(2.0);
+                    row_slider(ui, "Depth", &mut b.decal_depth, 0.0..=2.0, w, pct).on_hover_text("How deep its bumps go: 100% as the picture has them, 0% flat");
+                    ui.add_space(4.0);
+                }
+                widgets::caps_label(ui, "Each new one varies");
+                ui.add_space(2.0);
+                row_slider(ui, "Size", &mut b.decal_size_varies, 0.0..=0.9, w, pct).on_hover_text("How much smaller each decal you place can come out");
+                row_slider(ui, "Turn", &mut b.decal_turn_varies, 0.0..=1.0, w, pct).on_hover_text("How far each decal you place can turn; 100% turns each one any way");
+            });
+        });
+        // A press anywhere else closes it; the picture button toggles it itself.
+        let press = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.decal_open = false;
+        }
+    }
+
+    fn decal_grid(&mut self, ui: &mut egui::Ui, w: f32) {
+        let cols = 5;
+        let gap = 6.0;
+        let side = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let mut choices: Vec<Option<decal::Source>> = decal::Kind::ALL.into_iter().map(|k| Some(decal::Source::BuiltIn(k))).collect();
+        choices.extend(self.tips.recent_decals().iter().cloned().map(|p| Some(decal::Source::File(p))));
+        choices.push(None);
+        let mut chosen = None;
+        let mut open = false;
+        for row in choices.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for choice in row {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                    let p = ui.painter_at(rect.expand(2.0));
+                    match choice {
+                        Some(src) => {
+                            p.rect_filled(rect, CornerRadius::same(8), RAISED);
+                            if let Some(t) = self.decal_thumb(src) {
+                                let inner = rect.shrink(side * 0.08);
+                                egui::Image::new((t.id(), inner.size())).paint_at(ui, inner);
+                            }
+                            if self.brush.decal == *src {
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                            } else if resp.hovered() {
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                            }
+                            if widgets::tapped(&resp.on_hover_text(src.name())) {
+                                chosen = Some(src.clone());
+                            }
+                        }
+                        None => {
+                            let fill = if resp.hovered() { RAISED } else { SEG_BG };
+                            p.rect_filled(rect, CornerRadius::same(8), fill);
+                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
+                            let c = commands::get(Cmd::OpenDecal);
+                            if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
+                                open = true;
+                            }
+                        }
+                    }
+                }
+            });
+            ui.add_space(gap - ui.spacing().item_spacing.y);
+        }
+        if let Some(src) = chosen {
+            self.choose_decal(src);
+        }
+        if open {
+            self.open_decal();
+        }
     }
 
     /// The tip's picture at the start of the brush bar; it opens the tip popover.
@@ -3746,6 +4404,10 @@ impl eframe::App for UmberApp {
         self.poll_export(&ctx);
         self.poll_saves(&ctx);
         self.sync_brush_tip();
+        self.settle_decal();
+        if self.tool == Tool::Decal {
+            self.sync_decal_picture();
+        }
 
         egui::Panel::top("top_bar")
             .exact_size(52.0)

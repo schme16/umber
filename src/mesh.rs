@@ -118,6 +118,17 @@ impl Mesh {
     }
 
     /// Texture coordinates at a hit.
+    /// The surface's smoothed normal at a hit, or the triangle's own where the vertices have none.
+    pub fn normal_at(&self, hit: &Hit) -> Vec3 {
+        let idx = &self.indices[hit.triangle * 3..hit.triangle * 3 + 3];
+        let n: Vec3 = (0..3).map(|k| Vec3::from(self.vertices[idx[k] as usize].normal) * hit.bary[k]).sum();
+        if n.length_squared() > 1e-8 {
+            return n.normalize();
+        }
+        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(self.vertices[idx[k] as usize].pos));
+        (b - a).cross(c - a).normalize_or(Vec3::Z)
+    }
+
     pub fn uv_at(&self, hit: &Hit) -> Vec2 {
         let idx = &self.indices[hit.triangle * 3..hit.triangle * 3 + 3];
         (0..3).map(|k| Vec2::from(self.vertices[idx[k] as usize].uv) * hit.bary[k]).sum()

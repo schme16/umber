@@ -6,6 +6,7 @@ mod brush_texture;
 mod brush_tip;
 mod camera;
 mod commands;
+mod decal;
 mod export;
 mod help;
 mod history;
