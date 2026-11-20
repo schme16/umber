@@ -1614,9 +1614,17 @@ impl UmberApp {
         if texset::size() != before {
             self.rebuild_for_size();
         }
-        let (mesh, settings, sets) = loaded.into_sets(&self.rs.device, &self.rs.queue, &self.compositor);
+        let (mesh, settings, sets, placed) = loaded.into_sets(&self.rs.device, &self.rs.queue, &self.compositor);
         log::info!("opened {} in {:.0?}", path.display(), started.elapsed());
         self.install(mesh, sets);
+        // Fills that can be changed again get their textures back.
+        for (si, li, info) in placed {
+            let Ok(px) = self.texture_pixels(&info.source) else { continue };
+            let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
+            if let Some(layer) = self.sets.get_mut(si).and_then(|s| s.layers.get_mut(li)) {
+                layer.placed = Some(info.placement(gpu));
+            }
+        }
         let saved_as = settings.project_path.clone();
         self.apply_settings(settings);
         self.recoverable.retain(|r| r.path != path);

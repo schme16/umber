@@ -99,6 +99,94 @@ struct LayerInfo {
     mask_invert: bool,
     #[serde(default)]
     adjust: crate::texset::Adjust,
+    /// What filled it and how it was laid, so it can be changed and laid again.
+    #[serde(default)]
+    placed: Option<PlacedInfo>,
+}
+
+/// A layer's [`crate::texset::Placement`], without its texture (drawn again on opening).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PlacedInfo {
+    pub source: crate::brush_texture::Source,
+    colour: [f32; 3],
+    material: [f32; 3],
+    channels: [bool; 4],
+    hardness: f32,
+    fill_opacity: f32,
+    projection: crate::brush_texture::Projection,
+    tile: f32,
+    rotation: f32,
+    base_tile: f32,
+    scale: f32,
+    turn: f32,
+    offset: [f32; 2],
+    view_proj: [f32; 16],
+    eye: [f32; 3],
+    size: [u32; 2],
+    along: Option<[f32; 3]>,
+    flat: bool,
+}
+
+impl PlacedInfo {
+    fn of(p: &crate::texset::Placement) -> Option<Self> {
+        let t = p.paint.texture?;
+        Some(PlacedInfo {
+            source: p.source.clone(),
+            colour: p.paint.colour,
+            material: p.paint.material,
+            channels: p.paint.channels,
+            hardness: p.paint.hardness,
+            fill_opacity: p.paint.fill_opacity,
+            projection: t.projection,
+            tile: t.tile,
+            rotation: t.rotation,
+            base_tile: p.base_tile,
+            scale: p.scale,
+            turn: p.turn,
+            offset: p.offset,
+            view_proj: p.view.view_proj.to_cols_array(),
+            eye: p.view.eye.to_array(),
+            size: p.view.size,
+            along: p.view.along.map(|a| a.to_array()),
+            flat: p.view.flat,
+        })
+    }
+
+    /// The placement again, with `texture` drawn from its source.
+    pub fn placement(&self, texture: crate::brush_texture::GpuTexture) -> crate::texset::Placement {
+        use crate::brush::{Mode, Paint, TexturePaint, View};
+        crate::texset::Placement {
+            source: self.source.clone(),
+            texture,
+            paint: Paint {
+                mode: Mode::Fill,
+                colour: self.colour,
+                material: self.material,
+                channels: self.channels,
+                hardness: self.hardness,
+                fill_opacity: self.fill_opacity,
+                texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2] }),
+                stamped: false,
+                grain: None,
+                decal: false,
+                square: false,
+                source: None,
+                smear: false,
+                mirror: None,
+            },
+            view: View {
+                view_proj: glam::Mat4::from_cols_array(&self.view_proj),
+                eye: glam::Vec3::from(self.eye),
+                size: self.size,
+                along: self.along.map(glam::Vec3::from),
+                flat: self.flat,
+            },
+            base_tile: self.base_tile,
+            scale: self.scale,
+            turn: self.turn,
+            offset: self.offset,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -388,6 +476,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         has_mask: layer.mask.is_some(),
         mask_invert: layer.mask_invert,
         adjust: layer.adjust,
+        placed: layer.placed.as_ref().and_then(PlacedInfo::of),
     }
 }
 
@@ -495,16 +584,25 @@ pub fn read(path: &Path) -> Result<Loaded> {
 
 impl Loaded {
     /// Upload every layer and build the texture sets, one per material.
-    pub fn into_sets(self, device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor) -> (Mesh, Settings, Vec<TextureSet>) {
+    /// Also returns each layer's placement (set, layer, placement), for the caller to draw its
+    /// texture again.
+    pub fn into_sets(self, device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor) -> (Mesh, Settings, Vec<TextureSet>, Vec<(usize, usize, PlacedInfo)>) {
+        let mut placed = Vec::new();
         let sets = self
             .sets
             .into_iter()
-            .map(|set| {
+            .enumerate()
+            .map(|(si, set)| {
+                for (li, l) in set.layers.iter().enumerate() {
+                    if let Some(p) = &l.info.placed {
+                        placed.push((si, li, p.clone()));
+                    }
+                }
                 let layers: Vec<Layer> = set.layers.into_iter().map(|l| restore_layer(device, queue, l)).collect();
                 compositor.set_with(device, set.name, layers, set.selected)
             })
             .collect();
-        (self.mesh, self.settings, sets)
+        (self.mesh, self.settings, sets, placed)
     }
 }
 
@@ -685,7 +783,7 @@ mod tests {
         snapshot.write(&path, &done).unwrap();
         assert_eq!(done.load(Ordering::Relaxed), steps);
 
-        let (mesh2, settings2, sets2) = read(&path).unwrap().into_sets(&device, &queue, &compositor);
+        let (mesh2, settings2, sets2, _) = read(&path).unwrap().into_sets(&device, &queue, &compositor);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mesh2.indices, mesh.indices);
         assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&mesh2.vertices), bytemuck::cast_slice::<Vertex, u8>(&mesh.vertices));
