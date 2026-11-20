@@ -663,6 +663,8 @@ pub struct UmberApp {
     maps_format: maps::Format,
     /// File names, with {model}, {material} and {map} filled in.
     maps_template: String,
+    /// Write the model as a .glb beside the maps.
+    maps_with_model: bool,
     maps_job: Option<MapsJob>,
     export_job: Option<ExportJob>,
     /// What the last export wrote, and when.
@@ -809,6 +811,7 @@ impl UmberApp {
             maps_preset: maps::Preset::Godot,
             maps_format: maps::Format::Png,
             maps_template: maps::DEFAULT_TEMPLATE.to_owned(),
+            maps_with_model: true,
             maps_job: None,
             export_job: None,
             last_export: None,
@@ -1038,11 +1041,23 @@ impl UmberApp {
             self.compositor.update(device, queue, set);
         }
         let raws: Vec<maps::Raw> = self.sets.iter().map(|s| maps::read(device, queue, s, self.export_size)).collect();
+        // The model too, as a .glb with the maps inside, for engines that take glTF.
+        let model = match (self.maps_with_model, &self.mesh) {
+            (true, Some(mesh)) => {
+                let set_maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.export_size)).collect();
+                Some((mesh.clone(), set_maps))
+            }
+            _ => None,
+        };
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
         let (job_plan, job_done) = (plan.clone(), done.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(maps::write(&job_plan, &raws, &job_done));
+            let result = maps::write(&job_plan, &raws, &job_done).and_then(|()| match &model {
+                Some((mesh, set_maps)) => export::write_glb(&job_plan.dir, &mesh.name, mesh, set_maps).map(|_| ()),
+                None => Ok(()),
+            });
+            let _ = tx.send(result);
         });
         self.maps_job = Some(MapsJob { plan, done, result: rx });
     }
@@ -1060,7 +1075,13 @@ impl UmberApp {
         let job = self.maps_job.take().expect("checked above");
         self.toast = Some((
             match outcome {
-                Ok(()) => format!("Wrote {} {} maps to {}.", job.plan.files.len(), self.maps_preset.name(), home_relative(&job.plan.dir)),
+                Ok(()) => format!(
+                    "Wrote {} {} maps{} to {}.",
+                    job.plan.files.len(),
+                    self.maps_preset.name(),
+                    if self.maps_with_model { " and the model as a .glb" } else { "" },
+                    home_relative(&job.plan.dir)
+                ),
                 Err(e) => {
                     log::error!("{e:#}");
                     format!("{e:#}")
@@ -1261,8 +1282,8 @@ impl UmberApp {
 
     /// The Export panel's second half: just the texture maps, packed for an engine.
     fn maps_section(&mut self, ui: &mut egui::Ui, has_uvs: bool) {
-        ui.label(egui::RichText::new("Texture maps only").font(theme::semibold(14.0)));
-        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above.").color(TEXT_2));
+        ui.label(egui::RichText::new("For other engines").font(theme::semibold(14.0)));
+        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above, and the model as a .glb if you want it.").color(TEXT_2));
         ui.add_space(8.0);
         widgets::caps_label(ui, "Packed for");
         ui.add_space(4.0);
@@ -1298,6 +1319,9 @@ impl UmberApp {
                 ui.label(egui::RichText::new(format!("and {} more", plan.files.len() - 6)).color(TEXT_3));
             }
         }
+        ui.add_space(6.0);
+        widgets::chip(ui, "With the model (.glb)", &mut self.maps_with_model)
+            .on_hover_text("Write the model beside the maps as a .glb with them inside: Unreal reads it as it is, Unity with its glTF importer");
         ui.add_space(8.0);
         match self.maps_job.as_ref().map(|j| j.done.load(Ordering::Relaxed) as f32 / j.plan.files.len().max(1) as f32) {
             Some(fraction) => {

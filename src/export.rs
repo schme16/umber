@@ -220,6 +220,22 @@ pub fn write(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32) -> Re
     Ok(())
 }
 
+/// Just the model: a `.glb` with its maps inside (glTF's metal-roughness material, which
+/// Unreal, Unity's glTF importer and Blender all read), named after the model, in `dir`.
+pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("Couldn't create {}", dir.display()))?;
+    let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+    let plan = Plan::new(dir, model_name, &names);
+    let pngs = maps
+        .iter()
+        .flat_map(|m| [(&m.albedo[..], m.size), (&m.orm[..], m.size), (&m.normal[..], m.size)])
+        .map(|(rgb, size)| encode_png(rgb, size))
+        .collect::<Result<Vec<_>>>()?;
+    let path = dir.join(&plan.glb);
+    write_file(&path, &glb(&plan, mesh, maps, &pngs)?)?;
+    Ok(path)
+}
+
 fn encode_png(rgb: &[u8], size: u32) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     let mut out = Vec::new();
@@ -468,6 +484,24 @@ mod tests {
     }
 
     /// The maps read back from a real texture set, at full size and from a mip.
+    #[test]
+    fn the_model_alone_writes_a_glb_that_reads_back() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut compositor = crate::texset::Compositor::new(&device, &queue);
+        let mut mesh = crate::mesh::cube();
+        mesh.name = "crate.glb".into();
+        let mut set = compositor.new_set(&device, &queue, &mesh.materials[0]);
+        compositor.update(&device, &queue, &mut set);
+        let maps = [read_maps(&device, &queue, &set, 512)];
+        let dir = std::env::temp_dir().join(format!("umber-glb-{}", std::process::id()));
+        let path = write_glb(&dir, &mesh.name, &mesh, &maps).unwrap();
+        assert_eq!(path.file_name().unwrap(), "crate.glb");
+        let (doc, _, images) = gltf::import(&path).unwrap();
+        assert_eq!(doc.meshes().count(), 1);
+        assert_eq!(images.len(), 3, "albedo, ORM and normal inside");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn reads_maps_back_from_the_gpu() {
         let (device, queue) = crate::texset::tests::gpu();
