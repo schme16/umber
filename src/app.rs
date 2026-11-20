@@ -19,6 +19,7 @@ use crate::bake;
 use crate::export;
 use crate::maps;
 use crate::materials;
+use crate::generators;
 use crate::help::{self, Tip};
 use glam::Vec3;
 use crate::history::{Applied, Change, History};
@@ -634,6 +635,9 @@ pub struct UmberApp {
     bake_pending: bool,
     /// The selected layer's colour adjustments are showing.
     adjust_open: bool,
+    /// The pattern generator's panel, with the settings being tried and a preview of them.
+    generator: Option<generators::Generator>,
+    generator_preview: Option<(generators::Generator, egui::TextureHandle)>,
     /// The texture laid flat in the viewport instead of the model: where its top-left corner
     /// sits (points from the viewport's), and how many points across it is.
     flat: Option<(Vec2, f32)>,
@@ -779,6 +783,8 @@ impl UmberApp {
             bake_thumbs: None,
             bake_pending: false,
             adjust_open: false,
+            generator: None,
+            generator_preview: None,
             flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -1891,6 +1897,7 @@ impl UmberApp {
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some(),
+            Cmd::Generator => self.generator.is_some(),
             Cmd::Mirror(axis) => self.brush.mirror == Some(axis),
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
@@ -1958,6 +1965,15 @@ impl UmberApp {
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
             Cmd::FlatView => self.toggle_flat(),
+            Cmd::Generator => {
+                self.generator = match self.generator.take() {
+                    Some(_) => None,
+                    None => Some(match &self.brush.texture {
+                        Some(Source::Generated(g)) => g.clone(),
+                        _ => generators::Kind::Bricks.starter(),
+                    }),
+                };
+            }
             Cmd::Mirror(axis) => self.brush.mirror = if self.brush.mirror == Some(axis) { None } else { Some(axis) },
             Cmd::FillNewLayer => self.fill_new_layer(),
             Cmd::ImportImages => self.import_dialog(),
@@ -2865,6 +2881,7 @@ impl UmberApp {
         match source {
             Source::Pattern(p) => Ok(brush_texture::pattern(*p)),
             Source::Material(m) => Ok(materials::pixels(*m)),
+            Source::Generated(g) => Ok(generators::pixels(g)),
             Source::Model(i) => {
                 let img = self.mesh.as_ref().and_then(|m| m.materials.get(*i)).and_then(|m| m.base_color_texture.clone());
                 img.map(brush_texture::Pixels::from_image).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
@@ -6063,6 +6080,82 @@ impl UmberApp {
         }
     }
 
+    /// The pattern generator: pick a pattern, tune it, and paint or fill a layer with it.
+    fn generator_panel(&mut self, ctx: &egui::Context, vp: Rect) {
+        let Some(mut g) = self.generator.clone() else { return };
+        if self.generator_preview.as_ref().is_none_or(|(p, _)| *p != g) {
+            let px = generators::pixels(&g);
+            let t = self.ctx.load_texture("pattern preview", brush_texture::thumbnail(&px.colour, 160), egui::TextureOptions::LINEAR);
+            self.generator_preview = Some((g.clone(), t));
+        }
+        let (mut paint, mut fill, mut close) = (false, false, false);
+        egui::Area::new(egui::Id::unique("generator")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 180.0)).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                let w = 300.0;
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    widgets::caps_label(ui, "Pattern generator");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked();
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for k in generators::Kind::ALL {
+                        let mut on = g.kind == k;
+                        if widgets::chip(ui, k.name(), &mut on).clicked() && g.kind != k {
+                            g = k.starter();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some((_, t)) = &self.generator_preview {
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Image::new((t.id(), Vec2::splat(160.0))).corner_radius(8));
+                    });
+                }
+                ui.add_space(6.0);
+                let mut count = g.count as f32;
+                labelled_slider(ui, "Across", &mut count, 1.0..=32.0, w, |v| format!("{v:.0}"));
+                g.count = count.round().max(1.0) as u32;
+                let gap_label = if matches!(g.kind, generators::Kind::Stripes | generators::Kind::Dots) { "Gap" } else { "Joints" };
+                labelled_slider(ui, gap_label, &mut g.gap, 0.0..=0.9, w, pct);
+                labelled_slider(ui, "Variation", &mut g.variation, 0.0..=1.0, w, pct);
+                labelled_slider(ui, "Raised", &mut g.bevel, 0.0..=1.0, w, pct);
+                labelled_slider(ui, "Roughness", &mut g.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Colours").color(TEXT_2));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::button(ui, "Shuffle", false, 26.0).on_hover_text("Lay the pieces out differently").clicked() {
+                            g.seed = g.seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                        }
+                        let mut b = Color32::from_rgb(g.joint[0], g.joint[1], g.joint[2]);
+                        if widgets::colour_button(ui, &mut b) {
+                            g.joint = [b.r(), b.g(), b.b()];
+                        }
+                        let mut a = Color32::from_rgb(g.colour[0], g.colour[1], g.colour[2]);
+                        if widgets::colour_button(ui, &mut a) {
+                            g.colour = [a.r(), a.g(), a.b()];
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    paint = widgets::button(ui, "Paint with it", false, 32.0).on_hover_text("Make it the brush's texture").clicked();
+                    fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                });
+            });
+        });
+        self.generator = if close { None } else { Some(g.clone()) };
+        if paint || fill {
+            self.choose_texture(Source::Generated(g));
+            if fill {
+                self.fill_new_layer();
+            }
+        }
+    }
+
     fn toast(&mut self, ctx: &egui::Context, vp: Rect, now: f64) {
         let Some((msg, at)) = &self.toast else { return };
         if now - at > 6.0 {
@@ -6150,6 +6243,9 @@ impl eframe::App for UmberApp {
         }
         self.view_bar(&ctx, vp);
         self.mask_banner(&ctx, vp);
+        if self.workspace == Workspace::Paint {
+            self.generator_panel(&ctx, vp);
+        }
         if self.mesh.is_none() {
             self.welcome(&ctx, vp);
         } else {

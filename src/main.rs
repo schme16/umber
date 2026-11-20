@@ -10,6 +10,7 @@ mod commands;
 mod decal;
 mod export;
 mod formats;
+mod generators;
 mod help;
 mod history;
 mod maps;
