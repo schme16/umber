@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Umber project files, so file managers show them as Umber's and open them in it. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-umber">
+    <comment>Umber project</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.umber"/>
+    <icon name="umber"/>
+  </mime-type>
+</mime-info>

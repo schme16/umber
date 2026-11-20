@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the release and install it for everyday use: the app in lutris-applications/umber, its
-# icons beside it, and a menu launcher.
+# icons beside it, a menu launcher, and .umber projects opening in it (glTF, OBJ and FBX models
+# list it under Open with). scripts/appimage.sh makes a single file for other machines instead.
 #
 #   scripts/install.sh
 #
@@ -46,7 +47,15 @@ Terminal=false
 StartupWMClass=umber
 Categories=Graphics;3DGraphics;
 Keywords=uv;unwrap;texture;paint;pbr;godot;
+MimeType=application/x-umber;model/gltf-binary;model/gltf+json;model/obj;application/x-tgif;model/x-fbx;
 EOF
+
+# .umber projects as a file type of their own, opened by Umber; models offer it under Open with.
+MIME=$HOME/.local/share/mime
+mkdir -p "$MIME/packages"
+cp scripts/umber-mime.xml "$MIME/packages/umber.xml"
+update-mime-database "$MIME" 2>/dev/null || true
+xdg-mime default umber.desktop application/x-umber 2>/dev/null || true
 
 # Tell the desktop the theme and the launcher changed.
 touch "$THEME"
