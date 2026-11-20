@@ -347,6 +347,9 @@ impl Axis {
     }
 }
 
+/// The interface sizes on offer: small, normal, large, extra large.
+const UI_SCALES: [f32; 4] = [0.85, 1.0, 1.2, 1.45];
+
 /// Image files that can become layers or brush textures.
 const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "tga"];
 
@@ -635,6 +638,8 @@ pub struct UmberApp {
     bake_pending: bool,
     /// The selected layer's colour adjustments are showing.
     adjust_open: bool,
+    /// The tool wheel, open round this point.
+    radial: Option<Pos2>,
     /// The pattern generator's panel, with the settings being tried and a preview of them.
     generator: Option<generators::Generator>,
     generator_preview: Option<(generators::Generator, egui::TextureHandle)>,
@@ -711,6 +716,7 @@ impl UmberApp {
         stats::install_gpu_timer(&rs.device, &rs.queue);
         let tips = help::Tips::load();
         let stats = Stats::new(tips.stats_open(), &info);
+        cc.egui_ctx.set_zoom_factor(tips.ui_scale());
         let renderer = ViewportRenderer::new(&rs);
         let compositor = Compositor::new(&rs.device, &rs.queue);
         let brush_engine = BrushEngine::new(&rs.device, &rs.queue);
@@ -785,6 +791,7 @@ impl UmberApp {
             adjust_open: false,
             generator: None,
             generator_preview: None,
+            radial: None,
             flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -1897,6 +1904,8 @@ impl UmberApp {
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some(),
+            Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
+            Cmd::TogglePanels => self.tips.panels_hidden(),
             Cmd::Generator => self.generator.is_some(),
             Cmd::Mirror(axis) => self.brush.mirror == Some(axis),
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
@@ -1965,6 +1974,25 @@ impl UmberApp {
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
             Cmd::FlatView => self.toggle_flat(),
+            Cmd::UiScale(i) => {
+                let scale = UI_SCALES[i as usize % UI_SCALES.len()];
+                self.ctx.set_zoom_factor(scale);
+                self.tips.set_ui_scale(scale);
+            }
+            Cmd::TogglePanels => {
+                let hidden = !self.tips.panels_hidden();
+                self.tips.set_panels_hidden(hidden);
+                if hidden {
+                    let key = commands::key_label(Cmd::TogglePanels).unwrap_or_default();
+                    self.toast = Some((format!("Panels folded away. {key} brings them back."), self.now));
+                }
+            }
+            Cmd::RadialMenu => {
+                self.radial = match self.radial {
+                    Some(_) => None,
+                    None => Some(self.ctx.input(|i| i.pointer.hover_pos()).unwrap_or(self.view.0.center())),
+                };
+            }
             Cmd::Generator => {
                 self.generator = match self.generator.take() {
                     Some(_) => None,
@@ -2411,7 +2439,7 @@ impl UmberApp {
         if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
-        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open {
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open && self.radial.is_none() {
             if let Some(origin) = origin {
                 let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
@@ -4525,11 +4553,13 @@ impl UmberApp {
         let max_w = (vp.width() - 92.0 - 352.0 - 16.0 - 28.0).max(240.0);
         egui::Area::new(egui::Id::unique("brush_bar")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                // One row when it fits, otherwise the pen and channel toggles drop to a second row.
+                // One row when it fits, otherwise the pen and channel toggles drop to a second row,
+                // and on a small screen each row wraps rather than running under the layers panel.
                 let one_row = max_w >= 1640.0;
+                ui.set_max_width(max_w);
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                 let strokes = self.tool.strokes();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(self.tool.name()).font(theme::medium(13.0)));
                     widgets::vdivider(ui, 24.0);
                     match self.tool {
@@ -4582,7 +4612,7 @@ impl UmberApp {
                     ui.horizontal(|ui| self.select_options(ui));
                 }
                 if strokes && !one_row {
-                    ui.horizontal(|ui| self.brush_toggles(ui));
+                    ui.horizontal_wrapped(|ui| self.brush_toggles(ui));
                 }
                 if self.tool == Tool::Decal && !one_row {
                     ui.horizontal(|ui| self.decal_actions(ui));
@@ -6080,6 +6110,72 @@ impl UmberApp {
         }
     }
 
+    /// The tool wheel: every tool in a ring round where it was opened, and undo and redo in
+    /// the middle. A tap picks one; a tap outside, Q or Esc closes it.
+    fn radial_menu(&mut self, ctx: &egui::Context) {
+        let Some(centre) = self.radial else { return };
+        let radius = 92.0;
+        let item = 26.0;
+        let tools = Tool::ALL;
+        let mut picked = None;
+        let mut act = None;
+        let resp = egui::Area::new(egui::Id::unique("radial")).order(Order::Foreground).fixed_pos(centre - Vec2::splat(radius + item + 8.0)).show(ctx, |ui| {
+            let size = Vec2::splat((radius + item + 8.0) * 2.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let p = ui.painter_at(rect);
+            p.circle_filled(centre, radius + item + 4.0, PANEL.gamma_multiply(0.92));
+            p.circle_stroke(centre, radius + item + 4.0, Stroke::new(1.0, PANEL_LINE));
+            let hover = ui.input(|i| i.pointer.hover_pos());
+            let mut label = None;
+            for (k, tool) in tools.iter().enumerate() {
+                let a = k as f32 / tools.len() as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let at = centre + Vec2::angled(a) * radius;
+                let r = Rect::from_center_size(at, Vec2::splat(item * 2.0));
+                let resp = ui.interact(r, ui.scope_id().with(("radial", k)), Sense::click());
+                let on = self.tool == *tool;
+                let hot = resp.hovered() || hover.is_some_and(|h| r.contains(h));
+                let fill = if on { ACCENT } else if hot { RAISED } else { SEG_BG };
+                p.circle_filled(at, item, fill);
+                p.text(at, Align2::CENTER_CENTER, tool.icon(), theme::icon_font(20.0), if on { ON_ACCENT } else { ICON });
+                if hot {
+                    label = Some(tool.name());
+                }
+                if widgets::tapped(&resp) {
+                    picked = Some(*tool);
+                }
+            }
+            for (k, (icon, cmd)) in [(icons::UNDO, Cmd::Undo), (icons::REDO, Cmd::Redo)].into_iter().enumerate() {
+                let at = centre + Vec2::new(if k == 0 { -22.0 } else { 22.0 }, 0.0);
+                let r = Rect::from_center_size(at, Vec2::splat(36.0));
+                let resp = ui.interact(r, ui.scope_id().with(("radial_mid", k)), Sense::click());
+                p.circle_filled(at, 17.0, if resp.hovered() { RAISED } else { SEG_BG });
+                p.text(at, Align2::CENTER_CENTER, icon, theme::icon_font(16.0), ICON);
+                if resp.hovered() {
+                    label = Some(commands::get(cmd).name);
+                }
+                if widgets::tapped(&resp) {
+                    act = Some(cmd);
+                }
+            }
+            if let Some(l) = label {
+                p.text(centre + Vec2::new(0.0, radius + item + 20.0), Align2::CENTER_CENTER, l, theme::medium(13.0), TEXT);
+            }
+        });
+        if let Some(tool) = picked {
+            self.run(Cmd::Tool(tool));
+            self.radial = None;
+        }
+        if let Some(cmd) = act {
+            self.run(cmd);
+        }
+        let outside = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten())
+            .is_some_and(|p| (p - centre).length() > radius + item + 4.0);
+        if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.radial = None;
+        }
+        let _ = resp;
+    }
+
     /// The pattern generator: pick a pattern, tune it, and paint or fill a layer with it.
     fn generator_panel(&mut self, ctx: &egui::Context, vp: Rect) {
         let Some(mut g) = self.generator.clone() else { return };
@@ -6231,16 +6327,18 @@ impl eframe::App for UmberApp {
             .inner;
 
         self.tool_rail(&ctx, vp);
-        if self.workspace == Workspace::Paint {
+        let panels = !self.tips.panels_hidden();
+        if self.workspace == Workspace::Paint && panels {
             self.brush_bar(&ctx, vp);
         }
         if self.workspace == Workspace::Uv {
             self.uv_panel(&ctx, vp);
         } else if self.workspace == Workspace::Export {
             self.export_panel(&ctx, vp);
-        } else {
+        } else if panels {
             self.layers_panel(&ctx, vp);
         }
+        self.radial_menu(&ctx);
         self.view_bar(&ctx, vp);
         self.mask_banner(&ctx, vp);
         if self.workspace == Workspace::Paint {

@@ -405,6 +405,10 @@ struct Prefs {
     /// pressure curve, so a new session picks up where the last one stopped.
     brush: Option<serde_json::Value>,
     pen_curve: Option<crate::pen::PressureCurve>,
+    /// How big the interface is drawn (1 is normal), for small tablets and big monitors.
+    ui_scale: Option<f32>,
+    /// The side panels are folded away.
+    panels_hidden: bool,
 }
 
 /// Remembers which tips have been seen, in `$XDG_CONFIG_HOME/umber/prefs.json`.
@@ -485,6 +489,24 @@ impl Tips {
 
     pub fn stats_open(&self) -> bool {
         self.prefs.stats_open
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        self.prefs.ui_scale.unwrap_or(1.0).clamp(0.6, 2.0)
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        self.prefs.ui_scale = Some(scale);
+        self.write();
+    }
+
+    pub fn panels_hidden(&self) -> bool {
+        self.prefs.panels_hidden
+    }
+
+    pub fn set_panels_hidden(&mut self, hidden: bool) {
+        self.prefs.panels_hidden = hidden;
+        self.write();
     }
 
     pub fn set_stats_open(&mut self, open: bool) {
