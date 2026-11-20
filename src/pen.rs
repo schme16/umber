@@ -41,6 +41,10 @@ pub struct PenStatus {
 /// Handle to the pen thread. Cheap to read every frame.
 pub struct PenInput {
     shared: Arc<Mutex<PenStatus>>,
+    /// On Wayland, the tablet protocol, read each frame on the window's thread.
+    #[cfg(target_os = "linux")]
+    wayland: std::cell::RefCell<Option<octotablet::Manager>>,
+    window_seen: std::cell::Cell<bool>,
 }
 
 impl PenInput {
@@ -57,11 +61,71 @@ impl PenInput {
         if let Err(e) = spawned {
             shared.lock().unwrap().problem = Some(format!("could not start the pen thread: {e}"));
         }
-        Self { shared }
+        Self { shared, #[cfg(target_os = "linux")] wayland: Default::default(), window_seen: Default::default() }
     }
 
     pub fn status(&self) -> PenStatus {
         self.shared.lock().unwrap().clone()
+    }
+
+    /// Once the window exists: on Wayland, listen to the tablet protocol, since there's no X11
+    /// to ask. Call every frame with the window; only the first call does anything.
+    pub fn attach_window(&self, window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle)) {
+        if self.window_seen.replace(true) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(display) = window.display_handle()
+            && matches!(display.as_raw(), raw_window_handle::RawDisplayHandle::Wayland(_))
+        {
+            // Safety: the window lives as long as the app, and so as long as this listener.
+            match unsafe { octotablet::Builder::new().build_raw(window) } {
+                Ok(m) => {
+                    *self.wayland.borrow_mut() = Some(m);
+                    self.shared.lock().unwrap().problem = None;
+                    log::info!("pen input: Wayland tablet protocol");
+                }
+                Err(e) => log::warn!("pen input on Wayland: {e}"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = window;
+    }
+
+    /// Read what the Wayland tablet protocol sent since last frame. Call once a frame.
+    pub fn pump(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut wl = self.wayland.borrow_mut();
+            let Some(manager) = wl.as_mut() else { return };
+            let Ok(events) = manager.pump() else { return };
+            let mut st = self.shared.lock().unwrap();
+            for e in events {
+                let octotablet::events::Event::Tool { tool, event } = e else { continue };
+                use octotablet::events::ToolEvent;
+                match event {
+                    ToolEvent::In { .. } => {
+                        st.active = true;
+                        st.device = Some(tool.name.clone().unwrap_or_else(|| "Pen".to_owned()));
+                        st.levels = st.levels.max(65536);
+                    }
+                    ToolEvent::Out => st.active = false,
+                    ToolEvent::Down => st.sample.touching = true,
+                    ToolEvent::Up => st.sample.touching = false,
+                    ToolEvent::Pose(p) => {
+                        if let Some(f) = p.pressure.get() {
+                            st.sample.pressure = f.clamp(0.0, 1.0);
+                        }
+                        if let Some([x, y]) = p.tilt {
+                            // Radians from upright, to -1..1 at lying flat.
+                            let k = std::f32::consts::FRAC_2_PI;
+                            st.sample.tilt = [(x * k).clamp(-1.0, 1.0), (y * k).clamp(-1.0, 1.0)];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Pressure from the window system's own pen events, where there's no X11 to listen to

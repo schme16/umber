@@ -25,6 +25,10 @@ zip = { version = "9.8.0", default-features = false, features = ["deflate-flate2
 serde = { version = "1.0.229", features = ["derive"] }
 rustfft = "6"
 
+# Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
+[target.'cfg(target_os = "linux")'.dependencies]
+octotablet = { version = "0.1.0", default-features = false, features = ["wayland-tablet-unstable-v2"] }
+
 [dev-dependencies]
 pollster = "1.0.3"
 

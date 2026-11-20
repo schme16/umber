@@ -6412,6 +6412,8 @@ impl eframe::App for UmberApp {
                 self.parent = Some(Parent { window: w.as_raw(), display: d.as_raw() });
             }
         }
+        self.pen.attach_window(&*frame);
+        self.pen.pump();
         self.stats.begin_frame(frame.info().cpu_usage);
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
