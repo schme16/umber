@@ -152,10 +152,13 @@ pub(crate) enum Reach {
 const SPACING: f32 = 0.1;
 /// Seconds of no editing before unsaved work is copied to the recovery folder...
 const AUTOSAVE_PAUSE: f64 = 2.0;
+/// Seconds the brush settings stay put before they're written down for the next session.
+const BRUSH_SETTLE: f64 = 0.5;
 /// ...and the least time between copies.
 const AUTOSAVE_EVERY: f64 = 30.0;
 
-/// Saved in project files, all but the pen curve (that belongs to the tablet, not the work).
+/// Saved in project files, all but the pen curve (that belongs to the tablet, not the work), and
+/// kept in the preferences, curve and all, for the next session.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct BrushSettings {
@@ -191,6 +194,14 @@ struct BrushSettings {
     fill_reach: Reach,
     /// Neighbouring triangles that bend more than this many degrees are different faces.
     edge_angle: f32,
+}
+
+/// The brush the last session left, else the default one. A project opened later brings its own.
+fn remembered_brush(tips: &help::Tips) -> BrushSettings {
+    let (brush, curve) = tips.brush();
+    let mut out: BrushSettings = brush.and_then(|b| serde_json::from_value(b.clone()).ok()).unwrap_or_default();
+    out.curve = curve.unwrap_or_default();
+    out
 }
 
 impl Default for BrushSettings {
@@ -421,6 +432,9 @@ pub struct UmberApp {
     /// undo). Huion's driver sends Ctrl+Z from a pen button, and holding it while dragging pans.
     undo_held: Option<bool>,
     tips: help::Tips,
+    /// The brush settings and pressure curve as of the last change, and when it was, so they are
+    /// written to the preferences once they settle rather than every frame of a slider drag.
+    brush_change: Option<((serde_json::Value, PressureCurve), f64)>,
     /// The F3 overlay and the numbers behind it.
     stats: Stats,
 }
@@ -450,7 +464,7 @@ impl UmberApp {
             now: 0.0,
             workspace: Workspace::Paint,
             tool: Tool::Brush,
-            brush: BrushSettings::default(),
+            brush: remembered_brush(&tips),
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
             primary: Color32::from_rgb(0x3b, 0x2a, 0x1a),
@@ -502,6 +516,7 @@ impl UmberApp {
             space_held: false,
             undo_held: None,
             tips,
+            brush_change: None,
             stats,
         };
         project::sweep_recovery_dir();
@@ -1158,6 +1173,22 @@ impl UmberApp {
 
     /// Keep a recovery copy of unsaved work: after a short pause in editing, at most every
     /// [`AUTOSAVE_EVERY`] seconds, never mid-stroke.
+    /// Keeps the brush settings for the next session, once they've stopped changing for a moment.
+    fn remember_brush(&mut self, ctx: &egui::Context) {
+        let Ok(value) = serde_json::to_value(&self.brush) else { return };
+        let current = (value, self.brush.curve);
+        match &self.brush_change {
+            Some((last, _)) if *last == current => {}
+            _ => self.brush_change = Some((current, self.now)),
+        }
+        let Some(((brush, curve), at)) = &self.brush_change else { return };
+        if self.now - at >= BRUSH_SETTLE {
+            self.tips.set_brush(brush, *curve);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(BRUSH_SETTLE));
+        }
+    }
+
     fn autosave(&mut self, ctx: &egui::Context) {
         let state = self.history.state();
         if state != self.last_change.0 {
@@ -3332,6 +3363,13 @@ impl eframe::App for UmberApp {
         GROUND.to_normalized_gamma_f32()
     }
 
+    fn on_exit(&mut self) {
+        // A change made just before closing, still inside its settling time.
+        if let Ok(brush) = serde_json::to_value(&self.brush) {
+            self.tips.set_brush(&brush, self.brush.curve);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
         if self.parent.is_none() {
@@ -3403,6 +3441,7 @@ impl eframe::App for UmberApp {
             self.history.record_stack_changes(&mut self.sets);
         }
         self.autosave(&ctx);
+        self.remember_brush(&ctx);
         self.update_title(&ctx);
         if self.stats.open {
             self.stats.memory = self.memory();

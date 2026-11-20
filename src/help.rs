@@ -386,6 +386,10 @@ struct Prefs {
     /// The folder of the last model or project opened or saved, where the next Open or Save
     /// as starts.
     last_folder: Option<PathBuf>,
+    /// The brush bar's settings as they were last left, as the app serialises them, and the pen
+    /// pressure curve, so a new session picks up where the last one stopped.
+    brush: Option<serde_json::Value>,
+    pen_curve: Option<crate::pen::PressureCurve>,
 }
 
 /// Remembers which tips have been seen, in `$XDG_CONFIG_HOME/umber/prefs.json`.
@@ -455,6 +459,8 @@ impl Tips {
             stats_open: self.prefs.stats_open,
             camera: self.prefs.camera,
             last_folder: self.prefs.last_folder.take(),
+            brush: self.prefs.brush.take(),
+            pen_curve: self.prefs.pen_curve,
             ..Prefs::default()
         };
         self.write();
@@ -467,6 +473,19 @@ impl Tips {
     pub fn set_stats_open(&mut self, open: bool) {
         self.prefs.stats_open = open;
         self.write();
+    }
+
+    /// The brush settings and pressure curve last left, if any were.
+    pub fn brush(&self) -> (Option<&serde_json::Value>, Option<crate::pen::PressureCurve>) {
+        (self.prefs.brush.as_ref(), self.prefs.pen_curve)
+    }
+
+    pub fn set_brush(&mut self, brush: &serde_json::Value, curve: crate::pen::PressureCurve) {
+        if self.prefs.brush.as_ref() != Some(brush) || self.prefs.pen_curve != Some(curve) {
+            self.prefs.brush = Some(brush.clone());
+            self.prefs.pen_curve = Some(curve);
+            self.write();
+        }
     }
 
     pub fn camera(&self) -> crate::camera::CameraPrefs {

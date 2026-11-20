@@ -66,7 +66,8 @@ impl PenInput {
 }
 
 /// How pressure maps to brush strength. Shared by every pressure-driven brush setting.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PressureCurve {
     /// -1 (soft: a light touch already paints strongly) .. 1 (firm: needs a hard press).
     pub softness: f32,
