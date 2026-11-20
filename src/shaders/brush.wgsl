@@ -65,6 +65,8 @@ const TILE: u32 = 256u;
 @group(0) @binding(13) var edge_sampler: sampler;
 // Where strokes reach: white is selected. One white texel when nothing is.
 @group(0) @binding(14) var selection: texture_2d<f32>;
+// What the view showed, unlit, for clone and smudge (sRGB bytes, alpha 0 off the model).
+@group(0) @binding(15) var source_view: texture_2d<f32>;
 
 fn selected(texel: vec2<i32>) -> f32 {
     let last = vec2<i32>(textureDimensions(selection)) - vec2<i32>(1);
@@ -164,6 +166,29 @@ fn ink(i: UvOut) -> Ink {
         k = ink_at(u, dux, duy);
     } else if (mode == 3u) {
         k = ink_at(v, dvx, dvy);
+    } else if (mode == 5u) {
+        // Clone and smudge: the view's own picture, from s.tex.zw pixels away.
+        let at = vec2<i32>(floor(v / rep - s.tex.zw));
+        let size = vec2<i32>(textureDimensions(source_view));
+        if (all(at >= vec2<i32>(0)) && all(at < size)) {
+            k.colour = textureLoad(source_view, at, 0);
+        } else {
+            k.colour = vec4<f32>(0.0);
+        }
+    } else if (mode == 6u) {
+        // Smudge: the source averaged along the way back to where the brush came from.
+        let size = vec2<i32>(textureDimensions(source_view));
+        var sum = vec4<f32>(0.0);
+        var n = 0.0;
+        for (var j = 0; j < 7; j++) {
+            let at = vec2<i32>(floor(v / rep - s.tex.zw * (f32(j) / 6.0)));
+            if (all(at >= vec2<i32>(0)) && all(at < size)) {
+                let c = textureLoad(source_view, at, 0);
+                sum += vec4<f32>(c.rgb * c.a, c.a);
+                n += 1.0;
+            }
+        }
+        k.colour = select(vec4<f32>(0.0), vec4<f32>(sum.rgb / max(sum.a, 1e-4), sum.a / max(n, 1.0)), n > 0.0);
     } else if (mode == 4u) {
         // Clamped at the edges, so the far side of the picture never bleeds round.
         k.colour = textureSampleGrad(brush_colour, edge_sampler, d, ddx, ddy);

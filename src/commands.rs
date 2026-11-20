@@ -206,9 +206,9 @@ pub const COMMANDS: &[Command] = &[
     // Tools
     c(Cmd::Tool(Tool::Brush), "Brush", G::Tools, &[key(Key::B)], "paint draw pen stroke", "Paint colour and material onto the model"),
     c(Cmd::Tool(Tool::Eraser), "Eraser", G::Tools, &[key(Key::E)], "erase rubber remove clear wipe", "Rub out paint on this layer (on a fill layer it paints the mask)"),
-    c(Cmd::Tool(Tool::Smudge), "Smudge", G::Tools, &[key(Key::S)], "blur smear blend finger", "Smear paint around. Comes later, with smart layers"),
+    c(Cmd::Tool(Tool::Smudge), "Smudge", G::Tools, &[key(Key::S)], "blur smear blend finger", "Drag paint along with the brush, blending it into what's next to it"),
     c(Cmd::Tool(Tool::Fill), "Fill", G::Tools, &[key(Key::G)], "bucket paint flood island", "Fill a UV island with one click, or the whole material with Shift"),
-    c(Cmd::Tool(Tool::Clone), "Clone stamp", G::Tools, &[key(Key::C)], "stamp copy", "Copy paint from one place to another. Comes later, with smart layers"),
+    c(Cmd::Tool(Tool::Clone), "Clone stamp", G::Tools, &[key(Key::C)], "stamp copy duplicate source rubber", "Paint a copy of another part of the model: Ctrl+click where to copy from, then paint"),
     c(Cmd::Tool(Tool::Decal), "Decal", G::Tools, &[key(Key::D)], "sticker stamp stencil logo image picture label sign rivet bolt screw bullet hole vent grille panel weld rust hazard row place put project", "Place a picture on the model, a logo, a label, a rivet or a row of them: click to put it down, then drag it, its corners or its knob to move, size and turn it"),
     c(Cmd::Tool(Tool::Select), "Select", G::Tools, &[key(Key::W)], "selection marquee lasso area region limit protect only here inside keep", "Pick part of the model, so painting only lands there"),
     c(Cmd::SelectShape(Shape::Rectangle), "Rectangle select", G::Tools, &[], "marquee box square area selection", "Drag a rectangle over the model to select what's inside it"),
@@ -602,6 +602,10 @@ mod tests {
                 let named = &rest[..end];
                 // "Ctrl+" on its own is this test or the label builder.
                 if named == "Ctrl+" || named.ends_with('+') {
+                    continue;
+                }
+                // Ctrl+click and Ctrl+drag are pointer gestures, not keys.
+                if named.ends_with("click") || named.ends_with("drag") {
                     continue;
                 }
                 if !labels.iter().any(|l| l == named) {

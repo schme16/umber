@@ -73,6 +73,11 @@ pub struct Paint {
     pub decal: bool,
     /// Dabs are solid squares (stretched by their squash into rectangles), for selecting.
     pub square: bool,
+    /// Paint what the view showed (see [`BrushEngine::set_source`]) this many viewport pixels
+    /// away, instead of the brush's colour: cloning and smudging.
+    pub source: Option<[f32; 2]>,
+    /// Smear the source along `source` rather than copying it from there.
+    pub smear: bool,
 }
 
 /// How the grain is laid on.
@@ -187,6 +192,8 @@ pub struct BrushEngine {
     active: Option<Active>,
     /// Where strokes can reach (see [`BrushEngine::set_selection`]).
     selection: Option<wgpu::TextureView>,
+    /// The picture cloning and smudging paint from.
+    source: Option<wgpu::TextureView>,
 }
 
 impl BrushEngine {
@@ -266,6 +273,7 @@ impl BrushEngine {
                     count: None,
                 },
                 filterable(14),
+                filterable(15),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -416,6 +424,7 @@ impl BrushEngine {
             grain: white_view.clone(),
             white: white_view,
             selection: None,
+            source: None,
             sampler,
             edge_sampler,
             active: None,
@@ -427,6 +436,11 @@ impl BrushEngine {
     /// them reach everywhere.
     pub fn set_selection(&mut self, selection: Option<&wgpu::TextureView>) {
         self.selection = selection.cloned();
+    }
+
+    /// What the view shows, unlit, for clone and smudge to paint from.
+    pub fn set_source(&mut self, source: Option<&wgpu::TextureView>) {
+        self.source = source.cloned();
     }
 
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
@@ -538,6 +552,10 @@ impl BrushEngine {
                 [paint.hardness, paint.fill_opacity, maps[0] as u32 as f32, maps[1] as u32 as f32]
             },
             tex: match paint.texture {
+                _ if paint.source.is_some() => {
+                    let [x, y] = paint.source.unwrap_or_default();
+                    [if paint.smear { 6.0 } else { 5.0 }, 1.0, x, y]
+                }
                 _ if paint.decal => [4.0, 1.0, 1.0, 0.0],
                 Some(t) => [t.projection.code() as f32, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
                 None => [0.0, 1.0, 1.0, 0.0],
@@ -578,6 +596,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.grain) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.edge_sampler) },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(self.selection.as_ref().unwrap_or(&self.white)) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(self.source.as_ref().unwrap_or(&self.white)) },
             ],
         });
 
@@ -744,7 +763,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false }
     }
 
     #[test]

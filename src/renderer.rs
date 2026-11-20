@@ -157,6 +157,8 @@ struct Targets {
     size: [u32; 2],
     msaa: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    /// The same pixels as plain bytes (sRGB-encoded), for egui and for the brush.
+    display: wgpu::TextureView,
     depth: wgpu::TextureView,
     egui_id: egui::TextureId,
 }
@@ -180,6 +182,10 @@ pub struct ViewportRenderer {
     sampler: wgpu::Sampler,
     mesh: Option<GpuMesh>,
     targets: Option<Targets>,
+    /// The unlit picture clone and smudge paint from (see [`ViewportRenderer::render_source`]).
+    source_targets: Option<Targets>,
+    /// Drawing the source: clear to nothing and leave the selection off.
+    source_pass: bool,
     /// A clear texel, bound where no mask is shown.
     no_overlay: wgpu::TextureView,
     /// Whether the mask shown is inverted.
@@ -451,7 +457,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, env: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
@@ -614,7 +620,7 @@ impl ViewportRenderer {
             cam_pos: p.eye.extend(1.0).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
-            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, 0.0],
+            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, self.source_pass as u32 as f32],
             misc: [l.exposure, 0.0, 0.0, 0.0],
             key_col: four(key_col),
             fill_col: four(fill_col),
@@ -639,7 +645,7 @@ impl ViewportRenderer {
                     depth_slice: None,
                     resolve_target: Some(&targets.resolve),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0], g: bg[1], b: bg[2], a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(if self.source_pass { wgpu::Color::TRANSPARENT } else { wgpu::Color { r: bg[0], g: bg[1], b: bg[2], a: 1.0 } }),
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -683,6 +689,26 @@ impl ViewportRenderer {
         }
         rs.queue.submit([encoder.finish()]);
         targets.egui_id
+    }
+
+    /// The model as painted, unlit, with no selection drawn and nothing behind it (alpha 0):
+    /// what clone and smudge paint from. Its pixels are sRGB bytes, like brush textures.
+    pub fn render_source(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams) -> wgpu::TextureView {
+        let q = FrameParams {
+            view: p.view,
+            proj: p.proj,
+            eye: p.eye,
+            light: Lighting { env: false, background: false, shadow: 0.0, ..p.light },
+            view_mode: ViewMode::Colour,
+            flat: p.flat,
+            overlay: Overlay::Off,
+        };
+        std::mem::swap(&mut self.targets, &mut self.source_targets);
+        self.source_pass = true;
+        self.render(rs, size, &q);
+        self.source_pass = false;
+        std::mem::swap(&mut self.targets, &mut self.source_targets);
+        self.source_targets.as_ref().expect("just drawn").display.clone()
     }
 
     /// The UV and texture set under every pixel of a `size` view, row by row: `None` where
@@ -800,7 +826,7 @@ impl ViewportRenderer {
             }
             None => renderer.register_native_texture(device, &display, wgpu::FilterMode::Nearest),
         };
-        self.targets = Some(Targets { size, msaa, resolve, depth, egui_id });
+        self.targets = Some(Targets { size, msaa, resolve, display, depth, egui_id });
     }
 }
 

@@ -134,17 +134,17 @@ impl Tool {
 
     /// Tools that paint strokes.
     fn strokes(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone)
     }
 
     /// Tools that work in mask mode.
     fn paints_masks(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Decal | Tool::Select | Tool::Picker)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal | Tool::Select | Tool::Picker)
     }
 
     /// Tools on the rail that don't work yet.
     fn later(self) -> bool {
-        matches!(self, Tool::Smudge | Tool::Clone)
+        false
     }
 }
 
@@ -530,6 +530,8 @@ pub struct UmberApp {
     clipboard: Option<Clipboard>,
     /// The tool to go back to once a pasted piece is set down.
     pasting: Option<Tool>,
+    /// Where the Clone stamp copies from, chosen with Ctrl+click.
+    clone_from: Option<Pos2>,
     /// The viewport as last drawn, in points, and pixels per point.
     view: (Rect, f32),
     brush: BrushSettings,
@@ -706,6 +708,7 @@ impl UmberApp {
             quick: None,
             clipboard: None,
             pasting: None,
+            clone_from: None,
             view: (Rect::NOTHING, 1.0),
             brush: remembered_brush(&tips),
             pen: PenInput::start(cc.egui_ctx.clone()),
@@ -2371,7 +2374,12 @@ impl UmberApp {
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
         } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open {
             if let Some(origin) = origin {
+                let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
+                    Tool::Clone if ctrl => {
+                        self.clone_from = Some(origin);
+                        self.toast = Some(("Cloning from here. Paint somewhere else to copy it.".into(), self.now));
+                    }
                     t if t.strokes() => {
                         if self.begin_stroke(origin, rect) {
                             self.stroke_frame(&[origin], rect, ppp, &cam);
@@ -2448,6 +2456,22 @@ impl UmberApp {
                 _ => Color32::WHITE,
             };
             p.add(shape(Stroke::new(1.2, colour)));
+        }
+        // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
+        // that's being copied now.
+        if in_paint && self.tool == Tool::Clone
+            && let Some(from) = self.clone_from
+        {
+            let p = ui.painter_at(rect);
+            let now_from = match (&self.stroke, hover) {
+                (Some(st), Some(at)) => st.paint.source.map(|o| at - egui::vec2(o[0], o[1]) / ppp).unwrap_or(from),
+                _ => from,
+            };
+            for (c, w) in [(Color32::from_black_alpha(170), 3.0), (Color32::WHITE, 1.2)] {
+                p.circle_stroke(now_from, 9.0, Stroke::new(w, c));
+                p.line_segment([now_from - egui::vec2(14.0, 0.0), now_from + egui::vec2(14.0, 0.0)], Stroke::new(w, c));
+                p.line_segment([now_from - egui::vec2(0.0, 14.0), now_from + egui::vec2(0.0, 14.0)], Stroke::new(w, c));
+            }
         }
         if in_paint && self.tool == Tool::Select && self.brush.select_shape != Shape::Quick && response.hovered() && !hand {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -2662,6 +2686,8 @@ impl UmberApp {
             }),
             decal: false,
             square: false,
+            source: None,
+            smear: false,
         }
     }
 
@@ -2758,6 +2784,26 @@ impl UmberApp {
         if let Some(path) = path {
             self.load_environment(&path);
         }
+    }
+
+    /// The view as painted, unlit, for clone and smudge.
+    fn source_view(&mut self, rect: Rect) -> eframe::egui_wgpu::wgpu::TextureView {
+        let ppp = self.view.1;
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let aspect = rect.width() / rect.height().max(1.0);
+        let params = FrameParams {
+            view: self.camera.view(),
+            proj: self.camera.projection(aspect),
+            eye: self.camera.eye(),
+            light: self.lighting(),
+            view_mode: ViewMode::Colour,
+            flat: self.flat_params(rect),
+            overlay: Overlay::Off,
+        };
+        for set in &mut self.sets {
+            self.compositor.update(&self.rs.device, &self.rs.queue, set);
+        }
+        self.renderer.render_source(&self.rs, size, &params)
     }
 
     /// The length of the model's bounding box diagonal, 1 with no model.
@@ -2997,7 +3043,7 @@ impl UmberApp {
             return match self.tool {
                 // On a mask the eraser hides, as it does everywhere else.
                 Tool::Eraser => Some((true, brush::Paint { colour: [0.0; 3], texture: None, ..base })),
-                Tool::Brush | Tool::Fill | Tool::Decal => {
+                Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal => {
                     let grey = 0.2126 * base.colour[0] + 0.7152 * base.colour[1] + 0.0722 * base.colour[2];
                     Some((true, brush::Paint { colour: [grey; 3], ..base }))
                 }
@@ -3005,13 +3051,13 @@ impl UmberApp {
             };
         }
         match self.tool {
-            Tool::Brush | Tool::Fill | Tool::Decal if !is_paint => {
+            Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal if !is_paint => {
                 self.add_layer(false);
                 let name = self.sets[self.active_set].selected_layer().map(|l| l.name.clone()).unwrap_or_default();
                 self.toast = Some((format!("Added {name} to paint on, so the fill layer below stays as it is."), now));
                 Some((false, base))
             }
-            Tool::Brush | Tool::Fill | Tool::Decal => Some((false, base)),
+            Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal => Some((false, base)),
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
             Tool::Eraser => {
                 ensure_mask(set)?;
@@ -3029,9 +3075,26 @@ impl UmberApp {
         }
         // Anything changed before the stroke is its own undo step, and so is a layer or mask
         // the stroke had to add.
+        if self.tool == Tool::Clone && self.clone_from.is_none() {
+            let key = commands::key_label(Cmd::Tool(Tool::Clone)).unwrap_or_default();
+            self.toast = Some((format!("Ctrl+click where to clone from first, then paint ({key} is the Clone stamp)."), self.now));
+            return false;
+        }
         self.history.record_stack_changes(&mut self.sets);
-        let Some((mask, paint)) = self.prepare_layer() else { return false };
+        let Some((mask, mut paint)) = self.prepare_layer() else { return false };
         self.history.record_stack_changes(&mut self.sets);
+        // Clone and smudge paint what the view shows, unlit; clone from where Ctrl+click
+        // chose, smudge from just behind the brush as it moves.
+        if matches!(self.tool, Tool::Clone | Tool::Smudge) {
+            let source = self.source_view(rect);
+            self.brush_engine.set_source(Some(&source));
+            let ppp = self.view.1;
+            let offset = match (self.tool, self.clone_from) {
+                (Tool::Clone, Some(from)) => (pos - from) * ppp,
+                _ => Vec2::ZERO,
+            };
+            paint = brush::Paint { source: Some([offset.x, offset.y]), smear: self.tool == Tool::Smudge, texture: None, channels: [true, false, false, false], ..paint };
+        }
 
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return false };
@@ -3105,6 +3168,18 @@ impl UmberApp {
 
     /// Lay dabs along the pointer's path since last frame.
     fn stroke_frame(&mut self, points: &[Pos2], rect: Rect, ppp: f32, cam: &brush::View) {
+        // Smudge carries what was there when the stroke began from just behind the brush, the
+        // way it's heading, so it smears without picking its own smear back up.
+        if self.tool == Tool::Smudge
+            && let (Some(last), Some(st)) = (points.last(), self.stroke.as_mut())
+        {
+            let moved = (*last - st.last) * ppp;
+            if moved.length() > 0.5 {
+                let radius = self.brush.size * 0.5 * ppp;
+                let reach = moved.normalized() * radius * 1.2;
+                st.paint.source = Some([reach.x, reach.y]);
+            }
+        }
         // Keeping to one face: the first point that lands on the model chooses it, and until
         // then nothing is painted.
         if let Some((true, set)) = self.stroke.as_ref().map(|st| (st.finding_face, st.set)) {
@@ -3375,6 +3450,8 @@ impl UmberApp {
             grain: None,
             decal: false,
             square: self.brush.select_shape == Shape::Rectangle,
+            source: None,
+            smear: false,
         };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.brush_engine.set_selection(None);
@@ -4421,6 +4498,14 @@ impl UmberApp {
                                     .response
                                     .on_disabled_hover_text("Only the round tip has a hardness; shaped tips bring their own edge");
                             });
+                            if t == Tool::Clone {
+                                widgets::vdivider(ui, 24.0);
+                                hint(ui, if self.clone_from.is_some() { "Ctrl+click to clone from somewhere else" } else { "Ctrl+click where to clone from" });
+                            }
+                            if t == Tool::Smudge {
+                                widgets::vdivider(ui, 24.0);
+                                hint(ui, "Drags the paint along; flow sets how far it carries");
+                            }
                             if one_row {
                                 widgets::vdivider(ui, 24.0);
                                 self.brush_toggles(ui);

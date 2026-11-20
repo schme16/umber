@@ -146,7 +146,7 @@ fn with_selection(c: vec4<f32>, uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {
             edge = 1.0;
         }
     }
-    if (o.a < 0.5) {
+    if (o.a < 0.5 || g.params.w > 0.5) {
         return c;
     }
     var rgb = c.rgb * mix(0.55, 1.0, o.r);
