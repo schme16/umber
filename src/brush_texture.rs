@@ -225,7 +225,7 @@ impl GpuTexture {
 }
 
 /// Upload with a full mip chain, so a big texture painted small doesn't sparkle.
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, img: &Image) -> wgpu::TextureView {
+pub(crate) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, img: &Image) -> wgpu::TextureView {
     let levels = 32 - img.width.max(img.height).leading_zeros();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -313,7 +313,7 @@ fn draw_pattern(p: Pattern) -> Pixels {
     }
 }
 
-fn to8(v: f32) -> u8 {
+pub(crate) fn to8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -325,12 +325,12 @@ fn scale3(c: [f32; 3], k: f32) -> [f32; 3] {
     [c[0] * k, c[1] * k, c[2] * k]
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub(crate) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-fn hash(x: i32, y: i32, seed: u32) -> f32 {
+pub(crate) fn hash(x: i32, y: i32, seed: u32) -> f32 {
     let mut h = (x as u32).wrapping_mul(0x27d4_eb2d) ^ (y as u32).wrapping_mul(0x1656_67b1) ^ seed.wrapping_mul(0x9e37_79b9);
     h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
     h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
@@ -339,7 +339,7 @@ fn hash(x: i32, y: i32, seed: u32) -> f32 {
 }
 
 /// Smooth noise in 0..1 over a lattice of `period` cells that wraps, so it tiles.
-fn noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+pub(crate) fn noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
     let (xi, yi) = (x.floor() as i32, y.floor() as i32);
     let (fx, fy) = (x - xi as f32, y - yi as f32);
     let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
@@ -350,7 +350,7 @@ fn noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
 }
 
 /// Layered noise in roughly 0..1. `u`, `v` run 0..1 across the pattern.
-fn fbm(u: f32, v: f32, cells: i32, octaves: u32, seed: u32) -> f32 {
+pub(crate) fn fbm(u: f32, v: f32, cells: i32, octaves: u32, seed: u32) -> f32 {
     let (mut sum, mut amp, mut total, mut period) = (0.0, 0.5, 0.0, cells);
     for o in 0..octaves {
         sum += noise(u * period as f32, v * period as f32, period, seed + o) * amp;

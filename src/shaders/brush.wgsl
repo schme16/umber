@@ -25,6 +25,9 @@ struct Stroke {
     // Brush texture: projection (0 none, 1 surface, 2 UV, 3 view), repeats per unit, then the
     // cosine and sine of its rotation.
     tex: vec4<f32>,
+    // Tip: stamped (0 round, 1 stamp), the stamp's size in texels, then the grain's repeats per
+    // unit and its depth (0 is no grain).
+    tip: vec4<f32>,
 };
 
 struct Dab {
@@ -32,6 +35,8 @@ struct Dab {
     center_axis: vec4<f32>,
     // Radius in pixels, squash across the axis (1 = round), strength, flow.
     params: vec4<f32>,
+    // The stamp's turn on screen: cosine and sine.
+    turn: vec4<f32>,
 };
 
 const MODE_PAINT: u32 = 0u;
@@ -50,6 +55,8 @@ const TILE: u32 = 256u;
 @group(0) @binding(8) var brush_colour: texture_2d<f32>;
 @group(0) @binding(9) var brush_height: texture_2d<f32>;
 @group(0) @binding(10) var brush_sampler: sampler;
+@group(0) @binding(11) var tip_stamp: texture_2d<f32>;
+@group(0) @binding(12) var grain_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -153,6 +160,44 @@ fn ink_height(k: Ink) -> f32 {
     return clamp(0.5 + (k.height - 0.5) * (s.material.z - 0.5) * 2.0, 0.0, 1.0);
 }
 
+/// Where `world` lands on screen, in viewport pixels.
+fn screen_px(world: vec3<f32>) -> vec2<f32> {
+    let cp = s.view_proj * vec4<f32>(world, 1.0);
+    let ndc = cp.xy / select(cp.w, 1.0, abs(cp.w) < 1e-6);
+    return vec2<f32>((ndc.x * 0.5 + 0.5) * s.viewport.x, (0.5 - ndc.y * 0.5) * s.viewport.y);
+}
+
+/// How many screen pixels apart neighbouring texels land, so stamps are sampled at the right
+/// mip level. Takes derivatives, so it runs before anything branches.
+fn footprint(i: UvOut) -> f32 {
+    let p = screen_px(i.world);
+    return max(length(dpdx(p)), length(dpdy(p)));
+}
+
+/// The grain under this texel, 0..1, wrapped round the model from three sides like a surface
+/// texture. 1 when there's no grain. Takes derivatives, so it runs before anything branches.
+fn grain(i: UvOut) -> f32 {
+    let p = i.world * s.tip.z;
+    let dx = dpdx(p);
+    let dy = dpdy(p);
+    if (s.tip.w <= 0.0) {
+        return 1.0;
+    }
+    var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
+    w = w / max(w.x + w.y + w.z, 1e-5);
+    let a = textureSampleGrad(grain_tex, brush_sampler, p.zy, dx.zy, dy.zy).r;
+    let b = textureSampleGrad(grain_tex, brush_sampler, p.xz, dx.xz, dy.xz).r;
+    let c = textureSampleGrad(grain_tex, brush_sampler, p.xy, dx.xy, dy.xy).r;
+    return a * w.x + b * w.y + c * w.z;
+}
+
+/// The stroke as it lands through the grain: paint reaches the grain's high points first and
+/// needs more to fill the low ones.
+fn through_grain(m: f32, g: f32) -> f32 {
+    let low = (1.0 - g) * s.tip.w;
+    return clamp((m - low) / max(1.0 - low, 0.05), 0.0, 1.0);
+}
+
 /// Can the camera see `world`? Compares its distance from the eye with the nearest surface
 /// in the distance buffer at the four pixels around where it lands.
 fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
@@ -171,7 +216,7 @@ fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
 
 /// How much of the brush reaches this texel this frame, as an updated stroke value.
 /// Returns -1 when no dab touches it.
-fn stroke_value(i: UvOut, texel: vec2<i32>) -> f32 {
+fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
     let mode = u32(s.viewport.w);
     var m = textureLoad(stroke, texel).r;
     if (mode == MODE_FILL) {
@@ -197,6 +242,7 @@ fn stroke_value(i: UvOut, texel: vec2<i32>) -> f32 {
     }
 
     let hard = clamp(s.shape.x, 0.0, 0.98);
+    let stamped = s.tip.x > 0.5;
     var touched = false;
     var checked = false;
     let count = u32(s.viewport.z);
@@ -204,11 +250,27 @@ fn stroke_value(i: UvOut, texel: vec2<i32>) -> f32 {
         let dab = dabs[k];
         let rel = px - dab.center_axis.xy;
         let axis = dab.center_axis.zw;
+        let perp = vec2<f32>(-axis.y, axis.x);
+        let radius = max(dab.params.x, 0.5);
+        // Undo the tilt's squash, so the dab is round again.
         let along = dot(rel, axis) / max(dab.params.y, 0.05);
-        let across = dot(rel, vec2<f32>(-axis.y, axis.x));
-        let r = length(vec2<f32>(along, across)) / max(dab.params.x, 0.5);
-        if (r >= 1.0) {
-            continue;
+        let across = dot(rel, perp);
+        var falloff = 0.0;
+        var tc = vec2<f32>(0.0);
+        if (stamped) {
+            // Into the stamp's own square, turned to the dab's angle.
+            let local = axis * along + perp * across;
+            let turn = dab.turn.xy;
+            tc = vec2<f32>(dot(local, turn), dot(local, vec2<f32>(-turn.y, turn.x))) / radius;
+            if (max(abs(tc.x), abs(tc.y)) >= 1.0) {
+                continue;
+            }
+        } else {
+            let r = length(vec2<f32>(along, across)) / radius;
+            if (r >= 1.0) {
+                continue;
+            }
+            falloff = 1.0 - smoothstep(hard, 1.0, r);
         }
         if (!checked) {
             // Only the first dab that reaches the texel pays for the visibility test.
@@ -217,7 +279,10 @@ fn stroke_value(i: UvOut, texel: vec2<i32>) -> f32 {
             }
             checked = true;
         }
-        let falloff = 1.0 - smoothstep(hard, 1.0, r);
+        if (stamped) {
+            let lod = log2(max(fp * s.tip.y / (2.0 * radius), 1.0));
+            falloff = textureSampleLevel(tip_stamp, brush_sampler, tc * 0.5 + 0.5, lod).r;
+        }
         let t = dab.params.z * falloff * facing;
         if (t > m) {
             m = m + (t - m) * dab.params.w;
@@ -243,13 +308,16 @@ struct LayerOut {
 @fragment
 fn fs_layer(i: UvOut) -> LayerOut {
     let k = ink(i);
+    let fp = footprint(i);
+    let g = grain(i);
     let texel = vec2<i32>(floor(i.clip.xy));
-    let m = stroke_value(i, texel);
-    if (m < 0.0) {
+    let stroked = stroke_value(i, texel, fp);
+    if (stroked < 0.0) {
         discard;
     }
-    textureStore(stroke, texel, vec4<f32>(m, 0.0, 0.0, 0.0));
+    textureStore(stroke, texel, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
+    let m = through_grain(stroked, g);
 
     let bc = textureLoad(base_color, texel, 0);
     let bm = textureLoad(base_mat, texel, 0);
@@ -284,13 +352,16 @@ fn fs_layer(i: UvOut) -> LayerOut {
 @fragment
 fn fs_mask(i: UvOut) -> @location(0) vec4<f32> {
     let k = ink(i);
+    let fp = footprint(i);
+    let g = grain(i);
     let texel = vec2<i32>(floor(i.clip.xy));
-    let m = stroke_value(i, texel);
-    if (m < 0.0) {
+    let stroked = stroke_value(i, texel, fp);
+    if (stroked < 0.0) {
         discard;
     }
-    textureStore(stroke, texel, vec4<f32>(m, 0.0, 0.0, 0.0));
+    textureStore(stroke, texel, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
+    let m = through_grain(stroked, g);
     let b = textureLoad(base_color, texel, 0).r;
     // With a texture, its brightness is the grey, and see-through parts leave the mask alone.
     let grey = select(s.colour.r, dot(k.colour.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), u32(s.tex.x) != 0u);

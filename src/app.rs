@@ -11,6 +11,7 @@ use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, Pos2, Re
 
 use crate::brush::{self, BrushEngine, Dab};
 use crate::brush_texture::{self, Projection, Source};
+use crate::brush_tip::{self, Grain};
 use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::export;
@@ -148,8 +149,9 @@ pub(crate) enum Reach {
     Face,
 }
 
-/// Dabs sit this fraction of the brush's diameter apart.
-const SPACING: f32 = 0.1;
+/// The closest dabs may sit, as a fraction of the brush's diameter, so a tiny gap can't flood
+/// a frame with dabs.
+const MIN_SPACING: f32 = 0.02;
 /// Seconds of no editing before unsaved work is copied to the recovery folder...
 const AUTOSAVE_PAUSE: f64 = 2.0;
 /// Seconds the brush settings stay put before they're written down for the next session.
@@ -194,6 +196,10 @@ struct BrushSettings {
     fill_reach: Reach,
     /// Neighbouring triangles that bend more than this many degrees are different faces.
     edge_angle: f32,
+    /// The shape each dab stamps.
+    tip: brush_tip::Tip,
+    /// Spacing, scatter, jitter and grain.
+    dynamics: brush_tip::Dynamics,
 }
 
 /// The brush the last session left, else the default one. A project opened later brings its own.
@@ -230,6 +236,8 @@ impl Default for BrushSettings {
             stroke_reach: Reach::All,
             fill_reach: Reach::All,
             edge_angle: 40.0,
+            tip: brush_tip::Tip::Round,
+            dynamics: brush_tip::Dynamics::default(),
         }
     }
 }
@@ -250,6 +258,11 @@ struct StrokeState {
     only: Option<(wgpu::Buffer, u32)>,
     /// Keeping to one face, but the stroke hasn't touched the model yet.
     finding_face: bool,
+    /// Scatter and jitter for this stroke's dabs.
+    jitter: brush_tip::Jitter,
+    /// Which way the stroke is heading on screen (a unit vector), smoothed, for tips that
+    /// follow it.
+    heading: Vec2,
 }
 
 /// An unwrap or repack running on a worker thread.
@@ -385,6 +398,13 @@ pub struct UmberApp {
     /// generation the model's own textures were taken from.
     texture_thumbs: Vec<(Source, egui::TextureHandle)>,
     thumbs_generation: u64,
+    /// The tip on the GPU and its thumbnail, and the grain on the GPU.
+    brush_stamp: Option<(brush_tip::Tip, egui::TextureHandle)>,
+    brush_grain: Grain,
+    /// Thumbnails for the tip picker.
+    tip_thumbs: Vec<(brush_tip::Tip, egui::TextureHandle)>,
+    /// The brush tip popover is open.
+    tip_open: bool,
     stroke: Option<StrokeState>,
     /// UV island of every triangle, worked out the first time the fill tool needs it.
     islands: Option<Vec<u32>>,
@@ -501,6 +521,10 @@ impl UmberApp {
             brush_engine,
             brush_texture: None,
             texture_thumbs: Vec::new(),
+            brush_stamp: None,
+            brush_grain: Grain::None,
+            tip_thumbs: Vec::new(),
+            tip_open: false,
             thumbs_generation: 0,
             stroke: None,
             islands: None,
@@ -1474,6 +1498,14 @@ impl UmberApp {
                 self.sync_brush_texture();
             }
             Cmd::OpenBrushTexture => self.open_brush_texture(),
+            Cmd::BrushTip => {
+                self.workspace = Workspace::Paint;
+                if !self.tool.strokes() {
+                    self.tool = Tool::Brush;
+                }
+                self.tip_open = true;
+            }
+            Cmd::OpenBrushTip => self.open_brush_tip(),
             Cmd::ReachAll => self.brush.stroke_reach = Reach::All,
             Cmd::ReachFace => self.brush.stroke_reach = Reach::Face,
             Cmd::PenSettings => {
@@ -1811,7 +1843,7 @@ impl UmberApp {
         if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
-        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open {
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open {
             if let Some(origin) = origin {
                 match self.tool {
                     t if t.strokes() => {
@@ -2012,7 +2044,20 @@ impl UmberApp {
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
+            stamped: self.brush_stamp.as_ref().is_some_and(|(t, _)| *t == b.tip && *t != brush_tip::Tip::Round),
+            grain: (b.dynamics.grain != Grain::None && b.dynamics.grain == self.brush_grain).then(|| brush::GrainPaint {
+                tile: Projection::Surface.tile(self.model_size(), 1.0) * 0.5 * b.dynamics.grain_scale,
+                depth: b.dynamics.grain_depth,
+            }),
         }
+    }
+
+    /// The length of the model's bounding box diagonal, 1 with no model.
+    fn model_size(&self) -> f32 {
+        self.mesh.as_ref().map_or(1.0, |m| {
+            let (lo, hi) = m.bounds();
+            (hi - lo).length()
+        })
     }
 
     /// How the brush texture is laid on, when the brush paints with one.
@@ -2123,6 +2168,80 @@ impl UmberApp {
         }
     }
 
+    /// Put the brush's tip and grain on the GPU when they've changed (after picking one, or
+    /// opening a project). A tip image that can't be read falls back to the round tip.
+    fn sync_brush_tip(&mut self) {
+        let tip = self.brush.tip.clone();
+        if self.brush_stamp.as_ref().is_none_or(|(t, _)| *t != tip) {
+            match brush_tip::stamp(&tip) {
+                Ok(stamp) => {
+                    let (device, queue) = (&self.rs.device, &self.rs.queue);
+                    self.brush_engine.set_stamp(device, queue, stamp.as_ref());
+                    let thumb = self.tip_thumb(&tip);
+                    if let brush_tip::Tip::File(path) = &tip {
+                        self.tips.remember_stamp(path, true);
+                    }
+                    if let Some(thumb) = thumb {
+                        self.brush_stamp = Some((tip, thumb));
+                    }
+                }
+                Err(e) => {
+                    if let brush_tip::Tip::File(path) = &tip {
+                        self.tips.remember_stamp(path, path.exists());
+                    }
+                    self.toast = Some((format!("Couldn't use {} as a brush tip: {e}", tip.name()), self.now));
+                    self.brush.tip = brush_tip::Tip::Round;
+                }
+            }
+        }
+        let grain = self.brush.dynamics.grain;
+        if self.brush_grain != grain {
+            let img = brush_tip::grain(grain);
+            self.brush_engine.set_grain(&self.rs.device, &self.rs.queue, img.as_ref());
+            self.brush_grain = grain;
+        }
+    }
+
+    /// Stamp with `tip` from now on, with the spacing, scatter and grain it's best used with.
+    fn choose_tip(&mut self, tip: brush_tip::Tip) {
+        if tip != self.brush.tip {
+            let keep_scale = self.brush.dynamics.grain_scale;
+            self.brush.dynamics = brush_tip::Dynamics { grain_scale: keep_scale, ..tip.suggested() };
+            self.brush.tip = tip;
+        }
+        self.sync_brush_tip();
+    }
+
+    fn open_brush_tip(&mut self) {
+        let start = self.tips.recent_stamps().first().and_then(|p| p.parent()).map(Path::to_owned);
+        let mut dialog = self.dialog().set_title("Use an image as the brush tip").add_filter("Images", &["png", "jpg", "jpeg"]);
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.choose_tip(brush_tip::Tip::File(path));
+            self.workspace = Workspace::Paint;
+            if !self.tool.strokes() {
+                self.tool = Tool::Brush;
+            }
+            self.tip_open = true;
+        }
+    }
+
+    /// The picker's thumbnail for a tip, made the first time it's asked for.
+    fn tip_thumb(&mut self, tip: &brush_tip::Tip) -> Option<egui::TextureHandle> {
+        if let Some((_, t)) = self.tip_thumbs.iter().find(|(t, _)| t == tip) {
+            return Some(t.clone());
+        }
+        let img = match brush_tip::stamp(tip).ok()? {
+            Some(stamp) => brush_tip::thumbnail(&stamp, 64),
+            None => brush_tip::round_thumbnail(64),
+        };
+        let t = self.ctx.load_texture("tip thumb", img, egui::TextureOptions::LINEAR);
+        self.tip_thumbs.push((tip.clone(), t.clone()));
+        Some(t)
+    }
+
     /// Every texture the picker offers: patterns, the model's own, then recent images.
     fn texture_choices(&self) -> Vec<Source> {
         let mut out: Vec<Source> = brush_texture::Pattern::ALL.into_iter().map(Source::Pattern).collect();
@@ -2212,7 +2331,9 @@ impl UmberApp {
         let one_face = self.brush.stroke_reach == Reach::Face;
         let only = if one_face { self.pick(pos, rect).and_then(|hit| self.face_triangles(hit.triangle, set)) } else { None };
         let finding_face = one_face && only.is_none();
-        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face });
+        // A new pattern of scatter for every stroke.
+        let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
+        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO });
         true
     }
 
@@ -2282,11 +2403,13 @@ impl UmberApp {
         let p0 = st.pressure;
         let size_k = |k: f32| if b.pen_size { k } else { 1.0 };
         let alpha_k = |k: f32| if b.pen_opacity { k } else { 1.0 };
-        let spacing = |k: f32| (b.size * size_k(k) * SPACING).max(0.5);
+        let dy = b.dynamics;
+        let gap = dy.spacing.clamp(MIN_SPACING, 2.0);
+        let spacing = |k: f32| (b.size * size_k(k) * gap).max(0.5);
         // Flow is what one pass of the brush over a texel lays down, so it's shared out over
         // the dabs that cover it. A texel near the middle of a stroke sits under about
-        // 1 / SPACING dabs; giving each a big flat share would show every dab as a ring.
-        let flow = 1.0 - (1.0 - b.flow.clamp(0.0, 1.0)).powf(SPACING * 2.0);
+        // 1 / spacing dabs; giving each a big flat share would show every dab as a ring.
+        let flow = 1.0 - (1.0 - b.flow.clamp(0.0, 1.0)).powf(gap.min(0.5) * 2.0);
 
         let mut total = 0.0;
         let mut prev = st.last;
@@ -2300,17 +2423,40 @@ impl UmberApp {
         for &p in points {
             let seg = p - from;
             let len = seg.length();
+            if len > 0.5 {
+                // Smoothed, so a shaky hand doesn't twist tips that follow the stroke.
+                let dir = seg / len;
+                st.heading = if st.heading == Vec2::ZERO { dir } else { (st.heading * 0.7 + dir * 0.3).normalized() };
+            }
             let mut d = st.next;
             while d <= len {
+                if dy.follow && st.heading == Vec2::ZERO {
+                    // No direction yet to turn the tip to: wait for the pen to move.
+                    d = d.max(len);
+                    break;
+                }
                 let at = if len > 0.0 { from + seg * (d / len) } else { from };
                 let k = if total > 0.0 { p0 + (p1 - p0) * ((travelled + d) / total) } else { p1 };
+                let j = &mut st.jitter;
+                let size = b.size * size_k(k);
+                let shrink = 1.0 - dy.size_jitter.clamp(0.0, 1.0) * j.next();
+                // Scatter anywhere in a disc around the path.
+                let (a, r) = (j.next() * std::f32::consts::TAU, j.next().sqrt() * dy.scatter * size);
+                let at = at + Vec2::angled(a) * r;
+                let mut angle = dy.angle.to_radians() + dy.angle_jitter.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
+                if dy.follow && st.heading != Vec2::ZERO {
+                    angle += st.heading.angle();
+                }
+                let fade = 1.0 - dy.opacity_jitter.clamp(0.0, 1.0) * j.next();
                 dabs.push(Dab {
                     center: [(at.x - rect.left()) * ppp, (at.y - rect.top()) * ppp],
                     axis: [axis.x, axis.y],
-                    radius: b.size * 0.5 * size_k(k) * ppp,
+                    radius: size * 0.5 * shrink * ppp,
                     squash,
-                    strength: b.opacity * alpha_k(k),
+                    strength: b.opacity * alpha_k(k) * fade,
                     flow,
+                    turn: [angle.cos(), angle.sin()],
+                    _pad: [0.0; 2],
                 });
                 d += spacing(k);
             }
@@ -2618,10 +2764,16 @@ impl UmberApp {
                     widgets::vdivider(ui, 24.0);
                     match self.tool {
                         t if t.strokes() => {
+                            self.tip_button(ui);
                             slider_with_value(ui, "Size", &mut self.brush.size, 1.0..=500.0, 110.0, |v| format!("{v:.0}px"));
                             slider_with_value(ui, "Opacity", &mut self.brush.opacity, 0.0..=1.0, 80.0, pct);
                             slider_with_value(ui, "Flow", &mut self.brush.flow, 0.0..=1.0, 64.0, pct);
-                            slider_with_value(ui, "Hardness", &mut self.brush.hardness, 0.0..=1.0, 64.0, pct);
+                            let round = self.brush.tip == brush_tip::Tip::Round;
+                            ui.add_enabled_ui(round, |ui| {
+                                ui.horizontal(|ui| slider_with_value(ui, "Hardness", &mut self.brush.hardness, 0.0..=1.0, 64.0, pct))
+                                    .response
+                                    .on_disabled_hover_text("Only the round tip has a hardness; shaped tips bring their own edge");
+                            });
                             if one_row {
                                 widgets::vdivider(ui, 24.0);
                                 self.brush_toggles(ui);
@@ -2645,6 +2797,141 @@ impl UmberApp {
                 }
             });
         });
+    }
+
+    /// The tip's picture at the start of the brush bar; it opens the tip popover.
+    fn tip_button(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(8), RAISED);
+        if let Some((_, thumb)) = &self.brush_stamp {
+            egui::Image::new((thumb.id(), rect.size())).corner_radius(8).paint_at(ui, rect.shrink(1.0));
+        }
+        let line = if self.tip_open { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, TEXT_3) } else { Stroke::new(1.0, PANEL_LINE) };
+        p.rect_stroke(rect, CornerRadius::same(8), line, egui::StrokeKind::Inside);
+        let tip = format!("Brush tip: {}\n{}", self.brush.tip.name(), commands::get(Cmd::BrushTip).about);
+        if widgets::tapped(&resp.on_hover_text(tip)) {
+            self.tip_open = !self.tip_open;
+        }
+        if self.tip_open {
+            self.tip_popover(ui.ctx(), rect);
+        }
+    }
+
+    /// Tip shapes, how dabs vary along the stroke, and the grain.
+    fn tip_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let w = 296.0;
+        let popover = egui::Area::new(egui::Id::unique("tip_popover")).order(Order::Foreground).fixed_pos(button.left_bottom() + egui::vec2(-14.0, 18.0)).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    widgets::caps_label(ui, "Brush tip");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                            self.tip_open = false;
+                        }
+                    });
+                });
+                self.tip_grid(ui, w);
+                ui.label(egui::RichText::new(self.brush.tip.name()).color(TEXT_2));
+                hint(ui, "Picking a tip sets the spacing, scatter and grain that suit it");
+                ui.add_space(6.0);
+
+                let d = &mut self.brush.dynamics;
+                widgets::caps_label(ui, "Along the stroke");
+                ui.add_space(2.0);
+                row_slider(ui, "Spacing", &mut d.spacing, MIN_SPACING..=1.5, w, pct)
+                    .on_hover_text("The gap between dabs, as a share of the brush size. Wide gaps leave a trail of separate marks");
+                row_slider(ui, "Scatter", &mut d.scatter, 0.0..=1.5, w, pct).on_hover_text("How far dabs stray from the line you draw");
+                row_slider(ui, "Angle", &mut d.angle, -180.0..=180.0, w, |v| format!("{v:.0}°"));
+                ui.horizontal(|ui| {
+                    ui.add_space(96.0);
+                    widgets::chip(ui, "Follows the stroke", &mut d.follow)
+                        .on_hover_text("Turn the tip with the stroke's direction, so a flat tip stays side-on as you curve");
+                });
+                ui.add_space(4.0);
+                widgets::caps_label(ui, "Each dab varies");
+                ui.add_space(2.0);
+                row_slider(ui, "Size", &mut d.size_jitter, 0.0..=1.0, w, pct).on_hover_text("How much smaller a dab can come out");
+                row_slider(ui, "Angle", &mut d.angle_jitter, 0.0..=1.0, w, pct).on_hover_text("How far a dab can turn; 100% turns each one any way");
+                row_slider(ui, "Opacity", &mut d.opacity_jitter, 0.0..=1.0, w, pct).on_hover_text("How much fainter a dab can come out");
+                ui.add_space(4.0);
+
+                widgets::caps_label(ui, "Grain");
+                ui.add_space(2.0);
+                let options: Vec<(Grain, &str)> = Grain::ALL.iter().map(|g| (*g, g.name())).collect();
+                widgets::segmented_fill(ui, &mut d.grain, &options, 28.0);
+                if d.grain != Grain::None {
+                    ui.add_space(4.0);
+                    row_slider(ui, "Depth", &mut d.grain_depth, 0.0..=1.0, w, pct)
+                        .on_hover_text("How bare the grain's low points stay. Press harder, or raise opacity, to fill them");
+                    let mut doublings = d.grain_scale.max(1e-3).log2();
+                    row_slider(ui, "Scale", &mut doublings, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
+                    d.grain_scale = doublings.exp2();
+                }
+            });
+        });
+        // A press anywhere else closes it; the tip button toggles it itself.
+        let press = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.tip_open = false;
+        }
+    }
+
+    /// Built-in tips, recent tip images, and a tile that opens another.
+    fn tip_grid(&mut self, ui: &mut egui::Ui, w: f32) {
+        let cols = 5;
+        let gap = 6.0;
+        let side = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let mut choices: Vec<Option<brush_tip::Tip>> = brush_tip::Tip::built_in().into_iter().map(Some).collect();
+        choices.extend(self.tips.recent_stamps().iter().cloned().map(|p| Some(brush_tip::Tip::File(p))));
+        choices.push(None);
+        let mut chosen = None;
+        let mut open = false;
+        for row in choices.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for choice in row {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                    let p = ui.painter_at(rect.expand(2.0));
+                    match choice {
+                        Some(tip) => {
+                            p.rect_filled(rect, CornerRadius::same(8), RAISED);
+                            if let Some(t) = self.tip_thumb(tip) {
+                                // Inset, so a tip that fills its square still reads as a shape.
+                                let inner = rect.shrink(side * 0.1);
+                                egui::Image::new((t.id(), inner.size())).paint_at(ui, inner);
+                            }
+                            if self.brush.tip == *tip {
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                            } else if resp.hovered() {
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                            }
+                            if widgets::tapped(&resp.on_hover_text(tip.name())) {
+                                chosen = Some(tip.clone());
+                            }
+                        }
+                        None => {
+                            let fill = if resp.hovered() { RAISED } else { SEG_BG };
+                            p.rect_filled(rect, CornerRadius::same(8), fill);
+                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
+                            let c = commands::get(Cmd::OpenBrushTip);
+                            if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
+                                open = true;
+                            }
+                        }
+                    }
+                }
+            });
+            ui.add_space(gap - ui.spacing().item_spacing.y);
+        }
+        if let Some(tip) = chosen {
+            self.choose_tip(tip);
+        }
+        if open {
+            self.open_brush_tip();
+        }
     }
 
     fn brush_toggles(&mut self, ui: &mut egui::Ui) {
@@ -3458,6 +3745,7 @@ impl eframe::App for UmberApp {
         self.poll_unwrap(&ctx);
         self.poll_export(&ctx);
         self.poll_saves(&ctx);
+        self.sync_brush_tip();
 
         egui::Panel::top("top_bar")
             .exact_size(52.0)
@@ -3599,6 +3887,27 @@ fn labelled_slider(
     let r = widgets::track_slider(ui, value, range, width);
     ui.add_space(4.0);
     r
+}
+
+/// A slider on one row: label, track, value. For popovers with several.
+fn row_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    width: f32,
+    fmt: impl Fn(f32) -> String,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(88.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(88.0);
+            ui.label(egui::RichText::new(label).color(TEXT_2));
+        });
+        let r = widgets::track_slider(ui, value, range, width - 88.0 - 56.0 - 2.0 * ui.spacing().item_spacing.x);
+        ui.add_sized([56.0, 20.0], egui::Label::new(egui::RichText::new(fmt(*value)).font(theme::mono(12.0))).halign(Align::RIGHT));
+        r
+    })
+    .inner
 }
 
 /// A quiet line of help text in a bar.

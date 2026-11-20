@@ -379,6 +379,8 @@ struct Prefs {
     tips_off: bool,
     /// Image files the brush has painted with, newest first.
     recent_textures: Vec<PathBuf>,
+    /// Image files used as brush tips, newest first.
+    recent_stamps: Vec<PathBuf>,
     /// The F3 stats overlay was open when Umber last closed.
     stats_open: bool,
     /// How the camera turns, pans and zooms.
@@ -456,6 +458,7 @@ impl Tips {
     pub fn reset(&mut self) {
         self.prefs = Prefs {
             recent_textures: std::mem::take(&mut self.prefs.recent_textures),
+            recent_stamps: std::mem::take(&mut self.prefs.recent_stamps),
             stats_open: self.prefs.stats_open,
             camera: self.prefs.camera,
             last_folder: self.prefs.last_folder.take(),
@@ -517,6 +520,21 @@ impl Tips {
     }
 
     /// Put `path` at the front of the recent brush textures (or take it off, when it's gone).
+    pub fn recent_stamps(&self) -> &[PathBuf] {
+        &self.prefs.recent_stamps
+    }
+
+    /// Put an image used as a brush tip first among the recent ones, or drop it (`keep` false)
+    /// when it couldn't be read.
+    pub fn remember_stamp(&mut self, path: &std::path::Path, keep: bool) {
+        self.prefs.recent_stamps.retain(|p| p != path);
+        if keep {
+            self.prefs.recent_stamps.insert(0, path.to_owned());
+            self.prefs.recent_stamps.truncate(8);
+        }
+        self.write();
+    }
+
     pub fn remember_texture(&mut self, path: &std::path::Path, keep: bool) {
         self.prefs.recent_textures.retain(|p| p != path);
         if keep {

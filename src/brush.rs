@@ -35,6 +35,9 @@ pub struct Dab {
     pub strength: f32,
     /// How far each dab moves a texel towards `strength`, 0..1.
     pub flow: f32,
+    /// The stamp's turn on screen as cosine and sine (see [`Paint::stamped`]).
+    pub turn: [f32; 2],
+    pub _pad: [f32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +62,19 @@ pub struct Paint {
     pub fill_opacity: f32,
     /// Paint with the brush texture (see [`BrushEngine::set_texture`]) instead of `colour`.
     pub texture: Option<TexturePaint>,
+    /// Dabs are the stamp (see [`BrushEngine::set_stamp`]) rather than round.
+    pub stamped: bool,
+    /// The stroke shows through the grain (see [`BrushEngine::set_grain`]).
+    pub grain: Option<GrainPaint>,
+}
+
+/// How the grain is laid on.
+#[derive(Clone, Copy, Debug)]
+pub struct GrainPaint {
+    /// Size of one repeat in model units.
+    pub tile: f32,
+    /// 0..1: how bare the grain's low points stay.
+    pub depth: f32,
 }
 
 /// How the brush texture is laid on.
@@ -107,6 +123,7 @@ struct Uniforms {
     channels: [f32; 4],
     shape: [f32; 4],
     tex: [f32; 4],
+    tip: [f32; 4],
 }
 
 struct Active {
@@ -143,6 +160,10 @@ pub struct BrushEngine {
     texture: (wgpu::TextureView, wgpu::TextureView),
     /// Whether the texture's roughness and metalness replace the brush's own.
     texture_maps: [bool; 2],
+    /// The tip's stamp and the grain; a white texel while they're unused.
+    stamp: wgpu::TextureView,
+    grain: wgpu::TextureView,
+    white: wgpu::TextureView,
     sampler: wgpu::Sampler,
     active: Option<Active>,
 }
@@ -215,6 +236,8 @@ impl BrushEngine {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                filterable(11),
+                filterable(12),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -322,6 +345,7 @@ impl BrushEngine {
         });
 
         let white = crate::mesh::Image { width: 1, height: 1, rgba: vec![255; 4] };
+        let white_view = crate::brush_texture::upload(device, queue, "white", &white);
         let plain = crate::brush_texture::GpuTexture::upload(device, queue, &crate::brush_texture::Pixels::from_image(white));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("brush texture"),
@@ -350,6 +374,9 @@ impl BrushEngine {
             no_dist: texture("no distance", DIST_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
             texture: (plain.colour, plain.height),
             texture_maps: [false; 2],
+            stamp: white_view.clone(),
+            grain: white_view.clone(),
+            white: white_view,
             sampler,
             active: None,
         }
@@ -359,6 +386,16 @@ impl BrushEngine {
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
+    }
+
+    /// The stamp dabs lay down when [`Paint::stamped`] is set: greyscale, white paints.
+    pub fn set_stamp(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, stamp: Option<&crate::mesh::Image>) {
+        self.stamp = stamp.map_or_else(|| self.white.clone(), |img| crate::brush_texture::upload(device, queue, "brush stamp", img));
+    }
+
+    /// The grain strokes show through when [`Paint::grain`] is set: greyscale, tiling.
+    pub fn set_grain(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grain: Option<&crate::mesh::Image>) {
+        self.grain = grain.map_or_else(|| self.white.clone(), |img| crate::brush_texture::upload(device, queue, "brush grain", img));
     }
 
     /// Whether the brush texture's roughness and metalness replace the brush's own.
@@ -413,6 +450,10 @@ impl BrushEngine {
                 Some(t) => [t.projection.code() as f32, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
                 None => [0.0, 1.0, 1.0, 0.0],
             },
+            tip: {
+                let (repeat, depth) = paint.grain.map_or((1.0, 0.0), |g| (1.0 / g.tile.max(1e-6), g.depth.clamp(0.0, 1.0)));
+                [paint.stamped as u32 as f32, crate::brush_tip::TIP as f32, repeat, depth]
+            },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         if paint.mode != Mode::Fill {
@@ -437,6 +478,8 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.texture.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.texture.1) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.stamp) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.grain) },
             ],
         });
 
@@ -603,7 +646,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None }
     }
 
     #[test]
@@ -614,7 +657,7 @@ mod tests {
         let pixels = texset::PaintPixels::new(&device);
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
-        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0 };
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
 
         let mid = SIZE / 2;
@@ -630,6 +673,53 @@ mod tests {
     }
 
     #[test]
+    fn stamped_dabs_paint_the_stamp_turned_to_their_angle() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let pixels = texset::PaintPixels::new(&device);
+        let mut brush = BrushEngine::new(&device, &queue);
+        // White on the left half, black on the right.
+        let n = 64u32;
+        let rgba = (0..n * n).flat_map(|i| if i % n < n / 2 { [255u8; 4] } else { [0, 0, 0, 255] }).collect();
+        brush.set_stamp(&device, &queue, Some(&crate::mesh::Image { width: n, height: n, rgba }));
+        let stamped = Paint { stamped: true, ..paint() };
+        let mid = SIZE / 2;
+        // About ten texels to a screen pixel, so 100 texels is well inside a 20 px dab.
+        let (left, right) = (mid - 100, mid + 100);
+        for (turn, painted, bare) in [([1.0, 0.0], left, right), ([-1.0, 0.0], right, left)] {
+            brush.begin(&device, &queue, Target::Layer(&pixels));
+            let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, turn, ..Default::default() };
+            brush.paint(&device, &queue, &mesh, &view, &stamped, &[dab]);
+            assert_eq!(read_texel(&device, &queue, &pixels.color, painted, mid, 4)[3], 255, "turn {turn:?}: the white half paints");
+            assert_eq!(read_texel(&device, &queue, &pixels.color, bare, mid, 4)[3], 0, "turn {turn:?}: the black half doesn't");
+            brush.end(&device, &queue).expect("painted").restore(&device, &queue);
+        }
+    }
+
+    #[test]
+    fn grain_keeps_paint_off_its_low_points_until_pushed() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let pixels = texset::PaintPixels::new(&device);
+        let mut brush = BrushEngine::new(&device, &queue);
+        // All low point.
+        brush.set_grain(&device, &queue, Some(&crate::mesh::Image { width: 4, height: 4, rgba: [0, 0, 0, 255].repeat(16) }));
+        let mid = SIZE / 2;
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        for (depth, alpha) in [(1.0, 0), (0.5, 255)] {
+            brush.begin(&device, &queue, Target::Layer(&pixels));
+            let grained = Paint { grain: Some(GrainPaint { tile: 0.5, depth }), ..paint() };
+            brush.paint(&device, &queue, &mesh, &view, &grained, &[dab]);
+            assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], alpha, "depth {depth}");
+            if let Some(undo) = brush.end(&device, &queue) {
+                undo.restore(&device, &queue);
+            }
+        }
+    }
+
+    #[test]
     fn opacity_caps_overlapping_dabs_and_erase_removes() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
@@ -637,7 +727,7 @@ mod tests {
         let pixels = texset::PaintPixels::new(&device);
         let mut brush = BrushEngine::new(&device, &queue);
         let mid = SIZE / 2;
-        let half = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 0.5, flow: 1.0 };
+        let half = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 0.5, flow: 1.0, ..Default::default() };
 
         brush.begin(&device, &queue, Target::Layer(&pixels));
         for _ in 0..5 {
@@ -701,7 +791,7 @@ mod tests {
         let pixels = texset::PaintPixels::new(&device);
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
-        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0 };
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
         assert_eq!(read_texel(&device, &queue, &pixels.color, SIZE * 3 / 4, SIZE * 3 / 4, 4)[3], 255, "chosen triangle painted");
         assert_eq!(read_texel(&device, &queue, &pixels.color, SIZE / 4, SIZE / 4, 4)[3], 0, "the other one left alone");
@@ -724,7 +814,7 @@ mod tests {
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
         // Covers the whole view.
-        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0 };
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
         let mid = SIZE / 2;
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "hidden middle stays clean");
