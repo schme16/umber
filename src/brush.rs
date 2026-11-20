@@ -104,6 +104,9 @@ pub struct View {
     /// Projecting straight along this direction (towards the eye), as a decal does, rather
     /// than spreading out from the eye.
     pub along: Option<Vec3>,
+    /// `view_proj` places UVs rather than the model's points: painting on the texture laid
+    /// flat, where nothing hides anything.
+    pub flat: bool,
 }
 
 /// The mesh to draw: shared buffers and the index ranges of the texture set being painted.
@@ -544,11 +547,11 @@ impl BrushEngine {
                 let tip = if paint.decal || paint.square { 2.0 } else { paint.stamped as u32 as f32 };
                 [tip, crate::brush_tip::TIP as f32, repeat, depth]
             },
-            along: view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()),
+            along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let whole = matches!(paint.mode, Mode::Fill | Mode::Clear);
-        if !whole {
+        if !whole && !view.flat {
             self.ensure_distance(device, queue, mesh, view, size);
         }
 
@@ -737,7 +740,7 @@ mod tests {
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
         let eye = Vec3::new(0.0, 0.0, 3.0);
         let view_proj = Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-        (vb, ib, View { view_proj, eye, size: [256, 256], along: None })
+        (vb, ib, View { view_proj, eye, size: [256, 256], along: None, flat: false })
     }
 
     fn paint() -> Paint {

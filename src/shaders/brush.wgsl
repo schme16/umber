@@ -134,7 +134,7 @@ fn ink(i: UvOut) -> Ink {
     let u = i.uv * rep;
     let dux = dpdx(u);
     let duy = dpdy(u);
-    let cp = s.view_proj * vec4<f32>(i.world, 1.0);
+    let cp = s.view_proj * vec4<f32>(placed(i), 1.0);
     let ndc = cp.xy / select(cp.w, 1.0, abs(cp.w) < 1e-6);
     let v = vec2<f32>((ndc.x * 0.5 + 0.5) * s.viewport.x, (0.5 - ndc.y * 0.5) * s.viewport.y) * rep;
     let dvx = dpdx(v);
@@ -205,6 +205,17 @@ fn eye_distance(world: vec3<f32>) -> f32 {
     return distance(world, s.eye.xyz);
 }
 
+/// Painting on the texture laid flat: the view places UVs, not the model's points, and
+/// nothing hides anything else.
+fn flat() -> bool {
+    return s.along.w > 1.5;
+}
+
+/// What the view places for this texel: its point on the model, or its UV when flat.
+fn placed(i: UvOut) -> vec3<f32> {
+    return select(i.world, vec3<f32>(i.uv, 0.0), flat());
+}
+
 /// Where `world` lands on screen, in viewport pixels.
 fn screen_px(world: vec3<f32>) -> vec2<f32> {
     let cp = s.view_proj * vec4<f32>(world, 1.0);
@@ -215,7 +226,7 @@ fn screen_px(world: vec3<f32>) -> vec2<f32> {
 /// How many screen pixels apart neighbouring texels land, so stamps are sampled at the right
 /// mip level. Takes derivatives, so it runs before anything branches.
 fn footprint(i: UvOut) -> f32 {
-    let p = screen_px(i.world);
+    let p = screen_px(placed(i));
     return max(length(dpdx(p)), length(dpdy(p)));
 }
 
@@ -246,6 +257,9 @@ fn through_grain(m: f32, g: f32) -> f32 {
 /// Can the camera see `world`? Compares its distance from the eye with the nearest surface
 /// in the distance buffer at the four pixels around where it lands.
 fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
+    if (flat()) {
+        return true;
+    }
     let size = vec2<i32>(textureDimensions(dist));
     let d = eye_distance(world);
     let tol = d * 0.004 + 1e-5;
@@ -269,7 +283,7 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
         return select(-1.0, t, t > m);
     }
 
-    let cp = s.view_proj * vec4<f32>(i.world, 1.0);
+    let cp = s.view_proj * vec4<f32>(placed(i), 1.0);
     if (cp.w <= 0.0) {
         return -1.0;
     }
@@ -281,8 +295,8 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
 
     // Fade out where the surface turns away, so paint doesn't smear along grazing faces.
     let n = normalize(i.normal);
-    let toward = select(normalize(s.eye.xyz - i.world), s.along.xyz, s.along.w > 0.5);
-    let facing = smoothstep(0.03, 0.18, abs(dot(n, toward)));
+    let toward = select(normalize(s.eye.xyz - i.world), s.along.xyz, s.along.w > 0.5 && !flat());
+    let facing = select(smoothstep(0.03, 0.18, abs(dot(n, toward))), 1.0, flat());
     if (facing <= 0.0) {
         return -1.0;
     }

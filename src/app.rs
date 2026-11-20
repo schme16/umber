@@ -611,6 +611,9 @@ pub struct UmberApp {
     bake_pending: bool,
     /// The selected layer's colour adjustments are showing.
     adjust_open: bool,
+    /// The texture laid flat in the viewport instead of the model: where its top-left corner
+    /// sits (points from the viewport's), and how many points across it is.
+    flat: Option<(Vec2, f32)>,
     /// The floor under the model: centre, radius, and the mesh it was worked out for.
     floor: (Vec3, f32, u64),
     exposure: f32,
@@ -752,6 +755,7 @@ impl UmberApp {
             bake_thumbs: None,
             bake_pending: false,
             adjust_open: false,
+            flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
             model_path: None,
@@ -1836,6 +1840,9 @@ impl UmberApp {
             }
             Cmd::MaskFromSelection if layer.is_none() => Some("Select a layer first".into()),
             Cmd::Copy | Cmd::Cut | Cmd::Paste if model.is_none() => no_model(),
+            Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::Tool(Tool::Decal) if self.flat.is_some() => Some("Works on the model: stand it back up first (Texture view off)".into()),
+            Cmd::FlatView if model.is_none() => no_model(),
+            Cmd::FlatView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to lay the texture out. Unwrap makes them".into()),
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::LayerUp if set.is_some_and(|s| s.selected + 1 >= s.layers.len()) => Some("It's the top layer already".into()),
@@ -1859,6 +1866,7 @@ impl UmberApp {
             Cmd::SelectShape(shape) => self.tool == Tool::Select && self.brush.select_shape == shape,
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
+            Cmd::FlatView => self.flat.is_some(),
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
@@ -1924,6 +1932,7 @@ impl UmberApp {
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
+            Cmd::FlatView => self.toggle_flat(),
             Cmd::FillNewLayer => self.fill_new_layer(),
             Cmd::ImportImages => self.import_dialog(),
             Cmd::Turntable => self.turntable = !self.turntable,
@@ -2271,7 +2280,26 @@ impl UmberApp {
             // Touching the view again catches a spinning model.
             self.nav.spin = Vec2::ZERO;
         }
-        if nav_drag {
+        if let Some((offset, across)) = self.flat.as_mut() {
+            // Laid flat, any navigation drag slides the texture and scrolling zooms where the
+            // pointer is.
+            if nav_drag {
+                if let Some(dragged) = self.undo_held.as_mut() {
+                    *dragged = true;
+                }
+                *offset += delta;
+            }
+            if response.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    let k = (scroll / 300.0).exp();
+                    let at = hover.map_or(rect.center() - rect.min, |p| p - rect.min);
+                    let new = (*across * k).clamp(64.0, 40000.0);
+                    *offset = at - (at - *offset) * (new / *across);
+                    *across = new;
+                }
+            }
+        } else if nav_drag {
             if let Some(dragged) = self.undo_held.as_mut() {
                 *dragged = true;
             }
@@ -2296,7 +2324,7 @@ impl UmberApp {
             }
             self.nav.recent.clear();
         }
-        if self.turntable && !self.nav.dragging {
+        if self.turntable && !self.nav.dragging && self.flat.is_none() {
             // One turn every twelve seconds.
             self.camera.orbit(dt * std::f32::consts::TAU / 12.0);
             self.nav.zoom_at = None;
@@ -2312,7 +2340,7 @@ impl UmberApp {
             self.nav.zoom_at = None;
             ui.ctx().request_repaint();
         }
-        if response.hovered() {
+        if response.hovered() && self.flat.is_none() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
                 let towards = if self.cam_prefs.zoom_to_cursor { hover.map(|p| self.zoom_anchor(p, rect)) } else { None };
@@ -2335,7 +2363,7 @@ impl UmberApp {
         if self.stroke.is_some() && (!primary_down || !in_paint) {
             self.end_stroke();
         }
-        let cam = brush::View { view_proj: proj * view, eye: self.camera.eye(), size, along: None };
+        let cam = self.brush_view(rect, size);
         let has_uvs = self.mesh.as_ref().is_some_and(|m| m.has_uvs);
         let painting = std::time::Instant::now();
         if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
@@ -2351,6 +2379,9 @@ impl UmberApp {
                     }
                     Tool::Fill => self.fill_at(origin, rect, shift, &cam),
                     Tool::Picker => self.pick_at(origin, rect),
+                    Tool::Decal if self.flat.is_some() => {
+                        self.toast = Some(("Decals go on the model: Tab stands it back up.".into(), self.now));
+                    }
                     Tool::Decal => self.decal_press(origin, rect),
                     Tool::Select => {
                         let ctrl = ui.input(|i| i.modifiers.command);
@@ -2385,6 +2416,7 @@ impl UmberApp {
             eye: self.camera.eye(),
             light: self.lighting(),
             view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
+            flat: self.flat_params(rect),
             overlay: match (self.mask_mode, self.mask_alone) {
                 (false, _) => Overlay::Off,
                 (true, false) => Overlay::Tint,
@@ -2571,8 +2603,35 @@ impl UmberApp {
 
     /// The mesh under a point of the viewport.
     fn pick(&self, pos: Pos2, rect: Rect) -> Option<mesh::Hit> {
+        if let Some((offset, across)) = self.flat {
+            let uv = (pos - rect.min - offset) / across;
+            return self.uv_hit(glam::Vec2::new(uv.x, uv.y));
+        }
         let (origin, dir) = self.ray(pos, rect);
         self.mesh.as_ref()?.raycast(origin, dir)
+    }
+
+    /// The triangle of the active material whose UVs cover `uv`, as if it had been clicked.
+    fn uv_hit(&self, uv: glam::Vec2) -> Option<mesh::Hit> {
+        let mesh = self.mesh.as_ref()?;
+        let draw = self.renderer.mesh_draw(self.active_set)?;
+        for r in &draw.ranges {
+            for tri in (r.start / 3)..(r.end / 3) {
+                let idx = &mesh.indices[tri as usize * 3..tri as usize * 3 + 3];
+                let [a, b, c] = [0, 1, 2].map(|k| glam::Vec2::from(mesh.vertices[idx[k] as usize].uv));
+                let (v0, v1, v2) = (b - a, c - a, uv - a);
+                let den = v0.perp_dot(v1);
+                if den.abs() < 1e-12 {
+                    continue;
+                }
+                let s = v2.perp_dot(v1) / den;
+                let t = v0.perp_dot(v2) / den;
+                if s >= 0.0 && t >= 0.0 && s + t <= 1.0 {
+                    return Some(mesh::Hit { triangle: tri as usize, t: 0.0, bary: [1.0 - s - t, s, t] });
+                }
+            }
+        }
+        None
     }
 
     /// Make the material under `pos` the one being painted, when the model has several.
@@ -2604,6 +2663,42 @@ impl UmberApp {
             decal: false,
             square: false,
         }
+    }
+
+    /// How the brush sees the work: through the camera, or the texture laid flat.
+    fn brush_view(&self, rect: Rect, size: [u32; 2]) -> brush::View {
+        if let Some((offset, across)) = self.flat {
+            let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+            // UV (u, v) lands at offset + (u, v) * across points; in clip space x runs right and y up.
+            let view_proj = glam::Mat4::from_cols(
+                glam::Vec4::new(2.0 * across / w, 0.0, 0.0, 0.0),
+                glam::Vec4::new(0.0, -2.0 * across / h, 0.0, 0.0),
+                glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+                glam::Vec4::new(2.0 * offset.x / w - 1.0, 1.0 - 2.0 * offset.y / h, 0.0, 1.0),
+            );
+            return brush::View { view_proj, eye: Vec3::ZERO, size, along: None, flat: true };
+        }
+        let view_proj = self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view();
+        brush::View { view_proj, eye: self.camera.eye(), size, along: None, flat: false }
+    }
+
+    /// The texture laid flat for `rect`, as the renderer wants it: clip-space corner and size.
+    fn flat_params(&self, rect: Rect) -> Option<(usize, [f32; 4])> {
+        let (offset, across) = self.flat?;
+        let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+        Some((self.active_set, [2.0 * offset.x / w - 1.0, 1.0 - 2.0 * offset.y / h, 2.0 * across / w, -2.0 * across / h]))
+    }
+
+    /// Lay the texture flat, fitted to the view, or stand the model back up.
+    fn toggle_flat(&mut self) {
+        if self.flat.is_some() {
+            self.flat = None;
+            return;
+        }
+        self.set_down_decal();
+        let (rect, _) = self.view;
+        let across = (rect.width().min(rect.height()) - 120.0).max(100.0);
+        self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
     }
 
     /// How the model is lit this frame.
@@ -3511,6 +3606,7 @@ impl UmberApp {
             eye: self.camera.eye(),
             light,
             view_mode: ViewMode::Lit,
+            flat: None,
             overlay: Overlay::Off,
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
@@ -3606,7 +3702,7 @@ impl UmberApp {
         let Some(s) = self.sets.get(set) else { return };
         let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
         let Some(draw) = self.renderer.mesh_draw(set) else { return };
-        let cam = brush::View { view_proj: glam::Mat4::IDENTITY, eye: glam::Vec3::ZERO, size: [1, 1], along: None };
+        let cam = brush::View { view_proj: glam::Mat4::IDENTITY, eye: glam::Vec3::ZERO, size: [1, 1], along: None, flat: false };
         self.brush_engine.set_selection(s.selection.as_ref().map(|x| x.mask.view()));
         self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
         let paint = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, ..self.paint_values() };
@@ -4990,7 +5086,7 @@ impl UmberApp {
         self.history.record_stack_changes(&mut self.sets);
         let (rect, ppp) = self.view;
         let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
-        let cam = brush::View { view_proj: self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view(), eye: self.camera.eye(), size, along: None };
+        let cam = self.brush_view(rect, size);
         let paint = brush::Paint { mode: brush::Mode::Fill, ..self.paint_values() };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(draw) = self.renderer.mesh_draw(set) else { return };
@@ -5529,6 +5625,11 @@ impl UmberApp {
                             36.0,
                         );
                         widgets::vdivider(ui, 18.0);
+                        let mut flat = self.flat.is_some();
+                        let flat_tip = format!("{}: {}", commands::tip(Cmd::FlatView), commands::get(Cmd::FlatView).about);
+                        if widgets::chip(ui, "Flat", &mut flat).on_hover_text(flat_tip).clicked() {
+                            self.run(Cmd::FlatView);
+                        }
                         let tip = "Camera: how dragging turns the model and how scrolling zooms";
                         let b = widgets::icon_button(ui, icons::ROTATE_3D, self.camera_open, 36.0, tip);
                         if b.clicked() {

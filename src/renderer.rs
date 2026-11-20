@@ -46,6 +46,8 @@ struct Globals {
     env_rot: [f32; 4],
     /// The ground shadow: centre x, floor height, centre z, radius.
     shadow: [f32; 4],
+    /// The flat texture view: where UV (0, 0) lands in clip space, and how far UV (1, 1) is.
+    flat: [f32; 4],
 }
 
 /// Ready-made light rigs.
@@ -124,6 +126,9 @@ pub struct FrameParams {
     pub eye: Vec3,
     pub light: Lighting,
     pub view_mode: ViewMode,
+    /// Show texture set `set` flat instead of the model: clip-space position of UV (0, 0) and
+    /// the clip-space size of the whole square.
+    pub flat: Option<(usize, [f32; 4])>,
     /// How the mask bound with [`ViewportRenderer::sync`] shows.
     pub overlay: Overlay,
 }
@@ -158,6 +163,8 @@ struct Targets {
 
 pub struct ViewportRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// The texture laid flat, for painting in UV space.
+    flat_pipeline: wgpu::RenderPipeline,
     /// The environment behind the model, and the shadow on the floor under it.
     sky_pipeline: wgpu::RenderPipeline,
     ground_pipeline: wgpu::RenderPipeline,
@@ -356,6 +363,28 @@ impl ViewportRenderer {
             })
         };
         let sky_pipeline = plain("sky", "sky", None, false, wgpu::CompareFunction::Always);
+        let flat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("flat texture"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_flat"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_flat"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
         let ground_pipeline = plain("ground", "ground shadow", Some(wgpu::BlendState::ALPHA_BLENDING), false, wgpu::CompareFunction::Less);
 
         let uv_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -422,7 +451,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, env: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
@@ -595,6 +624,7 @@ impl ViewportRenderer {
             env: [env as u32 as f32, self.env_levels.saturating_sub(1) as f32, l.blur, (env && l.background) as u32 as f32],
             env_rot: [l.yaw.cos(), l.yaw.sin(), l.shadow, 0.0],
             shadow: [l.floor.0.x, l.floor.0.y, l.floor.0.z, l.floor.1],
+            flat: p.flat.map_or([0.0; 4], |(_, f)| f),
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 
@@ -621,12 +651,19 @@ impl ViewportRenderer {
                 timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                 ..Default::default()
             });
-            if env && l.background {
+            if let (Some((set, _)), Some(mesh)) = (p.flat, &self.mesh) {
+                if let Some(bg) = mesh.materials.get(set) {
+                    pass.set_pipeline(&self.flat_pipeline);
+                    pass.set_bind_group(0, &self.globals_bg, &[]);
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            } else if env && l.background {
                 pass.set_pipeline(&self.sky_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
-            if let Some(mesh) = &self.mesh {
+            if let (Some(mesh), None) = (&self.mesh, p.flat) {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
@@ -638,7 +675,7 @@ impl ViewportRenderer {
                     }
                 }
             }
-            if l.shadow > 0.0 && self.mesh.is_some() && p.view_mode == ViewMode::Lit {
+            if l.shadow > 0.0 && self.mesh.is_some() && p.view_mode == ViewMode::Lit && p.flat.is_none() {
                 pass.set_pipeline(&self.ground_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.draw(0..6, 0..1);

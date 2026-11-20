@@ -17,6 +17,7 @@ struct Globals {
     env: vec4<f32>,     // on, last mip, blur, shown behind
     env_rot: vec4<f32>, // cos, sin of its turn; ground shadow strength
     shadow: vec4<f32>,  // floor centre x, height, centre z, radius
+    flat: vec4<f32>,    // flat view: clip position of UV (0, 0), clip size of the square
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -288,4 +289,29 @@ fn fs_ground(i: GroundOut) -> @location(0) vec4<f32> {
     let r = length(i.local);
     let a = g.env_rot.z * (1.0 - smoothstep(0.15, 1.0, r)) * 0.85;
     return vec4<f32>(0.0, 0.0, 0.0, a);
+}
+
+// ---------------------------------------------------------------- the texture laid flat
+
+struct FlatOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_flat(@builtin(vertex_index) i: u32) -> FlatOut {
+    let corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
+    let c = corners[i];
+    var o: FlatOut;
+    o.clip = vec4<f32>(g.flat.xy + c * g.flat.zw, 0.5, 1.0);
+    o.uv = c;
+    return o;
+}
+
+/// The texture as painted, unlit, with the mask and selection shown the way they are on the
+/// model.
+@fragment
+fn fs_flat(i: FlatOut) -> @location(0) vec4<f32> {
+    let c = textureSample(color_tex, samp, i.uv).rgb;
+    return with_selection(with_mask(c, i.uv), i.uv, i.clip.xy);
 }

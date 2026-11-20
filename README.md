@@ -36,6 +36,7 @@ Linux only for now. You need a Vulkan driver.
 | Swap colours | | X |
 | Undo, redo | | Ctrl+Z, Ctrl+Shift+Z |
 | Texture maps for Unity, Unreal or anything | **Export maps…** in the Export workspace: packed for Godot, Unity URP or HDRP, Unreal, or as separate maps; PNG, TGA or EXR; file names from a template | |
+| Paint on the texture laid flat | **Flat** on the view bar: the brush, eraser, fill and the Select tool work on the texture; right-drag slides it, scrolling zooms | Tab |
 | Lighting | The sun button on the view bar: Studio, Outdoor, Dramatic or Soft, or light from an HDR panorama shown behind the model; a floor shadow | T turns the model round |
 | Bake mesh maps | **Bake** under Mesh maps in the UV workspace: occlusion (darkens creases in the material), curvature, thickness and normals; a layer's mask can come **From…** its Edges, Crevices or Thin parts | |
 | Materials | The colour circles, Texture: steel, rust, wood, leather and ten more paint colour, height, roughness and metal at once; **Fill a new layer** (or **New material layer**) covers the model, or just the selection | |

@@ -1151,7 +1151,7 @@ impl Placed {
         let h = self.half();
         let view = Mat4::look_at_rh(eye, self.at, up);
         let proj = Mat4::orthographic_rh(-h.x, h.x, -h.y, h.y, 0.0, back + reach.max(back));
-        View { view_proj: proj * view, eye, size: [RES, RES], along: Some(self.normal) }
+        View { view_proj: proj * view, eye, size: [RES, RES], along: Some(self.normal), flat: false }
     }
 
     /// The one dab that covers the whole of [`Self::view`].
