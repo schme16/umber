@@ -1,0 +1,369 @@
+//! Mesh bakes for a texture set: ambient occlusion, curvature, thickness and world normals,
+//! worked out on the GPU from views of the model all round it (see `shaders/bake.wgsl`).
+//! They light the material (occlusion) and make layer masks: worn edges from curvature,
+//! grime in the crevices from occlusion, thin parts from thickness.
+
+use eframe::egui_wgpu::wgpu;
+use glam::{Mat4, Vec3};
+use wgpu::util::DeviceExt;
+
+use crate::mesh::{Mesh, Vertex};
+use crate::texset::SIZE;
+
+/// How many directions the model is seen from. More is smoother and slower.
+const VIEWS: usize = 96;
+/// Each view's size in pixels.
+const VIEW_RES: u32 = 768;
+/// How far either side the curvature looks, in view pixels: wider gives broader edges.
+const REACH: f32 = 8.0;
+
+/// One texture set's bakes, as grey bytes one per texel (and RGB for the normal), at [`SIZE`].
+pub struct Bakes {
+    pub ao: Vec<u8>,
+    /// 0.5 is flat; brighter is convex, darker is a crease.
+    pub curvature: Vec<u8>,
+    /// White where the model is thin.
+    pub thickness: Vec<u8>,
+    /// RGB, world space, 0.5 is zero.
+    pub normal: Vec<u8>,
+    /// The occlusion on the GPU, for lighting the material.
+    pub ao_view: wgpu::TextureView,
+}
+
+/// Which bake a mask is made from, and how.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MaskFrom {
+    /// Convex edges, for wear.
+    Edges,
+    /// Creases and corners the light doesn't reach, for grime.
+    Crevices,
+    /// Thin parts, for light shining through or worn-through paint.
+    Thin,
+}
+
+impl MaskFrom {
+    pub const ALL: [MaskFrom; 3] = [MaskFrom::Edges, MaskFrom::Crevices, MaskFrom::Thin];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MaskFrom::Edges => "Edges",
+            MaskFrom::Crevices => "Crevices",
+            MaskFrom::Thin => "Thin parts",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            MaskFrom::Edges => "Shows the layer on the model's outer edges, from its curvature: worn paint, chipped corners",
+            MaskFrom::Crevices => "Shows the layer where light doesn't reach, from its occlusion: dirt and grime",
+            MaskFrom::Thin => "Shows the layer where the model is thin, from its thickness",
+        }
+    }
+
+    /// The mask's grey, white showing the layer.
+    pub fn mask(self, b: &Bakes) -> Vec<u8> {
+        let ramp = |v: u8, lo: f32, hi: f32| (crate::brush_texture::smoothstep(lo, hi, v as f32 / 255.0) * 255.0).round() as u8;
+        match self {
+            MaskFrom::Edges => b.curvature.iter().map(|&v| ramp(v, 0.53, 0.7)).collect(),
+            MaskFrom::Crevices => b.ao.iter().map(|&v| ramp(255 - v, 0.15, 0.6)).collect(),
+            MaskFrom::Thin => b.thickness.iter().map(|&v| ramp(v, 0.3, 0.9)).collect(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+    dir: [f32; 4],
+    misc: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+}
+
+/// Directions spread evenly over a sphere.
+fn directions(n: usize) -> Vec<Vec3> {
+    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    (0..n)
+        .map(|i| {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+            let r = (1.0 - y * y).sqrt();
+            let a = golden * i as f32;
+            Vec3::new(r * a.cos(), y, r * a.sin())
+        })
+        .collect()
+}
+
+/// Bake the triangles in `ranges` (one texture set) of `mesh`, already on the GPU as
+/// `vertices` and `indices`, carried past UV island edges with `padding` (see
+/// [`crate::texset::TextureSet::padding_map`]).
+pub fn bake(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    vertices: &wgpu::Buffer,
+    indices: &wgpu::Buffer,
+    ranges: &[std::ops::Range<u32>],
+    padding: Option<&[u32]>,
+) -> Bakes {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bake.wgsl").into()) });
+    let (lo, hi) = mesh.bounds();
+    let centre = (lo + hi) * 0.5;
+    let diameter = (hi - lo).length().max(1e-4);
+    let radius = diameter * 0.5;
+
+    let tex = |label, size: u32, format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let attach = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    let layout_pos = tex("bake positions", SIZE, wgpu::TextureFormat::Rgba32Float, attach);
+    let layout_normal = tex("bake normals", SIZE, wgpu::TextureFormat::Rgba16Float, attach);
+    let view_normal = tex("view normal", VIEW_RES, wgpu::TextureFormat::Rgba16Float, attach);
+    let view_near = tex("view near", VIEW_RES, wgpu::TextureFormat::Depth32Float, attach);
+    let view_far = tex("view far", VIEW_RES, wgpu::TextureFormat::Depth32Float, attach);
+    let view_curv = tex("view curvature", VIEW_RES, wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
+    let storage_out = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC;
+    let out_maps = tex("bake maps", SIZE, wgpu::TextureFormat::Rgba8Unorm, storage_out);
+    let out_normal = tex("bake world normal", SIZE, wgpu::TextureFormat::Rgba8Unorm, storage_out);
+    let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+    let texels = (SIZE * SIZE) as u64;
+    let tally = device.create_buffer(&wgpu::BufferDescriptor { label: Some("bake tally"), size: texels * 32, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("bake uniforms"),
+        size: std::mem::size_of::<Uniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+    };
+    let render = |label: &str, vs: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>], depth: Option<wgpu::CompareFunction>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[Some(vertex_layout.clone())] },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: depth.map(|compare| wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+    let layout_pipe = render("bake layout", "vs_layout", "fs_layout", &[target(wgpu::TextureFormat::Rgba32Float), target(wgpu::TextureFormat::Rgba16Float)], None);
+    let near_pipe = render("bake view", "vs_view", "fs_view", &[target(wgpu::TextureFormat::Rgba16Float)], Some(wgpu::CompareFunction::Less));
+    let far_pipe = render("bake far", "vs_view", "fs_far", &[], Some(wgpu::CompareFunction::Greater));
+    let compute = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
+    };
+    let (curv_pipe, gather_pipe, finish_pipe) = (compute("curvature"), compute("gather"), compute("finish"));
+
+    let draw_all = |pass: &mut wgpu::RenderPass<'_>| {
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        for r in ranges {
+            pass.draw_indexed(r.clone(), 0, 0..1);
+        }
+    };
+
+    // The UV layout's positions and normals.
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake layout") });
+    {
+        let (pv, nv) = (view(&layout_pos), view(&layout_normal));
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("bake layout"),
+            color_attachments: &[colour_attach(&pv, wgpu::Color::TRANSPARENT), colour_attach(&nv, wgpu::Color::TRANSPARENT)],
+            ..Default::default()
+        });
+        pass.set_pipeline(&layout_pipe);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout_pipe.get_bind_group_layout(0), entries: &[] });
+        pass.set_bind_group(0, &bg, &[]);
+        draw_all(&mut pass);
+    }
+    enc.clear_buffer(&tally, 0, None);
+    queue.submit([enc.finish()]);
+
+    let px_world = diameter / VIEW_RES as f32;
+    for dir in directions(VIEWS) {
+        let eye = centre + dir * diameter;
+        let up_hint = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+        let view_m = Mat4::look_at_rh(eye, centre, up_hint);
+        let proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, diameter * 2.0);
+        let right = view_m.inverse().transform_vector3(Vec3::X);
+        let up = view_m.inverse().transform_vector3(Vec3::Y);
+        let u = Uniforms {
+            view_proj: (proj * view_m).to_cols_array_2d(),
+            dir: dir.extend(px_world).to_array(),
+            misc: [diameter, VIEW_RES as f32, REACH, 0.0],
+            right: right.extend(0.0).to_array(),
+            up: up.extend(0.0).to_array(),
+        };
+        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&u));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake view") });
+        let (nv, nearv, farv, curvv) = (view(&view_normal), view(&view_near), view(&view_far), view(&view_curv));
+        for (pipe, colour, depth, clear) in [(&near_pipe, Some(&nv), &nearv, 1.0), (&far_pipe, None, &farv, 0.0)] {
+            let colours: Vec<_> = colour.iter().map(|c| colour_attach(c, wgpu::Color::TRANSPARENT)).collect();
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bake view"),
+                color_attachments: &colours,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(pipe);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &[entry(0, uniforms.as_entire_binding())] });
+            pass.set_bind_group(0, &bg, &[]);
+            draw_all(&mut pass);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&curv_pipe);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &curv_pipe.get_bind_group_layout(0),
+                entries: &[
+                    entry(0, uniforms.as_entire_binding()),
+                    entry(1, wgpu::BindingResource::TextureView(&nv)),
+                    entry(2, wgpu::BindingResource::TextureView(&nearv)),
+                    entry(3, wgpu::BindingResource::TextureView(&curvv)),
+                ],
+            });
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(VIEW_RES.div_ceil(8), VIEW_RES.div_ceil(8), 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&gather_pipe);
+            let (pv, lnv) = (view(&layout_pos), view(&layout_normal));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gather_pipe.get_bind_group_layout(0),
+                entries: &[
+                    entry(0, uniforms.as_entire_binding()),
+                    entry(2, wgpu::BindingResource::TextureView(&nearv)),
+                    entry(4, wgpu::BindingResource::TextureView(&pv)),
+                    entry(5, wgpu::BindingResource::TextureView(&lnv)),
+                    entry(6, wgpu::BindingResource::TextureView(&farv)),
+                    entry(7, wgpu::BindingResource::TextureView(&curvv)),
+                    entry(8, tally.as_entire_binding()),
+                ],
+            });
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(SIZE.div_ceil(8), SIZE.div_ceil(8), 1);
+        }
+        queue.submit([enc.finish()]);
+    }
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake finish") });
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&finish_pipe);
+        let (pv, lnv, mv, onv) = (view(&layout_pos), view(&layout_normal), view(&out_maps), view(&out_normal));
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &finish_pipe.get_bind_group_layout(0),
+            entries: &[
+                entry(4, wgpu::BindingResource::TextureView(&pv)),
+                entry(5, wgpu::BindingResource::TextureView(&lnv)),
+                entry(8, tally.as_entire_binding()),
+                entry(9, wgpu::BindingResource::TextureView(&mv)),
+                entry(10, wgpu::BindingResource::TextureView(&onv)),
+            ],
+        });
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(SIZE.div_ceil(8), SIZE.div_ceil(8), 1);
+    }
+    queue.submit([enc.finish()]);
+    let (_, maps) = crate::texset::read_level(device, queue, &out_maps, 0, 4);
+    let (_, normal) = crate::texset::read_level(device, queue, &out_normal, 0, 4);
+    let channel = |k: usize| maps.chunks_exact(4).map(|c| c[k]).collect::<Vec<u8>>();
+    let (mut ao, mut curvature, mut thickness) = (channel(0), channel(1), channel(2));
+    if let Some(padding) = padding {
+        for bytes in [&mut ao, &mut curvature, &mut thickness] {
+            crate::selection::pad(bytes, padding, SIZE as usize);
+        }
+    }
+    let ao_texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("baked occlusion"),
+            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &ao,
+    );
+    let ao_view = ao_texture.create_view(&Default::default());
+    Bakes { curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view }
+}
+
+fn colour_attach(v: &wgpu::TextureView, clear: wgpu::Color) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })
+}
+
+fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cube: its faces see the whole sky (no occlusion), its edges are convex, and it
+    /// isn't thin anywhere.
+    #[test]
+    fn a_cube_bakes_open_faces_and_convex_edges() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mesh = crate::mesh::cube();
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.vertices), usage: wgpu::BufferUsages::VERTEX });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.indices), usage: wgpu::BufferUsages::INDEX });
+        let b = bake(&device, &queue, &mesh, &vertices, &indices, &[0..mesh.indices.len() as u32], None);
+        // The middle of the first face's UVs, and a point just inside its edge.
+        let size = SIZE as usize;
+        let tri = &mesh.indices[0..3];
+        let uv = |k: usize| glam::Vec2::from(mesh.vertices[tri[k] as usize].uv);
+        let (a, bb, c) = (uv(0), uv(1), uv(2));
+        let at = |p: glam::Vec2| ((p.y * size as f32) as usize).min(size - 1) * size + ((p.x * size as f32) as usize).min(size - 1);
+        let middle = at((a + bb + c) / 3.0);
+        assert!(b.ao[middle] > 230, "an open face isn't occluded: {}", b.ao[middle]);
+        assert!((b.curvature[middle] as i32 - 128).abs() < 20, "a flat face is flat: {}", b.curvature[middle]);
+        let near_edge = at(a.lerp(bb, 0.5).lerp((a + bb + c) / 3.0, 0.004));
+        assert!(b.curvature[near_edge] > 170, "an outer edge is convex: {}", b.curvature[near_edge]);
+        assert!(b.thickness[middle] < 80, "a solid cube isn't thin: {}", b.thickness[middle]);
+    }
+
+    #[test]
+    fn directions_cover_the_sphere_evenly() {
+        let d = directions(VIEWS);
+        assert!(d.iter().all(|v| (v.length() - 1.0).abs() < 1e-4));
+        let mean = d.iter().copied().sum::<Vec3>() / d.len() as f32;
+        assert!(mean.length() < 0.05, "no side favoured: {mean}");
+    }
+}

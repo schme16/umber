@@ -162,6 +162,7 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
                     s.dirty = true;
                     // A selection is drawn in a UV layout, so it can't follow a new one.
                     s.selection = None;
+                    s.bakes = None;
                     back
                 })
                 .collect();

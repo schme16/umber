@@ -104,6 +104,8 @@ struct ResolveParams {
 // For each texel, the nearest texel inside a UV island (packed x | y << 16), so the maps are
 // padded past island edges. A 1x1 texture stands in when the set has no islands worked out.
 @group(0) @binding(13) var padding: texture_2d<u32>;
+// Baked ambient occlusion, multiplied into the material's; one white texel when there's none.
+@group(0) @binding(14) var baked_ao: texture_2d<f32>;
 
 fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
     let cc = clamp(c, vec2<i32>(0), dims - vec2<i32>(1));
@@ -131,7 +133,10 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = vec2<i32>(gid.xy);
     let src_px = padded(c, dims);
     let col = textureLoad(src_color, src_px, 0);
-    let mat = textureLoad(src_mat, src_px, 0);
+    var mat = textureLoad(src_mat, src_px, 0);
+    if (all(vec2<i32>(textureDimensions(baked_ao)) == dims)) {
+        mat.w *= textureLoad(baked_ao, c, 0).r;
+    }
     textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
 

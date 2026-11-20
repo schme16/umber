@@ -312,6 +312,10 @@ pub struct TextureSet {
     pub committed: Vec<Layer>,
     /// What painting can reach; everywhere when `None`.
     pub selection: Option<crate::selection::Selection>,
+    /// Occlusion, curvature, thickness and normals baked from the mesh, and whether the
+    /// occlusion darkens the material.
+    pub bakes: Option<std::rc::Rc<crate::bake::Bakes>>,
+    pub baked_ao: bool,
     composited: Option<Vec<Layer>>,
     outputs: Outputs,
     /// For every texel, the nearest texel the mesh's UVs cover (packed x | y << 16), so the
@@ -413,6 +417,7 @@ pub struct Compositor {
     empty_color: wgpu::TextureView,
     empty_mat: wgpu::TextureView,
     no_padding: wgpu::TextureView,
+    no_ao: wgpu::TextureView,
     islands: wgpu::RenderPipeline,
     jump: wgpu::ComputePipeline,
     /// Paint transfer to new UVs: 8-bit targets, then float.
@@ -459,6 +464,7 @@ impl Compositor {
         let empty_color = tiny("empty colour", COLOR_FORMAT, &[0; 4]);
         let empty_mat = tiny("empty mat", MAT_FORMAT, &[0; 8]);
         let no_padding = tiny("no padding", wgpu::TextureFormat::R32Uint, &NO_SEED.to_le_bytes());
+        let no_ao = tiny("no baked occlusion", MASK_FORMAT, &[255; 4]);
 
         let padding = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("padding"),
@@ -552,6 +558,7 @@ impl Compositor {
             empty_color,
             empty_mat,
             no_padding,
+            no_ao,
             islands,
             jump,
             transfer,
@@ -601,6 +608,8 @@ impl Compositor {
             selected,
             dirty: true,
             selection: None,
+            bakes: None,
+            baked_ao: true,
             composited: None,
             outputs: self.outputs(device),
             padding: None,
@@ -912,6 +921,10 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 11, resource: view(&out.mat_level0) },
                 wgpu::BindGroupEntry { binding: 12, resource: view(&out.normal_level0) },
                 wgpu::BindGroupEntry { binding: 13, resource: view(set.padding.as_ref().unwrap_or(&self.no_padding)) },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: view(set.bakes.as_ref().filter(|_| set.baked_ao).map(|b| &b.ao_view).unwrap_or(&self.no_ao)),
+                },
             ],
         });
 

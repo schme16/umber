@@ -15,6 +15,7 @@ use crate::brush_tip::{self, Grain};
 use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
+use crate::bake;
 use crate::export;
 use crate::maps;
 use crate::help::{self, Tip};
@@ -596,6 +597,8 @@ pub struct UmberApp {
     /// The camera swings slowly round the model.
     turntable: bool,
     light_open: bool,
+    /// Thumbnails of the active material's bakes, and which bake they show.
+    bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
     /// The floor under the model: centre, radius, and the mesh it was worked out for.
     floor: (Vec3, f32, u64),
     exposure: f32,
@@ -734,6 +737,7 @@ impl UmberApp {
             shadow: 0.5,
             turntable: false,
             light_open: false,
+            bake_thumbs: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
             model_path: None,
@@ -924,6 +928,7 @@ impl UmberApp {
             set.committed = set.layers.clone();
             set.dirty = true;
             set.selection = None;
+            set.bakes = None;
         }
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks });
         self.mesh_to_gpu();
@@ -1789,6 +1794,8 @@ impl UmberApp {
             Cmd::Export if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
+            Cmd::Bake if model.is_none() => no_model(),
+            Cmd::Bake if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: bakes are laid out in the UVs".into()),
             Cmd::ExportMaps if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::ExportMaps if self.maps_job.is_some() => Some("Already writing maps".into()),
             Cmd::Undo if self.decal.is_none() && !self.history.can_undo() => Some("Nothing to undo".into()),
@@ -1894,6 +1901,7 @@ impl UmberApp {
             }
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
+            Cmd::Bake => self.bake_maps(),
             Cmd::Turntable => self.turntable = !self.turntable,
             Cmd::LightingPanel => {
                 self.light_open = !self.light_open;
@@ -3407,6 +3415,42 @@ impl UmberApp {
             steps.push(Change::Selection { set: i, before });
         }
         self.history.push(Change::Group(steps));
+    }
+
+    /// Bake occlusion, curvature, thickness and normals for every material.
+    fn bake_maps(&mut self) {
+        let Some(mesh) = self.mesh.as_ref() else { return };
+        let started = std::time::Instant::now();
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        for i in 0..self.sets.len() {
+            let Some(draw) = self.renderer.mesh_draw(i) else { continue };
+            if draw.ranges.is_empty() {
+                continue;
+            }
+            let padding = self.sets[i].padding_map(device, queue);
+            let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()));
+            let set = &mut self.sets[i];
+            set.bakes = Some(Rc::new(bakes));
+            set.dirty = true;
+        }
+        log::info!("baked mesh maps in {:.2}s", started.elapsed().as_secs_f32());
+        self.toast = Some(("Baked occlusion, curvature and thickness. A layer's mask can come from them: From… beside Mask.".into(), self.now));
+    }
+
+    /// The selected layer gets a mask from the model's shape: its edges, crevices or thin
+    /// parts. Bakes first if there's nothing baked yet.
+    fn mask_from_bake(&mut self, from: bake::MaskFrom) {
+        if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+            self.bake_maps();
+        }
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(set) = self.sets.get_mut(self.active_set) else { return };
+        let Some(bakes) = set.bakes.clone() else { return };
+        let Some(layer) = set.layers.get_mut(set.selected) else { return };
+        let rgba: Vec<u8> = from.mask(&bakes).iter().flat_map(|&v| [v, v, v, 255]).collect();
+        layer.mask = Some(Rc::new(Mask::upload(device, queue, &rgba)));
+        layer.mask_invert = false;
+        set.dirty = true;
     }
 
     /// The selected layer gets a mask that shows it only where the selection is.
@@ -4927,6 +4971,8 @@ impl UmberApp {
         labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
         let mut mask_mode = None;
         let selection = set.selection.as_ref().map(|s| s.bytes.clone());
+        // A mask made from a bake (or from the selection, with None), once the layer is let go.
+        let mut mask_from: Option<Option<bake::MaskFrom>> = None;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mask").color(TEXT_2));
@@ -4951,13 +4997,21 @@ impl UmberApp {
                     layer.mask = Some(Rc::new(Mask::white(device, queue)));
                     mask_mode = Some(true);
                 }
-                if let Some(bytes) = &selection
-                    && widgets::button(ui, "From selection", false, 28.0).on_hover_text(commands::get(Cmd::MaskFromSelection).about).clicked()
-                {
-                    let rgba: Vec<u8> = bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
-                    layer.mask = Some(Rc::new(Mask::upload(device, queue, &rgba)));
-                    layer.mask_invert = false;
-                }
+                ui.menu_button("From…", |ui| {
+                    ui.set_min_width(200.0);
+                    for from in bake::MaskFrom::ALL {
+                        if ui.button(from.name()).on_hover_text(from.about()).clicked() {
+                            mask_from = Some(Some(from));
+                            ui.close();
+                        }
+                    }
+                    if selection.is_some() && ui.button("Selection").on_hover_text(commands::get(Cmd::MaskFromSelection).about).clicked() {
+                        mask_from = Some(None);
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts) or from the selection");
             });
         });
         if let Some(on) = mask_mode {
@@ -4999,7 +5053,11 @@ impl UmberApp {
                 });
             }
         }
-
+        match mask_from {
+            Some(None) => self.mask_from_selection(),
+            Some(Some(from)) => self.mask_from_bake(from),
+            None => {}
+        }
     }
 
     // ---------------------------------------------------------------- UV workspace
@@ -5151,9 +5209,67 @@ impl UmberApp {
                     if let Some(mode) = start {
                         self.start_unwrap(mode);
                     }
+                    panel_divider(ui);
+                    self.bakes_section(ui, unusable);
                 });
             });
         });
+    }
+
+    /// Mesh maps: bake them, see them, and choose whether occlusion darkens the material.
+    fn bakes_section(&mut self, ui: &mut egui::Ui, unusable: bool) {
+        widgets::caps_label(ui, "Mesh maps");
+        ui.add_space(4.0);
+        let set = self.active_set;
+        let bakes = self.sets.get(set).and_then(|s| s.bakes.clone());
+        match &bakes {
+            None => hint(ui, "Occlusion, curvature and thickness, worked out from the model's shape. They darken crevices in the material and make masks for worn edges and grime."),
+            Some(b) => {
+                // Thumbnails, made once per bake.
+                let key = Rc::as_ptr(b) as usize;
+                if self.bake_thumbs.as_ref().is_none_or(|(k, _)| *k != key) {
+                    let thumb = |grey: &dyn Fn(usize) -> [u8; 3]| {
+                        let n = texset::SIZE as usize;
+                        let step = n / 96;
+                        let px: Vec<Color32> = (0..96 * 96).map(|i| {
+                            let [r, g, bl] = grey((i / 96) * step * n + (i % 96) * step);
+                            Color32::from_rgb(r, g, bl)
+                        }).collect();
+                        self.ctx.load_texture("bake thumb", egui::ColorImage::new([96, 96], px), egui::TextureOptions::LINEAR)
+                    };
+                    let thumbs = vec![
+                        ("Occlusion", thumb(&|i| [b.ao[i]; 3])),
+                        ("Curvature", thumb(&|i| [b.curvature[i]; 3])),
+                        ("Thickness", thumb(&|i| [b.thickness[i]; 3])),
+                        ("Normals", thumb(&|i| [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]])),
+                    ];
+                    self.bake_thumbs = Some((key, thumbs));
+                }
+                if let Some((_, thumbs)) = &self.bake_thumbs {
+                    let side = ((ui.available_width() - 18.0) / 4.0).floor();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (name, t) in thumbs {
+                            ui.add(egui::Image::new((t.id(), Vec2::splat(side))).corner_radius(6)).on_hover_text(*name);
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                if let Some(s) = self.sets.get_mut(set) {
+                    let before = s.baked_ao;
+                    widgets::chip(ui, "Occlusion in the material", &mut s.baked_ao).on_hover_text("Darken creases and corners in the material and its exported maps");
+                    if before != s.baked_ao {
+                        s.dirty = true;
+                    }
+                }
+            }
+        }
+        ui.add_space(6.0);
+        let label = if bakes.is_some() { "Bake again" } else { "Bake" };
+        let tip = commands::get(Cmd::Bake).about;
+        if ui.add_enabled_ui(!unusable, |ui| widgets::button(ui, label, bakes.is_none(), 34.0)).inner.on_hover_text(tip).clicked() {
+            self.bake_maps();
+        }
     }
 
     /// The offer to unwrap a model that arrived without UVs, and progress while one runs.
