@@ -73,6 +73,7 @@ pub enum Cmd {
     Turntable,
     FlatView,
     TextureSize(u8),
+    MarkSeams,
     UiScale(u8),
     TogglePanels,
     RadialMenu,
@@ -315,6 +316,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Workspace(Workspace::Export), "Export workspace", G::View, &[], "output godot files size", "Where exports go, at what size, and every file written"),
     // UVs
     c(Cmd::Unwrap(UnwrapMethod::Auto), "Auto-unwrap", G::Uv, &[], "uv unwrap layout seams flatten atlas", "Cut seams where they show least and lay the pieces out"),
+    c(Cmd::MarkSeams, "Mark seams", G::Uv, &[], "seam cut edge split uv unwrap where to cut mark", "Click edges on the model to mark where unwrapping must cut; again to stop"),
     c(Cmd::Bake, "Bake mesh maps", G::Uv, &[], "ambient occlusion ao curvature thickness world normal cavity edges dirt grime wear smart mask", "Work out occlusion, curvature and thickness from the model's shape, for the material and for masks"),
     c(Cmd::Repack, "Repack UVs", G::Uv, &[], "pack islands tighter space layout", "Keep every island's shape and lay them out tighter"),
     c(Cmd::Unwrap(UnwrapMethod::Planar), "Planar unwrap", G::Uv, &[], "uv flat projection project front", "Lay the model out flat as the camera sees it now"),

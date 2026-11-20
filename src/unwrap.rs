@@ -4,7 +4,7 @@
 //! unwrapped one material at a time. Triangles keep their order, so submesh ranges stay valid.
 //! Every new vertex remembers the UV it had before, so paint can follow it to the new layout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -93,7 +93,56 @@ const PACK_RESOLUTION: u32 = 1024;
 /// Texels between charts at the packing resolution (about twice that in the texture).
 const PADDING: u32 = 3;
 
-pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress) -> Result<Unwrapped> {
+/// An edge of the model by where its ends are (bit patterns, smaller end first), so it means
+/// the same edge whichever split copies of its corners a triangle uses.
+pub type Edge = ([u32; 3], [u32; 3]);
+
+pub fn edge_key(a: [f32; 3], b: [f32; 3]) -> Edge {
+    let (a, b) = (a.map(f32::to_bits), b.map(f32::to_bits));
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Which side of the marked seams each triangle is on: triangles joined by edges that aren't
+/// seams share a number. Pieces the seams close off get numbers of their own.
+fn seam_regions(mesh: &Mesh, tris: &[usize], seams: &HashSet<Edge>) -> Vec<u32> {
+    let mut parent: Vec<usize> = (0..tris.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut first_face: HashMap<Edge, usize> = HashMap::new();
+    for (k, &t) in tris.iter().enumerate() {
+        let v = [0, 1, 2].map(|c| mesh.vertices[mesh.indices[t * 3 + c] as usize].pos);
+        for c in 0..3 {
+            let e = edge_key(v[c], v[(c + 1) % 3]);
+            if seams.contains(&e) {
+                continue;
+            }
+            match first_face.get(&e) {
+                Some(&o) => {
+                    let (a, b) = (root(&mut parent, k), root(&mut parent, o));
+                    parent[a] = b;
+                }
+                None => {
+                    first_face.insert(e, k);
+                }
+            }
+        }
+    }
+    let mut ids: HashMap<usize, u32> = HashMap::new();
+    (0..tris.len())
+        .map(|k| {
+            let r = root(&mut parent, k);
+            let n = ids.len() as u32;
+            *ids.entry(r).or_insert(n)
+        })
+        .collect()
+}
+
+pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>) -> Result<Unwrapped> {
     // Triangles of each material, in mesh order.
     let mut by_material: Vec<Vec<usize>> = vec![Vec::new(); mesh.materials.len().max(1)];
     let last = by_material.len() - 1;
@@ -108,7 +157,7 @@ pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress) -> Result<Unwrapped> {
     let mut indices = vec![0u32; mesh.indices.len()];
     for (g, tris) in groups.iter().enumerate() {
         let span = (g as f32 / groups.len() as f32, (g + 1) as f32 / groups.len() as f32);
-        let charts = unwrap_group(mesh, tris, mode, progress, span)?;
+        let charts = unwrap_group(mesh, tris, mode, progress, span, seams)?;
         let base = vertices.len() as u32;
         for (src, uv) in charts.vertices {
             let mut v = mesh.vertices[src as usize];
@@ -139,7 +188,10 @@ struct Charts {
     indices: Vec<u32>,
 }
 
-fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32)) -> Result<Charts> {
+fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>) -> Result<Charts> {
+    // Marked seams split the surface: xatlas never puts triangles of different "materials" in
+    // one piece, so each region the seams close off gets its own.
+    let regions = (mode == Mode::Unwrap && !seams.is_empty()).then(|| seam_regions(mesh, tris, seams));
     // A compact vertex list for just these triangles.
     let mut local: HashMap<u32, u32> = HashMap::new();
     let mut source = Vec::new();
@@ -168,6 +220,7 @@ fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, sp
         vertex_normal_data: Some(xatlas::MeshData::Contiguous(&nrm)),
         index_data: Some(xatlas::IndexData::U32(&idx)),
         face_count: tris.len() as u32,
+        face_material_data: regions.as_deref(),
         ..Default::default()
     };
     let uv_decl = xatlas::UvMeshDecl {
@@ -698,7 +751,7 @@ mod tests {
     fn unwrap_gives_a_clean_layout() {
         let mesh = no_uvs(mesh::sphere(48, 24));
         assert!(health(&mesh, 0).unusable());
-        let out = run(&mesh, Mode::Unwrap, &Progress::default()).expect("unwrap");
+        let out = run(&mesh, Mode::Unwrap, &Progress::default(), &HashSet::new()).expect("unwrap");
         assert_eq!(out.mesh.indices.len(), mesh.indices.len());
         assert_eq!(out.old_uv.len(), out.mesh.vertices.len());
         let h = health(&out.mesh, 0);
@@ -725,7 +778,7 @@ mod tests {
         ];
         for (name, projection) in cases {
             for mesh in [no_uvs(mesh::sphere(48, 24)), mesh::cube()] {
-                let out = run(&mesh, Mode::Project(projection), &Progress::default()).expect(name);
+                let out = run(&mesh, Mode::Project(projection), &Progress::default(), &HashSet::new()).expect(name);
                 for (a, b) in mesh.indices.iter().zip(&out.mesh.indices) {
                     assert_eq!(mesh.vertices[*a as usize].pos, out.mesh.vertices[*b as usize].pos, "{name}");
                 }
@@ -745,7 +798,7 @@ mod tests {
     fn box_and_cylinder_keep_flat_faces_unstretched() {
         let cube = mesh::cube();
         for projection in [Projection::Box, Projection::Cylinder { axis: Vec3::Y }] {
-            let out = run(&cube, Mode::Project(projection), &Progress::default()).expect("project");
+            let out = run(&cube, Mode::Project(projection), &Progress::default(), &HashSet::new()).expect("project");
             let h = health(&out.mesh, 0);
             // Unrolling bends a flat side around the axis a little; the box keeps it exact.
             let limit = if projection == Projection::Box { 1.01 } else { 1.12 };
@@ -757,7 +810,7 @@ mod tests {
     #[test]
     fn cylinder_seam_does_not_span_the_layout() {
         // Without the wrap fix, faces across the seam would stretch over the whole width.
-        let out = run(&no_uvs(mesh::sphere(48, 24)), Mode::Project(Projection::Cylinder { axis: Vec3::Y }), &Progress::default())
+        let out = run(&no_uvs(mesh::sphere(48, 24)), Mode::Project(Projection::Cylinder { axis: Vec3::Y }), &Progress::default(), &HashSet::new())
             .expect("cylinder");
         let h = health(&out.mesh, 0);
         assert!(h.badly_stretched < 0.25, "badly stretched {}", h.badly_stretched);
@@ -771,7 +824,7 @@ mod tests {
             v.uv = [v.uv[0] * 0.5, v.uv[1] * 0.5];
         }
         let before = health(&mesh, 0);
-        let out = run(&mesh, Mode::Repack, &Progress::default()).expect("repack");
+        let out = run(&mesh, Mode::Repack, &Progress::default(), &HashSet::new()).expect("repack");
         let after = health(&out.mesh, 0);
         assert_eq!(after.islands, before.islands);
         assert!((after.stretch - before.stretch).abs() < 0.01, "{} vs {}", before.stretch, after.stretch);
@@ -794,6 +847,28 @@ mod tests {
         }
         let h = health(&m, 0);
         assert!(h.outside > 0.3 && h.outside < 0.7, "outside {}", h.outside);
+    }
+
+    /// A seam all the way round a sphere's middle cuts it in two; the rest stays joined.
+    #[test]
+    fn a_closed_seam_splits_the_surface() {
+        let sphere = mesh::sphere(24, 12);
+        let tris: Vec<usize> = (0..sphere.triangle_count()).collect();
+        let mut seams = HashSet::new();
+        for t in &tris {
+            let v = [0, 1, 2].map(|c| sphere.vertices[sphere.indices[t * 3 + c] as usize].pos);
+            for c in 0..3 {
+                let (a, b) = (v[c], v[(c + 1) % 3]);
+                if a[1].abs() < 1e-4 && b[1].abs() < 1e-4 {
+                    seams.insert(edge_key(a, b));
+                }
+            }
+        }
+        assert!(!seams.is_empty(), "the sphere has an equator");
+        let regions = seam_regions(&sphere, &tris, &seams);
+        let distinct: HashSet<u32> = regions.iter().copied().collect();
+        assert_eq!(distinct.len(), 2, "two halves");
+        assert_eq!(seam_regions(&sphere, &tris, &HashSet::new()).iter().collect::<HashSet<_>>().len(), 1, "no seams, one piece");
     }
 
     #[test]

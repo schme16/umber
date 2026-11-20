@@ -134,6 +134,8 @@ pub struct Settings {
     pub shadow: Option<f32>,
     /// It had mesh bakes: they're baked again on opening (in about a second) rather than saved.
     pub baked: Option<bool>,
+    /// Edges marked as seams, by their ends.
+    pub seams: Vec<[[f32; 3]; 2]>,
     pub exposure: Option<f32>,
     /// The file the model was first opened from.
     pub model_path: Option<PathBuf>,

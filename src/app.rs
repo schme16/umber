@@ -640,6 +640,14 @@ pub struct UmberApp {
     adjust_open: bool,
     /// The tool wheel, open round this point.
     radial: Option<Pos2>,
+    /// Edges marked as seams: unwrapping cuts the surface along them.
+    seams: std::collections::HashSet<unwrap::Edge>,
+    /// Clicking the model marks and clears seams (in the UV workspace).
+    marking_seams: bool,
+    /// A seam being drawn: the last point, whether it clears, and whether it has moved yet.
+    seam_drag: Option<(Pos2, bool, bool)>,
+    /// The last edge a seam being drawn marked, so the next joins on.
+    seam_last: Option<unwrap::Edge>,
     /// The UV stretch map shown by the Stretch view, and the mesh and material it's for.
     stretch_map: Option<((u64, usize), Rc<Mask>)>,
     /// The pattern generator's panel, with the settings being tried and a preview of them.
@@ -800,6 +808,10 @@ impl UmberApp {
             generator_preview: None,
             radial: None,
             stretch_map: None,
+            seams: Default::default(),
+            marking_seams: false,
+            seam_drag: None,
+            seam_last: None,
             flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -916,6 +928,8 @@ impl UmberApp {
     }
 
     fn install(&mut self, mesh: Mesh, sets: Vec<TextureSet>) {
+        self.seams.clear();
+        self.marking_seams = false;
         if self.stroke.take().is_some() {
             self.brush_engine.end(&self.rs.device, &self.rs.queue);
         }
@@ -973,8 +987,9 @@ impl UmberApp {
         let progress = unwrap::Progress::default();
         let (send, result) = mpsc::channel();
         let worker = progress.clone();
+        let seams = self.seams.clone();
         std::thread::spawn(move || {
-            let _ = send.send(unwrap::run(&mesh, mode, &worker));
+            let _ = send.send(unwrap::run(&mesh, mode, &worker, &seams));
         });
         self.unwrap_job = Some(UnwrapJob { mode, progress, result, generation: self.mesh_generation });
     }
@@ -1537,6 +1552,7 @@ impl UmberApp {
         self.env_background = s.env_background.unwrap_or(self.env_background);
         self.shadow = s.shadow.unwrap_or(self.shadow);
         self.bake_pending = s.baked.unwrap_or(false);
+        self.seams = s.seams.iter().map(|[a, b]| unwrap::edge_key(*a, *b)).collect();
         if let Some(path) = s.env_path.filter(|p| p.is_file()) {
             self.load_environment(&path);
             self.env_on = s.env_on.unwrap_or(true);
@@ -1579,6 +1595,7 @@ impl UmberApp {
             env_background: Some(self.env_background),
             shadow: Some(self.shadow),
             baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
+            seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
             exposure: Some(self.exposure),
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
@@ -1964,7 +1981,7 @@ impl UmberApp {
             Cmd::Export if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
-            Cmd::Bake if model.is_none() => no_model(),
+            Cmd::Bake | Cmd::MarkSeams if model.is_none() => no_model(),
             Cmd::FillNewLayer | Cmd::ImportImages if model.is_none() => no_model(),
             Cmd::FillNewLayer if self.brush.texture.is_none() => Some("Pick a material or texture for the brush first (the colour circles)".into()),
             Cmd::Bake if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: bakes are laid out in the UVs".into()),
@@ -2014,6 +2031,7 @@ impl UmberApp {
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some(),
+            Cmd::MarkSeams => self.marking_seams,
             Cmd::TextureSize(i) => texset::size() == texset::SIZES[i as usize % texset::SIZES.len()],
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
@@ -2084,6 +2102,12 @@ impl UmberApp {
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
+            Cmd::MarkSeams => {
+                self.marking_seams = !self.marking_seams;
+                if self.marking_seams {
+                    self.workspace = Workspace::Uv;
+                }
+            }
             Cmd::FlatView => self.toggle_flat(),
             Cmd::TextureSize(i) => self.change_texture_size(texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::UiScale(i) => {
@@ -2587,6 +2611,46 @@ impl UmberApp {
         if self.decal.is_some() {
             self.decal_frame(hover, primary_down, shift, rect);
         }
+        // Marking seams in the UV workspace: a tap toggles the edge nearest the pointer; a drag
+        // marks the edges running along it (with Ctrl, clears them).
+        let seam_mode = self.workspace == Workspace::Uv && self.marking_seams && self.mesh.is_some();
+        if seam_mode && pressed && !hand && response.hovered()
+            && let Some(o) = origin
+        {
+            let ctrl = ui.input(|i| i.modifiers.command);
+            self.seam_drag = Some((o, ctrl, false));
+        }
+        if let Some((last, clearing, moved)) = self.seam_drag {
+            let mut prev = last;
+            let mut moved = moved;
+            for p in moves.iter().copied() {
+                if (p - prev).length() < 6.0 {
+                    continue;
+                }
+                moved = true;
+                if let Some(e) = self.edge_along(prev, p, rect, self.seam_last) {
+                    if clearing {
+                        self.seams.remove(&e);
+                    } else {
+                        self.seams.insert(e);
+                    }
+                    self.seam_last = Some(e);
+                }
+                prev = p;
+            }
+            if !primary_down || !seam_mode {
+                if !moved
+                    && let Some(e) = self.edge_near(last, rect)
+                    && !self.seams.remove(&e)
+                {
+                    self.seams.insert(e);
+                }
+                self.seam_drag = None;
+                self.seam_last = None;
+            } else {
+                self.seam_drag = Some((prev, clearing, moved));
+            }
+        }
         if self.marquee.is_some() {
             self.marquee_frame(hover, primary_down && in_paint, rect, ppp, &cam);
         }
@@ -2637,6 +2701,23 @@ impl UmberApp {
                 _ => Color32::WHITE,
             };
             p.add(shape(Stroke::new(1.2, colour)));
+        }
+        // Seams, red, while the UV workspace is up, and the edge a click would mark.
+        if self.workspace == Workspace::Uv && self.mesh.is_some() {
+            let p = ui.painter_at(rect);
+            let screen = self.to_screen(rect);
+            let line = |a: [u32; 3], b: [u32; 3]| (screen(Vec3::from(a.map(f32::from_bits))), screen(Vec3::from(b.map(f32::from_bits))));
+            for (a, b) in &self.seams {
+                if let (Some(a), Some(b)) = line(*a, *b) {
+                    p.line_segment([a, b], Stroke::new(3.0, Color32::from_rgb(0xe0, 0x40, 0x30)));
+                }
+            }
+            if seam_mode
+                && let Some((a, b)) = hover.filter(|_| response.hovered()).and_then(|h| self.edge_near(h, rect))
+                && let (Some(a), Some(b)) = line(a, b)
+            {
+                p.line_segment([a, b], Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 220, 120, 200)));
+            }
         }
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
         // that's being copied now.
@@ -2911,6 +2992,50 @@ impl UmberApp {
         let (rect, _) = self.view;
         let across = (rect.width().min(rect.height()) - 120.0).max(100.0);
         self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
+    }
+
+    /// While drawing a seam from `from` to `to`: the edge under `to` that runs most nearly the
+    /// same way, if it's close.
+    fn edge_along(&self, from: Pos2, to: Pos2, rect: Rect, after: Option<unwrap::Edge>) -> Option<unwrap::Edge> {
+        let hit = self.pick(to, rect)?;
+        let mesh = self.mesh.as_ref()?;
+        let screen = self.to_screen(rect);
+        let dir = (to - from).normalized();
+        let v = [0, 1, 2].map(|c| mesh.vertices[mesh.indices[hit.triangle * 3 + c] as usize].pos);
+        (0..3)
+            .filter_map(|c| {
+                let (a, b) = (v[c], v[(c + 1) % 3]);
+                let (sa, sb) = (screen(Vec3::from(a))?, screen(Vec3::from(b))?);
+                let ab = sb - sa;
+                let t = ((to - sa).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+                let d = (sa + ab * t - to).length();
+                let along = ab.normalized().dot(dir).abs();
+                let e = unwrap::edge_key(a, b);
+                // Edges joining on to the last one marked keep the seam in one line.
+                let joins = after.is_some_and(|l| l.0 == e.0 || l.0 == e.1 || l.1 == e.0 || l.1 == e.1);
+                (d < 18.0 && along > 0.75).then_some((d - along * 30.0 - if joins { 20.0 } else { 0.0 }, e))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, e)| e)
+    }
+
+    /// The edge of the triangle under `pos` nearest it on screen, if within a short reach.
+    fn edge_near(&self, pos: Pos2, rect: Rect) -> Option<unwrap::Edge> {
+        let hit = self.pick(pos, rect)?;
+        let mesh = self.mesh.as_ref()?;
+        let screen = self.to_screen(rect);
+        let v = [0, 1, 2].map(|c| mesh.vertices[mesh.indices[hit.triangle * 3 + c] as usize].pos);
+        (0..3)
+            .filter_map(|c| {
+                let (a, b) = (v[c], v[(c + 1) % 3]);
+                let (sa, sb) = (screen(Vec3::from(a))?, screen(Vec3::from(b))?);
+                let ab = sb - sa;
+                let t = ((pos - sa).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+                Some(((sa + ab * t - pos).length(), unwrap::edge_key(a, b)))
+            })
+            .filter(|(d, _)| *d < 24.0)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, e)| e)
     }
 
     /// The active material's UV stretch as a map, worked out once per layout.
@@ -5756,7 +5881,23 @@ impl UmberApp {
                         }
                     });
                     ui.add_space(6.0);
-                    hint(ui, "Paint moves to the new layout, and Ctrl+Z undoes it. Seams, pins and straightening come later.");
+                    hint(ui, "Paint moves to the new layout, and Ctrl+Z undoes it.");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        widgets::chip(ui, "Mark seams", &mut self.marking_seams)
+                            .on_hover_text("Click edges on the model to mark where Auto unwrap must cut; click again to clear one");
+                        if !self.seams.is_empty() {
+                            ui.label(egui::RichText::new(format!("{} marked", self.seams.len())).color(TEXT_3));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::button(ui, "Clear", false, 26.0).on_hover_text("Take every seam away").clicked() {
+                                    self.seams.clear();
+                                }
+                            });
+                        }
+                    });
+                    if self.marking_seams {
+                        hint(ui, "Click edges to mark a seam all the way round where a piece should come away, then Unwrap with Auto. Pinning and straightening come later.");
+                    }
                     if let Some(mode) = start {
                         self.start_unwrap(mode);
                     }
