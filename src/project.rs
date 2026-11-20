@@ -97,6 +97,8 @@ struct LayerInfo {
     swatch: Option<[u8; 3]>,
     has_mask: bool,
     mask_invert: bool,
+    #[serde(default)]
+    adjust: crate::texset::Adjust,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -381,6 +383,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         swatch: layer.swatch.map(|c| [c.r(), c.g(), c.b()]),
         has_mask: layer.mask.is_some(),
         mask_invert: layer.mask_invert,
+        adjust: layer.adjust,
     }
 }
 
@@ -526,6 +529,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer) -> 
     layer.swatch = info.swatch.map(|[r, g, b]| Color32::from_rgb(r, g, b));
     layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, &rgba)));
     layer.mask_invert = info.mask_invert;
+    layer.adjust = info.adjust;
     layer
 }
 

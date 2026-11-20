@@ -211,6 +211,34 @@ pub struct Layer {
     pub pixels: Option<Rc<PaintPixels>>,
     pub mask: Option<Rc<Mask>>,
     pub mask_invert: bool,
+    /// Colour adjustments laid over what the layer paints.
+    pub adjust: Adjust,
+}
+
+/// A layer's colour, adjusted: hue turned, saturation and contrast scaled, brightness added.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Adjust {
+    /// Turns of the colour wheel, -0.5..0.5.
+    pub hue: f32,
+    /// 0 grey, 1 as painted, 2 twice as vivid.
+    pub saturation: f32,
+    /// Added, -1..1.
+    pub brightness: f32,
+    /// About mid grey: 0 flat, 1 as painted, 2 doubled.
+    pub contrast: f32,
+}
+
+impl Default for Adjust {
+    fn default() -> Self {
+        Adjust { hue: 0.0, saturation: 1.0, brightness: 0.0, contrast: 1.0 }
+    }
+}
+
+impl Adjust {
+    pub fn is_identity(&self) -> bool {
+        *self == Adjust::default()
+    }
 }
 
 impl Layer {
@@ -225,6 +253,7 @@ impl Layer {
             pixels: Some(Rc::new(PaintPixels::new(device))),
             mask: None,
             mask_invert: false,
+            adjust: Adjust::default(),
         }
     }
 
@@ -239,6 +268,7 @@ impl Layer {
             pixels: None,
             mask: None,
             mask_invert: false,
+            adjust: Adjust::default(),
         }
     }
 
@@ -257,6 +287,7 @@ impl Layer {
             && self.opacity == o.opacity
             && self.visible == o.visible
             && self.mask_invert == o.mask_invert
+            && self.adjust == o.adjust
             && same_rc(&self.pixels, &o.pixels)
             && same_rc(&self.mask, &o.mask)
     }
@@ -399,6 +430,8 @@ struct LayerParams {
     kind: u32,
     opacity: f32,
     mask_invert: u32,
+    /// Hue (turns), saturation, brightness, contrast.
+    adjust: [f32; 4],
 }
 
 const PARAM_STRIDE: u64 = 256;
@@ -855,6 +888,7 @@ impl Compositor {
                 kind: 1,
                 opacity: layer.opacity.clamp(0.0, 1.0),
                 mask_invert: layer.mask_invert as u32,
+                adjust: [layer.adjust.hue, layer.adjust.saturation, layer.adjust.brightness, layer.adjust.contrast],
                 ..Default::default()
             };
             if let LayerKind::Fill(f) = &layer.kind {

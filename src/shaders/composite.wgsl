@@ -14,7 +14,24 @@ struct LayerParams {
     kind: u32,             // 0 clear, 1 paint, 2 fill
     opacity: f32,
     mask_invert: u32,
+    adjust: vec4<f32>,     // hue (turns), saturation, brightness, contrast
 };
+
+/// A layer's colour adjusted: hue turned round the grey axis, saturation and contrast scaled
+/// about grey, brightness added.
+fn adjusted(c: vec3<f32>) -> vec3<f32> {
+    var rgb = c;
+    if (p.adjust.x != 0.0) {
+        // Rodrigues' rotation about (1,1,1).
+        let k = vec3<f32>(0.57735);
+        let a = p.adjust.x * 6.2831853;
+        rgb = rgb * cos(a) + cross(k, rgb) * sin(a) + k * dot(k, rgb) * (1.0 - cos(a));
+    }
+    let grey = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = mix(vec3<f32>(grey), rgb, p.adjust.y);
+    rgb = (rgb - vec3<f32>(0.5)) * p.adjust.w + vec3<f32>(0.5) + vec3<f32>(p.adjust.z);
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 @group(0) @binding(0) var<uniform> p: LayerParams;
 @group(0) @binding(1) var src_color: texture_2d<f32>;
@@ -81,6 +98,7 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.mask_invert != 0u) {
         m = 1.0 - m;
     }
+    sc = adjusted(sc);
     let a = clamp(cov * p.opacity * m, vec4<f32>(0.0), vec4<f32>(1.0));
 
     let rgb = mix(bc.rgb, blend(p.mode, bc.rgb, sc), a.x);

@@ -39,6 +39,8 @@ Linux only for now. You need a Vulkan driver.
 | Lighting | The sun button on the view bar: Studio, Outdoor, Dramatic or Soft, or light from an HDR panorama shown behind the model; a floor shadow | T turns the model round |
 | Bake mesh maps | **Bake** under Mesh maps in the UV workspace: occlusion (darkens creases in the material), curvature, thickness and normals; a layer's mask can come **From…** its Edges, Crevices or Thin parts | |
 | Materials | The colour circles, Texture: steel, rust, wood, leather and ten more paint colour, height, roughness and metal at once; **Fill a new layer** (or **New material layer**) covers the model, or just the selection | |
+| Images as layers | Drop images on the window, or **Add images as layers…**: each is laid along the UVs; a texture set comes in as one with all its maps | |
+| Adjust a layer's colour | **Adjust colour** under a layer's opacity: hue, saturation, brightness, contrast | |
 | Export to Godot | **Export to Godot** (asks for a folder the first time) | Ctrl+E |
 
 ## Formats

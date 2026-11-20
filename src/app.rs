@@ -325,6 +325,13 @@ struct StrokeState {
 
 /// A decal being placed. It is painted onto the layer for real, and painted afresh whenever it
 /// moves or its settings change, until it's set down (one undo step) or removed.
+/// Image files that can become layers or brush textures.
+const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "tga"];
+
+fn is_image(p: &Path) -> bool {
+    p.extension().is_some_and(|e| IMAGE_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
 /// A piece copied from a layer, to paste as a decal laid on from the view.
 struct Clipboard {
     source: decal::Source,
@@ -602,6 +609,8 @@ pub struct UmberApp {
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
     /// A project that had bakes was opened: bake again once its mesh is drawn.
     bake_pending: bool,
+    /// The selected layer's colour adjustments are showing.
+    adjust_open: bool,
     /// The floor under the model: centre, radius, and the mesh it was worked out for.
     floor: (Vec3, f32, u64),
     exposure: f32,
@@ -742,6 +751,7 @@ impl UmberApp {
             light_open: false,
             bake_thumbs: None,
             bake_pending: false,
+            adjust_open: false,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
             model_path: None,
@@ -1713,8 +1723,12 @@ impl UmberApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| Some(f.path().to_path_buf())).collect());
-        if let Some(path) = dropped.first() {
+        // Images dropped on a model become layers; anything else is opened.
+        let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| is_image(p));
+        if let Some(path) = others.first() {
             self.open_path(path);
+        } else if !images.is_empty() && self.mesh.is_some() {
+            self.import_images(images);
         }
         // Every key comes from the command registry. Only typing in a text field holds back the
         // plain keys and undo (the field has its own); a clicked button or slider also holds
@@ -1801,7 +1815,7 @@ impl UmberApp {
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
             Cmd::Bake if model.is_none() => no_model(),
-            Cmd::FillNewLayer if model.is_none() => no_model(),
+            Cmd::FillNewLayer | Cmd::ImportImages if model.is_none() => no_model(),
             Cmd::FillNewLayer if self.brush.texture.is_none() => Some("Pick a material or texture for the brush first (the colour circles)".into()),
             Cmd::Bake if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: bakes are laid out in the UVs".into()),
             Cmd::ExportMaps if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
@@ -1911,6 +1925,7 @@ impl UmberApp {
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
             Cmd::FillNewLayer => self.fill_new_layer(),
+            Cmd::ImportImages => self.import_dialog(),
             Cmd::Turntable => self.turntable = !self.turntable,
             Cmd::LightingPanel => {
                 self.light_open = !self.light_open;
@@ -4905,6 +4920,54 @@ impl UmberApp {
         });
     }
 
+    /// Each image becomes a layer of its own, laid along the UVs once across the square, the way
+    /// a texture made for this model fits it. A texture set's maps come in together as one.
+    fn import_images(&mut self, paths: Vec<PathBuf>) {
+        let mut seen = std::collections::HashSet::new();
+        let keep: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| match crate::texture_set::find_set(p).and_then(|_| crate::texture_set::classify(p)) {
+                Some((_, key)) => seen.insert((p.parent().map(Path::to_owned), key)),
+                None => true,
+            })
+            .collect();
+        let (projection, scale, turn, texture) = (self.brush.projection, self.brush.texture_scale, self.brush.texture_turn, self.brush.texture.clone());
+        let mut added = 0;
+        for path in &keep {
+            self.brush.projection = Projection::Uv;
+            self.brush.texture_scale = 4.0;
+            self.brush.texture_turn = 0.0;
+            self.choose_texture(Source::File(path.clone()));
+            if self.brush.texture.as_ref() == Some(&Source::File(path.clone())) {
+                self.fill_new_layer();
+                added += 1;
+            }
+        }
+        // The brush goes back to how it was.
+        (self.brush.projection, self.brush.texture_scale, self.brush.texture_turn) = (projection, scale, turn);
+        if let Some(t) = texture {
+            self.choose_texture(t);
+        }
+        if added > 0 {
+            self.workspace = Workspace::Paint;
+            self.colour_open = false;
+            self.toast = Some((format!("Added {added} image{} as layers, laid along the UVs.", if added == 1 { "" } else { "s" }), self.now));
+        }
+    }
+
+    fn import_dialog(&mut self) {
+        let start = self.tips.recent_textures().first().and_then(|p| p.parent()).map(Path::to_owned).or_else(|| self.start_folder());
+        let mut dialog = self.dialog().set_title("Add images as layers").add_filter("Images", &IMAGE_EXTS);
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        // Captures preset the files, since the dialog would open on the real desktop.
+        let preset = std::env::var("UMBER_IMPORT_FILES").ok().map(|v| v.split(':').map(PathBuf::from).collect::<Vec<_>>());
+        if let Some(paths) = preset.or_else(|| dialog.pick_files()) {
+            self.import_images(paths);
+        }
+    }
+
     /// A new paint layer filled with the brush texture (a material, pattern or image), laid
     /// on the way the brush lays it; inside the selection if there is one.
     fn fill_new_layer(&mut self) {
@@ -5034,6 +5097,31 @@ impl UmberApp {
         });
         ui.add_space(4.0);
         labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
+        // Colour adjustments, folded away until wanted; open by themselves when in use.
+        let adjusting = self.adjust_open || !layer.adjust.is_identity();
+        ui.horizontal(|ui| {
+            let mut open = adjusting;
+            if widgets::chip(ui, "Adjust colour", &mut open).on_hover_text("Hue, saturation, brightness and contrast of what this layer paints").clicked() {
+                self.adjust_open = open;
+                if !open {
+                    layer.adjust = texset::Adjust::default();
+                }
+            }
+            if !layer.adjust.is_identity() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(ui, "Reset", false, 26.0).on_hover_text("Back to the colours as painted").clicked() {
+                        layer.adjust = texset::Adjust::default();
+                    }
+                });
+            }
+        });
+        if adjusting {
+            let a = &mut layer.adjust;
+            labelled_slider(ui, "Hue", &mut a.hue, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
+            labelled_slider(ui, "Saturation", &mut a.saturation, 0.0..=2.0, w, pct);
+            labelled_slider(ui, "Brightness", &mut a.brightness, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
+            labelled_slider(ui, "Contrast", &mut a.contrast, 0.0..=2.0, w, pct);
+        }
         let mut mask_mode = None;
         let selection = set.selection.as_ref().map(|s| s.bytes.clone());
         // A mask made from a bake (or from the selection, with None), once the layer is let go.

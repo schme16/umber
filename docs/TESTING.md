@@ -49,6 +49,12 @@ An HDR panorama for lighting (Load HDRI) is preset with `UMBER_ENV_FILE`:
 UMBER_ENV_FILE=$PWD/target/env/sky.hdr scripts/capture.sh scripts/captures/lighting.sh
 ```
 
+Add images as layers takes `UMBER_IMPORT_FILES` (paths joined with `:`):
+
+```bash
+UMBER_IMPORT_FILES=$PWD/target/env/swatches.png scripts/capture.sh scripts/captures/import.sh target/models/knot-no-uvs.obj
+```
+
 `scripts/godot-check.gd` loads everything in that project's `res://models` with a headless Godot
 and prints which texture fills each material slot.
 
