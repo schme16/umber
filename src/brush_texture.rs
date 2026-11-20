@@ -215,6 +215,7 @@ pub fn load_file(path: &Path) -> anyhow::Result<Pixels> {
 }
 
 /// A brush texture on the GPU.
+#[derive(Clone)]
 pub struct GpuTexture {
     pub colour: wgpu::TextureView,
     /// Height, roughness, metalness.

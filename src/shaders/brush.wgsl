@@ -31,6 +31,8 @@ struct Stroke {
     // Projecting straight along one direction (a decal) rather than from the eye: the
     // direction towards the eye, then 1 when it applies.
     along: vec4<f32>,
+    // The brush texture's shift across and up, in repeats.
+    shift: vec4<f32>,
 };
 
 struct Dab {
@@ -115,8 +117,9 @@ fn turn(c: vec2<f32>) -> vec2<f32> {
 /// One look-up, with the footprint given so the right mip level is used.
 fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
     var k: Ink;
-    k.colour = textureSampleGrad(brush_colour, brush_sampler, turn(c), turn(dx), turn(dy));
-    let surface = textureSampleGrad(brush_height, brush_sampler, turn(c), turn(dx), turn(dy));
+    let at = turn(c) - s.shift.xy;
+    k.colour = textureSampleGrad(brush_colour, brush_sampler, at, turn(dx), turn(dy));
+    let surface = textureSampleGrad(brush_height, brush_sampler, at, turn(dx), turn(dy));
     k.height = surface.r;
     k.rough = surface.g;
     k.metal = surface.b;

@@ -15,6 +15,7 @@ struct LayerParams {
     opacity: f32,
     mask_invert: u32,
     adjust: vec4<f32>,     // hue (turns), saturation, brightness, contrast
+    levels: vec4<f32>,     // shadows, highlights, midtones (gamma), unused
 };
 
 /// A layer's colour adjusted: hue turned round the grey axis, saturation and contrast scaled
@@ -30,7 +31,10 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
     let grey = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = mix(vec3<f32>(grey), rgb, p.adjust.y);
     rgb = (rgb - vec3<f32>(0.5)) * p.adjust.w + vec3<f32>(0.5) + vec3<f32>(p.adjust.z);
-    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Levels: shadows to black, highlights to white, the tones between bent by the gamma.
+    rgb = clamp((rgb - vec3<f32>(p.levels.x)) / (p.levels.y - p.levels.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    rgb = pow(rgb, vec3<f32>(1.0 / p.levels.z));
+    return rgb;
 }
 
 @group(0) @binding(0) var<uniform> p: LayerParams;

@@ -232,6 +232,27 @@ pub struct Layer {
     pub mask_invert: bool,
     /// Colour adjustments laid over what the layer paints.
     pub adjust: Adjust,
+    /// How a texture filled this layer, so it can be moved, sized and turned again. Gone once
+    /// the layer is painted on, since laying it again would wipe that paint.
+    pub placed: Option<Placement>,
+}
+
+/// A picture or material laid over a whole paint layer, and how.
+#[derive(Clone)]
+pub struct Placement {
+    pub texture: crate::brush_texture::GpuTexture,
+    /// What the fill laid down: colour, channels, opacity, the texture's projection.
+    pub paint: crate::brush::Paint,
+    /// Where it was seen from, for a texture fixed to the view.
+    pub view: crate::brush::View,
+    /// The projection's own repeat, before `scale`.
+    pub base_tile: f32,
+    /// Times the base repeat.
+    pub scale: f32,
+    /// Degrees.
+    pub turn: f32,
+    /// Shift across and up, in repeats.
+    pub offset: [f32; 2],
 }
 
 /// A layer's colour, adjusted: hue turned, saturation and contrast scaled, brightness added.
@@ -246,11 +267,17 @@ pub struct Adjust {
     pub brightness: f32,
     /// About mid grey: 0 flat, 1 as painted, 2 doubled.
     pub contrast: f32,
+    /// Levels: this and darker becomes black, 0..1.
+    pub shadows: f32,
+    /// This and lighter becomes white, 0..1.
+    pub highlights: f32,
+    /// The power the tones between are raised to, as 1/gamma: above 1 lifts them.
+    pub midtones: f32,
 }
 
 impl Default for Adjust {
     fn default() -> Self {
-        Adjust { hue: 0.0, saturation: 1.0, brightness: 0.0, contrast: 1.0 }
+        Adjust { hue: 0.0, saturation: 1.0, brightness: 0.0, contrast: 1.0, shadows: 0.0, highlights: 1.0, midtones: 1.0 }
     }
 }
 
@@ -273,6 +300,7 @@ impl Layer {
             mask: None,
             mask_invert: false,
             adjust: Adjust::default(),
+            placed: None,
         }
     }
 
@@ -288,6 +316,7 @@ impl Layer {
             mask: None,
             mask_invert: false,
             adjust: Adjust::default(),
+            placed: None,
         }
     }
 
@@ -451,6 +480,8 @@ struct LayerParams {
     mask_invert: u32,
     /// Hue (turns), saturation, brightness, contrast.
     adjust: [f32; 4],
+    /// Shadows, highlights, midtones (gamma), unused.
+    levels: [f32; 4],
 }
 
 const PARAM_STRIDE: u64 = 256;
@@ -908,6 +939,7 @@ impl Compositor {
                 opacity: layer.opacity.clamp(0.0, 1.0),
                 mask_invert: layer.mask_invert as u32,
                 adjust: [layer.adjust.hue, layer.adjust.saturation, layer.adjust.brightness, layer.adjust.contrast],
+                levels: [layer.adjust.shadows, layer.adjust.highlights.max(layer.adjust.shadows + 0.01), layer.adjust.midtones, 0.0],
                 ..Default::default()
             };
             if let LayerKind::Fill(f) = &layer.kind {

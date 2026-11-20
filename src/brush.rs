@@ -102,6 +102,8 @@ pub struct TexturePaint {
     pub tile: f32,
     /// Radians.
     pub rotation: f32,
+    /// Shift across and up, in repeats.
+    pub offset: [f32; 2],
 }
 
 /// Where the camera is, for projecting texels onto the screen.
@@ -148,6 +150,8 @@ struct Uniforms {
     tex: [f32; 4],
     tip: [f32; 4],
     along: [f32; 4],
+    /// The texture's shift, in repeats; unused.
+    shift: [f32; 4],
 }
 
 struct Active {
@@ -448,6 +452,11 @@ impl BrushEngine {
         self.source = source.cloned();
     }
 
+    /// The brush texture as it is now, to put back after painting with another.
+    pub fn texture(&self) -> crate::brush_texture::GpuTexture {
+        crate::brush_texture::GpuTexture { colour: self.texture.0.clone(), height: self.texture.1.clone(), maps: self.texture_maps }
+    }
+
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
@@ -570,6 +579,7 @@ impl BrushEngine {
                 let tip = if paint.decal || paint.square { 2.0 } else { paint.stamped as u32 as f32 };
                 [tip, crate::brush_tip::TIP as f32, repeat, depth]
             },
+            shift: paint.texture.map_or([0.0; 4], |t| [t.offset[0], t.offset[1], 0.0, 0.0]),
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
@@ -931,7 +941,7 @@ mod tests {
         let textured = Paint {
             mode: Mode::Fill,
             colour: [0.0, 1.0, 0.0],
-            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0 }),
+            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2] }),
             ..paint()
         };
         brush.begin(&device, &queue, Target::Layer(&pixels));

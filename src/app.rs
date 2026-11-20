@@ -652,6 +652,8 @@ pub struct UmberApp {
     /// Your own materials (graphs saved by name), and the name being typed to save one.
     my_materials: Vec<library::Saved>,
     save_name: Option<String>,
+    /// A placement slider is held: its changes so far are one undo step.
+    placing: bool,
     focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
@@ -828,6 +830,7 @@ impl UmberApp {
             graph_preview: None,
             my_materials: library::load(),
             save_name: None,
+            placing: false,
             focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
@@ -3188,6 +3191,7 @@ impl UmberApp {
             projection: b.projection,
             tile: b.projection.tile(size, self.ctx.pixels_per_point()) * b.texture_scale,
             rotation: b.texture_turn.to_radians(),
+            offset: [0.0; 2],
         })
     }
 
@@ -3410,6 +3414,13 @@ impl UmberApp {
                 }
                 _ => None,
             };
+        }
+        // Painted on now, so its texture can't be laid again without wiping that.
+        if is_paint
+            && matches!(self.tool, Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal | Tool::Eraser)
+            && let Some(layer) = set.layers.get_mut(set.selected)
+        {
+            layer.placed = None;
         }
         match self.tool {
             Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal if !is_paint => {
@@ -4141,6 +4152,11 @@ impl UmberApp {
         let Some(s) = self.sets.get(set) else { return };
         let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
         let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        let sel = self.sets[set].selected;
+        if let Some(layer) = self.sets[set].layers.get_mut(sel) {
+            layer.placed = None;
+        }
+        let s = &self.sets[set];
         let cam = brush::View { view_proj: glam::Mat4::IDENTITY, eye: glam::Vec3::ZERO, size: [1, 1], along: None, flat: false };
         self.brush_engine.set_selection(s.selection.as_ref().map(|x| x.mask.view()));
         self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
@@ -5557,6 +5573,64 @@ impl UmberApp {
             self.history.push(Change::Pixels { set, tiles });
         }
         self.sets[set].dirty = true;
+        // Laid over everything (not inside a selection), it can be moved, sized and turned again.
+        if self.sets[set].selection.is_none()
+            && let Some(t) = paint.texture
+        {
+            let base_tile = t.tile / self.brush.texture_scale.max(1e-6);
+            let placed = texset::Placement {
+                texture: self.brush_engine.texture(),
+                paint,
+                view: cam,
+                base_tile,
+                scale: self.brush.texture_scale,
+                turn: self.brush.texture_turn,
+                offset: [0.0; 2],
+            };
+            let s = &mut self.sets[set];
+            if let Some(layer) = s.layers.get_mut(s.selected) {
+                layer.placed = Some(placed);
+            }
+        }
+    }
+
+    /// Lay the selected layer's texture again with its placement as it is now, in place of
+    /// what's there. While a slider is held, every change after the first is one undo step.
+    fn relay_placed(&mut self, first: bool) {
+        let set = self.active_set;
+        let Some(s) = self.sets.get(set) else { return };
+        let Some(layer) = s.selected_layer() else { return };
+        let (Some(placed), Some(pixels)) = (layer.placed.clone(), layer.pixels.clone()) else { return };
+        let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let brush_texture = self.brush_engine.texture();
+        self.brush_engine.set_texture(&placed.texture);
+        self.brush_engine.set_selection(None);
+        let texture = placed.paint.texture.map(|t| brush::TexturePaint {
+            tile: placed.base_tile * placed.scale,
+            rotation: placed.turn.to_radians(),
+            offset: placed.offset,
+            ..t
+        });
+        let clear = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, texture: None, ..placed.paint };
+        let fill = brush::Paint { texture, ..placed.paint };
+        if first {
+            self.history.record_stack_changes(&mut self.sets);
+        }
+        // Two strokes, since a stroke lays over how the layer was when it began. Undo swaps
+        // tiles back, so the first one's (the layer before) covers both.
+        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+        self.brush_engine.paint(device, queue, &draw, &placed.view, &clear, &[]);
+        let tiles = self.brush_engine.end(device, queue);
+        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+        self.brush_engine.paint(device, queue, &draw, &placed.view, &fill, &[]);
+        self.brush_engine.end(device, queue);
+        if first && let Some(tiles) = tiles {
+            self.history.push(Change::Pixels { set, tiles });
+        }
+        self.brush_engine.set_texture(&brush_texture);
+        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
+        self.sets[set].dirty = true;
     }
 
     fn add_layer(&mut self, fill: bool) {
@@ -5657,7 +5731,7 @@ impl UmberApp {
         let adjusting = self.adjust_open || !layer.adjust.is_identity();
         ui.horizontal(|ui| {
             let mut open = adjusting;
-            if widgets::chip(ui, "Adjust colour", &mut open).on_hover_text("Hue, saturation, brightness and contrast of what this layer paints").clicked() {
+            if widgets::chip(ui, "Adjust colour", &mut open).on_hover_text("Hue, saturation, brightness, contrast and levels of what this layer paints").clicked() {
                 self.adjust_open = open;
                 if !open {
                     layer.adjust = texset::Adjust::default();
@@ -5673,10 +5747,50 @@ impl UmberApp {
         });
         if adjusting {
             let a = &mut layer.adjust;
-            labelled_slider(ui, "Hue", &mut a.hue, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
-            labelled_slider(ui, "Saturation", &mut a.saturation, 0.0..=2.0, w, pct);
-            labelled_slider(ui, "Brightness", &mut a.brightness, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
-            labelled_slider(ui, "Contrast", &mut a.contrast, 0.0..=2.0, w, pct);
+            row_slider(ui, "Hue", &mut a.hue, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
+            row_slider(ui, "Saturation", &mut a.saturation, 0.0..=2.0, w, pct);
+            row_slider(ui, "Brightness", &mut a.brightness, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
+            row_slider(ui, "Contrast", &mut a.contrast, 0.0..=2.0, w, pct);
+            row_slider(ui, "Shadows", &mut a.shadows, 0.0..=0.95, w, pct).on_hover_text("This and darker becomes black");
+            // On a doubling scale, so 1 sits in the middle.
+            let mut t = a.midtones.max(0.25).log2() * 0.5;
+            if row_slider(ui, "Midtones", &mut t, -1.0..=1.0, w, |t| format!("{:.2}", 4f32.powf(t)))
+                .on_hover_text("Lift (above 1) or deepen (below 1) the tones between")
+                .changed()
+            {
+                a.midtones = 4f32.powf(t);
+            }
+            row_slider(ui, "Highlights", &mut a.highlights, 0.05..=1.0, w, pct).on_hover_text("This and lighter becomes white");
+            ui.add_space(4.0);
+        }
+        // A layer filled with a picture or material: move, size and turn it again.
+        let mut relay = false;
+        if let Some(pl) = &mut layer.placed {
+            // The size it was first laid at.
+            let first = pl.paint.texture.map_or(1.0, |t| t.tile / pl.base_tile);
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Placement").color(TEXT_2));
+                if pl.scale != first || pl.turn != 0.0 || pl.offset != [0.0; 2] {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::button(ui, "Reset", false, 26.0).on_hover_text("Back to how it was first laid").clicked() {
+                            (pl.scale, pl.turn, pl.offset) = (first, 0.0, [0.0; 2]);
+                            relay = true;
+                        }
+                    });
+                }
+            });
+            // Size on a doubling scale about the first size, so halving and doubling are the
+            // same distance.
+            let mut doublings = (pl.scale / first).max(1e-3).log2();
+            if row_slider(ui, "Size", &mut doublings, -3.0..=3.0, w, |d| format!("{:.2}×", d.exp2())).changed() {
+                pl.scale = first * doublings.exp2();
+                relay = true;
+            }
+            relay |= row_slider(ui, "Turn", &mut pl.turn, -180.0..=180.0, w, |v| format!("{v:.0}°")).changed();
+            relay |= row_slider(ui, "Across", &mut pl.offset[0], -0.5..=0.5, w, pct).on_hover_text("Shift it across").changed();
+            relay |= row_slider(ui, "Up", &mut pl.offset[1], -0.5..=0.5, w, pct).on_hover_text("Shift it up").changed();
+            ui.add_space(4.0);
         }
         let mut mask_mode = None;
         let selection = set.selection.as_ref().map(|s| s.bytes.clone());
@@ -5767,6 +5881,11 @@ impl UmberApp {
             Some(Some(from)) => self.mask_from_bake(from),
             None => {}
         }
+        if relay {
+            let first = !self.placing;
+            self.relay_placed(first);
+        }
+        self.placing = (relay || self.placing) && ui.input(|i| i.pointer.any_down());
     }
 
     // ---------------------------------------------------------------- UV workspace
