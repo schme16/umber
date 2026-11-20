@@ -46,6 +46,21 @@ impl Material {
         Material::Fabric,
     ];
 
+    /// Words to find it by on the shelf, and the filters it shows under.
+    pub fn tags(self) -> &'static [&'static str] {
+        match self {
+            Material::Steel | Material::BrushedSteel => &["metal"],
+            Material::PaintedMetal => &["metal", "painted"],
+            Material::Rust => &["metal", "worn"],
+            Material::Brass | Material::Copper | Material::Gold => &["metal"],
+            Material::Wood => &["wood"],
+            Material::Concrete | Material::Slate => &["stone"],
+            Material::Leather | Material::Fabric => &["cloth"],
+            Material::Moss => &["nature"],
+            Material::Rubber => &["synthetic"],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Material::Steel => "Steel",

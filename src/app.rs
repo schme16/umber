@@ -672,6 +672,13 @@ pub struct UmberApp {
     /// Shared materials dropped or opened, waiting on "Add to your materials?".
     offered_materials: Vec<library::Saved>,
     thumb_for_offer: Option<(graph::Graph, egui::TextureHandle)>,
+    /// The Materials shelf: what's typed in its search, the filter chosen ("★" for
+    /// favourites, else a tag), and the favourites.
+    shelf_search: String,
+    shelf_filter: String,
+    favourites: std::collections::HashSet<String>,
+    /// Editing one of your materials' tags or folder: its name, the text, whether it's the folder.
+    retagging: Option<(String, String, bool)>,
     save_name: Option<String>,
     /// A placement slider is held: its changes so far are one undo step.
     placing: bool,
@@ -859,6 +866,10 @@ impl UmberApp {
             my_materials: library::load(),
             offered_materials: Vec::new(),
             thumb_for_offer: None,
+            shelf_search: String::new(),
+            shelf_filter: String::new(),
+            favourites: library::favourites(),
+            retagging: None,
             save_name: None,
             placing: false,
             picking_mirror_centre: false,
@@ -2213,7 +2224,7 @@ impl UmberApp {
             Cmd::ImportMaterial => self.import_material(),
             Cmd::ExportMaterial => {
                 let name = self.my_materials.iter().find(|m| m.graph == self.graph).map_or_else(|| "My material".to_owned(), |m| m.name.clone());
-                self.export_material(library::Saved { name, graph: self.graph.clone() });
+                self.export_material(library::Saved { name, graph: self.graph.clone(), ..Default::default() });
             }
             Cmd::SaveMaterial => {
                 self.workspace = Workspace::Materials;
@@ -6778,7 +6789,7 @@ impl UmberApp {
     /// Add a shared material to your materials, under a name that isn't taken.
     fn add_material(&mut self, m: library::Saved) -> String {
         let name = library::free_name(&m.name, &self.my_materials);
-        let saved = library::Saved { name: name.clone(), graph: m.graph };
+        let saved = library::Saved { name: name.clone(), graph: m.graph, tags: m.tags, folder: String::new() };
         let msg = match library::save(&saved) {
             Ok(()) => format!("Added {name} to your materials (Materials workspace, under Yours)."),
             Err(e) => format!("Couldn't add {name}: {e:#}"),
@@ -6829,6 +6840,74 @@ impl UmberApp {
             },
             self.now,
         ));
+    }
+
+    /// Tags or a folder for one of your materials.
+    fn retag_modal(&mut self, ctx: &egui::Context) {
+        let Some((name, mut text, folder)) = self.retagging.clone() else { return };
+        let mut done = None;
+        let folders: Vec<String> = {
+            let mut f: Vec<String> = self.my_materials.iter().map(|m| m.folder.clone()).filter(|f| !f.is_empty()).collect();
+            f.sort();
+            f.dedup();
+            f
+        };
+        let modal = egui::Modal::new(egui::Id::unique("retag")).frame(theme::panel_frame().inner_margin(Margin::same(20))).show(ctx, |ui| {
+            ui.set_width(360.0);
+            let title = if folder { format!("Which folder is {name} in?") } else { format!("Tags for {name}") };
+            ui.label(egui::RichText::new(title).font(theme::semibold(16.0)));
+            ui.add_space(4.0);
+            let note = if folder { "Your materials are shown in their folders under Yours. Leave it empty for none." } else { "Words to find it by, with commas between: metal, worn, sci-fi. They show as filters on the shelf." };
+            ui.label(egui::RichText::new(note).color(TEXT_2));
+            ui.add_space(10.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(if folder { "Folder" } else { "metal, worn" }).desired_width(f32::INFINITY));
+            if ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                done = Some(true);
+            }
+            if folder && !folders.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for f in &folders {
+                        if widgets::button(ui, f, false, 26.0).clicked() {
+                            text = f.clone();
+                        }
+                    }
+                });
+            }
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if widgets::button(ui, "Done", true, 34.0).clicked() {
+                    done = Some(true);
+                }
+                if widgets::button(ui, "Cancel", false, 34.0).clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        match done {
+            None => self.retagging = Some((name, text, folder)),
+            Some(keep) => {
+                self.retagging = None;
+                if keep && let Some(mut m) = self.my_materials.iter().find(|m| m.name == name).cloned() {
+                    if folder {
+                        m.folder = text.trim().to_owned();
+                    } else {
+                        m.tags = library::parse_tags(&text);
+                    }
+                    if let Err(e) = library::save(&m) {
+                        self.toast = Some((format!("Couldn't change {name}: {e:#}"), self.now));
+                    }
+                    self.my_materials = library::load();
+                }
+            }
+        }
     }
 
     /// "Add to your materials?" for each shared material dropped or opened.
@@ -7137,7 +7216,8 @@ impl UmberApp {
             self.save_name = None;
         }
         if save_now && let Some(name) = self.save_name.take() {
-            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone() };
+            let old = self.my_materials.iter().find(|m| m.name.trim() == name.trim()).cloned().unwrap_or_default();
+            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone(), tags: old.tags, folder: old.folder };
             let msg = match library::save(&saved) {
                 Ok(()) => format!("Saved {} to your materials.", saved.name),
                 Err(e) => format!("Couldn't save the material: {e:#}"),
@@ -7162,6 +7242,8 @@ impl UmberApp {
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
         let (mut chosen, mut paint, mut fill, mut generator) = (None, false, false, false);
         let (mut edit, mut forget, mut share) = (None, None, None);
+        // Tags or a folder to change: the material's name, the text, and whether it's the folder.
+        let mut retag: Option<(String, String, bool)> = None;
         let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
@@ -7169,85 +7251,178 @@ impl UmberApp {
                 ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
                 ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(TEXT_2));
                 ui.add_space(10.0);
+                // Find one: by name or tag, or narrowed to favourites or a tag.
+                let tags: Vec<String> = {
+                    let mut t: Vec<String> = materials::Material::ALL.iter().flat_map(|m| m.tags().iter().map(|s| s.to_string())).collect();
+                    t.extend(self.my_materials.iter().flat_map(|m| m.tags.iter().cloned()));
+                    t.sort();
+                    t.dedup();
+                    t
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.shelf_search).hint_text("Search materials").desired_width(170.0).min_size(egui::vec2(0.0, 26.0)));
+                    let mut all = self.shelf_filter.is_empty();
+                    if widgets::chip(ui, "All", &mut all).clicked() {
+                        self.shelf_filter.clear();
+                    }
+                    let mut fav = self.shelf_filter == "★";
+                    if widgets::chip(ui, "★ Favourites", &mut fav).on_hover_text("Right-click a material to make it a favourite").clicked() {
+                        self.shelf_filter = if fav { "★".into() } else { String::new() };
+                    }
+                    for t in &tags {
+                        let mut on = self.shelf_filter == *t;
+                        if widgets::chip(ui, t, &mut on).clicked() {
+                            self.shelf_filter = if on { t.clone() } else { String::new() };
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                // Every material as a tile, sorted into sections.
+                struct Tile {
+                    key: String,
+                    name: String,
+                    src: Source,
+                    tags: Vec<String>,
+                    mine: Option<library::Saved>,
+                    starter: Option<materials::Material>,
+                }
+                let mut tiles: Vec<Tile> = materials::Material::ALL
+                    .iter()
+                    .map(|m| Tile {
+                        key: format!("starter:{}", m.name()),
+                        name: m.name().to_owned(),
+                        src: Source::Material(*m),
+                        tags: m.tags().iter().map(|t| t.to_string()).collect(),
+                        mine: None,
+                        starter: Some(*m),
+                    })
+                    .collect();
+                tiles.extend(self.my_materials.iter().map(|m| Tile {
+                    key: format!("mine:{}", m.name),
+                    name: m.name.clone(),
+                    src: Source::Graph(m.graph.clone()),
+                    tags: m.tags.clone(),
+                    mine: Some(m.clone()),
+                    starter: None,
+                }));
+                let query = self.shelf_search.trim().to_lowercase();
+                let filter = self.shelf_filter.clone();
+                let favourites = self.favourites.clone();
+                let shown = |t: &Tile| {
+                    // From the start of a word, so "rus" finds rust but not brushed steel.
+                    let name = t.name.to_lowercase();
+                    let words_match = query.is_empty()
+                        || name.starts_with(&query)
+                        || name.split([' ', '-']).any(|w| w.starts_with(&query))
+                        || t.tags.iter().any(|g| g.starts_with(&query));
+                    let filter_match = filter.is_empty() || (filter == "★" && favourites.contains(&t.key)) || t.tags.contains(&filter);
+                    words_match && filter_match
+                };
+                let narrowed = !query.is_empty() || !filter.is_empty();
+                let mut sections: Vec<(String, Vec<&Tile>)> = Vec::new();
+                if narrowed {
+                    let found: Vec<&Tile> = tiles.iter().filter(|t| shown(t)).collect();
+                    sections.push((if found.is_empty() { "Nothing matches".to_owned() } else { format!("Found {}", found.len()) }, found));
+                } else {
+                    let favs: Vec<&Tile> = tiles.iter().filter(|t| favourites.contains(&t.key)).collect();
+                    if !favs.is_empty() {
+                        sections.push(("Favourites".into(), favs));
+                    }
+                    sections.push(("Starters".into(), tiles.iter().filter(|t| t.starter.is_some()).collect()));
+                    let mut folders: Vec<String> = self.my_materials.iter().map(|m| m.folder.clone()).collect();
+                    folders.sort();
+                    folders.dedup();
+                    for f in folders {
+                        let here: Vec<&Tile> = tiles.iter().filter(|t| t.mine.as_ref().is_some_and(|m| m.folder == f)).collect();
+                        sections.push((if f.is_empty() { "Yours".to_owned() } else { format!("Yours: {f}") }, here));
+                    }
+                }
                 let cols = ((width + 10.0) / 98.0).floor().max(3.0) as usize;
                 let side = ((width - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
-                for row in materials::Material::ALL.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        for m in row {
-                            let src = Source::Material(*m);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-                                if let Some(t) = self.texture_thumb(&src) {
-                                    egui::Image::new((t.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
-                                }
-                                let on = self.brush.texture.as_ref() == Some(&src);
-                                if on {
-                                    ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
-                                } else if resp.hovered() {
-                                    ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
-                                }
-                                ui.label(egui::RichText::new(m.name()).color(if on { TEXT } else { TEXT_2 }).size(12.0));
-                                if widgets::tapped(&resp) {
-                                    chosen = Some(src);
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("Export to share…").clicked() {
-                                        share = Some(library::Saved { name: m.name().to_owned(), graph: graph::Graph::of_material(*m) });
-                                        ui.close();
-                                    }
-                                });
-                            });
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-                if !self.my_materials.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Yours").font(theme::medium(13.0)).color(TEXT_2));
-                    ui.add_space(4.0);
-                    let mine = self.my_materials.clone();
-                    for row in mine.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            for m in row {
-                                let src = Source::Graph(m.graph.clone());
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-                                    if let Some(t) = self.texture_thumb(&src) {
-                                        egui::Image::new((t.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
-                                    }
-                                    let on = self.brush.texture.as_ref() == Some(&src);
-                                    if on {
-                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
-                                    }
-                                    ui.add(egui::Label::new(egui::RichText::new(&m.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate()).on_hover_text(&m.name);
-                                    let resp = resp.on_hover_text("Right-click (or hold) to edit, share or remove it");
-                                    if widgets::tapped(&resp) {
-                                        chosen = Some(src);
-                                    }
-                                    resp.context_menu(|ui| {
-                                        if ui.button("Edit in the graph").clicked() {
-                                            edit = Some(m.graph.clone());
-                                            ui.close();
+                let mut star = None;
+                egui::ScrollArea::vertical().max_height((vp.height() - 260.0).max(240.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    for (heading, list) in &sections {
+                        ui.label(egui::RichText::new(heading).font(theme::medium(13.0)).color(TEXT_2));
+                        ui.add_space(4.0);
+                        for row in list.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                for t in row {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                                        if let Some(tex) = self.texture_thumb(&t.src) {
+                                            egui::Image::new((tex.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
                                         }
-                                        if ui.button("Export to share…").clicked() {
-                                            share = Some(m.clone());
-                                            ui.close();
+                                        let on = self.brush.texture.as_ref() == Some(&t.src);
+                                        if on {
+                                            ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
                                         }
-                                        if ui.button("Remove from your materials").clicked() {
-                                            forget = Some(m.name.clone());
-                                            ui.close();
+                                        let fav = favourites.contains(&t.key);
+                                        if fav {
+                                            ui.painter().text(rect.right_top() + egui::vec2(-8.0, 8.0), Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), ACCENT);
                                         }
+                                        ui.add(egui::Label::new(egui::RichText::new(&t.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate());
+                                        let hover = if t.tags.is_empty() { t.name.clone() } else { format!("{}\n{}", t.name, t.tags.join(", ")) };
+                                        let resp = resp.on_hover_text(format!("{hover}\nRight-click (or hold) for favourite, share and more"));
+                                        if widgets::tapped(&resp) {
+                                            chosen = Some(t.src.clone());
+                                        }
+                                        resp.context_menu(|ui| {
+                                            if ui.button(if fav { "Remove from favourites" } else { "Add to favourites" }).clicked() {
+                                                star = Some(t.key.clone());
+                                                ui.close();
+                                            }
+                                            if ui.button("Export to share…").clicked() {
+                                                share = Some(match (&t.mine, t.starter) {
+                                                    (Some(m), _) => m.clone(),
+                                                    (None, Some(m)) => library::Saved {
+                                                        name: m.name().to_owned(),
+                                                        graph: graph::Graph::of_material(m),
+                                                        tags: t.tags.clone(),
+                                                        ..Default::default()
+                                                    },
+                                                    _ => return,
+                                                });
+                                                ui.close();
+                                            }
+                                            if let Some(m) = &t.mine {
+                                                ui.separator();
+                                                if ui.button("Edit in the graph").clicked() {
+                                                    edit = Some(m.graph.clone());
+                                                    ui.close();
+                                                }
+                                                if ui.button("Tags…").clicked() {
+                                                    retag = Some((m.name.clone(), m.tags.join(", "), false));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Move to a folder…").clicked() {
+                                                    retag = Some((m.name.clone(), m.folder.clone(), true));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Remove from your materials").clicked() {
+                                                    forget = Some(m.name.clone());
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                     });
-                                });
-                            }
-                        });
-                        ui.add_space(6.0);
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+                if let Some(key) = star {
+                    if !self.favourites.remove(&key) {
+                        self.favourites.insert(key);
+                    }
+                    if let Err(e) = library::set_favourites(&self.favourites) {
+                        self.toast = Some((format!("Couldn't keep your favourites: {e:#}"), self.now));
                     }
                 }
                 ui.add_space(4.0);
@@ -7294,6 +7469,9 @@ impl UmberApp {
         }
         if let Some(m) = share {
             self.export_material(m);
+        }
+        if retag.is_some() {
+            self.retagging = retag;
         }
         if let Some(name) = forget {
             if let Err(e) = library::remove(&name) {
@@ -7629,6 +7807,7 @@ impl eframe::App for UmberApp {
         }
         self.save_changes_modal(&ctx);
         self.offered_material_modal(&ctx);
+        self.retag_modal(&ctx);
 
         // Anything the panels changed becomes one undo step once the pointer lets go.
         if !ctx.input(|i| i.pointer.any_down()) {
