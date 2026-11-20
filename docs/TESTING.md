@@ -72,6 +72,20 @@ UMBER_RECOVERY_DIR=$PWD/target/proj/recovery scripts/capture.sh scripts/captures
 Things Xvfb cannot show (the Huion pen itself, presenting to a real monitor) go to the user as
 a hand-off.
 
+## Captures that lag
+
+- On bigger models (the torus knot) the debug build is too slow for shots to keep up: run with
+  `BIN=target/release/umber`.
+- A shot can show the frame before the last click or key. Move the pointer and pause before a
+  `shot` so egui draws again.
+- The command palette is the steady way to reach things in a script: type the command's name
+  and press Return (twice is safe; a second Return does nothing once it has closed).
+- First-run tips appear where clicks often land (the Select tool's, the UV workspace's): click
+  **Got it** first.
+- Windows builds: `scripts/windows.sh`, then run the .exe under Wine with its own
+  `WINEPREFIX` (it draws on the RTX through Vulkan). Godot can load exported shaders headless:
+  `Godot --headless --path <project> -s check.gd`.
+
 ## Unit tests
 
 `cargo test`. The pressure curve and XInput2 fixed-point maths are in `src/pen.rs`; unwrap,
