@@ -238,8 +238,13 @@ struct BrushSettings {
     decal_gap: f32,
     /// Laid on facing the way you look, rather than facing out of the surface.
     decal_from_view: bool,
-    /// Paint the other side too, mirrored across the model's middle.
+    /// Before several mirrors: the one axis mirrored. Read from older settings only.
+    #[serde(skip_serializing)]
     mirror: Option<Axis>,
+    /// Paint the mirror images too, across each axis in the mask (x 1, y 2, z 4)...
+    mirror_axes: u8,
+    /// ...through this point, or the model's middle when unset.
+    mirror_centre: Option<[f32; 3]>,
     /// How the Select tool picks, and what a new pick does to the selection there.
     select_shape: selection::Shape,
     select_combine: selection::Combine,
@@ -299,6 +304,8 @@ impl Default for BrushSettings {
             decal_gap: 1.0,
             decal_from_view: false,
             mirror: None,
+            mirror_axes: 0,
+            mirror_centre: None,
             select_shape: selection::Shape::Rectangle,
             select_combine: selection::Combine::New,
             feather: 0.0,
@@ -342,6 +349,10 @@ pub(crate) enum Axis {
 }
 
 impl Axis {
+    fn bit(self) -> u8 {
+        1 << self.index()
+    }
+
     fn index(self) -> usize {
         match self {
             Axis::X => 0,
@@ -661,6 +672,8 @@ pub struct UmberApp {
     save_name: Option<String>,
     /// A placement slider is held: its changes so far are one undo step.
     placing: bool,
+    /// The next tap on the model sets where the mirrors cross.
+    picking_mirror_centre: bool,
     focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
@@ -843,6 +856,7 @@ impl UmberApp {
             my_materials: library::load(),
             save_name: None,
             placing: false,
+            picking_mirror_centre: false,
             focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
@@ -2109,7 +2123,8 @@ impl UmberApp {
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
             Cmd::Generator => self.generator.is_some(),
-            Cmd::Mirror(axis) => self.brush.mirror == Some(axis),
+            Cmd::Mirror(axis) => self.mirror_mask() & axis.bit() != 0,
+            Cmd::MirrorCentre => self.picking_mirror_centre,
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
@@ -2219,7 +2234,20 @@ impl UmberApp {
                     }),
                 };
             }
-            Cmd::Mirror(axis) => self.brush.mirror = if self.brush.mirror == Some(axis) { None } else { Some(axis) },
+            Cmd::Mirror(axis) => self.toggle_mirror(axis),
+            Cmd::MirrorCentre => {
+                self.picking_mirror_centre = !self.picking_mirror_centre;
+                if self.picking_mirror_centre {
+                    if self.mirror_mask() == 0 {
+                        self.toggle_mirror(Axis::X);
+                    }
+                    self.toast = Some(("Tap the model where the mirrors should cross.".into(), self.now));
+                }
+            }
+            Cmd::MirrorMiddle => {
+                self.brush.mirror_centre = None;
+                self.picking_mirror_centre = false;
+            }
             Cmd::FillNewLayer => self.fill_new_layer(),
             Cmd::ImportImages => self.import_dialog(),
             Cmd::Turntable => self.turntable = !self.turntable,
@@ -2661,6 +2689,16 @@ impl UmberApp {
             if let Some(origin) = origin {
                 let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
+                    _ if self.picking_mirror_centre => {
+                        match self.surface_at(origin, rect) {
+                            Some((at, ..)) => {
+                                self.brush.mirror_centre = Some(at.to_array());
+                                self.picking_mirror_centre = false;
+                                self.toast = Some(("The mirrors cross here now. Middle puts them back.".into(), self.now));
+                            }
+                            None => self.toast = Some(("Tap on the model to put the mirrors' centre there.".into(), self.now)),
+                        }
+                    }
                     Tool::Clone if ctrl => {
                         self.clone_from = Some(origin);
                         self.toast = Some(("Cloning from here. Paint somewhere else to copy it.".into(), self.now));
@@ -2815,6 +2853,31 @@ impl UmberApp {
                 p.circle_stroke(now_from, 9.0, Stroke::new(w, c));
                 p.line_segment([now_from - egui::vec2(14.0, 0.0), now_from + egui::vec2(14.0, 0.0)], Stroke::new(w, c));
                 p.line_segment([now_from - egui::vec2(0.0, 14.0), now_from + egui::vec2(0.0, 14.0)], Stroke::new(w, c));
+            }
+        }
+        // Where the mirrors cross, once it's been moved off the middle: a diamond, with a short
+        // line along each mirrored axis.
+        if in_paint
+            && self.brush.mirror_centre.is_some()
+            && self.mirror_mask() != 0
+            && let Some(at) = (self.to_screen(rect))(self.mirror_centre())
+        {
+            let p = ui.painter_at(rect);
+            let to_screen = self.to_screen(rect);
+            let size = self.model_size() * 0.08;
+            for (c, w) in [(Color32::from_black_alpha(170), 3.5), (ACCENT, 1.5)] {
+                for axis in [Axis::X, Axis::Y, Axis::Z] {
+                    if self.mirror_mask() & axis.bit() != 0 {
+                        let mut d = Vec3::ZERO;
+                        d[axis.index()] = size;
+                        if let (Some(a), Some(b)) = (to_screen(self.mirror_centre() - d), to_screen(self.mirror_centre() + d)) {
+                            p.line_segment([a, b], Stroke::new(w, c));
+                        }
+                    }
+                }
+                let r = 6.0;
+                let pts = vec![at + egui::vec2(0.0, -r), at + egui::vec2(r, 0.0), at + egui::vec2(0.0, r), at + egui::vec2(-r, 0.0)];
+                p.add(egui::Shape::closed_line(pts, Stroke::new(w, c)));
             }
         }
         if in_paint && self.tool == Tool::Select && self.brush.select_shape != Shape::Quick && response.hovered() && !hand {
@@ -3012,6 +3075,27 @@ impl UmberApp {
     }
 
     /// What the brush lays down, before the tool decides on mode and target.
+    /// The axes mirrored, as a mask (x 1, y 2, z 4), counting an older single-axis setting.
+    fn mirror_mask(&self) -> u8 {
+        self.brush.mirror_axes | self.brush.mirror.map_or(0, Axis::bit)
+    }
+
+    /// Where the mirrors cross: the point picked on the model, or its middle.
+    fn mirror_centre(&self) -> Vec3 {
+        if let Some(c) = self.brush.mirror_centre {
+            return Vec3::from(c);
+        }
+        self.mesh.as_ref().map_or(Vec3::ZERO, |m| {
+            let (lo, hi) = m.bounds();
+            (lo + hi) * 0.5
+        })
+    }
+
+    fn toggle_mirror(&mut self, axis: Axis) {
+        self.brush.mirror_axes = self.mirror_mask() ^ axis.bit();
+        self.brush.mirror = None;
+    }
+
     fn paint_values(&self) -> brush::Paint {
         let c = self.primary;
         let b = &self.brush;
@@ -3032,11 +3116,7 @@ impl UmberApp {
             square: false,
             source: None,
             smear: false,
-            mirror: self.brush.mirror.and_then(|axis| {
-                let (lo, hi) = self.mesh.as_ref()?.bounds();
-                let k = axis.index();
-                Some((k as u32 + 1, (lo[k] + hi[k]) * 0.5))
-            }),
+            mirror: (self.mirror_mask() != 0).then(|| (self.mirror_mask() as u32, self.mirror_centre().to_array())),
         }
     }
 
@@ -5516,14 +5596,30 @@ impl UmberApp {
         widgets::vdivider(ui, 24.0);
         self.reach_controls(ui, false);
         widgets::vdivider(ui, 24.0);
-        let mut on = self.brush.mirror.is_some();
-        let tip = format!("{}\nPaint the other side too, mirrored across the model's middle", commands::tip(Cmd::Mirror(Axis::X)));
+        let mask = self.mirror_mask();
+        let mut on = mask != 0;
+        let tip = format!("{}\nPaint the other side too, mirrored across the model's middle or a point you pick", commands::tip(Cmd::Mirror(Axis::X)));
         if widgets::chip(ui, "Mirror", &mut on).on_hover_text(tip).clicked() {
-            self.brush.mirror = on.then_some(Axis::X);
+            self.brush.mirror_axes = if on { Axis::X.bit() } else { 0 };
+            self.brush.mirror = None;
+            self.picking_mirror_centre &= on;
         }
-        if let Some(mut axis) = self.brush.mirror {
-            if widgets::segmented(ui, &mut axis, &[(Axis::X, "X"), (Axis::Y, "Y"), (Axis::Z, "Z")], 28.0) {
-                self.brush.mirror = Some(axis);
+        if mask != 0 {
+            // Any of the three, together: X and Z paint four ways.
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                let mut lit = mask & axis.bit() != 0;
+                let label = ["X", "Y", "Z"][axis.index()];
+                if widgets::chip(ui, label, &mut lit).on_hover_text(commands::get(Cmd::Mirror(axis)).about).clicked() {
+                    self.toggle_mirror(axis);
+                }
+            }
+            let mut picking = self.picking_mirror_centre;
+            let label = if self.brush.mirror_centre.is_some() { "Centre: picked" } else { "Centre: middle" };
+            if widgets::chip(ui, label, &mut picking).on_hover_text(commands::get(Cmd::MirrorCentre).about).clicked() {
+                self.run(Cmd::MirrorCentre);
+            }
+            if self.brush.mirror_centre.is_some() && widgets::button(ui, "Middle", false, 28.0).on_hover_text(commands::get(Cmd::MirrorMiddle).about).clicked() {
+                self.run(Cmd::MirrorMiddle);
             }
         }
     }

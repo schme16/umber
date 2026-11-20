@@ -81,8 +81,9 @@ pub struct Paint {
     pub source: Option<[f32; 2]>,
     /// Smear the source along `source` rather than copying it from there.
     pub smear: bool,
-    /// Paint the mirror image too: across x (1), y (2) or z (3) = the plane given.
-    pub mirror: Option<(u32, f32)>,
+    /// Paint the mirror images too: across each axis in the mask (x 1, y 2, z 4) through the
+    /// point given, and every combination of them, so x and z together paint four ways.
+    pub mirror: Option<(u32, [f32; 3])>,
 }
 
 /// How the grain is laid on.
@@ -152,6 +153,8 @@ struct Uniforms {
     along: [f32; 4],
     /// The texture's shift, in repeats; unused.
     shift: [f32; 4],
+    /// The mirror's centre, then its axes as a mask (0 for none).
+    mirror: [f32; 4],
 }
 
 struct Active {
@@ -550,10 +553,10 @@ impl BrushEngine {
         let size = [view.size[0].max(1), view.size[1].max(1)];
         let mut u = Uniforms {
             view_proj: view.view_proj.to_cols_array_2d(),
-            eye: view.eye.extend(paint.mirror.map_or(0.0, |(_, plane)| plane)).to_array(),
+            eye: view.eye.extend(0.0).to_array(),
             target: [size[0] as f32, size[1] as f32, 0.0, paint.mode as u32 as f32],
             colour: [paint.colour[0], paint.colour[1], paint.colour[2], 1.0],
-            material: [paint.material[0], paint.material[1], paint.material[2], paint.mirror.map_or(0.0, |(axis, _)| axis as f32)],
+            material: [paint.material[0], paint.material[1], paint.material[2], 0.0],
             channels: paint.channels.map(|c| if c { 1.0 } else { 0.0 }),
             shape: {
                 let maps = if paint.decal {
@@ -580,6 +583,7 @@ impl BrushEngine {
                 [tip, crate::brush_tip::TIP as f32, repeat, depth]
             },
             shift: paint.texture.map_or([0.0; 4], |t| [t.offset[0], t.offset[1], 0.0, 0.0]),
+            mirror: paint.mirror.map_or([0.0; 4], |(mask, c)| [c[0], c[1], c[2], mask as f32]),
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));

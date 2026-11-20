@@ -33,6 +33,8 @@ struct Stroke {
     along: vec4<f32>,
     // The brush texture's shift across and up, in repeats.
     shift: vec4<f32>,
+    // Mirroring: the centre, then which axes as a mask (x 1, y 2, z 4).
+    mirror: vec4<f32>,
 };
 
 struct Dab {
@@ -284,7 +286,9 @@ fn through_grain(m: f32, g: f32) -> f32 {
 
 /// Can the camera see `world`? Compares its distance from the eye with the nearest surface
 /// in the distance buffer at the four pixels around where it lands.
-fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
+/// With `on_surface`, it must also lie on that nearest surface rather than in empty space in
+/// front of it: a mirror image off the side of the model isn't a place paint can go.
+fn visible(world: vec3<f32>, px: vec2<f32>, on_surface: bool) -> bool {
     if (flat()) {
         return true;
     }
@@ -294,7 +298,8 @@ fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
     let p0 = vec2<i32>(floor(px - vec2<f32>(0.5)));
     for (var k = 0; k < 4; k++) {
         let p = clamp(p0 + vec2<i32>(k & 1, k >> 1), vec2<i32>(0), size - vec2<i32>(1));
-        if (d <= textureLoad(dist, p, 0).r + tol) {
+        let surface = textureLoad(dist, p, 0).r;
+        if (d <= surface + tol && (!on_surface || d >= surface - 3.0 * tol)) {
             return true;
         }
     }
@@ -304,7 +309,7 @@ fn visible(world: vec3<f32>, px: vec2<f32>) -> bool {
 /// How much of this frame's dabs reach a texel placed at `at` on screen (its point on the
 /// model, `world`, facing `n`), starting from stroke value `m`: the new value, and 1 if any dab
 /// touched it.
-fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32) -> vec2<f32> {
+fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32, mirrored: bool) -> vec2<f32> {
     var m = m_in;
     let cp = s.view_proj * vec4<f32>(at, 1.0);
     if (cp.w <= 0.0) {
@@ -355,7 +360,7 @@ fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32) -> v
         }
         if (!checked) {
             // Only the first dab that reaches the texel pays for the visibility test.
-            if (!visible(world, px)) {
+            if (!visible(world, px, mirrored)) {
                 return vec2<f32>(m_in, 0.0);
             }
             checked = true;
@@ -384,17 +389,27 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
     }
 
     let n = normalize(i.normal);
-    var r = reach(placed(i), i.world, n, m, fp);
-    // Symmetry: the texel also takes paint laid on its mirror image across the model's middle.
-    let axis = u32(s.material.w + 0.5);
-    if (axis > 0u && !flat()) {
-        var w = i.world;
-        var nn = n;
-        w[axis - 1u] = 2.0 * s.eye.w - w[axis - 1u];
-        nn[axis - 1u] = -nn[axis - 1u];
-        let r2 = reach(w, w, nn, r.x, fp);
-        if (r2.y > 0.5) {
-            r = vec2<f32>(r2.x, 1.0);
+    var r = reach(placed(i), i.world, n, m, fp, false);
+    // Symmetry: the texel also takes paint laid on its mirror images, across each chosen
+    // axis through the centre and every combination of them.
+    let axes = u32(s.mirror.w + 0.5);
+    if (axes > 0u && !flat()) {
+        for (var k = 1u; k < 8u; k++) {
+            if ((k & axes) != k) {
+                continue;
+            }
+            var w = i.world;
+            var nn = n;
+            for (var a = 0u; a < 3u; a++) {
+                if ((k & (1u << a)) != 0u) {
+                    w[a] = 2.0 * s.mirror[a] - w[a];
+                    nn[a] = -nn[a];
+                }
+            }
+            let r2 = reach(w, w, nn, r.x, fp, true);
+            if (r2.y > 0.5) {
+                r = vec2<f32>(r2.x, 1.0);
+            }
         }
     }
     return select(-1.0, r.x, r.y > 0.5);
