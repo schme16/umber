@@ -520,6 +520,8 @@ impl UmberApp {
             stats,
         };
         project::sweep_recovery_dir();
+        // The last session's brush may paint with a texture; load it, or fall back to colour.
+        app.sync_brush_texture();
         if let Some(path) = initial_file {
             app.open_now(&path);
         }
@@ -2017,6 +2019,23 @@ impl UmberApp {
     fn choose_texture(&mut self, source: Source) {
         match self.texture_pixels(&source) {
             Ok(px) => {
+                // Say what a texture set brought, when it's newly picked.
+                // Say what a texture set brought, when it's newly picked, and switch on the
+                // channels its maps paint.
+                if !px.found.is_empty() && self.brush.texture.as_ref() != Some(&source) {
+                    let name = source.name(&[]);
+                    let b = &mut self.brush;
+                    let height = px.found.iter().any(|f| f.starts_with("height"));
+                    let mut on = Vec::new();
+                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal")] {
+                        if has && !*flag {
+                            *flag = true;
+                            on.push(label);
+                        }
+                    }
+                    let switched = if on.is_empty() { String::new() } else { format!(" Switched on {}.", on.join(" and ")) };
+                    self.toast = Some((format!("Painting with {name}: {}.{switched}", px.found.join(", ")), self.now));
+                }
                 let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
                 self.brush_engine.set_texture(&gpu);
                 let thumb = self.ctx.load_texture("brush texture", brush_texture::thumbnail(&px.colour, 64), egui::TextureOptions::LINEAR);
@@ -2446,12 +2465,24 @@ impl UmberApp {
                         "Turn on Height in the brush bar to paint it"
                     };
 
+                    let maps = if self.texture_paint().is_some() { self.brush_engine.texture_maps() } else { [false; 2] };
                     let b = &mut self.brush;
-                    for (on, label, value, tip) in [
-                        (b.paint_rough, "Roughness", &mut b.rough, "Turn on Rough in the brush bar to paint it"),
-                        (b.paint_metal, "Metalness", &mut b.metal, "Turn on Metal in the brush bar to paint it"),
-                        (b.paint_height, "Height", &mut b.height, height_tip),
+                    for (on, map, label, value, tip) in [
+                        (b.paint_rough, maps[0], "Roughness", &mut b.rough, "Turn on Rough in the brush bar to paint it"),
+                        (b.paint_metal, maps[1], "Metalness", &mut b.metal, "Turn on Metal in the brush bar to paint it"),
+                        (b.paint_height, false, "Height", &mut b.height, height_tip),
                     ] {
+                        if map {
+                            // The texture's own map paints this; the slider has nothing to say.
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(label).color(TEXT_2));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let text = if on { "From the texture" } else { "Off (Rough/Metal in the brush bar)" };
+                                    ui.label(egui::RichText::new(text).color(TEXT_3));
+                                });
+                            });
+                            continue;
+                        }
                         ui.add_enabled_ui(on, |ui| {
                             let r = labelled_slider(ui, label, value, 0.0..=1.0, w, |v| format!("{v:.2}"));
                             r.on_disabled_hover_text(tip);

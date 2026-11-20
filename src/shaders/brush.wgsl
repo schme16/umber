@@ -19,7 +19,8 @@ struct Stroke {
     material: vec4<f32>,
     // Channels the brush paints: colour, rough, metal, height (0 or 1).
     channels: vec4<f32>,
-    // Hardness, fill opacity, unused, unused.
+    // Hardness, fill opacity, then whether the brush texture's roughness and metalness replace
+    // the brush's own (0 or 1).
     shape: vec4<f32>,
     // Brush texture: projection (0 none, 1 surface, 2 UV, 3 view), repeats per unit, then the
     // cosine and sine of its rotation.
@@ -75,10 +76,13 @@ fn vs_uv(v: VsIn) -> UvOut {
 
 // ---------------------------------------------------------------- brush texture
 
-/// What the brush lays down at a texel: colour with alpha (how much of it lands), and height.
+/// What the brush lays down at a texel: colour with alpha (how much of it lands), height,
+/// roughness and metalness.
 struct Ink {
     colour: vec4<f32>,
     height: f32,
+    rough: f32,
+    metal: f32,
 };
 
 fn turn(c: vec2<f32>) -> vec2<f32> {
@@ -90,7 +94,10 @@ fn turn(c: vec2<f32>) -> vec2<f32> {
 fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
     var k: Ink;
     k.colour = textureSampleGrad(brush_colour, brush_sampler, turn(c), turn(dx), turn(dy));
-    k.height = textureSampleGrad(brush_height, brush_sampler, turn(c), turn(dx), turn(dy)).r;
+    let surface = textureSampleGrad(brush_height, brush_sampler, turn(c), turn(dx), turn(dy));
+    k.height = surface.r;
+    k.rough = surface.g;
+    k.metal = surface.b;
     return k;
 }
 
@@ -116,6 +123,8 @@ fn ink(i: UvOut) -> Ink {
     var k: Ink;
     k.colour = vec4<f32>(s.colour.rgb, 1.0);
     k.height = 1.0;
+    k.rough = s.material.x;
+    k.metal = s.material.y;
     if (mode == 1u) {
         // Three projections blended by which way the surface faces. Up stays up on walls.
         var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
@@ -125,6 +134,8 @@ fn ink(i: UvOut) -> Ink {
         let c = ink_at(vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
         k.colour = a.colour * w.x + b.colour * w.y + c.colour * w.z;
         k.height = a.height * w.x + b.height * w.y + c.height * w.z;
+        k.rough = a.rough * w.x + b.rough * w.y + c.rough * w.z;
+        k.metal = a.metal * w.x + b.metal * w.y + c.metal * w.z;
     } else if (mode == 2u) {
         k = ink_at(u, dux, duy);
     } else if (mode == 3u) {
@@ -253,7 +264,11 @@ fn fs_layer(i: UvOut) -> LayerOut {
     }
     // Where the texture is see-through, the brush lays nothing down.
     let a = clamp(m * k.colour.a * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
-    let material = vec3<f32>(s.material.xy, ink_height(k));
+    // A texture set's roughness and metal maps stand in for the sliders.
+    let textured = u32(s.tex.x) != 0u;
+    let rough = select(s.material.x, k.rough, textured && s.shape.z > 0.5);
+    let metal = select(s.material.y, k.metal, textured && s.shape.w > 0.5);
+    let material = vec3<f32>(rough, metal, ink_height(k));
     // Lay the paint over what was there: coverage adds, values mix by coverage.
     let ca = a.x + bc.a * (1.0 - a.x);
     let rgb = (k.colour.rgb * a.x + bc.rgb * bc.a * (1.0 - a.x)) / max(ca, 1e-5);

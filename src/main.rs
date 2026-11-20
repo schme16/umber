@@ -15,6 +15,7 @@ mod project;
 mod renderer;
 mod stats;
 mod texset;
+mod texture_set;
 mod theme;
 mod unwrap;
 mod widgets;

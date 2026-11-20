@@ -139,8 +139,10 @@ pub struct BrushEngine {
     base: [(wgpu::Texture, wgpu::TextureView); 3],
     dist: Option<DistTarget>,
     no_dist: wgpu::TextureView,
-    /// The brush texture's colour and height.
+    /// The brush texture's colour and surface (height, roughness, metalness).
     texture: (wgpu::TextureView, wgpu::TextureView),
+    /// Whether the texture's roughness and metalness replace the brush's own.
+    texture_maps: [bool; 2],
     sampler: wgpu::Sampler,
     active: Option<Active>,
 }
@@ -320,7 +322,7 @@ impl BrushEngine {
         });
 
         let white = crate::mesh::Image { width: 1, height: 1, rgba: vec![255; 4] };
-        let plain = crate::brush_texture::GpuTexture::upload(device, queue, &crate::brush_texture::Pixels { colour: white.clone(), height: white });
+        let plain = crate::brush_texture::GpuTexture::upload(device, queue, &crate::brush_texture::Pixels::from_image(white));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("brush texture"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -347,6 +349,7 @@ impl BrushEngine {
             dist: None,
             no_dist: texture("no distance", DIST_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
             texture: (plain.colour, plain.height),
+            texture_maps: [false; 2],
             sampler,
             active: None,
         }
@@ -355,6 +358,12 @@ impl BrushEngine {
     /// The texture strokes paint with when [`Paint::texture`] is set.
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
+        self.texture_maps = texture.maps;
+    }
+
+    /// Whether the brush texture's roughness and metalness replace the brush's own.
+    pub fn texture_maps(&self) -> [bool; 2] {
+        self.texture_maps
     }
 
     /// Start a stroke on `target`: remember how it looks now and clear the stroke buffer.
@@ -396,7 +405,10 @@ impl BrushEngine {
             colour: [paint.colour[0], paint.colour[1], paint.colour[2], 1.0],
             material: [paint.material[0], paint.material[1], paint.material[2], 0.0],
             channels: paint.channels.map(|c| if c { 1.0 } else { 0.0 }),
-            shape: [paint.hardness, paint.fill_opacity, 0.0, 0.0],
+            shape: {
+                let maps = if paint.texture.is_some() { self.texture_maps } else { [false; 2] };
+                [paint.hardness, paint.fill_opacity, maps[0] as u32 as f32, maps[1] as u32 as f32]
+            },
             tex: match paint.texture {
                 Some(t) => [t.projection.code() as f32, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
                 None => [0.0, 1.0, 1.0, 0.0],

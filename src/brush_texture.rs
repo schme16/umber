@@ -2,8 +2,10 @@
 //! textures the model came with, and image files.
 //!
 //! A brush texture is two GPU textures with full mip chains: colour with alpha (where alpha is
-//! clear the brush lays nothing down, so a PNG with holes paints like a stencil) and height.
-//! Built-in patterns draw their own height; for images it is the brightness.
+//! clear the brush lays nothing down, so a PNG with holes paints like a stencil) and the surface:
+//! height, roughness, metalness. Built-in patterns draw their own height. An image that is part
+//! of a texture set (see [`crate::texture_set`]) brings its set's height (or normal map, turned
+//! into height), roughness and metal maps; a lone image's height is its brightness.
 
 use std::path::{Path, PathBuf};
 
@@ -106,11 +108,18 @@ impl Projection {
     }
 }
 
-/// A colour image and its height, both straight RGBA8 (height in every channel).
+/// A colour image and its surface, both straight RGBA8: height in red, then roughness and
+/// metalness where the set has maps for them.
 #[derive(Clone)]
 pub struct Pixels {
     pub colour: Image,
     pub height: Image,
+    /// Roughness and metalness come from the texture, not the brush's sliders.
+    pub rough_map: bool,
+    pub metal_map: bool,
+    /// The maps a texture set brought, in words ("height from the normal map"); empty for a
+    /// lone image or a pattern.
+    pub found: Vec<&'static str>,
 }
 
 impl Pixels {
@@ -127,27 +136,91 @@ impl Pixels {
             })
             .collect();
         let height = Image { width: colour.width, height: colour.height, rgba };
-        Self { colour, height }
+        Self { colour, height, rough_map: false, metal_map: false, found: Vec::new() }
     }
 }
 
-/// Read an image file for the brush.
+/// Read an image file for the brush, with the rest of its texture set if it has one.
 pub fn load_file(path: &Path) -> anyhow::Result<Pixels> {
-    let img = image::open(path)?.to_rgba8();
-    let (width, height) = img.dimensions();
-    anyhow::ensure!(width > 0 && height > 0, "the image is empty");
-    Ok(Pixels::from_image(Image { width, height, rgba: img.into_raw() }))
+    use crate::texture_set::{find_set, height_from_normals, read};
+    let Some(set) = find_set(path) else {
+        return Ok(Pixels::from_image(read(path, None)?));
+    };
+    let mut colour = read(set.colour.as_deref().unwrap_or(path), None)?;
+    let size = Some((colour.width, colour.height));
+    let mut px = Pixels::from_image(colour.clone());
+    if set.colour.is_some() {
+        px.found.push("colour");
+    }
+    if let Some(p) = &set.opacity {
+        let a = read(p, size)?;
+        for (c, o) in colour.rgba.chunks_exact_mut(4).zip(a.rgba.chunks_exact(4)) {
+            c[3] = ((c[3] as u16 * o[0] as u16) / 255) as u8;
+        }
+        px.colour = colour;
+        px.found.push("opacity");
+    }
+    let mut surface = px.height.rgba;
+    if let Some(p) = &set.height {
+        let h = read(p, size)?;
+        for (s, v) in surface.chunks_exact_mut(4).zip(h.rgba.chunks_exact(4)) {
+            s[0] = v[0];
+        }
+        px.found.push("height");
+    } else if let Some((p, dx)) = &set.normal {
+        let h = height_from_normals(&read(p, size)?, *dx);
+        for (s, v) in surface.chunks_exact_mut(4).zip(h) {
+            s[0] = (v * 255.0).round() as u8;
+        }
+        px.found.push("height from the normal map");
+    }
+    // Roughness and metal: their own maps first, then the packed AO/rough/metal map.
+    let arm = set.arm.as_deref().map(|p| read(p, size)).transpose()?;
+    let channel = |path: &Option<PathBuf>, arm_channel: usize, invert: bool| -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(match (path, &arm) {
+            (Some(p), _) => Some(read(p, size)?.rgba.chunks_exact(4).map(|v| if invert { 255 - v[0] } else { v[0] }).collect()),
+            (None, Some(a)) => Some(a.rgba.chunks_exact(4).map(|v| v[arm_channel]).collect()),
+            (None, None) => None,
+        })
+    };
+    let rough = match channel(&set.rough, 1, false)? {
+        Some(r) => Some(r),
+        None => channel(&set.gloss, 1, true)?,
+    };
+    if let Some(r) = rough {
+        for (s, v) in surface.chunks_exact_mut(4).zip(r) {
+            s[1] = v;
+        }
+        px.rough_map = true;
+        px.found.push("roughness");
+    }
+    if let Some(m) = channel(&set.metal, 2, false)? {
+        for (s, v) in surface.chunks_exact_mut(4).zip(m) {
+            s[2] = v;
+        }
+        px.metal_map = true;
+        px.found.push("metal");
+    }
+    px.height.rgba = surface;
+    Ok(px)
 }
 
 /// A brush texture on the GPU.
 pub struct GpuTexture {
     pub colour: wgpu::TextureView,
+    /// Height, roughness, metalness.
     pub height: wgpu::TextureView,
+    /// Roughness and metalness come from the texture, not the brush's sliders.
+    pub maps: [bool; 2],
 }
 
 impl GpuTexture {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, px: &Pixels) -> Self {
-        Self { colour: upload(device, queue, "brush texture", &px.colour), height: upload(device, queue, "brush texture height", &px.height) }
+        Self {
+            colour: upload(device, queue, "brush texture", &px.colour),
+            height: upload(device, queue, "brush texture surface", &px.height),
+            maps: [px.rough_map, px.metal_map],
+        }
     }
 }
 
@@ -231,7 +304,13 @@ fn draw_pattern(p: Pattern) -> Pixels {
             height.extend_from_slice(&[h, h, h, 255]);
         }
     }
-    Pixels { colour: Image { width: n, height: n, rgba: colour }, height: Image { width: n, height: n, rgba: height } }
+    Pixels {
+        colour: Image { width: n, height: n, rgba: colour },
+        height: Image { width: n, height: n, rgba: height },
+        rough_map: false,
+        metal_map: false,
+        found: Vec::new(),
+    }
 }
 
 fn to8(v: f32) -> u8 {

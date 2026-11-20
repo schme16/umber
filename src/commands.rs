@@ -186,7 +186,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::SwapColours, "Swap colours", G::Brush, &[key(Key::X)], "switch exchange primary secondary color foreground background", "Swap the front and back colours"),
     c(Cmd::ColourPanel, "Brush colour…", G::Brush, &[], "color pick choose hue palette wheel roughness metalness", "Choose the colour and material values the brush paints"),
     c(Cmd::BrushTexture, "Paint with a texture…", G::Brush, &[], "image picture photo pattern stamp stencil bricks wood planks tiles grunge dirt triplanar", "Paint a pattern or an image instead of one colour"),
-    c(Cmd::OpenBrushTexture, "Open texture image…", G::Brush, &[], "load png jpg jpeg photo picture file stamp stencil import", "Pick an image file for the brush to paint with"),
+    c(Cmd::OpenBrushTexture, "Open texture image…", G::Brush, &[], "load png jpg jpeg photo picture file stamp stencil import set material height normal roughness metal displacement bump detail ambientcg polyhaven", "Pick an image for the brush to paint with. Pick any map of a texture set and its height (or normal), roughness and metal maps come too"),
     c(Cmd::ReachAll, "Paint everything under the brush", G::Brush, &[], "reach all faces sides wrap around round over corners edges geometry", "Strokes reach every surface the brush covers, round corners too"),
     c(Cmd::ReachFace, "Paint one face only", G::Brush, &[], "reach face side surface contiguous stay inside edge edges corner corners stop going round bleed geometry limit restrict", "Strokes keep to the face they start on, stopping at sharp edges"),
     c(Cmd::PenSettings, "Pen pressure…", G::Brush, &[], "tablet stylus huion wacom curve sensitivity softness tilt", "Tune how pen pressure maps to the brush"),
