@@ -6425,6 +6425,7 @@ impl eframe::App for UmberApp {
         self.poll_maps(&ctx);
         self.poll_saves(&ctx);
         self.sync_brush_tip();
+        self.pen.feed_touches(&ctx);
         self.settle_mask_mode();
         self.settle_decal();
         if self.bake_pending && self.mesh.as_ref().is_some_and(|m| m.has_uvs) && self.renderer.mesh_draw(0).is_some() {

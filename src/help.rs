@@ -488,6 +488,13 @@ fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("UMBER_CONFIG_DIR") {
         return Some(PathBuf::from(dir));
     }
+    // Windows keeps settings in AppData, macOS in Application Support, Linux in ~/.config.
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Umber"));
+    }
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Umber"));
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

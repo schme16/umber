@@ -63,6 +63,28 @@ impl PenInput {
     pub fn status(&self) -> PenStatus {
         self.shared.lock().unwrap().clone()
     }
+
+    /// Pressure from the window system's own pen events, where there's no X11 to listen to
+    /// (Windows Ink and macOS send a pen as touches with a force). Call once a frame.
+    pub fn feed_touches(&self, ctx: &egui::Context) {
+        let force = ctx.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::Touch { force: Some(f), phase, .. } if *phase != egui::TouchPhase::End && *phase != egui::TouchPhase::Cancel => Some(*f),
+                _ => None,
+            })
+        });
+        if let Some(f) = force {
+            let mut st = self.shared.lock().unwrap();
+            // X11's own listener knows better when it's running.
+            if st.problem.is_some() || st.device.is_none() {
+                st.active = true;
+                st.sample.pressure = f.clamp(0.0, 1.0);
+                st.sample.touching = true;
+                st.device.get_or_insert_with(|| "Pen".to_owned());
+                st.levels = st.levels.max(1024);
+            }
+        }
+    }
 }
 
 /// How pressure maps to brush strength. Shared by every pressure-driven brush setting.
