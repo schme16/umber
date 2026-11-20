@@ -5324,10 +5324,11 @@ impl UmberApp {
                                     if widgets::tapped(&resp) {
                                         chosen = Some(src.clone());
                                     }
-                                    if names.contains_key(&match src {
-                                        decal::Source::File(p) => p.clone(),
-                                        _ => PathBuf::new(),
-                                    }) {
+                                    let removable = match src {
+                                        decal::Source::File(p) => self.decal_packs.iter().any(|k| !k.bundled && k.decals.iter().any(|e| e.path == *p)),
+                                        _ => false,
+                                    };
+                                    if removable {
                                         resp.context_menu(|ui| {
                                             if ui.button(format!("Remove the {heading} pack")).clicked() {
                                                 remove_pack = Some(heading.clone());

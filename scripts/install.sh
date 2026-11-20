@@ -20,6 +20,9 @@ mkdir -p "$DEST/icons"
 # Copy then rename, so a running Umber keeps its own file.
 cp target/release/umber "$DEST/umber.new"
 mv -f "$DEST/umber.new" "$DEST/umber"
+# The decal packs that come with Umber sit beside the program.
+rm -rf "$DEST/decals"
+cp -r assets/decals "$DEST/decals"
 
 cp assets/icon/umber.svg "$DEST/icons/umber.svg"
 mkdir -p "$THEME/scalable/apps"

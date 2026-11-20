@@ -37,6 +37,8 @@ pub struct Pack {
     pub name: String,
     pub dir: PathBuf,
     pub decals: Vec<Entry>,
+    /// Came with Umber, rather than added by you: it can't be removed.
+    pub bundled: bool,
 }
 
 pub fn dir() -> Option<PathBuf> {
@@ -46,10 +48,30 @@ pub fn dir() -> Option<PathBuf> {
     crate::help::config_dir().map(|d| d.join("decals"))
 }
 
-/// Every pack in the library, by name, each with its decals by name.
+/// Where the packs that come with Umber are: a `decals` folder beside the program, or the
+/// source tree's `assets/decals` when it's run from there.
+pub fn bundled_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("UMBER_BUNDLED_DECALS") {
+        return Some(PathBuf::from(d));
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("decals")));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/decals");
+    beside.filter(|d| d.is_dir()).or_else(|| source.is_dir().then_some(source))
+}
+
+/// Every pack: those that came with Umber first, then yours, each by name with its decals
+/// by name.
 pub fn packs() -> Vec<Pack> {
-    let Some(root) = dir() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(&root) else { return Vec::new() };
+    let mut all = bundled_dir().map(|d| packs_in(&d, true)).unwrap_or_default();
+    let mine = dir().map(|d| packs_in(&d, false)).unwrap_or_default();
+    // A pack of yours with the same name as one that came with Umber is the same pack.
+    let shipped: Vec<String> = all.iter().map(|b| b.name.clone()).collect();
+    all.extend(mine.into_iter().filter(|m| !shipped.contains(&m.name)));
+    all
+}
+
+fn packs_in(root: &Path, bundled: bool) -> Vec<Pack> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut packs: Vec<Pack> = entries
         .flatten()
         .map(|e| e.path())
@@ -66,7 +88,7 @@ pub fn packs() -> Vec<Pack> {
                 .collect();
             decals.sort_by(|a, b| natural(&a.name).cmp(&natural(&b.name)));
             let name = dir.file_name()?.to_string_lossy().into_owned();
-            (!decals.is_empty()).then_some(Pack { name, dir, decals })
+            (!decals.is_empty()).then_some(Pack { name, dir, decals, bundled })
         })
         .collect();
     packs.sort_by_key(|p| p.name.to_lowercase());
@@ -282,7 +304,11 @@ fn keep(colour: &Path, out_dir: &Path, name: &str) -> Result<u64> {
     let mut written = 0;
     let mut save = |suffix: &str, img: image::DynamicImage| -> Result<()> {
         let path = out_dir.join(format!("{file}_{suffix}.png"));
-        img.save(&path)?;
+        // The smallest PNGs the encoder makes: they're written once and shipped.
+        let mut bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new_with_quality(&mut bytes, image::codecs::png::CompressionType::Best, image::codecs::png::FilterType::Adaptive);
+        img.write_with_encoder(encoder)?;
+        std::fs::write(&path, bytes)?;
         written += std::fs::metadata(&path)?.len();
         Ok(())
     };
@@ -377,7 +403,10 @@ mod tests {
         image::GrayImage::from_pixel(w, h, image::Luma([30])).save(src.join("T_Splat_01_4K_TGA_Roughness.tga")).unwrap();
         image::GrayImage::from_pixel(w, h, image::Luma([79])).save(src.join("T_Splat_01_4K_TGA_Specular.tga")).unwrap();
         // SAFETY: tests that read UMBER_DECAL_LIBRARY run in this one test only.
-        unsafe { std::env::set_var("UMBER_DECAL_LIBRARY", &lib) };
+        unsafe {
+            std::env::set_var("UMBER_DECAL_LIBRARY", &lib);
+            std::env::set_var("UMBER_BUNDLED_DECALS", tmp.join("none"));
+        }
         let report = import(&src, &Progress::default()).unwrap();
         assert_eq!((report.pack.as_str(), report.added, report.failed.len()), ("Grunge", 1, 0));
         let packs = packs();
