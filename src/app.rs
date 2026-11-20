@@ -315,6 +315,30 @@ struct Nav {
     zoom_at: Option<(Pos2, Vec3)>,
 }
 
+/// What stops paint landing right on the UVs a model came with, in a sentence, if anything
+/// does: triangles with no room in the layout (paint can't land on them), or parts sharing the
+/// same place (painting one paints the other). A few of either is normal and let be.
+fn uv_trouble(mesh: &Mesh) -> Option<String> {
+    if !mesh.has_uvs {
+        return None;
+    }
+    let (mut surfaced, mut collapsed, mut overlap) = (0usize, 0usize, 0.0f32);
+    for m in 0..mesh.materials.len().max(1) {
+        let h = unwrap::health(mesh, m);
+        surfaced += h.surfaced;
+        collapsed += h.collapsed;
+        overlap = overlap.max(h.overlap);
+    }
+    let mut why = Vec::new();
+    if surfaced > 0 && collapsed * 50 > surfaced {
+        why.push(format!("{} of its {} triangles have no room in the UV layout, so paint can't land on them.", fmt_count(collapsed), fmt_count(surfaced)));
+    }
+    if overlap > 0.1 {
+        why.push(format!("{} of the layout is shared by more than one part, so painting one paints the other too.", pct(overlap)));
+    }
+    (!why.is_empty()).then(|| why.join(" "))
+}
+
 /// The speed a drag let go at, in points per second, if it was still moving fast: a drag that
 /// stopped before letting go doesn't spin.
 fn flick(recent: &[(f64, Vec2)], now: f64) -> Vec2 {
@@ -378,6 +402,9 @@ pub struct UmberApp {
     uv_health: Option<(usize, Health, egui::TextureHandle)>,
     /// "Not now" on the offer to unwrap a model that has no UVs.
     no_uv_offer_dismissed: bool,
+    /// What's wrong with the UVs a model came with, when they have some but paint can't land
+    /// right on them: the unwrap card says so and offers a fresh layout.
+    uv_trouble: Option<String>,
     /// The UV panel's last choices, kept for the next unwrap.
     unwrap_method: UnwrapMethod,
     planar_axis: UnwrapAxis,
@@ -485,6 +512,7 @@ impl UmberApp {
             unwrap_job: None,
             uv_health: None,
             no_uv_offer_dismissed: false,
+            uv_trouble: None,
             unwrap_method: UnwrapMethod::Auto,
             planar_axis: UnwrapAxis::View,
             round_axis: UnwrapAxis::Y,
@@ -561,6 +589,7 @@ impl UmberApp {
             self.view_mode = ViewMode::UvCheck;
         }
         self.no_uv_offer_dismissed = false;
+        self.uv_trouble = uv_trouble(&mesh);
         self.mesh = Some(mesh);
         self.mesh_to_gpu();
     }
@@ -650,6 +679,7 @@ impl UmberApp {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(old) = self.mesh.replace(done.mesh) else { return };
+        self.uv_trouble = None;
         let mesh = self.mesh.as_ref().expect("just set");
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         // Paint only moves when it had somewhere to be: without UVs every texel sat at 0,0.
@@ -3093,9 +3123,10 @@ impl UmberApp {
     fn unwrap_card(&mut self, ctx: &egui::Context, vp: Rect) {
         let Some(mesh) = &self.mesh else { return };
         let job = self.unwrap_job.as_ref().map(|j| (j.mode, j.progress.clone()));
-        if job.is_none() && (mesh.has_uvs || self.no_uv_offer_dismissed) {
+        if job.is_none() && ((mesh.has_uvs && self.uv_trouble.is_none()) || self.no_uv_offer_dismissed) {
             return;
         }
+        let trouble = if mesh.has_uvs { self.uv_trouble.clone() } else { None };
         let name = mesh.name.clone();
         egui::Area::new(egui::Id::unique("unwrap card"))
             .order(Order::Foreground)
@@ -3125,12 +3156,19 @@ impl UmberApp {
                             });
                         }
                         None => {
-                            ui.label(egui::RichText::new(format!("{name} has no UVs")).font(theme::semibold(14.0)));
+                            let (title, body) = match &trouble {
+                                Some(why) => (
+                                    format!("{name}'s UVs can't take paint everywhere"),
+                                    format!("{why} Auto-unwrap gives every part its own place; it's one undo step."),
+                                ),
+                                None => (
+                                    format!("{name} has no UVs"),
+                                    "Paint is stored in a texture, so every part of the model needs a place on it. Auto-unwrap lays it out for you.".to_owned(),
+                                ),
+                            };
+                            ui.label(egui::RichText::new(title).font(theme::semibold(14.0)));
                             ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new("Paint is stored in a texture, so every part of the model needs a place on it. Auto-unwrap lays it out for you.")
-                                    .color(TEXT_2),
-                            );
+                            ui.label(egui::RichText::new(body).color(TEXT_2));
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -3144,7 +3182,8 @@ impl UmberApp {
                                     self.workspace = Workspace::Uv;
                                     self.no_uv_offer_dismissed = true;
                                 }
-                                if widgets::button(ui, "Not now", false, 36.0).clicked() {
+                                let keep = if trouble.is_some() { "Keep these UVs" } else { "Not now" };
+                                if widgets::button(ui, keep, false, 36.0).clicked() {
                                     self.no_uv_offer_dismissed = true;
                                 }
                             });
@@ -3344,7 +3383,7 @@ impl UmberApp {
     fn tips(&mut self, ctx: &egui::Context, vp: Rect) {
         let Some(mesh) = &self.mesh else { return };
         // The unwrap offer and modal surfaces come first.
-        if self.unwrap_job.is_some() || (!mesh.has_uvs && !self.no_uv_offer_dismissed) || self.palette.open || self.shortcuts_open || self.pending.is_some() {
+        if self.unwrap_job.is_some() || ((!mesh.has_uvs || self.uv_trouble.is_some()) && !self.no_uv_offer_dismissed) || self.palette.open || self.shortcuts_open || self.pending.is_some() {
             return;
         }
         let on_fill = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).is_some_and(|l| l.pixels.is_none());
