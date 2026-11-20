@@ -26,10 +26,34 @@ pub enum Material {
     Moss,
     Rubber,
     Fabric,
+    Iron,
+    Aluminium,
+    Chrome,
+    Silver,
+    Galvanised,
+    Corrugated,
+    Marble,
+    Granite,
+    Sandstone,
+    Asphalt,
+    Plaster,
+    Cobblestone,
+    Dirt,
+    Sand,
+    Gravel,
+    Snow,
+    Ice,
+    Plastic,
+    CarbonFibre,
+    Ceramic,
+    Bark,
+    Grass,
+    Skin,
+    Bone,
 }
 
 impl Material {
-    pub const ALL: [Material; 14] = [
+    pub const ALL: [Material; 38] = [
         Material::Steel,
         Material::BrushedSteel,
         Material::PaintedMetal,
@@ -44,6 +68,30 @@ impl Material {
         Material::Moss,
         Material::Rubber,
         Material::Fabric,
+        Material::Iron,
+        Material::Aluminium,
+        Material::Chrome,
+        Material::Silver,
+        Material::Galvanised,
+        Material::Corrugated,
+        Material::Marble,
+        Material::Granite,
+        Material::Sandstone,
+        Material::Asphalt,
+        Material::Plaster,
+        Material::Cobblestone,
+        Material::Dirt,
+        Material::Sand,
+        Material::Gravel,
+        Material::Snow,
+        Material::Ice,
+        Material::Plastic,
+        Material::CarbonFibre,
+        Material::Ceramic,
+        Material::Bark,
+        Material::Grass,
+        Material::Skin,
+        Material::Bone,
     ];
 
     /// Words to find it by on the shelf, and the filters it shows under.
@@ -58,6 +106,30 @@ impl Material {
             Material::Leather | Material::Fabric => &["cloth"],
             Material::Moss => &["nature"],
             Material::Rubber => &["synthetic"],
+            Material::Iron => &["metal"],
+            Material::Aluminium => &["metal"],
+            Material::Chrome => &["metal"],
+            Material::Silver => &["metal"],
+            Material::Galvanised => &["metal"],
+            Material::Corrugated => &["metal", "worn"],
+            Material::Marble => &["stone"],
+            Material::Granite => &["stone"],
+            Material::Sandstone => &["stone"],
+            Material::Asphalt => &["stone", "ground"],
+            Material::Plaster => &["stone", "painted"],
+            Material::Cobblestone => &["stone", "ground"],
+            Material::Dirt => &["ground"],
+            Material::Sand => &["ground"],
+            Material::Gravel => &["ground", "stone"],
+            Material::Snow => &["ground", "nature"],
+            Material::Ice => &["nature"],
+            Material::Plastic => &["synthetic"],
+            Material::CarbonFibre => &["synthetic"],
+            Material::Ceramic => &["synthetic"],
+            Material::Bark => &["wood", "nature"],
+            Material::Grass => &["nature", "ground"],
+            Material::Skin => &["organic"],
+            Material::Bone => &["organic"],
         }
     }
 
@@ -77,6 +149,30 @@ impl Material {
             Material::Moss => "Moss",
             Material::Rubber => "Rubber",
             Material::Fabric => "Fabric",
+            Material::Iron => "Cast iron",
+            Material::Aluminium => "Aluminium",
+            Material::Chrome => "Chrome",
+            Material::Silver => "Silver",
+            Material::Galvanised => "Galvanised steel",
+            Material::Corrugated => "Corrugated metal",
+            Material::Marble => "Marble",
+            Material::Granite => "Granite",
+            Material::Sandstone => "Sandstone",
+            Material::Asphalt => "Asphalt",
+            Material::Plaster => "Plaster",
+            Material::Cobblestone => "Cobblestone",
+            Material::Dirt => "Dirt",
+            Material::Sand => "Sand",
+            Material::Gravel => "Gravel",
+            Material::Snow => "Snow",
+            Material::Ice => "Ice",
+            Material::Plastic => "Plastic",
+            Material::CarbonFibre => "Carbon fibre",
+            Material::Ceramic => "Ceramic",
+            Material::Bark => "Bark",
+            Material::Grass => "Grass",
+            Material::Skin => "Skin",
+            Material::Bone => "Bone",
         }
     }
 }
@@ -117,6 +213,36 @@ fn metal(p: Vec2, base: [f32; 3], rough: f32, wander: f32, seed: u32) -> Texel {
     let scratches = smoothstep(0.72, 0.8, scratch);
     let tone = 0.9 + 0.12 * smudge;
     Texel { colour: base.map(|c| c * tone), height: 0.5 - 0.01 * scratches, rough: (rough + wander * (smudge - 0.5) * 2.0 - 0.1 * scratches).clamp(0.02, 1.0), metal: 1.0 }
+}
+
+/// Scattered cells that tile, `n` across: the distance to the nearest centre and to the next
+/// (as fractions of a cell), and a number 0..1 for the nearest.
+fn cells(p: Vec2, n: i32, seed: u32) -> (f32, f32, f32) {
+    let q = p * n as f32;
+    let (ix, iy) = (q.x.floor() as i32, q.y.floor() as i32);
+    let (mut f1, mut f2, mut id) = (f32::MAX, f32::MAX, 0.0);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (cx, cy) = (ix + dx, iy + dy);
+            let (wx, wy) = (cx.rem_euclid(n), cy.rem_euclid(n));
+            let h = |k: u32| crate::brush_texture::hash(wx, wy, seed + k);
+            let c = Vec2::new(cx as f32 + 0.1 + 0.8 * h(0), cy as f32 + 0.1 + 0.8 * h(1));
+            let d = (q - c).length();
+            if d < f1 {
+                (f2, f1, id) = (f1, d, h(2));
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+    }
+    (f1, f2, id)
+}
+
+/// Stones packed in a bed: how far into a stone (0 at its edge, about 1 at its middle), and
+/// which stone.
+fn stones(p: Vec2, n: i32, seed: u32) -> (f32, f32) {
+    let (f1, f2, id) = cells(p, n, seed);
+    (((f2 - f1) * 2.2).min(1.0), id)
 }
 
 fn texel(m: Material, p: Vec2) -> Texel {
@@ -211,6 +337,198 @@ fn texel(m: Material, p: Vec2) -> Texel {
             let over = if ((u.floor() + v.floor()) as i32).rem_euclid(2) == 0 { warp } else { weft };
             let tone = 0.85 + 0.15 * noise(p, 8, 3, 107);
             Texel { colour: [0.42 * tone, 0.36 * tone, 0.3 * tone], height: 0.5 + 0.06 * (over - 0.5), rough: 0.9, metal: 0.0 }
+        }
+        Material::Iron => {
+            // Dark, sand-cast: a fine pitted skin, rougher than steel.
+            let mut t = metal(p, [0.3, 0.3, 0.31], 0.62, 0.1, 211);
+            let pits = smoothstep(0.7, 0.8, noise(p, 64, 2, 213));
+            t.colour = t.colour.map(|c| c * (1.0 - 0.35 * pits));
+            t.height -= 0.04 * pits;
+            t.rough += 0.15 * pits;
+            t
+        }
+        Material::Aluminium => metal(p, [0.8, 0.81, 0.83], 0.42, 0.08, 217),
+        Material::Chrome => {
+            let mut t = metal(p, [0.88, 0.89, 0.9], 0.06, 0.03, 219);
+            t.height = 0.5;
+            t
+        }
+        Material::Silver => {
+            let mut t = metal(p, [0.95, 0.93, 0.88], 0.2, 0.06, 223);
+            // Tarnish darkening in patches.
+            let tarnish = smoothstep(0.55, 0.8, noise(p, 3, 4, 227));
+            t.colour = mix3(t.colour, [0.42, 0.38, 0.34], tarnish * 0.55);
+            t.rough += 0.2 * tarnish;
+            t
+        }
+        Material::Galvanised => {
+            // Zinc spangle: flat crystals, each catching the light a little differently.
+            let (_, _, id) = cells(p, 18, 229);
+            let shade = 0.66 + 0.08 * id + 0.03 * noise(p, 32, 2, 231);
+            Texel { colour: [shade * 0.97, shade * 0.98, shade], height: 0.5, rough: 0.28 + 0.16 * (1.0 - id) + 0.05 * noise(p, 6, 3, 232), metal: 1.0 }
+        }
+        Material::Corrugated => {
+            // Ridges running down the sheet, painted, with rust bleeding down from the top.
+            let ridge = (p.x * 16.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let streak = noise(Vec2::new(p.x, p.y * 0.25), 24, 3, 233);
+            let rust = smoothstep(0.55, 0.85, streak * 0.7 + noise(p, 6, 4, 237) * 0.5);
+            let paint = [0.55, 0.57, 0.58].map(|c| c * (0.85 + 0.2 * ridge));
+            Texel {
+                colour: mix3(paint, [0.42, 0.2, 0.08], rust),
+                height: 0.35 + 0.3 * ridge,
+                rough: 0.5 + 0.4 * rust,
+                metal: 0.6 * (1.0 - rust),
+            }
+        }
+        Material::Marble => {
+            // White stone with grey veins that wander and branch.
+            let warp = noise(p, 3, 5, 241) * 3.0;
+            let vein = ((p.x + p.y * 0.6) * 6.0 + warp).sin().abs();
+            let fine = ((p.x * 0.4 - p.y) * 14.0 + noise(p, 6, 4, 243) * 5.0).sin().abs();
+            let dark = smoothstep(0.08, 0.0, vein) * 0.6 + smoothstep(0.05, 0.0, fine) * 0.3;
+            let cloud = noise(p, 4, 4, 245);
+            let colour = mix3([0.92, 0.91, 0.89].map(|c| c - 0.06 * cloud), [0.45, 0.46, 0.5], dark);
+            Texel { colour, height: 0.5, rough: 0.12 + 0.08 * cloud, metal: 0.0 }
+        }
+        Material::Granite => {
+            // Speckled: grey ground, black mica, pink feldspar, glints of quartz.
+            let (f1, _, id) = cells(p, 90, 247);
+            let fleck = smoothstep(0.45, 0.25, f1);
+            let base = [0.55, 0.53, 0.52].map(|c| c * (0.9 + 0.15 * noise(p, 8, 3, 249)));
+            let grain = if id < 0.3 { [0.12, 0.12, 0.13] } else if id < 0.5 { [0.72, 0.55, 0.5] } else if id < 0.6 { [0.85, 0.85, 0.83] } else { base };
+            Texel { colour: mix3(base, grain, fleck), height: 0.5 + 0.01 * fleck, rough: 0.35 - 0.15 * fleck * (id < 0.6 && id >= 0.5) as u8 as f32, metal: 0.0 }
+        }
+        Material::Sandstone => {
+            let bed = lines(p, 18, 251) * 0.6 + noise(p, 8, 4, 253) * 0.4;
+            let grit = noise(p, 96, 2, 255);
+            let colour = mix3([0.78, 0.62, 0.42], [0.62, 0.45, 0.28], bed).map(|c| c * (0.92 + 0.12 * grit));
+            Texel { colour, height: 0.5 + 0.06 * (bed - 0.5) + 0.02 * grit, rough: 0.92, metal: 0.0 }
+        }
+        Material::Asphalt => {
+            // Black binder with pale stones in it, lighter where it's worn.
+            let (inside, id) = stones(p, 72, 257);
+            let stone = smoothstep(0.2, 0.45, inside) * (id > 0.6) as u8 as f32 * 0.7;
+            let wear = noise(p, 4, 4, 259);
+            let binder = [0.08, 0.08, 0.085].map(|c| c + 0.1 * wear);
+            let rock = [0.4 + 0.2 * id, 0.39 + 0.2 * id, 0.37 + 0.2 * id];
+            Texel { colour: mix3(binder, rock, stone * (0.4 + 0.6 * wear)), height: 0.47 + 0.06 * stone, rough: 0.9, metal: 0.0 }
+        }
+        Material::Plaster => {
+            // Off-white with the soft bumps of a trowelled finish.
+            let trowel = noise(p, 6, 5, 261);
+            let fine = noise(p, 64, 2, 263);
+            let tone = 0.84 + 0.05 * (trowel - 0.5) + 0.03 * fine;
+            Texel { colour: [tone, tone * 0.98, tone * 0.94], height: 0.5 + 0.05 * (trowel - 0.5) + 0.01 * fine, rough: 0.85, metal: 0.0 }
+        }
+        Material::Cobblestone => {
+            // Rounded stones set in dark mortar.
+            let (inside, id) = stones(p, 7, 265);
+            let dome = smoothstep(0.0, 0.6, inside);
+            let tone = 0.38 + 0.18 * id + 0.06 * noise(p, 24, 3, 267);
+            let stone = [tone, tone * 0.97, tone * 0.92];
+            Texel { colour: mix3([0.16, 0.14, 0.12], stone.map(|c| c * (0.8 + 0.2 * dome)), smoothstep(0.03, 0.12, inside)), height: 0.3 + 0.45 * dome, rough: 0.8 - 0.15 * dome, metal: 0.0 }
+        }
+        Material::Dirt => {
+            let clod = noise(p, 8, 5, 269);
+            let (inside, id) = stones(p, 30, 271);
+            let pebble = smoothstep(0.2, 0.4, inside) * (id > 0.8) as u8 as f32;
+            let colour = mix3([0.36, 0.26, 0.17], [0.22, 0.15, 0.09], clod);
+            Texel { colour: mix3(colour, [0.5, 0.45, 0.38], pebble), height: 0.5 + 0.12 * (clod - 0.5) + 0.05 * pebble, rough: 0.95, metal: 0.0 }
+        }
+        Material::Sand => {
+            // Fine grain over low wind ripples.
+            let ripple = ((p.y * 22.0 + noise(p, 4, 3, 273) * 3.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let grain = noise(p, 128, 2, 275);
+            let colour = [0.8, 0.69, 0.5].map(|c| c * (0.9 + 0.08 * ripple + 0.08 * grain));
+            Texel { colour, height: 0.5 + 0.06 * (ripple - 0.5) + 0.02 * grain, rough: 0.95, metal: 0.0 }
+        }
+        Material::Gravel => {
+            // Round pebbles of two sizes and mixed colours, dark grit between.
+            let pebble = |n: i32, seed: u32, shift: Vec2| {
+                let (f1, _, id) = cells(p + shift, n, seed);
+                let r = 0.4 + 0.14 * id;
+                let wobble = 1.0 + 0.12 * (noise(p * 2.0, 16, 2, seed + 3) - 0.5);
+                let d = f1 / (r * wobble);
+                ((1.0 - d * d).max(0.0).sqrt(), id)
+            };
+            let (a, ia) = pebble(12, 277, Vec2::ZERO);
+            let (b, ib) = pebble(26, 278, Vec2::splat(0.37));
+            let (round, id) = if a > 0.0 { (a, ia) } else { (b, ib) };
+            // Flat-topped, as river gravel is, in greys, beiges and browns.
+            let flat = round.powf(0.4);
+            let hue = (id * 7.3).fract();
+            let base = if hue < 0.45 { [0.52, 0.51, 0.5] } else if hue < 0.75 { [0.62, 0.55, 0.45] } else { [0.45, 0.36, 0.28] };
+            let stone = base.map(|c| c * (0.65 + 0.5 * id) * (0.92 + 0.12 * noise(p, 64, 2, 279)));
+            let grit = [0.1, 0.09, 0.08].map(|c| c * (0.8 + 0.5 * noise(p, 96, 2, 280)));
+            Texel { colour: mix3(grit, stone.map(|c| c * (0.85 + 0.15 * flat)), smoothstep(0.0, 0.2, round)), height: 0.38 + 0.18 * flat, rough: 0.8 - 0.1 * flat, metal: 0.0 }
+        }
+        Material::Snow => {
+            // Soft drifts, faintly blue in the hollows, with a sparkle.
+            let drift = noise(p, 4, 5, 279);
+            let sparkle = smoothstep(0.92, 0.97, noise(p, 160, 1, 281));
+            let colour = mix3([0.78, 0.83, 0.9], [0.96, 0.97, 0.98], drift);
+            Texel { colour: mix3(colour, [1.0; 3], sparkle), height: 0.5 + 0.12 * (drift - 0.5), rough: 0.6 - 0.4 * sparkle, metal: 0.0 }
+        }
+        Material::Ice => {
+            // Clear blue with white cracks and trapped bubbles.
+            let (f1, f2, _) = cells(p, 5, 283);
+            let crack = smoothstep(0.04, 0.0, f2 - f1 + 0.02 * noise(p, 32, 2, 285));
+            let bubbles = smoothstep(0.85, 0.9, noise(p, 48, 1, 287));
+            let depth = noise(p, 4, 4, 289);
+            let colour = mix3([0.45, 0.62, 0.72], [0.75, 0.86, 0.92], depth);
+            Texel { colour: mix3(colour, [0.93, 0.96, 0.98], (crack * 0.8).max(bubbles * 0.5)), height: 0.5 - 0.02 * crack, rough: 0.05 + 0.3 * crack, metal: 0.0 }
+        }
+        Material::Plastic => {
+            // Smooth, a little scuffed.
+            let scuff = smoothstep(0.7, 0.9, noise(p, 12, 4, 291));
+            Texel { colour: [0.8, 0.2, 0.15].map(|c| c * (0.97 + 0.03 * noise(p, 4, 2, 293))), height: 0.5, rough: 0.25 + 0.3 * scuff, metal: 0.0 }
+        }
+        Material::CarbonFibre => {
+            // A two-by-two twill of black tows under a clear coat.
+            let (u, v) = (p.x * 24.0, p.y * 24.0);
+            let step = ((u.floor() + v.floor()) as i32).rem_euclid(4) < 2;
+            let along = if step { (u * std::f32::consts::TAU).sin().abs() } else { (v * std::f32::consts::TAU).sin().abs() };
+            let shade = if step { 0.09 + 0.06 * along } else { 0.05 + 0.04 * along };
+            Texel { colour: [shade, shade, shade * 1.05], height: 0.5 + 0.02 * (along - 0.5), rough: 0.15, metal: 0.0 }
+        }
+        Material::Ceramic => {
+            // White glaze, glossy, with a fine craze of cracks.
+            let (f1, f2, _) = cells(p, 20, 295);
+            let craze = smoothstep(0.02, 0.0, f2 - f1) * 0.45;
+            let tone = 0.9 + 0.03 * noise(p, 6, 3, 297);
+            Texel { colour: [tone, tone, tone * 0.97].map(|c| c * (1.0 - 0.15 * craze)), height: 0.5 - 0.01 * craze, rough: 0.08 + 0.2 * craze, metal: 0.0 }
+        }
+        Material::Bark => {
+            // Deep furrows running up the trunk, between rough plates.
+            let warp = noise(p, 4, 4, 299) * 0.15;
+            let furrow = ((p.x + warp) * 9.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let plates = noise(Vec2::new(p.x, p.y * 0.3), 12, 4, 301);
+            let ridge = (furrow * 0.6 + plates * 0.4).powf(1.5);
+            let colour = mix3([0.12, 0.08, 0.05], [0.42, 0.32, 0.24], ridge);
+            Texel { colour, height: 0.2 + 0.6 * ridge, rough: 0.95, metal: 0.0 }
+        }
+        Material::Grass => {
+            // Short blades seen from above: many thin streaks over darker soil.
+            let blade = noise(Vec2::new(p.x, p.y * 0.25), 96, 2, 303);
+            let tuft = noise(p, 8, 4, 305);
+            let dry = smoothstep(0.6, 0.85, noise(p, 3, 4, 307));
+            let green = mix3([0.18, 0.32, 0.08], [0.42, 0.55, 0.16], blade);
+            let colour = mix3(mix3([0.15, 0.12, 0.07], green, smoothstep(0.3, 0.55, blade * 0.6 + tuft * 0.4)), [0.55, 0.5, 0.25], dry * 0.6);
+            Texel { colour, height: 0.4 + 0.25 * blade * tuft, rough: 0.9, metal: 0.0 }
+        }
+        Material::Skin => {
+            // Warm and even, with pores and faint blotches.
+            let pores = smoothstep(0.8, 0.92, noise(p, 140, 1, 309));
+            let blotch = noise(p, 5, 4, 311);
+            let colour = mix3([0.8, 0.62, 0.53], [0.76, 0.56, 0.48], blotch).map(|c| c * (1.0 - 0.06 * pores));
+            Texel { colour, height: 0.5 - 0.02 * pores + 0.02 * (noise(p, 24, 3, 313) - 0.5), rough: 0.5 + 0.15 * pores, metal: 0.0 }
+        }
+        Material::Bone => {
+            // Ivory, faintly grained, yellowed in patches.
+            let grain = lines(p, 40, 315);
+            let age = noise(p, 4, 4, 317);
+            let colour = mix3([0.9, 0.86, 0.76], [0.76, 0.68, 0.5], age * 0.6 + 0.15 * grain);
+            Texel { colour, height: 0.5 + 0.02 * (grain - 0.5), rough: 0.45 + 0.1 * age, metal: 0.0 }
         }
     }
 }
