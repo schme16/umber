@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use eframe::egui_wgpu::wgpu;
 
-use crate::texset::{Mask, SIZE};
+use crate::texset::{Mask, size};
 
 /// What a new shape does to the selection already there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -50,7 +50,7 @@ impl Selection {
 
     /// GPU and CPU memory it takes.
     pub fn bytes_used(&self) -> u64 {
-        (SIZE as u64 * SIZE as u64) * 5
+        (size() as u64 * size() as u64) * 5
     }
 
     /// Whether anything at all is selected.

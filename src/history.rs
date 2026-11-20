@@ -16,7 +16,7 @@ use eframe::egui_wgpu::wgpu;
 
 use crate::mesh::Mesh;
 use crate::selection::Selection;
-use crate::texset::{same_stack, Layer, TextureSet, TileSnapshot, SIZE};
+use crate::texset::{same_stack, Layer, TextureSet, TileSnapshot, size};
 
 /// Oldest steps drop off past this many...
 const LIMIT: usize = 200;
@@ -43,7 +43,7 @@ impl Change {
             Change::Selection { before, .. } => before.as_ref().map_or(0, Selection::bytes_used),
             Change::Group(steps) => steps.iter().map(Change::bytes).sum(),
             Change::Mesh { stacks, .. } => {
-                let texels = SIZE as u64 * SIZE as u64;
+                let texels = size() as u64 * size() as u64;
                 let layer = |l: &Layer| {
                     l.pixels.as_ref().map_or(0, |_| texels * (4 + 8 + 4)) + l.mask.as_ref().map_or(0, |_| texels * 4)
                 };

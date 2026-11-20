@@ -30,7 +30,7 @@ use egui::Color32;
 use serde::{Deserialize, Serialize};
 
 use crate::mesh::{Material, Mesh, Submesh, Vertex};
-use crate::texset::{BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, PaintPixels, SIZE, TextureSet};
+use crate::texset::{BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, PaintPixels, size, TextureSet};
 
 pub const EXTENSION: &str = "umber";
 /// Bumped when a change means older Umbers can't read the file.
@@ -267,7 +267,7 @@ impl Snapshot {
         let manifest = Manifest {
             format: FORMAT,
             written_by: format!("Umber {}", env!("CARGO_PKG_VERSION")),
-            size: SIZE,
+            size: size(),
             mesh: MeshInfo {
                 name: mesh.name.clone(),
                 has_uvs: mesh.has_uvs,
@@ -437,7 +437,9 @@ pub fn read(path: &Path) -> Result<Loaded> {
     if manifest.format > FORMAT {
         bail!("{} was saved by a newer Umber; update Umber to open it", display_name(path));
     }
-    ensure!(manifest.size == SIZE, "{} uses {}px textures, and this Umber only knows {SIZE}px", display_name(path), manifest.size);
+    ensure!(crate::texset::SIZES.contains(&manifest.size), "{} uses {}px textures, which this Umber doesn't know", display_name(path), manifest.size);
+    // Its layers are at its own size; everything made for it from here is too.
+    crate::texset::set_size(manifest.size);
 
     let m = &manifest.mesh;
     let bytes = entry_bytes(&mut zip, MESH)?;
@@ -464,7 +466,7 @@ pub fn read(path: &Path) -> Result<Loaded> {
     };
     ensure!(manifest.sets.len() == mesh.materials.len(), "{} has a texture set missing", display_name(path));
 
-    let texels = (SIZE * SIZE) as usize;
+    let texels = (size() * size()) as usize;
     let mut sets = Vec::new();
     for (s, set) in manifest.sets.into_iter().enumerate() {
         let mut layers = Vec::new();
@@ -540,11 +542,11 @@ fn entry_bytes<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str
     Ok(out)
 }
 
-/// A PNG at [`SIZE`] as RGBA8 texels. A greyscale one (a mask) goes into red, the rest white.
+/// A PNG at [`size()`] as RGBA8 texels. A greyscale one (a mask) goes into red, the rest white.
 fn png_entry<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str, grey: bool) -> Result<Vec<u8>> {
     let bytes = entry_bytes(zip, name)?;
     let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).with_context(|| format!("{name} is damaged"))?;
-    ensure!(img.width() == SIZE && img.height() == SIZE, "{name} is the wrong size");
+    ensure!(img.width() == size() && img.height() == size(), "{name} is the wrong size");
     Ok(if grey {
         img.into_luma8().into_raw().into_iter().flat_map(|v| [v, 255, 255, 255]).collect()
     } else {
@@ -647,7 +649,7 @@ mod tests {
         mesh.materials[0].name = "Crate".into();
         let mut set = compositor.new_set(&device, &queue, &mesh.materials[0]);
 
-        let texels = (SIZE * SIZE) as usize;
+        let texels = (size() * size()) as usize;
         let colour: Vec<u8> = (0..texels * 4).map(|i| (i * 7 % 251) as u8).collect();
         let material: Vec<u8> = (0..texels).flat_map(|i| {
             let h = half::f16::from_f32((i % 1000) as f32 / 999.0).to_le_bytes();

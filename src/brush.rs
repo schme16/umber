@@ -12,11 +12,14 @@ use std::ops::Range;
 use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-use crate::texset::{self, TileSnapshot, SIZE, TILE};
+use crate::texset::{self, TileSnapshot, size, TILE};
 
 /// Dabs per draw. A frame with more (a fast stroke with a tiny brush) draws several times.
 const DABS_PER_PASS: usize = 512;
-const TILES: usize = ((SIZE / TILE) * (SIZE / TILE)) as usize;
+/// Tiles in a texture at the current size.
+fn tile_count() -> usize {
+    ((size() / TILE) * (size() / TILE)) as usize
+}
 const DIST_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -349,20 +352,20 @@ impl BrushEngine {
         });
         let tiles = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stroke tiles"),
-            size: (TILES * 4) as u64,
+            size: (tile_count() * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let tiles_read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stroke tiles readback"),
-            size: (TILES * 4) as u64,
+            size: (tile_count() * 4) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let texture = |label, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -496,7 +499,7 @@ impl BrushEngine {
             })],
             ..Default::default()
         });
-        queue.write_buffer(&self.tiles, 0, &[0u8; TILES * 4]);
+        queue.write_buffer(&self.tiles, 0, &vec![0u8; tile_count() * 4]);
         queue.submit([enc.finish()]);
         let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
         self.active = Some(Active { mask, targets, views });
@@ -654,7 +657,7 @@ impl BrushEngine {
     pub fn end(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<TileSnapshot> {
         let active = self.active.take()?;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke tiles") });
-        enc.copy_buffer_to_buffer(&self.tiles, 0, &self.tiles_read, 0, (TILES * 4) as u64);
+        enc.copy_buffer_to_buffer(&self.tiles, 0, &self.tiles_read, 0, (tile_count() * 4) as u64);
         queue.submit([enc.finish()]);
         self.tiles_read.slice(..).map_async(wgpu::MapMode::Read, |r| {
             if let Err(e) = r {
@@ -670,7 +673,7 @@ impl BrushEngine {
             bytemuck::cast_slice(&mapped).to_vec()
         };
         self.tiles_read.unmap();
-        let n = SIZE / TILE;
+        let n = size() / TILE;
         let touched: Vec<[u32; 2]> =
             flags.iter().enumerate().filter(|(_, f)| **f != 0).map(|(i, _)| [i as u32 % n, i as u32 / n]).collect();
         if touched.is_empty() {
@@ -779,7 +782,7 @@ mod tests {
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
 
-        let mid = SIZE / 2;
+        let mid = size() / 2;
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4), vec![255, 0, 0, 255], "centre painted red");
         assert_eq!(read_texel(&device, &queue, &pixels.color, 10, 10, 4)[3], 0, "corner untouched");
         let cov = read_texel(&device, &queue, &pixels.cov, mid, mid, 4);
@@ -803,7 +806,7 @@ mod tests {
         let rgba = (0..n * n).flat_map(|i| if i % n < n / 2 { [255u8; 4] } else { [0, 0, 0, 255] }).collect();
         brush.set_stamp(&device, &queue, Some(&crate::mesh::Image { width: n, height: n, rgba }));
         let stamped = Paint { stamped: true, ..paint() };
-        let mid = SIZE / 2;
+        let mid = size() / 2;
         // About ten texels to a screen pixel, so 100 texels is well inside a 20 px dab.
         let (left, right) = (mid - 100, mid + 100);
         for (turn, painted, bare) in [([1.0, 0.0], left, right), ([-1.0, 0.0], right, left)] {
@@ -829,7 +832,7 @@ mod tests {
         brush.set_decal(&crate::brush_texture::GpuTexture::upload(&device, &queue, &px));
         let decal = Paint { decal: true, colour: [0.0, 1.0, 0.0], ..paint() };
         // A texel of the square at a point on it (the quad's UVs run x right, y down).
-        let texel = |x: f32, y: f32| (((x + 1.0) * 0.5 * SIZE as f32) as u32, ((1.0 - y) * 0.5 * SIZE as f32) as u32);
+        let texel = |x: f32, y: f32| (((x + 1.0) * 0.5 * size() as f32) as u32, ((1.0 - y) * 0.5 * size() as f32) as u32);
         let alpha = |x: f32, y: f32| {
             let (u, v) = texel(x, y);
             read_texel(&device, &queue, &pixels.color, u, v, 4)
@@ -869,7 +872,7 @@ mod tests {
         let mut brush = BrushEngine::new(&device, &queue);
         // All low point.
         brush.set_grain(&device, &queue, Some(&crate::mesh::Image { width: 4, height: 4, rgba: [0, 0, 0, 255].repeat(16) }));
-        let mid = SIZE / 2;
+        let mid = size() / 2;
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         for (depth, alpha) in [(1.0, 0), (0.5, 255)] {
             brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -889,7 +892,7 @@ mod tests {
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
         let pixels = texset::PaintPixels::new(&device);
         let mut brush = BrushEngine::new(&device, &queue);
-        let mid = SIZE / 2;
+        let mid = size() / 2;
         let half = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 0.5, flow: 1.0, ..Default::default() };
 
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -933,9 +936,9 @@ mod tests {
         };
         brush.begin(&device, &queue, Target::Layer(&pixels));
         brush.paint(&device, &queue, &mesh, &view, &textured, &[]);
-        let left = read_texel(&device, &queue, &pixels.color, SIZE / 4, SIZE / 2, 4);
+        let left = read_texel(&device, &queue, &pixels.color, size() / 4, size() / 2, 4);
         assert_eq!(left, vec![255, 0, 0, 255], "the texture's red, not the brush colour");
-        let right = read_texel(&device, &queue, &pixels.color, SIZE * 3 / 4, SIZE / 2, 4);
+        let right = read_texel(&device, &queue, &pixels.color, size() * 3 / 4, size() / 2, 4);
         assert_eq!(right[3], 0, "nothing lands where the texture is see-through");
         brush.end(&device, &queue);
     }
@@ -956,8 +959,8 @@ mod tests {
         brush.begin(&device, &queue, Target::Layer(&pixels));
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
-        assert_eq!(read_texel(&device, &queue, &pixels.color, SIZE * 3 / 4, SIZE * 3 / 4, 4)[3], 255, "chosen triangle painted");
-        assert_eq!(read_texel(&device, &queue, &pixels.color, SIZE / 4, SIZE / 4, 4)[3], 0, "the other one left alone");
+        assert_eq!(read_texel(&device, &queue, &pixels.color, size() * 3 / 4, size() * 3 / 4, 4)[3], 255, "chosen triangle painted");
+        assert_eq!(read_texel(&device, &queue, &pixels.color, size() / 4, size() / 4, 4)[3], 0, "the other one left alone");
         brush.end(&device, &queue);
     }
 
@@ -979,7 +982,7 @@ mod tests {
         // Covers the whole view.
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
         brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
-        let mid = SIZE / 2;
+        let mid = size() / 2;
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "hidden middle stays clean");
         assert_eq!(read_texel(&device, &queue, &pixels.color, 40, 40, 4)[3], 255, "visible corner painted");
         brush.end(&device, &queue);
@@ -1000,9 +1003,9 @@ mod tests {
         brush.begin(&device, &queue, Target::Layer(&pixels));
         let at = crate::decal::Placed::new(Vec3::ZERO, Vec3::Z, Vec3::Y, 1.6, 0.0, 1.0);
         brush.paint(&device, &queue, &mesh, &at.view(4.0), &Paint { decal: true, ..paint() }, &[crate::decal::Placed::dab(1.0)]);
-        let mid = SIZE / 2;
+        let mid = size() / 2;
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "hidden middle stays clean");
-        let edge = (SIZE as f32 * 0.25) as u32;
+        let edge = (size() as f32 * 0.25) as u32;
         assert_eq!(read_texel(&device, &queue, &pixels.color, edge, mid, 4)[3], 255, "the rest of it lands");
         brush.end(&device, &queue);
     }
@@ -1020,25 +1023,25 @@ mod tests {
         let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("Test"));
         // Green inside the island, blue outside it: the blue must never show.
         let layer = texset::Layer::paint(&device, "p");
-        let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-        for _ in 0..SIZE {
-            for x in 0..SIZE {
-                rgba.extend_from_slice(if x < SIZE / 2 { &[10, 200, 30, 255] } else { &[0, 0, 255, 255] });
+        let mut rgba = Vec::with_capacity((size() * size() * 4) as usize);
+        for _ in 0..size() {
+            for x in 0..size() {
+                rgba.extend_from_slice(if x < size() / 2 { &[10, 200, 30, 255] } else { &[0, 0, 255, 255] });
             }
         }
         queue.write_texture(
             layer.pixels.as_ref().unwrap().color.as_image_copy(),
             &rgba,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE * 4), rows_per_image: Some(SIZE) },
-            wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size() * 4), rows_per_image: Some(size()) },
+            wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },
         );
         set.layers = vec![layer];
         comp.update(&device, &queue, &mut set);
         let color = set.output_textures()[0].clone();
-        assert_eq!(read_texel(&device, &queue, &color, SIZE * 3 / 4, SIZE / 2, 4), vec![0, 0, 255, 255], "unpadded first");
+        assert_eq!(read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4), vec![0, 0, 255, 255], "unpadded first");
         comp.set_islands(&device, &queue, &mut set, &vb, &ib, &[0..6]);
         comp.update(&device, &queue, &mut set);
-        let px = read_texel(&device, &queue, &color, SIZE * 3 / 4, SIZE / 2, 4);
+        let px = read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4);
         assert_eq!(px, vec![10, 200, 30, 255], "outside the island takes the nearest island colour");
     }
 }

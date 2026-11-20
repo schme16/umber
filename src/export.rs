@@ -16,7 +16,12 @@ use crate::texset::{self, TextureSet};
 use eframe::wgpu;
 
 /// Texture sizes on offer, largest first. Smaller ones come from the maps' own mips.
-pub const SIZES: [u32; 3] = [2048, 1024, 512];
+pub const SIZES: [u32; 5] = [8192, 4096, 2048, 1024, 512];
+
+/// The sizes on offer for work at the texture size now: that size and smaller, down to 512.
+pub fn sizes_now() -> Vec<u32> {
+    SIZES.into_iter().filter(|&s| s <= texset::size()).collect()
+}
 
 /// One texture set's maps, read back from the GPU.
 pub struct SetMaps {
@@ -33,7 +38,7 @@ pub struct SetMaps {
 
 /// Read a texture set's composited maps back at `size` (one of [`SIZES`]).
 pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: u32) -> SetMaps {
-    let level = (texset::SIZE / size.clamp(1, texset::SIZE)).trailing_zeros();
+    let level = (texset::size() / size.clamp(1, texset::size())).trailing_zeros();
     let [color, mat, normal] = set.output_textures();
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
