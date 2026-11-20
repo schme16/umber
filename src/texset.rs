@@ -240,6 +240,9 @@ pub struct Layer {
 /// A picture or material laid over a whole paint layer, and how.
 #[derive(Clone)]
 pub struct Placement {
+    /// What it was filled with: a pattern's settings, a graph or a material can be changed and
+    /// laid again.
+    pub source: crate::brush_texture::Source,
     pub texture: crate::brush_texture::GpuTexture,
     /// What the fill laid down: colour, channels, opacity, the texture's projection.
     pub paint: crate::brush::Paint,

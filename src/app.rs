@@ -684,6 +684,10 @@ pub struct UmberApp {
     placing: bool,
     /// The next tap on the model sets where the mirrors cross.
     picking_mirror_centre: bool,
+    /// The pattern generator or the graph edits the selected layer's fill, live, rather than
+    /// making a new one; when it was last laid again.
+    live_layer: bool,
+    live_relaid: f64,
     focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
@@ -873,6 +877,8 @@ impl UmberApp {
             save_name: None,
             placing: false,
             picking_mirror_centre: false,
+            live_layer: false,
+            live_relaid: 0.0,
             focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
@@ -5879,6 +5885,7 @@ impl UmberApp {
         {
             let base_tile = t.tile / self.brush.texture_scale.max(1e-6);
             let placed = texset::Placement {
+                source: source.clone(),
                 texture: self.brush_engine.texture(),
                 paint,
                 view: cam,
@@ -5892,6 +5899,38 @@ impl UmberApp {
                 layer.placed = Some(placed);
             }
         }
+    }
+
+    /// The selected layer's fill source, when it has a placement.
+    fn placed_source(&self) -> Option<Source> {
+        self.sets.get(self.active_set)?.selected_layer()?.placed.as_ref().map(|p| p.source.clone())
+    }
+
+    /// Fill the selected layer again from `source` (a changed pattern, graph or material),
+    /// keeping its placement. While a control is held it lays at most every 0.15 s, and the
+    /// changes so far are one undo step.
+    fn relay_from(&mut self, source: Source) {
+        let held = self.ctx.input(|i| i.pointer.any_down());
+        if held && self.now - self.live_relaid < 0.15 {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(160));
+            return;
+        }
+        let Ok(px) = self.texture_pixels(&source) else { return };
+        let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
+        let set = self.active_set;
+        let Some(s) = self.sets.get_mut(set) else { return };
+        let sel = s.selected;
+        let Some(placed) = s.layers.get_mut(sel).and_then(|l| l.placed.as_mut()) else { return };
+        placed.source = source.clone();
+        placed.texture = gpu;
+        let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
+        if let Some(layer) = self.sets[set].layers.get_mut(sel) {
+            layer.name = source.name(&names);
+        }
+        let first = !self.placing;
+        self.relay_placed(first);
+        self.placing = held;
+        self.live_relaid = self.now;
     }
 
     /// Lay the selected layer's texture again with its placement as it is now, in place of
@@ -6065,7 +6104,47 @@ impl UmberApp {
         }
         // A layer filled with a picture or material: move, size and turn it again.
         let mut relay = false;
+        // A pattern, graph or material to change what the layer is filled with.
+        let mut live: Option<Source> = None;
+        let mut edit_live: Option<Source> = None;
         if let Some(pl) = &mut layer.placed {
+            match pl.source.clone() {
+                Source::Generated(g) => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("Filled with {}", g.name().to_lowercase())).color(TEXT_2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, "Edit pattern", false, 26.0).on_hover_text("Open the pattern generator on this layer: what you change is laid on it as you go").clicked() {
+                                edit_live = Some(Source::Generated(g.clone()));
+                            }
+                        });
+                    });
+                }
+                Source::Graph(g) => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Filled from the material graph").color(TEXT_2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, "Edit in graph", false, 26.0).on_hover_text("Open the material graph on this layer: what you change is laid on it as you go").clicked() {
+                                edit_live = Some(Source::Graph(g.clone()));
+                            }
+                        });
+                    });
+                }
+                Source::Material(m) => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Material").color(TEXT_2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("layer material").selected_text(m.name()).width(150.0).height(360.0).show_ui(ui, |ui| {
+                                for other in materials::Material::ALL {
+                                    if ui.selectable_label(other == m, other.name()).clicked() && other != m {
+                                        live = Some(Source::Material(other));
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+                _ => {}
+            }
             // The size it was first laid at.
             let first = pl.paint.texture.map_or(1.0, |t| t.tile / pl.base_tile);
             ui.add_space(2.0);
@@ -6184,6 +6263,22 @@ impl UmberApp {
         if relay {
             let first = !self.placing;
             self.relay_placed(first);
+        }
+        if let Some(source) = live {
+            self.relay_from(source);
+        }
+        match edit_live {
+            Some(Source::Generated(g)) => {
+                self.generator = Some(g);
+                self.live_layer = true;
+            }
+            Some(Source::Graph(g)) => {
+                self.graph = g;
+                self.graph_open = true;
+                self.workspace = Workspace::Materials;
+                self.live_layer = true;
+            }
+            _ => {}
         }
         self.placing = (relay || self.placing) && ui.input(|i| i.pointer.any_down());
     }
@@ -6989,6 +7084,10 @@ impl UmberApp {
         }
         let area = Rect::from_min_max(vp.min + egui::vec2(92.0, 16.0), egui::pos2(vp.right() - 352.0 - 16.0, vp.bottom() - 80.0));
         let (mut back, mut paint, mut fill, mut add, mut remove) = (false, false, false, None, None);
+        // Wired to the selected layer's graph fill, changes go straight onto it.
+        self.live_layer &= matches!(self.placed_source(), Some(Source::Graph(_)));
+        let live = self.live_layer;
+        let layer_name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone()).unwrap_or_default();
         let mut shader = false;
         let (mut save_open, mut save_now, mut save_cancel) = (false, false, false);
         let mut connect = None;
@@ -7147,8 +7246,13 @@ impl UmberApp {
                 let row = Rect::from_min_size(egui::pos2(canvas.left(), canvas.bottom() + 8.0), egui::vec2(canvas.width(), 34.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
                     ui.horizontal(|ui| {
-                        paint = widgets::button(ui, "Paint with it", false, 32.0).clicked();
-                        fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                        if live {
+                            back |= widgets::button(ui, "Done", true, 32.0).clicked();
+                            ui.label(egui::RichText::new(format!("Changes go on {layer_name}")).color(TEXT_2));
+                        } else {
+                            paint = widgets::button(ui, "Paint with it", false, 32.0).clicked();
+                            fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                        }
                         if self.save_name.is_none() {
                             hint(ui, "Drag from an output to an input to wire them; drag a wire off an input to unplug it.");
                         }
@@ -7200,8 +7304,16 @@ impl UmberApp {
         if let Some(i) = remove {
             self.graph.remove(i);
         }
+        if live && self.graph.output().is_some() && self.placed_source() != Some(Source::Graph(self.graph.clone())) {
+            self.relay_from(Source::Graph(self.graph.clone()));
+        }
         if back {
             self.graph_open = false;
+            if live {
+                self.live_layer = false;
+                self.placing = false;
+                self.workspace = Workspace::Paint;
+            }
         }
         if shader {
             self.export_graph_shader();
@@ -7617,6 +7729,10 @@ impl UmberApp {
             self.generator_preview = Some((g.clone(), t));
         }
         let (mut paint, mut fill, mut close) = (false, false, false);
+        // Wired to the selected layer's pattern fill, changes go straight onto it.
+        self.live_layer &= matches!(self.placed_source(), Some(Source::Generated(_)));
+        let live = self.live_layer;
+        let layer_name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone()).unwrap_or_default();
         egui::Area::new(egui::Id::unique("generator")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 180.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
                 let w = 300.0;
@@ -7678,11 +7794,25 @@ impl UmberApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    paint = widgets::button(ui, "Paint with it", false, 32.0).on_hover_text("Make it the brush's texture").clicked();
-                    fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                    if live {
+                        ui.label(egui::RichText::new(format!("Changes go on {layer_name}")).color(TEXT_2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            close |= widgets::button(ui, "Done", true, 32.0).clicked();
+                        });
+                    } else {
+                        paint = widgets::button(ui, "Paint with it", false, 32.0).on_hover_text("Make it the brush's texture").clicked();
+                        fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                    }
                 });
             });
         });
+        if live && self.placed_source() != Some(Source::Generated(g.clone())) {
+            self.relay_from(Source::Generated(g.clone()));
+        }
+        if close {
+            self.live_layer = false;
+            self.placing = false;
+        }
         self.generator = if close { None } else { Some(g.clone()) };
         if paint || fill {
             self.choose_texture(Source::Generated(g));

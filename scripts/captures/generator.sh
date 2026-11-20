@@ -10,7 +10,7 @@ pause 1
 shot gen-panel
 click 135 328
 pause 1
-click 280 970
+click 280 908
 pause 2
 move 1150 850
 pause 0.6
