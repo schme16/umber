@@ -38,6 +38,7 @@ Linux only for now. You need a Vulkan driver.
 | Texture maps for Unity, Unreal or anything | **Export maps…** in the Export workspace: packed for Godot, Unity URP or HDRP, Unreal, or as separate maps; PNG, TGA or EXR; file names from a template | |
 | Lighting | The sun button on the view bar: Studio, Outdoor, Dramatic or Soft, or light from an HDR panorama shown behind the model; a floor shadow | T turns the model round |
 | Bake mesh maps | **Bake** under Mesh maps in the UV workspace: occlusion (darkens creases in the material), curvature, thickness and normals; a layer's mask can come **From…** its Edges, Crevices or Thin parts | |
+| Materials | The colour circles, Texture: steel, rust, wood, leather and ten more paint colour, height, roughness and metal at once; **Fill a new layer** (or **New material layer**) covers the model, or just the selection | |
 | Export to Godot | **Export to Godot** (asks for a folder the first time) | Ctrl+E |
 
 ## Formats

@@ -18,6 +18,7 @@ use crate::decal;
 use crate::bake;
 use crate::export;
 use crate::maps;
+use crate::materials;
 use crate::help::{self, Tip};
 use glam::Vec3;
 use crate::history::{Applied, Change, History};
@@ -1800,6 +1801,8 @@ impl UmberApp {
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
             Cmd::Bake if model.is_none() => no_model(),
+            Cmd::FillNewLayer if model.is_none() => no_model(),
+            Cmd::FillNewLayer if self.brush.texture.is_none() => Some("Pick a material or texture for the brush first (the colour circles)".into()),
             Cmd::Bake if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: bakes are laid out in the UVs".into()),
             Cmd::ExportMaps if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::ExportMaps if self.maps_job.is_some() => Some("Already writing maps".into()),
@@ -1907,6 +1910,7 @@ impl UmberApp {
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
+            Cmd::FillNewLayer => self.fill_new_layer(),
             Cmd::Turntable => self.turntable = !self.turntable,
             Cmd::LightingPanel => {
                 self.light_open = !self.light_open;
@@ -2676,6 +2680,7 @@ impl UmberApp {
     fn texture_pixels(&self, source: &Source) -> anyhow::Result<brush_texture::Pixels> {
         match source {
             Source::Pattern(p) => Ok(brush_texture::pattern(*p)),
+            Source::Material(m) => Ok(materials::pixels(*m)),
             Source::Model(i) => {
                 let img = self.mesh.as_ref().and_then(|m| m.materials.get(*i)).and_then(|m| m.base_color_texture.clone());
                 img.map(brush_texture::Pixels::from_image).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
@@ -2838,7 +2843,8 @@ impl UmberApp {
 
     /// Every texture the picker offers: patterns, the model's own, then recent images.
     fn texture_choices(&self) -> Vec<Source> {
-        let mut out: Vec<Source> = brush_texture::Pattern::ALL.into_iter().map(Source::Pattern).collect();
+        let mut out: Vec<Source> = materials::Material::ALL.into_iter().map(Source::Material).collect();
+        out.extend(brush_texture::Pattern::ALL.into_iter().map(Source::Pattern));
         if let Some(mesh) = &self.mesh {
             out.extend(mesh.materials.iter().enumerate().filter(|(_, m)| m.base_color_texture.is_some()).map(|(i, _)| Source::Model(i)));
         }
@@ -4197,7 +4203,14 @@ impl UmberApp {
         choices.push(None);
         let mut chosen = None;
         let mut open = false;
-        for row in choices.chunks(cols) {
+        // Materials first, under their own heading, then patterns and images.
+        let split = choices.iter().take_while(|c| matches!(c, Some(Source::Material(_)))).count();
+        let (mats, rest) = choices.split_at(split);
+        egui::ScrollArea::vertical().id_salt("texture grid").max_height(side * 3.6 + 60.0).auto_shrink([false, true]).show(ui, |ui| {
+        for (heading, group) in [("Materials", mats), ("Patterns and images", rest)] {
+        widgets::caps_label(ui, heading);
+        ui.add_space(2.0);
+        for row in group.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for choice in row {
@@ -4238,6 +4251,9 @@ impl UmberApp {
             });
             ui.add_space(gap - ui.spacing().item_spacing.y);
         }
+        ui.add_space(4.0);
+        }
+        });
         if let Some(src) = chosen {
             self.choose_texture(src);
         }
@@ -4245,7 +4261,16 @@ impl UmberApp {
             self.open_brush_texture();
         }
         if let Some(src) = &self.brush.texture {
-            ui.label(egui::RichText::new(src.name(&materials)).color(TEXT_2));
+            let name = src.name(&materials);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&name).color(TEXT_2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let c = commands::get(Cmd::FillNewLayer);
+                    if widgets::button(ui, "Fill a new layer", false, 26.0).on_hover_text(c.about).clicked() {
+                        self.run(Cmd::FillNewLayer);
+                    }
+                });
+            });
         }
         ui.add_space(8.0);
 
@@ -4878,6 +4903,41 @@ impl UmberApp {
                 }
             });
         });
+    }
+
+    /// A new paint layer filled with the brush texture (a material, pattern or image), laid
+    /// on the way the brush lays it; inside the selection if there is one.
+    fn fill_new_layer(&mut self) {
+        let Some(source) = self.brush.texture.clone() else { return };
+        if self.texture_pixels(&source).is_err() {
+            return;
+        }
+        self.set_down_decal();
+        self.end_stroke();
+        self.brush.use_texture = true;
+        self.sync_brush_tip();
+        self.history.record_stack_changes(&mut self.sets);
+        self.add_layer(false);
+        let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
+        let set = self.active_set;
+        let Some(s) = self.sets.get_mut(set) else { return };
+        let Some(layer) = s.layers.get_mut(s.selected) else { return };
+        layer.name = source.name(&names);
+        let Some(pixels) = layer.pixels.clone() else { return };
+        self.history.record_stack_changes(&mut self.sets);
+        let (rect, ppp) = self.view;
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let cam = brush::View { view_proj: self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view(), eye: self.camera.eye(), size, along: None };
+        let paint = brush::Paint { mode: brush::Mode::Fill, ..self.paint_values() };
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
+        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+        self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
+        if let Some(tiles) = self.brush_engine.end(device, queue) {
+            self.history.push(Change::Pixels { set, tiles });
+        }
+        self.sets[set].dirty = true;
     }
 
     fn add_layer(&mut self, fill: bool) {

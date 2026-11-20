@@ -12,6 +12,7 @@ mod export;
 mod help;
 mod history;
 mod maps;
+mod materials;
 mod icons;
 mod mesh;
 mod pen;

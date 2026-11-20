@@ -41,6 +41,8 @@ impl Pattern {
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     Pattern(Pattern),
+    /// A starter material: colour, height, roughness and metal together.
+    Material(crate::materials::Material),
     /// The base colour texture of one of the model's materials.
     Model(usize),
     File(PathBuf),
@@ -50,6 +52,7 @@ impl Source {
     pub fn name(&self, materials: &[crate::mesh::Material]) -> String {
         match self {
             Source::Pattern(p) => p.name().to_owned(),
+            Source::Material(m) => m.name().to_owned(),
             Source::Model(i) => materials.get(*i).map_or_else(|| "Model texture".to_owned(), |m| format!("{} (from the model)", m.name)),
             Source::File(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
         }
