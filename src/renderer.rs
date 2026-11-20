@@ -6,7 +6,9 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::mesh::{Mesh, Vertex};
-use crate::texset::TextureSet;
+use std::rc::Rc;
+
+use crate::texset::{Mask, TextureSet};
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -40,7 +42,7 @@ pub struct FrameParams {
     pub light_yaw: f32,
     pub view_mode: ViewMode,
     pub exposure: f32,
-    /// How the mask bound with [`ViewportRenderer::set_overlay`] shows.
+    /// How the mask bound with [`ViewportRenderer::sync`] shows.
     pub overlay: Overlay,
 }
 
@@ -82,8 +84,11 @@ pub struct ViewportRenderer {
     targets: Option<Targets>,
     /// A clear texel, bound where no mask is shown.
     no_overlay: wgpu::TextureView,
-    /// The texture set whose bind group shows a mask, the mask, and whether it's inverted.
-    overlay: Option<(usize, std::rc::Rc<crate::texset::Mask>, bool)>,
+    /// Whether the mask shown is inverted.
+    overlay_inverted: bool,
+    /// Per texture set, what its bind group shows: the mask and the selection (as pointers,
+    /// 0 for none).
+    bound: Vec<(usize, usize)>,
 }
 
 impl ViewportRenderer {
@@ -132,6 +137,7 @@ impl ViewportRenderer {
                 texture_entry(2),
                 texture_entry(3),
                 texture_entry(4),
+                texture_entry(5),
             ],
         });
 
@@ -220,10 +226,10 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay: None }
+        Self { pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
-    fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, overlay: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+    fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material bg"),
             layout: &self.material_layout,
@@ -233,32 +239,31 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(set.mat_view()) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(set.normal_view()) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(overlay.unwrap_or(&self.no_overlay)) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(selection.unwrap_or(&self.no_overlay)) },
             ],
         })
     }
 
-    /// Show `mask` over texture set `set` (inverted or not), or no mask at all. Cheap to call
-    /// every frame: bind groups are only rebuilt when it changes.
-    pub fn set_overlay(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlay: Option<(usize, &std::rc::Rc<crate::texset::Mask>, bool)>) {
-        let same = match (&self.overlay, overlay) {
-            (None, None) => true,
-            (Some((a, m, i)), Some((b, n, j))) => *a == b && std::rc::Rc::ptr_eq(m, n) && *i == j,
-            _ => false,
-        };
-        if same || self.mesh.is_none() {
-            return;
-        }
-        let old = self.overlay.take().map(|(s, ..)| s);
-        let new = overlay.map(|(s, m, i)| (s, m.clone(), i));
-        for i in old.into_iter().chain(new.as_ref().map(|(s, ..)| *s)) {
-            let Some(set) = sets.get(i) else { continue };
-            let view = new.as_ref().filter(|(s, ..)| *s == i).map(|(_, m, _)| m.view());
-            let bg = self.material_bg(device, set, view);
+    /// Bind `overlay` (a mask to show over texture set `set`, and whether it's inverted) and
+    /// each set's selection. Cheap to call every frame: a set's bind group is only rebuilt when
+    /// what it shows changed.
+    pub fn sync(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlay: Option<(usize, &Rc<Mask>, bool)>) {
+        self.overlay_inverted = overlay.is_some_and(|(.., i)| i);
+        let Some(count) = self.mesh.as_ref().map(|m| m.materials.len()) else { return };
+        self.bound.resize(count, (0, 0));
+        for (i, set) in sets.iter().enumerate().take(count) {
+            let mask = overlay.filter(|(s, ..)| *s == i).map(|(_, m, _)| m);
+            let selection = set.selection.as_ref().map(|s| &s.mask);
+            let key = (mask.map_or(0, |m| Rc::as_ptr(m) as usize), selection.map_or(0, |m| Rc::as_ptr(m) as usize));
+            if self.bound[i] == key {
+                continue;
+            }
+            let bg = self.material_bg(device, set, mask.map(|m| m.view()), selection.map(|m| m.view()));
             if let Some(slot) = self.mesh.as_mut().and_then(|m| m.materials.get_mut(i)) {
                 *slot = bg;
             }
+            self.bound[i] = key;
         }
-        self.overlay = new;
     }
 
     /// `sets` holds one texture set per mesh material, in the same order.
@@ -274,14 +279,14 @@ impl ViewportRenderer {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let materials = sets.iter().map(|set| self.material_bg(device, set, None)).collect();
+        let materials = sets.iter().map(|set| self.material_bg(device, set, None, None)).collect();
         let submeshes = mesh
             .submeshes
             .iter()
             .map(|s| (s.index_start..s.index_start + s.index_count, s.material.min(sets.len().saturating_sub(1))))
             .collect();
         self.mesh = Some(GpuMesh { vertex, index, submeshes, materials });
-        self.overlay = None;
+        self.bound = vec![(0, 0); sets.len()];
     }
 
     /// The mesh's vertex and index buffers, and the index ranges each texture set draws.
@@ -312,7 +317,7 @@ impl ViewportRenderer {
             cam_pos: p.eye.extend(1.0).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
-            params: [p.overlay as u32 as f32, self.overlay.as_ref().map_or(0.0, |o| o.2 as u32 as f32), p.view_mode as u32 as f32, 0.0],
+            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, 0.0],
             misc: [p.exposure, 0.0, 0.0, 0.0],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));

@@ -332,19 +332,21 @@ pub enum Tip {
     /// The eraser, picked up with a fill layer selected.
     EraseFill,
     Mask,
+    Select,
     Uv,
     Export,
 }
 
 impl Tip {
     #[cfg(test)]
-    pub const ALL: [Tip; 5] = [Tip::Start, Tip::EraseFill, Tip::Mask, Tip::Uv, Tip::Export];
+    pub const ALL: [Tip; 6] = [Tip::Start, Tip::EraseFill, Tip::Mask, Tip::Select, Tip::Uv, Tip::Export];
 
     fn id(self) -> &'static str {
         match self {
             Tip::Start => "start",
             Tip::EraseFill => "erase-fill",
             Tip::Mask => "mask",
+            Tip::Select => "select",
             Tip::Uv => "uv",
             Tip::Export => "export",
         }
@@ -366,6 +368,11 @@ impl Tip {
                 "Every tool paints the mask now: dark hides this layer, light shows it again, and red on the model marks what's hidden. The eraser hides, {} swaps your two colours, and {} goes back to painting the layer.",
                 key(Cmd::SwapColours),
                 key(Cmd::MaskMode)
+            ),
+            Tip::Select => format!(
+                "Painting, fills and decals only land inside the selection; the dashed line marks its edge and the rest goes darker. Shift adds, Ctrl takes away, {} lets go, and {} swaps what's in and out.",
+                key(Cmd::Deselect),
+                key(Cmd::InvertSelection)
             ),
             Tip::Uv => "The square is the model's texture, unrolled: brass is where paint can go, red is where two parts share the same spot. Unwrap lays it out again, and your paint moves with it.".to_owned(),
             Tip::Export => format!(

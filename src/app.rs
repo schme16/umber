@@ -24,6 +24,7 @@ use crate::pen::{PenInput, PressureCurve};
 use crate::project;
 use crate::stats::{self, Stats};
 use crate::renderer::{FrameParams, Overlay, ViewMode, ViewportRenderer};
+use crate::selection::{self, Combine, Selection, Shape};
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
 use crate::unwrap::{self, Health};
@@ -98,12 +99,13 @@ pub(crate) enum Tool {
     Fill,
     Clone,
     Decal,
+    Select,
     Picker,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Tool; 7] =
-        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Fill, Tool::Clone, Tool::Decal, Tool::Picker];
+    pub(crate) const ALL: [Tool; 8] =
+        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Fill, Tool::Clone, Tool::Decal, Tool::Select, Tool::Picker];
 
     fn icon(self) -> char {
         match self {
@@ -113,6 +115,7 @@ impl Tool {
             Tool::Fill => icons::FILL,
             Tool::Clone => icons::CLONE,
             Tool::Decal => icons::DECAL,
+            Tool::Select => icons::SELECT,
             Tool::Picker => icons::PICKER,
         }
     }
@@ -123,7 +126,7 @@ impl Tool {
     }
 
     fn shows_brush_cursor(self) -> bool {
-        !matches!(self, Tool::Fill | Tool::Picker | Tool::Decal)
+        !matches!(self, Tool::Fill | Tool::Picker | Tool::Decal | Tool::Select)
     }
 
     /// Tools that paint strokes.
@@ -133,7 +136,7 @@ impl Tool {
 
     /// Tools that work in mask mode.
     fn paints_masks(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Decal | Tool::Picker)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Decal | Tool::Select | Tool::Picker)
     }
 
     /// Tools on the rail that don't work yet.
@@ -227,6 +230,15 @@ struct BrushSettings {
     decal_gap: f32,
     /// Laid on facing the way you look, rather than facing out of the surface.
     decal_from_view: bool,
+    /// How the Select tool picks, and what a new pick does to the selection there.
+    select_shape: selection::Shape,
+    select_combine: selection::Combine,
+    /// Texels of soft edge round a new selection.
+    feather: f32,
+    /// 0..1: how alike a colour must be for the wand and quick select to take it in.
+    similarity: f32,
+    /// The wand takes only the area joined to where you click, not that colour everywhere.
+    contiguous: bool,
 }
 
 /// The brush the last session left, else the default one. A project opened later brings its own.
@@ -276,6 +288,11 @@ impl Default for BrushSettings {
             decal_count: 1,
             decal_gap: 1.0,
             decal_from_view: false,
+            select_shape: selection::Shape::Rectangle,
+            select_combine: selection::Combine::New,
+            feather: 0.0,
+            similarity: 0.85,
+            contiguous: true,
         }
     }
 }
@@ -476,6 +493,11 @@ pub struct UmberApp {
     mask_mode: bool,
     /// How the mask shows in mask mode: over the paint, or alone.
     mask_alone: bool,
+    /// A rectangle or ellipse being dragged out: where the drag started and is now, in points,
+    /// and what it will do to the selection.
+    marquee: Option<(Pos2, Pos2, Combine)>,
+    /// A quick select stroke: its texture set, the map it paints, and what it will do.
+    quick: Option<(usize, Rc<Mask>, Combine)>,
     brush: BrushSettings,
     pen: PenInput,
     pen_open: bool,
@@ -618,6 +640,8 @@ impl UmberApp {
             tool: Tool::Brush,
             mask_mode: false,
             mask_alone: false,
+            marquee: None,
+            quick: None,
             brush: remembered_brush(&tips),
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
@@ -838,6 +862,7 @@ impl UmberApp {
             stacks.push((std::mem::replace(&mut set.layers, moved), set.selected));
             set.committed = set.layers.clone();
             set.dirty = true;
+            set.selection = None;
         }
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks });
         self.mesh_to_gpu();
@@ -1549,6 +1574,11 @@ impl UmberApp {
                 Some("Select a layer first".into())
             }
             Cmd::AddMask if layer.is_some_and(|l| l.mask.is_some()) => Some("This layer has a mask already".into()),
+            Cmd::SelectAll | Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if set.is_none() => no_model(),
+            Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if !self.sets.iter().any(|s| s.selection.is_some()) => {
+                Some("Nothing is selected. The Select tool picks part of the model".into())
+            }
+            Cmd::MaskFromSelection if layer.is_none() => Some("Select a layer first".into()),
             Cmd::LayerUp if set.is_some_and(|s| s.selected + 1 >= s.layers.len()) => Some("It's the top layer already".into()),
             Cmd::LayerDown if set.is_some_and(|s| s.selected == 0) => Some("It's the bottom layer already".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
@@ -1567,6 +1597,7 @@ impl UmberApp {
         let b = &self.brush;
         Some(match cmd {
             Cmd::Tool(t) => self.tool == t,
+            Cmd::SelectShape(shape) => self.tool == Tool::Select && self.brush.select_shape == shape,
             Cmd::MaskMode => self.mask_mode,
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
@@ -1639,6 +1670,14 @@ impl UmberApp {
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
             Cmd::Tool(t) => self.tool = t,
+            Cmd::SelectShape(shape) => {
+                self.tool = Tool::Select;
+                self.brush.select_shape = shape;
+            }
+            Cmd::SelectAll => self.select_all(),
+            Cmd::Deselect => self.deselect(),
+            Cmd::InvertSelection => self.invert_selection(),
+            Cmd::MaskFromSelection => self.mask_from_selection(),
             Cmd::BrushSmaller if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size / 1.15).max(0.002),
             Cmd::BrushBigger if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size * 1.15).min(2.0),
             Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).max(1.0),
@@ -2028,6 +2067,13 @@ impl UmberApp {
                     Tool::Fill => self.fill_at(origin, rect, shift, &cam),
                     Tool::Picker => self.pick_at(origin, rect),
                     Tool::Decal => self.decal_press(origin, rect),
+                    Tool::Select => {
+                        let ctrl = ui.input(|i| i.modifiers.command);
+                        let combine = self.select_combine(shift, ctrl);
+                        if self.select_press(origin, rect, combine) {
+                            self.stroke_frame(&[origin], rect, ppp, &cam);
+                        }
+                    }
                     t if t.later() => self.toast = Some((format!("{} comes later, with smart layers.", t.name()), self.now)),
                     _ => {}
                 }
@@ -2037,6 +2083,9 @@ impl UmberApp {
         }
         if self.decal.is_some() {
             self.decal_frame(hover, primary_down, shift, rect);
+        }
+        if self.marquee.is_some() {
+            self.marquee_frame(hover, primary_down && in_paint, rect, ppp, &cam);
         }
         self.stats.cpu("Painting", painting.elapsed());
 
@@ -2063,15 +2112,34 @@ impl UmberApp {
         } else {
             None
         };
-        self.renderer.set_overlay(&self.rs.device, &self.sets, shown);
+        self.renderer.sync(&self.rs.device, &self.sets, shown);
         let drawing = std::time::Instant::now();
         let tex = self.renderer.render(&self.rs, size, &params);
         self.stats.cpu("Drawing the model", drawing.elapsed());
         self.stats.draws = self.renderer.draw_counts();
         ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
 
+        if let Some((a, b, combine)) = self.marquee {
+            let r = Rect::from_two_pos(a, b);
+            let p = ui.painter_at(rect);
+            let shape = |stroke: Stroke| match self.brush.select_shape {
+                Shape::Ellipse => egui::Shape::ellipse_stroke(r.center(), r.size() * 0.5, stroke),
+                _ => egui::Shape::rect_stroke(r, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle),
+            };
+            p.add(shape(Stroke::new(3.0, Color32::from_black_alpha(170))));
+            let colour = match combine {
+                Combine::Remove => Color32::from_rgb(0xf0, 0x9a, 0x8a),
+                _ => Color32::WHITE,
+            };
+            p.add(shape(Stroke::new(1.2, colour)));
+        }
+        if in_paint && self.tool == Tool::Select && self.brush.select_shape != Shape::Quick && response.hovered() && !hand {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+
         // Brush cursor: outer ring is the full size, inner ring shows the hardness falloff.
-        let painting = self.workspace == Workspace::Paint && self.mesh.is_some() && self.tool.shows_brush_cursor();
+        let quick = self.tool == Tool::Select && self.brush.select_shape == Shape::Quick;
+        let painting = self.workspace == Workspace::Paint && self.mesh.is_some() && (self.tool.shows_brush_cursor() || quick);
         if hand && response.hovered() {
             ui.ctx().set_cursor_icon(if nav_drag { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         } else if painting && !nav_drag {
@@ -2250,6 +2318,7 @@ impl UmberApp {
                 depth: b.dynamics.grain_depth,
             }),
             decal: false,
+            square: false,
         }
     }
 
@@ -2534,6 +2603,8 @@ impl UmberApp {
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this stroke until you show it.", layer.name), self.now));
         }
+        let selection = self.sets[set].selection.as_ref().map(|s| s.mask.view());
+        self.brush_engine.set_selection(selection);
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
         let pressure = self.pressure();
         let one_face = self.brush.stroke_reach == Reach::Face;
@@ -2697,6 +2768,11 @@ impl UmberApp {
     /// Finish the stroke and keep it as one undo step.
     fn end_stroke(&mut self) {
         let Some(st) = self.stroke.take() else { return };
+        if let Some((set, scratch, combine)) = self.quick.take() {
+            self.brush_engine.end(&self.rs.device, &self.rs.queue);
+            self.finish_quick(set, &scratch, combine);
+            return;
+        }
         let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) else { return };
         self.history.push(Change::Pixels { set: st.set, tiles });
         if !st.mask && st.paint.mode == brush::Mode::Paint && st.paint.channels[0] {
@@ -2755,6 +2831,7 @@ impl UmberApp {
             (false, _, Some(p)) => brush::Target::Layer(p),
             _ => return,
         };
+        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(device, queue, target);
         self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
@@ -2795,6 +2872,242 @@ impl UmberApp {
         self.brush.rough = texset::f16_to_f32(m[0], m[1]);
         self.brush.metal = texset::f16_to_f32(m[2], m[3]);
         self.brush.height = texset::f16_to_f32(m[4], m[5]);
+    }
+
+    // ---------------------------------------------------------------- selections
+
+    /// What a new pick does to the selection: Shift adds, Ctrl takes away, otherwise the
+    /// brush bar's choice.
+    fn select_combine(&self, shift: bool, ctrl: bool) -> Combine {
+        if shift {
+            Combine::Add
+        } else if ctrl {
+            Combine::Remove
+        } else {
+            self.brush.select_combine
+        }
+    }
+
+    /// A press with the Select tool. Returns whether it started a stroke (quick select).
+    fn select_press(&mut self, pos: Pos2, rect: Rect, combine: Combine) -> bool {
+        match self.brush.select_shape {
+            Shape::Rectangle | Shape::Ellipse => {
+                self.marquee = Some((pos, pos, combine));
+                false
+            }
+            Shape::Wand => {
+                self.wand_at(pos, rect, combine);
+                false
+            }
+            Shape::Quick => self.begin_quick(pos, rect, combine),
+        }
+    }
+
+    /// Follow a rectangle or ellipse being dragged, and select with it once let go.
+    fn marquee_frame(&mut self, hover: Option<Pos2>, down: bool, rect: Rect, ppp: f32, cam: &brush::View) {
+        let Some((from, to, combine)) = self.marquee else { return };
+        if down {
+            let to = hover.unwrap_or(to);
+            self.marquee = Some((from, to, combine));
+            return;
+        }
+        self.marquee = None;
+        let r = Rect::from_two_pos(from, to);
+        if r.width() < 3.0 && r.height() < 3.0 {
+            // A click without a drag lets go of the selection, as in other painting apps.
+            if combine == Combine::New {
+                self.deselect();
+            }
+            return;
+        }
+        let (w, h) = (r.width() * ppp, r.height() * ppp);
+        let c = (r.center() - rect.min) * ppp;
+        let dab = Dab { center: [c.x, c.y], axis: [1.0, 0.0], radius: (h * 0.5).max(1.0), squash: w / h.max(1.0), strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] };
+        let paint = brush::Paint {
+            mode: brush::Mode::Paint,
+            colour: [1.0; 3],
+            material: [0.5; 3],
+            channels: [true; 4],
+            hardness: 0.98,
+            fill_opacity: 1.0,
+            texture: None,
+            stamped: false,
+            grain: None,
+            decal: false,
+            square: self.brush.select_shape == Shape::Rectangle,
+        };
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        self.brush_engine.set_selection(None);
+        let mut shapes = Vec::new();
+        for i in 0..self.sets.len() {
+            let Some(draw) = self.renderer.mesh_draw(i) else { continue };
+            if draw.ranges.is_empty() {
+                continue;
+            }
+            let scratch = Mask::black(device, queue);
+            self.brush_engine.begin(device, queue, brush::Target::Mask(&scratch));
+            self.brush_engine.paint(device, queue, &draw, cam, &paint, &[dab]);
+            self.brush_engine.end(device, queue);
+            let (_, px) = texset::read_level(device, queue, &scratch.texture, 0, 4);
+            shapes.push((i, px.chunks_exact(4).map(|c| c[0]).collect()));
+        }
+        self.commit_selection(shapes, combine);
+    }
+
+    /// Select the colour under `pos`: the area of it joined to there, or with Contiguous off,
+    /// everywhere it's found on that material.
+    fn wand_at(&mut self, pos: Pos2, rect: Rect, combine: Combine) {
+        let Some(hit) = self.activate_set_at(pos, rect) else {
+            if combine == Combine::New {
+                self.deselect();
+            }
+            return;
+        };
+        let (Some(mesh), Some(set)) = (&self.mesh, self.sets.get(self.active_set)) else { return };
+        let uv = mesh.uv_at(&hit);
+        let size = texset::SIZE as usize;
+        let texel = |v: f32| ((v.rem_euclid(1.0) * size as f32) as usize).min(size - 1);
+        let at = texel(uv.y) * size + texel(uv.x);
+        let (_, colours) = texset::read_level(&self.rs.device, &self.rs.queue, set.output_textures()[0], 0, 4);
+        let reference = [colours[at * 4], colours[at * 4 + 1], colours[at * 4 + 2]];
+        let shape = selection::similar(&colours, size, &[at], reference, self.brush.similarity, self.brush.contiguous);
+        self.commit_selection(vec![(self.active_set, shape)], combine);
+    }
+
+    /// Start a quick select stroke: it paints a map of its own, and grows from there once let go.
+    fn begin_quick(&mut self, pos: Pos2, rect: Rect, combine: Combine) -> bool {
+        if self.sets.len() > 1 {
+            self.activate_set_at(pos, rect);
+        }
+        let set = self.active_set;
+        if set >= self.sets.len() {
+            return false;
+        }
+        let scratch = Rc::new(Mask::black(&self.rs.device, &self.rs.queue));
+        self.brush_engine.set_selection(None);
+        self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Mask(&scratch));
+        let paint = brush::Paint { mode: brush::Mode::Paint, colour: [1.0; 3], texture: None, grain: None, stamped: false, decal: false, square: false, ..self.paint_values() };
+        let pressure = self.pressure();
+        let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
+        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO });
+        self.quick = Some((set, scratch, combine));
+        true
+    }
+
+    /// Grow a finished quick select stroke out over the colours like the ones it covered.
+    fn finish_quick(&mut self, set: usize, scratch: &Mask, combine: Combine) {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let (size, px) = texset::read_level(device, queue, &scratch.texture, 0, 4);
+        let seeds: Vec<usize> = px.chunks_exact(4).enumerate().filter(|(_, c)| c[0] > 20).map(|(i, _)| i).collect();
+        let Some(s) = self.sets.get(set) else { return };
+        if seeds.is_empty() {
+            return;
+        }
+        let (_, colours) = texset::read_level(device, queue, s.output_textures()[0], 0, 4);
+        let reference = selection::average(&colours, &seeds);
+        let shape = selection::similar(&colours, size as usize, &seeds, reference, self.brush.similarity, true);
+        self.commit_selection(vec![(set, shape)], combine);
+    }
+
+    /// Lay new shapes (per texture set) onto the selection as one undo step, feathered. Sets
+    /// with no shape count as having picked nothing. If nothing is left selected anywhere,
+    /// there's no selection at all and painting reaches everywhere again.
+    fn commit_selection(&mut self, shapes: Vec<(usize, Vec<u8>)>, combine: Combine) {
+        let size = texset::SIZE as usize;
+        let mut by_set: Vec<Option<Vec<u8>>> = vec![None; self.sets.len()];
+        for (i, mut s) in shapes {
+            selection::feather(&mut s, size, self.brush.feather);
+            if let Some(slot) = by_set.get_mut(i) {
+                *slot = Some(s);
+            }
+        }
+        let results: Vec<Option<Vec<u8>>> = self
+            .sets
+            .iter()
+            .zip(&by_set)
+            .map(|(set, shape)| {
+                let base = set.selection.as_ref().map(|s| s.bytes.as_slice());
+                match (shape, combine, base) {
+                    // Adding or taking away nothing leaves a selection as it is.
+                    (None, Combine::Add | Combine::Remove, Some(_)) => None,
+                    (None, _, _) => Some(selection::combine(base, &vec![0; size * size], combine)),
+                    (Some(s), _, _) => Some(selection::combine(base, s, combine)),
+                }
+            })
+            .collect();
+        let empty = results.iter().zip(&self.sets).all(|(r, set)| match r {
+            Some(b) => b.iter().all(|&v| v < 8),
+            None => set.selection.as_ref().is_none_or(Selection::is_empty),
+        });
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let mut steps = Vec::new();
+        for (i, r) in results.into_iter().enumerate() {
+            let new = match r {
+                _ if empty => None,
+                Some(mut b) => {
+                    if let Some(padding) = self.sets[i].padding_map(device, queue) {
+                        selection::pad(&mut b, &padding, size);
+                    }
+                    Some(Selection::upload(device, queue, b))
+                }
+                None => continue,
+            };
+            if new.is_none() && self.sets[i].selection.is_none() {
+                continue;
+            }
+            let before = std::mem::replace(&mut self.sets[i].selection, new);
+            steps.push(Change::Selection { set: i, before });
+        }
+        if !steps.is_empty() {
+            self.history.push(Change::Group(steps));
+        }
+    }
+
+    fn deselect(&mut self) {
+        let steps: Vec<Change> = self
+            .sets
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| s.selection.take().map(|before| Change::Selection { set: i, before: Some(before) }))
+            .collect();
+        if !steps.is_empty() {
+            self.history.push(Change::Group(steps));
+        }
+    }
+
+    fn select_all(&mut self) {
+        let size = texset::SIZE as usize;
+        let shapes = (0..self.sets.len()).map(|i| (i, vec![255u8; size * size])).collect();
+        let feather = std::mem::take(&mut self.brush.feather);
+        self.commit_selection(shapes, Combine::New);
+        self.brush.feather = feather;
+    }
+
+    fn invert_selection(&mut self) {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let mut steps = Vec::new();
+        for (i, s) in self.sets.iter_mut().enumerate() {
+            let inverted = match &s.selection {
+                Some(sel) => sel.bytes.iter().map(|&v| 255 - v).collect(),
+                // Elsewhere everything was selected, so now nothing is.
+                None => vec![0u8; (texset::SIZE * texset::SIZE) as usize],
+            };
+            let before = s.selection.replace(Selection::upload(device, queue, inverted));
+            steps.push(Change::Selection { set: i, before });
+        }
+        self.history.push(Change::Group(steps));
+    }
+
+    /// The selected layer gets a mask that shows it only where the selection is.
+    fn mask_from_selection(&mut self) {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(set) = self.sets.get_mut(self.active_set) else { return };
+        let Some(sel) = set.selection.clone() else { return };
+        let Some(layer) = set.layers.get_mut(set.selected) else { return };
+        let rgba: Vec<u8> = sel.bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        layer.mask = Some(Rc::new(Mask::upload(device, queue, &rgba)));
+        layer.mask_invert = false;
+        set.dirty = true;
     }
 
     // ---------------------------------------------------------------- decals
@@ -2976,6 +3289,7 @@ impl UmberApp {
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this decal until you show it.", layer.name), self.now));
         }
+        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
         let b = &self.brush;
         let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
@@ -3448,9 +3762,19 @@ impl UmberApp {
                         }
                         Tool::Picker => hint(ui, "Click the model to pick up its colour and material"),
                         Tool::Decal => self.decal_controls(ui, one_row),
+                        Tool::Select => {
+                            self.select_shape_controls(ui);
+                            if one_row {
+                                widgets::vdivider(ui, 24.0);
+                                self.select_options(ui);
+                            }
+                        }
                         _ => hint(ui, "Comes later, with smart layers"),
                     }
                 });
+                if self.tool == Tool::Select && !one_row {
+                    ui.horizontal(|ui| self.select_options(ui));
+                }
                 if strokes && !one_row {
                     ui.horizontal(|ui| self.brush_toggles(ui));
                 }
@@ -3459,6 +3783,36 @@ impl UmberApp {
                 }
             });
         });
+    }
+
+    /// The Select tool's shapes, and what a new pick does to the selection.
+    fn select_shape_controls(&mut self, ui: &mut egui::Ui) {
+        let b = &mut self.brush;
+        widgets::segmented(ui, &mut b.select_shape, &[(Shape::Rectangle, "Rectangle"), (Shape::Ellipse, "Ellipse"), (Shape::Wand, "Wand"), (Shape::Quick, "Quick")], 30.0);
+        widgets::vdivider(ui, 24.0);
+        widgets::segmented(ui, &mut b.select_combine, &[(Combine::New, "New"), (Combine::Add, "Add"), (Combine::Remove, "Remove")], 30.0);
+    }
+
+    /// Feather, and for the wand and quick select how alike colours must be.
+    fn select_options(&mut self, ui: &mut egui::Ui) {
+        let b = &mut self.brush;
+        ui.scope(|ui| slider_with_value(ui, "Feather", &mut b.feather, 0.0..=64.0, 80.0, |v| format!("{v:.0}px")))
+            .response
+            .on_hover_text("Soften the edge of each new pick by this many texels, so paint fades out at it");
+        if matches!(b.select_shape, Shape::Wand | Shape::Quick) {
+            ui.scope(|ui| slider_with_value(ui, "Similarity", &mut b.similarity, 0.5..=1.0, 80.0, pct))
+                .response
+                .on_hover_text("How alike a colour must be to join in: lower takes in more");
+        }
+        if b.select_shape == Shape::Wand {
+            widgets::chip(ui, "Contiguous", &mut b.contiguous).on_hover_text("Only the area joined to where you click; off takes that colour everywhere on the material");
+        }
+        if b.select_shape == Shape::Quick {
+            slider_with_value(ui, "Size", &mut b.size, 1.0..=500.0, 80.0, |v| format!("{v:.0}px"));
+        }
+        widgets::vdivider(ui, 24.0);
+        let key = |c| commands::key_label(c).unwrap_or_default();
+        hint(ui, &format!("Shift adds, Ctrl takes away, {} lets go", key(Cmd::Deselect)));
     }
 
     /// The Decal tool's row of the brush bar: picture, size, turn, opacity, then what it
@@ -4092,6 +4446,7 @@ impl UmberApp {
         ui.add_space(4.0);
         labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
         let mut mask_mode = None;
+        let selection = set.selection.as_ref().map(|s| s.bytes.clone());
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mask").color(TEXT_2));
@@ -4115,6 +4470,13 @@ impl UmberApp {
                 {
                     layer.mask = Some(Rc::new(Mask::white(device, queue)));
                     mask_mode = Some(true);
+                }
+                if let Some(bytes) = &selection
+                    && widgets::button(ui, "From selection", false, 28.0).on_hover_text(commands::get(Cmd::MaskFromSelection).about).clicked()
+                {
+                    let rgba: Vec<u8> = bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
+                    layer.mask = Some(Rc::new(Mask::upload(device, queue, &rgba)));
+                    layer.mask_invert = false;
                 }
             });
         });
@@ -4586,6 +4948,7 @@ impl UmberApp {
             Workspace::Paint if self.tips.wants(Tip::Start) => Tip::Start,
             Workspace::Paint if self.tool == Tool::Eraser && on_fill => Tip::EraseFill,
             Workspace::Paint if self.mask_mode => Tip::Mask,
+            Workspace::Paint if self.tool == Tool::Select => Tip::Select,
             Workspace::Uv => Tip::Uv,
             Workspace::Export => Tip::Export,
             _ => return,

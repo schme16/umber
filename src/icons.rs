@@ -8,6 +8,7 @@ pub const CLONE: char = '\u{e3bf}';
 pub const DECAL: char = '\u{e0f9}';
 pub const MASK: char = '\u{e4b5}';
 pub const PICKER: char = '\u{e13f}';
+pub const SELECT: char = '\u{e1cb}'; // square-dashed
 pub const UNDO: char = '\u{e2a1}';
 pub const REDO: char = '\u{e2a0}';
 pub const PLUS: char = '\u{e141}';

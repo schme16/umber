@@ -19,6 +19,8 @@ struct Globals {
 @group(1) @binding(3) var normal_tex: texture_2d<f32>;
 // A layer mask being painted: grey in red, alpha 0 where none is shown.
 @group(1) @binding(4) var overlay_tex: texture_2d<f32>;
+// The selection: white is selected, alpha 0 when there's none.
+@group(1) @binding(5) var selection_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -103,6 +105,32 @@ fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(mix(c, vec3<f32>(0.75, 0.06, 0.04), (1.0 - shown) * 0.6), 1.0);
 }
 
+/// Show the selection over the finished colour: what's outside it a little darker, and a
+/// dashed line along its edge, the same width on screen however close the camera is.
+fn with_selection(c: vec4<f32>, uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {
+    let o = textureSample(selection_tex, samp, uv);
+    // Look a pixel to each side: where they fall either side of the edge from this one, it's
+    // on the line, which is so a pixel or two wide however many texels a pixel covers.
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let inside = o.r > 0.5;
+    var edge = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let d = select(select(-dy, dy, k == 2), select(-dx, dx, k == 0), k < 2);
+        let n = textureSampleLevel(selection_tex, samp, uv + d, 0.0).r > 0.5;
+        if (n != inside) {
+            edge = 1.0;
+        }
+    }
+    if (o.a < 0.5) {
+        return c;
+    }
+    var rgb = c.rgb * mix(0.55, 1.0, o.r);
+    let dash = step(0.5, fract((px.x + px.y) / 12.0));
+    rgb = mix(rgb, vec3<f32>(dash * 0.9 + 0.02), edge);
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var ng = normalize(i.normal);
@@ -124,10 +152,10 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         albedo = uv_checker(i.uv);
     }
     if (mode == 1u) {
-        return with_mask(albedo, i.uv);
+        return with_selection(with_mask(albedo, i.uv), i.uv, i.clip.xy);
     }
     if (mode == 3u) {
-        return with_mask(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), i.uv);
+        return with_selection(with_mask(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), i.uv), i.uv, i.clip.xy);
     }
 
     if (mode == 2u) {
@@ -154,5 +182,5 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let env_spec = mix(ground, sky * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
     color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
 
-    return with_mask(aces(color * g.misc.x), i.uv);
+    return with_selection(with_mask(aces(color * g.misc.x), i.uv), i.uv, i.clip.xy);
 }

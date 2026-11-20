@@ -61,6 +61,13 @@ const TILE: u32 = 256u;
 @group(0) @binding(11) var tip_stamp: texture_2d<f32>;
 @group(0) @binding(12) var grain_tex: texture_2d<f32>;
 @group(0) @binding(13) var edge_sampler: sampler;
+// Where strokes reach: white is selected. One white texel when nothing is.
+@group(0) @binding(14) var selection: texture_2d<f32>;
+
+fn selected(texel: vec2<i32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(selection)) - vec2<i32>(1);
+    return textureLoad(selection, min(texel, last), 0).r;
+}
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -353,7 +360,7 @@ fn fs_layer(i: UvOut) -> LayerOut {
     }
     textureStore(stroke, texel, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
-    let m = through_grain(stroked, g);
+    let m = through_grain(stroked, g) * selected(texel);
 
     let bc = textureLoad(base_color, texel, 0);
     let bm = textureLoad(base_mat, texel, 0);
@@ -397,7 +404,7 @@ fn fs_mask(i: UvOut) -> @location(0) vec4<f32> {
     }
     textureStore(stroke, texel, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
-    let m = through_grain(stroked, g);
+    let m = through_grain(stroked, g) * selected(texel);
     let b = textureLoad(base_color, texel, 0).r;
     // With a texture, its brightness is the grey, and see-through parts leave the mask alone.
     let grey = select(s.colour.r, dot(k.colour.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), u32(s.tex.x) != 0u);

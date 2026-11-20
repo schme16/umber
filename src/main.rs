@@ -15,6 +15,7 @@ mod mesh;
 mod pen;
 mod project;
 mod renderer;
+mod selection;
 mod stats;
 mod texset;
 mod texture_set;

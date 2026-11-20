@@ -184,6 +184,13 @@ impl Mask {
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
+    /// All black: for a selection being drawn, which starts with nothing.
+    pub fn black(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let texture = layer_texture(device, "selection shape", MASK_FORMAT, SIZE);
+        write_full(queue, &texture, &[0, 0, 0, 255].repeat((SIZE * SIZE) as usize), 4);
+        Self { view: texture.create_view(&Default::default()), texture }
+    }
+
     /// A mask from RGBA8 texels at [`SIZE`] (only red counts).
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8]) -> Self {
         let texture = layer_texture(device, "layer mask", MASK_FORMAT, SIZE);
@@ -303,11 +310,16 @@ pub struct TextureSet {
     pub dirty: bool,
     /// The stack as the undo history last saw it.
     pub committed: Vec<Layer>,
+    /// What painting can reach; everywhere when `None`.
+    pub selection: Option<crate::selection::Selection>,
     composited: Option<Vec<Layer>>,
     outputs: Outputs,
     /// For every texel, the nearest texel the mesh's UVs cover (packed x | y << 16), so the
     /// maps can be padded past island edges. `None` until [`Compositor::set_islands`] runs.
     padding: Option<wgpu::TextureView>,
+    padding_texture: Option<wgpu::Texture>,
+    /// The padding map read back, for padding selections the same way.
+    padding_cpu: std::cell::OnceCell<Option<std::rc::Rc<Vec<u32>>>>,
 }
 
 struct Outputs {
@@ -350,6 +362,18 @@ impl TextureSet {
     }
 
     /// Colour (sRGB bytes), material (rough, metal, height, AO as half floats) and normal.
+    /// For every texel, the nearest one the UVs cover (packed x | y << 16, or `u32::MAX` with
+    /// none near), read back once and kept.
+    pub fn padding_map(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<std::rc::Rc<Vec<u32>>> {
+        self.padding_cpu
+            .get_or_init(|| {
+                let tex = self.padding_texture.as_ref()?;
+                let (_, bytes) = read_level(device, queue, tex, 0, 4);
+                Some(std::rc::Rc::new(bytemuck::cast_slice(&bytes).to_vec()))
+            })
+            .clone()
+    }
+
     pub fn output_textures(&self) -> [&wgpu::Texture; 3] {
         [&self.outputs.color, &self.outputs.mat, &self.outputs.normal]
     }
@@ -576,9 +600,12 @@ impl Compositor {
             layers,
             selected,
             dirty: true,
+            selection: None,
             composited: None,
             outputs: self.outputs(device),
             padding: None,
+            padding_texture: None,
+            padding_cpu: Default::default(),
         }
     }
 
@@ -660,12 +687,15 @@ impl Compositor {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R32Uint,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             })
-            .create_view(&Default::default())
         };
-        let ping = [make("padding a"), make("padding b")];
+        let textures = [make("padding a"), make("padding b")];
+        let ping = [textures[0].create_view(&Default::default()), textures[1].create_view(&Default::default())];
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("uv islands") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -725,7 +755,10 @@ impl Compositor {
         }
         queue.submit([enc.finish()]);
         let [a, b] = ping;
+        let [ta, tb] = textures;
         set.padding = Some(if cur == 0 { a } else { b });
+        set.padding_texture = Some(if cur == 0 { ta } else { tb });
+        set.padding_cpu = Default::default();
         set.dirty = true;
     }
 

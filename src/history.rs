@@ -15,6 +15,7 @@
 use eframe::egui_wgpu::wgpu;
 
 use crate::mesh::Mesh;
+use crate::selection::Selection;
 use crate::texset::{same_stack, Layer, TextureSet, TileSnapshot, SIZE};
 
 /// Oldest steps drop off past this many...
@@ -25,6 +26,10 @@ const PIXEL_BUDGET: u64 = 1536 << 20;
 pub enum Change {
     Stack { set: usize, layers: Vec<Layer>, selected: usize },
     Pixels { set: usize, tiles: TileSnapshot },
+    /// The selection from before.
+    Selection { set: usize, before: Option<Selection> },
+    /// Several steps taken as one, applied in order.
+    Group(Vec<Change>),
     /// The mesh and, per set, its stack and selection from before.
     Mesh { mesh: Box<Mesh>, stacks: Vec<(Vec<Layer>, usize)> },
 }
@@ -35,6 +40,8 @@ impl Change {
         match self {
             Change::Pixels { tiles, .. } => tiles.bytes(),
             Change::Stack { .. } => 0,
+            Change::Selection { before, .. } => before.as_ref().map_or(0, Selection::bytes_used),
+            Change::Group(steps) => steps.iter().map(Change::bytes).sum(),
             Change::Mesh { stacks, .. } => {
                 let texels = SIZE as u64 * SIZE as u64;
                 let layer = |l: &Layer| {
@@ -153,6 +160,8 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
                     s.selected = selected.min(s.layers.len().saturating_sub(1));
                     s.committed = s.layers.clone();
                     s.dirty = true;
+                    // A selection is drawn in a UV layout, so it can't follow a new one.
+                    s.selection = None;
                     back
                 })
                 .collect();
@@ -170,6 +179,21 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
             let back = tiles.restore(device, queue);
             sets[set].dirty = true;
             (set, Change::Pixels { set, tiles: back })
+        }
+        Change::Selection { set, before } => {
+            let current = std::mem::replace(&mut sets[set].selection, before);
+            (set, Change::Selection { set, before: current })
+        }
+        Change::Group(steps) => {
+            // Undone back to front; what comes back is the reverse, ready to redo front to back.
+            let mut set = 0;
+            let mut back = Vec::with_capacity(steps.len());
+            for step in steps.into_iter().rev() {
+                let (s, b) = apply_to_sets(step, sets, mesh, device, queue);
+                set = s;
+                back.push(b);
+            }
+            (set, Change::Group(back))
         }
     }
 }

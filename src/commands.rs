@@ -8,6 +8,7 @@ use egui::Key;
 use crate::app::{Tool, UnwrapMethod, Workspace};
 use crate::camera::{Pivot, Turning};
 use crate::renderer::ViewMode;
+use crate::selection::Shape;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
@@ -20,6 +21,11 @@ pub enum Cmd {
     Undo,
     Redo,
     Tool(Tool),
+    SelectShape(Shape),
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    MaskFromSelection,
     BrushSmaller,
     BrushBigger,
     SwapColours,
@@ -178,6 +184,9 @@ pub const COMMANDS: &[Command] = &[
     // Edit
     c(Cmd::Undo, "Undo", G::Edit, &[ctrl(Key::Z)], "back revert oops mistake step", "Take back the last change"),
     c(Cmd::Redo, "Redo", G::Edit, &[ctrl_shift(Key::Z), ctrl(Key::Y)], "again forward repeat", "Put back what Undo took away"),
+    c(Cmd::SelectAll, "Select all", G::Edit, &[ctrl(Key::A)], "selection everything whole", "Select the whole model"),
+    c(Cmd::Deselect, "Deselect", G::Edit, &[ctrl(Key::D)], "select none clear selection drop let go", "Let go of the selection, so painting reaches everywhere again"),
+    c(Cmd::InvertSelection, "Invert selection", G::Edit, &[ctrl_shift(Key::I)], "inverse reverse flip swap selection opposite", "Select everything that isn't selected, and let go of what is"),
     // Tools
     c(Cmd::Tool(Tool::Brush), "Brush", G::Tools, &[key(Key::B)], "paint draw pen stroke", "Paint colour and material onto the model"),
     c(Cmd::Tool(Tool::Eraser), "Eraser", G::Tools, &[key(Key::E)], "erase rubber remove clear wipe", "Rub out paint on this layer (on a fill layer it paints the mask)"),
@@ -185,6 +194,11 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Tool(Tool::Fill), "Fill", G::Tools, &[key(Key::G)], "bucket paint flood island", "Fill a UV island with one click, or the whole material with Shift"),
     c(Cmd::Tool(Tool::Clone), "Clone stamp", G::Tools, &[key(Key::C)], "stamp copy", "Copy paint from one place to another. Comes later, with smart layers"),
     c(Cmd::Tool(Tool::Decal), "Decal", G::Tools, &[key(Key::D)], "sticker stamp stencil logo image picture label sign rivet bolt screw bullet hole vent grille panel weld rust hazard row place put project", "Place a picture on the model, a logo, a label, a rivet or a row of them: click to put it down, then drag it, its corners or its knob to move, size and turn it"),
+    c(Cmd::Tool(Tool::Select), "Select", G::Tools, &[key(Key::W)], "selection marquee lasso area region limit protect only here inside keep", "Pick part of the model, so painting only lands there"),
+    c(Cmd::SelectShape(Shape::Rectangle), "Rectangle select", G::Tools, &[], "marquee box square area selection", "Drag a rectangle over the model to select what's inside it"),
+    c(Cmd::SelectShape(Shape::Ellipse), "Ellipse select", G::Tools, &[], "marquee circle oval round area selection", "Drag an ellipse over the model to select what's inside it"),
+    c(Cmd::SelectShape(Shape::Wand), "Magic wand", G::Tools, &[], "select colour color similar same flood area", "Click a colour to select the area of it, out to where the colour changes"),
+    c(Cmd::SelectShape(Shape::Quick), "Quick select", G::Tools, &[], "brush paint selection grow edges smart", "Paint over part of an area and the selection grows out to its edges"),
     c(Cmd::Tool(Tool::Picker), "Colour picker", G::Tools, &[key(Key::I)], "eyedropper dropper sample pick color", "Click the model to pick up its colour and material"),
     // Brush
     c(Cmd::BrushSmaller, "Smaller brush", G::Brush, &[key(Key::OpenBracket)], "decrease shrink reduce size tiny", "Make the brush a little smaller"),
@@ -210,6 +224,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::NewPaintLayer, "New paint layer", G::Layers, &[], "add create blank empty", "Add an empty layer above the selected one, for the brush"),
     c(Cmd::NewFillLayer, "New fill layer", G::Layers, &[], "add create solid base", "Add a layer of one colour and material everywhere"),
     c(Cmd::AddMask, "Add mask", G::Layers, &[], "layer hide stencil", "Give the selected layer a mask and start painting it"),
+    c(Cmd::MaskFromSelection, "Mask from selection", G::Layers, &[], "selection hide stencil layer mask", "Give the selected layer a mask that shows it only where the selection is"),
     c(Cmd::MaskMode, "Mask mode", G::Layers, &[key(Key::M)], "mask edit paint hide reveal stencil cut out", "Every tool paints the selected layer's mask instead: dark hides the layer, light shows it"),
     c(Cmd::DuplicateLayer, "Duplicate layer", G::Layers, &[], "copy clone", "Copy the selected layer"),
     c(Cmd::DeleteLayer, "Delete layer", G::Layers, &[], "remove trash bin", "Remove the selected layer"),
@@ -414,6 +429,12 @@ mod tests {
         ("stop the model spinning", Cmd::SpinOnFlick),
         ("rubber", Cmd::Tool(Tool::Eraser)),
         ("eyedropper", Cmd::Tool(Tool::Picker)),
+        ("marquee", Cmd::SelectShape(Shape::Rectangle)),
+        ("magic wand", Cmd::SelectShape(Shape::Wand)),
+        ("select by colour", Cmd::SelectShape(Shape::Wand)),
+        ("lasso", Cmd::Tool(Tool::Select)),
+        ("select none", Cmd::Deselect),
+        ("only paint here", Cmd::Tool(Tool::Select)),
         ("paint bucket", Cmd::Tool(Tool::Fill)),
         ("bigger brush", Cmd::BrushBigger),
         ("make the brush smaller", Cmd::BrushSmaller),

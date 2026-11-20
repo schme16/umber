@@ -69,6 +69,8 @@ pub struct Paint {
     /// One dab lays the decal (see [`BrushEngine::set_decal`]) across its square, in place of
     /// the colour, the texture and the tip.
     pub decal: bool,
+    /// Dabs are solid squares (stretched by their squash into rectangles), for selecting.
+    pub square: bool,
 }
 
 /// How the grain is laid on.
@@ -178,6 +180,8 @@ pub struct BrushEngine {
     /// Clamped at the edges, for decals.
     edge_sampler: wgpu::Sampler,
     active: Option<Active>,
+    /// Where strokes can reach (see [`BrushEngine::set_selection`]).
+    selection: Option<wgpu::TextureView>,
 }
 
 impl BrushEngine {
@@ -256,6 +260,7 @@ impl BrushEngine {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                filterable(14),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -405,6 +410,7 @@ impl BrushEngine {
             stamp: white_view.clone(),
             grain: white_view.clone(),
             white: white_view,
+            selection: None,
             sampler,
             edge_sampler,
             active: None,
@@ -412,6 +418,12 @@ impl BrushEngine {
     }
 
     /// The texture strokes paint with when [`Paint::texture`] is set.
+    /// Keep what strokes lay down inside a selection (white reaches, black doesn't), or let
+    /// them reach everywhere.
+    pub fn set_selection(&mut self, selection: Option<&wgpu::TextureView>) {
+        self.selection = selection.cloned();
+    }
+
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
@@ -527,7 +539,7 @@ impl BrushEngine {
             },
             tip: {
                 let (repeat, depth) = paint.grain.map_or((1.0, 0.0), |g| (1.0 / g.tile.max(1e-6), g.depth.clamp(0.0, 1.0)));
-                let tip = if paint.decal { 2.0 } else { paint.stamped as u32 as f32 };
+                let tip = if paint.decal || paint.square { 2.0 } else { paint.stamped as u32 as f32 };
                 [tip, crate::brush_tip::TIP as f32, repeat, depth]
             },
             along: view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()),
@@ -559,6 +571,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.stamp) },
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.grain) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.edge_sampler) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(self.selection.as_ref().unwrap_or(&self.white)) },
             ],
         });
 
@@ -725,7 +738,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false }
     }
 
     #[test]
