@@ -163,6 +163,14 @@ impl Val {
 }
 
 impl Graph {
+    /// A starter material on its own, wired straight into the output: how one is shared.
+    pub fn of_material(m: crate::materials::Material) -> Graph {
+        Graph {
+            nodes: vec![Placed { node: Node::Material(m), at: [10.0, 10.0] }, Placed { node: Node::Output, at: [260.0, 10.0] }],
+            links: (0..4).map(|k| Link { from: (0, k), to: (1, k) }).collect(),
+        }
+    }
+
     pub fn output(&self) -> Option<usize> {
         self.nodes.iter().position(|n| n.node == Node::Output)
     }

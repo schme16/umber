@@ -79,6 +79,8 @@ pub enum Cmd {
     MirrorCentre,
     MirrorMiddle,
     SaveMaterial,
+    ImportMaterial,
+    ExportMaterial,
     UiScale(u8),
     TogglePanels,
     RadialMenu,
@@ -225,6 +227,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::ExportMaps, "Export texture maps…", G::File, &[], "unity unreal urp hdrp png tga exr textures maps channel pack orm mask smoothness directx separate fbx model mesh", "Write just the maps, packed and named for Godot, Unity, Unreal or as separate maps"),
     c(Cmd::ExportGraphShader, "Export material graph as Godot shader…", G::File, &[], "gdshader shader godot material graph nodes uniforms", "Write the material graph as a Godot shader and material, its colours and levels as settings to change in Godot"),
     c(Cmd::SaveMaterial, "Save material to library…", G::File, &[], "my own custom keep reuse preset shelf graph material library", "Keep the material graph on the Materials shelf under a name, in every project"),
+    c(Cmd::ImportMaterial, "Import material…", G::File, &[], "umbermat share shared friend download add load material library", "Add a shared .umbermat material to your materials, for every project. Dropping one on Umber does the same"),
+    c(Cmd::ExportMaterial, "Export material…", G::File, &[], "umbermat share send give friend save file material graph library", "Write the material graph to a .umbermat file to share; right-click any material on the shelf to export that one"),
     c(Cmd::Quit, "Quit", G::File, &[ctrl(Key::Q)], "exit close leave", "Close Umber, asking first about unsaved work"),
     // Edit
     c(Cmd::Undo, "Undo", G::Edit, &[ctrl(Key::Z)], "back revert oops mistake step", "Take back the last change"),
@@ -669,6 +673,8 @@ mod tests {
         ("tips", Cmd::ResetTips),
         ("save my own material", Cmd::SaveMaterial),
         ("custom material preset", Cmd::SaveMaterial),
+        ("share a material", Cmd::ExportMaterial),
+        ("import umbermat", Cmd::ImportMaterial),
         ("quit", Cmd::Quit),
         ("exit", Cmd::Quit),
     ];

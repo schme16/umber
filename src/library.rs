@@ -50,6 +50,45 @@ pub fn save(saved: &Saved) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A shared material's file: `.umbermat`, a small JSON of its name and graph.
+pub const EXTENSION: &str = "umbermat";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Shared {
+    /// Says what the file is, and which version of it.
+    umber_material: u32,
+    name: String,
+    graph: Graph,
+}
+
+pub fn is_material_file(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
+/// Write a material to share.
+pub fn export(saved: &Saved, path: &std::path::Path) -> anyhow::Result<()> {
+    let file = Shared { umber_material: 1, name: saved.name.clone(), graph: saved.graph.clone() };
+    std::fs::write(path, serde_json::to_vec_pretty(&file)?)?;
+    Ok(())
+}
+
+/// Read a shared material.
+pub fn read_file(path: &std::path::Path) -> anyhow::Result<Saved> {
+    let bytes = std::fs::read(path)?;
+    let file: Shared = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("it isn't an Umber material"))?;
+    anyhow::ensure!(file.graph.output().is_some(), "it has no material output");
+    Ok(Saved { name: file.name, graph: file.graph })
+}
+
+/// `name`, or "name 2", "name 3"... whichever isn't taken by one of `mine`.
+pub fn free_name(name: &str, mine: &[Saved]) -> String {
+    let taken = |n: &str| mine.iter().any(|m| file_name(&m.name) == file_name(n));
+    if !taken(name) {
+        return name.to_owned();
+    }
+    (2..).map(|k| format!("{name} {k}")).find(|n| !taken(n)).expect("some number is free")
+}
+
 pub fn remove(name: &str) -> anyhow::Result<()> {
     let dir = dir().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
     std::fs::remove_file(dir.join(file_name(name)))?;
@@ -59,6 +98,22 @@ pub fn remove(name: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_round_trip() {
+        let dir = std::env::temp_dir().join(format!("umber-mat-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = Saved { name: "Worn brass".into(), graph: Graph::default() };
+        let path = dir.join("worn-brass.umbermat");
+        export(&saved, &path).unwrap();
+        assert!(is_material_file(&path));
+        assert_eq!(read_file(&path).unwrap(), saved);
+        std::fs::write(dir.join("junk.umbermat"), b"{}").unwrap();
+        assert!(read_file(&dir.join("junk.umbermat")).is_err());
+        assert_eq!(free_name("Worn brass", &[saved.clone()]), "Worn brass 2");
+        assert_eq!(free_name("Steel", &[saved]), "Steel");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn file_names_are_tidy() {

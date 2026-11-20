@@ -669,6 +669,9 @@ pub struct UmberApp {
     graph_preview: Option<(graph::Graph, egui::TextureHandle)>,
     /// Your own materials (graphs saved by name), and the name being typed to save one.
     my_materials: Vec<library::Saved>,
+    /// Shared materials dropped or opened, waiting on "Add to your materials?".
+    offered_materials: Vec<library::Saved>,
+    thumb_for_offer: Option<(graph::Graph, egui::TextureHandle)>,
     save_name: Option<String>,
     /// A placement slider is held: its changes so far are one undo step.
     placing: bool,
@@ -854,6 +857,8 @@ impl UmberApp {
             graph_wire: None,
             graph_preview: None,
             my_materials: library::load(),
+            offered_materials: Vec::new(),
+            thumb_for_offer: None,
             save_name: None,
             placing: false,
             picking_mirror_centre: false,
@@ -904,7 +909,12 @@ impl UmberApp {
         // The last session's brush may paint with a texture; load it, or fall back to colour.
         app.sync_brush_texture();
         if let Some(path) = initial_file {
-            app.open_now(&path);
+            // A shared material opened with Umber is offered to your materials over the cube.
+            if library::is_material_file(&path) {
+                app.offer_material(&path);
+            } else {
+                app.open_now(&path);
+            }
         }
         app
     }
@@ -1503,6 +1513,10 @@ impl UmberApp {
 
     /// Open a model or a project, asking about unsaved changes first.
     fn open_path(&mut self, path: &Path) {
+        if library::is_material_file(path) {
+            self.offer_material(path);
+            return;
+        }
         self.tips.remember_folder(path);
         self.replace_work(Pending::Open(path.to_owned()));
     }
@@ -1971,6 +1985,11 @@ impl UmberApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| Some(f.path().to_path_buf())).collect());
         // Images dropped on a model become layers; anything else is opened.
+        // Shared materials go to your materials (asked first), not into the work.
+        let (shared, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| library::is_material_file(p));
+        for path in &shared {
+            self.offer_material(path);
+        }
         let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| is_image(p));
         if let Some(path) = others.first() {
             self.open_path(path);
@@ -2191,6 +2210,11 @@ impl UmberApp {
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
+            Cmd::ImportMaterial => self.import_material(),
+            Cmd::ExportMaterial => {
+                let name = self.my_materials.iter().find(|m| m.graph == self.graph).map_or_else(|| "My material".to_owned(), |m| m.name.clone());
+                self.export_material(library::Saved { name, graph: self.graph.clone() });
+            }
             Cmd::SaveMaterial => {
                 self.workspace = Workspace::Materials;
                 self.graph_open = true;
@@ -6740,6 +6764,117 @@ impl UmberApp {
         }
     }
 
+    /// Read a shared material and ask whether to add it to your materials.
+    fn offer_material(&mut self, path: &Path) {
+        match library::read_file(path) {
+            Ok(m) => self.offered_materials.push(m),
+            Err(e) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast = Some((format!("Couldn't read {name}: {e:#}"), self.now));
+            }
+        }
+    }
+
+    /// Add a shared material to your materials, under a name that isn't taken.
+    fn add_material(&mut self, m: library::Saved) -> String {
+        let name = library::free_name(&m.name, &self.my_materials);
+        let saved = library::Saved { name: name.clone(), graph: m.graph };
+        let msg = match library::save(&saved) {
+            Ok(()) => format!("Added {name} to your materials (Materials workspace, under Yours)."),
+            Err(e) => format!("Couldn't add {name}: {e:#}"),
+        };
+        self.my_materials = library::load();
+        msg
+    }
+
+    fn import_material(&mut self) {
+        let preset = std::env::var_os("UMBER_MATERIAL_IMPORT").map(PathBuf::from);
+        let picked = preset.or_else(|| {
+            let mut dialog = self.dialog().set_title("Import a material").add_filter("Umber materials", &[library::EXTENSION]);
+            if let Some(dir) = self.start_folder() {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog.pick_file()
+        });
+        let Some(path) = picked else { return };
+        // Picking it is the asking: it goes straight in.
+        match library::read_file(&path) {
+            Ok(m) => {
+                let msg = self.add_material(m);
+                self.toast = Some((msg, self.now));
+            }
+            Err(e) => self.toast = Some((format!("Couldn't import it: {e:#}"), self.now)),
+        }
+    }
+
+    /// Write `m` to a .umbermat file to share.
+    fn export_material(&mut self, m: library::Saved) {
+        let file = format!("{}.{}", m.name.trim().replace(['/', '\\'], "-"), library::EXTENSION);
+        let preset = std::env::var_os("UMBER_MATERIAL_EXPORT").map(PathBuf::from).map(|d| d.join(&file));
+        let picked = preset.or_else(|| {
+            let mut dialog = self.dialog().set_title(format!("Export {} to share", m.name)).set_file_name(&file).add_filter("Umber materials", &[library::EXTENSION]);
+            if let Some(dir) = self.start_folder() {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog.save_file()
+        });
+        let Some(mut path) = picked else { return };
+        if !library::is_material_file(&path) {
+            path.set_extension(library::EXTENSION);
+        }
+        self.toast = Some((
+            match library::export(&m, &path) {
+                Ok(()) => format!("Wrote {} to {}. Dropping it on Umber adds it to someone's materials.", m.name, home_relative(&path)),
+                Err(e) => format!("Couldn't write it: {e:#}"),
+            },
+            self.now,
+        ));
+    }
+
+    /// "Add to your materials?" for each shared material dropped or opened.
+    fn offered_material_modal(&mut self, ctx: &egui::Context) {
+        let Some(m) = self.offered_materials.first().cloned() else { return };
+        if self.thumb_for_offer.as_ref().is_none_or(|(g, _)| *g != m.graph) {
+            let px = m.graph.render(96);
+            let t = self.ctx.load_texture("offered material", brush_texture::thumbnail(&px.colour, 96), egui::TextureOptions::LINEAR);
+            self.thumb_for_offer = Some((m.graph.clone(), t));
+        }
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("offered-material")).frame(theme::panel_frame().inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.horizontal(|ui| {
+                if let Some((_, t)) = &self.thumb_for_offer {
+                    ui.add(egui::Image::new((t.id(), Vec2::splat(72.0))).corner_radius(10));
+                }
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(format!("Add {} to your materials?", m.name)).font(theme::semibold(17.0)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("It goes on the Materials shelf under Yours, for every project. The work you have open doesn't change.").color(TEXT_2));
+                });
+            });
+            ui.add_space(20.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if widgets::button(ui, "Add to my materials", true, 36.0).clicked() {
+                    choice = Some(true);
+                }
+                if widgets::button(ui, "Cancel", false, 36.0).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false);
+        }
+        if let Some(add) = choice {
+            let m = self.offered_materials.remove(0);
+            if add {
+                let msg = self.add_material(m);
+                self.toast = Some((msg, self.now));
+            }
+        }
+    }
+
     /// The graph as a Godot shader and material, in a folder chosen (starting at the export
     /// folder, so it lands in the Godot project).
     fn export_graph_shader(&mut self) {
@@ -7026,7 +7161,7 @@ impl UmberApp {
     fn material_library(&mut self, ctx: &egui::Context, vp: Rect) {
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
         let (mut chosen, mut paint, mut fill, mut generator) = (None, false, false, false);
-        let (mut edit, mut forget) = (None, None);
+        let (mut edit, mut forget, mut share) = (None, None, None);
         let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
@@ -7057,6 +7192,12 @@ impl UmberApp {
                                 if widgets::tapped(&resp) {
                                     chosen = Some(src);
                                 }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Export to share…").clicked() {
+                                        share = Some(library::Saved { name: m.name().to_owned(), graph: graph::Graph::of_material(*m) });
+                                        ui.close();
+                                    }
+                                });
                             });
                         }
                     });
@@ -7085,13 +7226,17 @@ impl UmberApp {
                                         ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
                                     }
                                     ui.add(egui::Label::new(egui::RichText::new(&m.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate()).on_hover_text(&m.name);
-                                    let resp = resp.on_hover_text("Right-click (or hold) to edit or remove it");
+                                    let resp = resp.on_hover_text("Right-click (or hold) to edit, share or remove it");
                                     if widgets::tapped(&resp) {
                                         chosen = Some(src);
                                     }
                                     resp.context_menu(|ui| {
                                         if ui.button("Edit in the graph").clicked() {
                                             edit = Some(m.graph.clone());
+                                            ui.close();
+                                        }
+                                        if ui.button("Export to share…").clicked() {
+                                            share = Some(m.clone());
                                             ui.close();
                                         }
                                         if ui.button("Remove from your materials").clicked() {
@@ -7146,6 +7291,9 @@ impl UmberApp {
         if let Some(g) = edit {
             self.graph = g;
             self.graph_open = true;
+        }
+        if let Some(m) = share {
+            self.export_material(m);
         }
         if let Some(name) = forget {
             if let Err(e) = library::remove(&name) {
@@ -7480,6 +7628,7 @@ impl eframe::App for UmberApp {
             }
         }
         self.save_changes_modal(&ctx);
+        self.offered_material_modal(&ctx);
 
         // Anything the panels changed becomes one undo step once the pointer lets go.
         if !ctx.input(|i| i.pointer.any_down()) {
