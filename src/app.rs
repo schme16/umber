@@ -3578,48 +3578,59 @@ impl UmberApp {
         let cols = 5;
         let gap = 6.0;
         let side = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-        let mut choices: Vec<Option<decal::Source>> = decal::Kind::ALL.into_iter().map(|k| Some(decal::Source::BuiltIn(k))).collect();
-        choices.extend(self.tips.recent_decals().iter().cloned().map(|p| Some(decal::Source::File(p))));
-        choices.push(None);
+        // Your own pictures first, with the way to add one, then the built-ins by kind.
+        let mut yours: Vec<Option<decal::Source>> = self.tips.recent_decals().iter().cloned().map(|p| Some(decal::Source::File(p))).collect();
+        yours.push(None);
+        let mut sections = vec![("Your pictures", yours)];
+        for g in decal::Group::ALL {
+            sections.push((g.name(), decal::Kind::ALL.into_iter().filter(|k| k.group() == g).map(|k| Some(decal::Source::BuiltIn(k))).collect()));
+        }
         let mut chosen = None;
         let mut open = false;
-        for row in choices.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for choice in row {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-                    let p = ui.painter_at(rect.expand(2.0));
-                    match choice {
-                        Some(src) => {
-                            p.rect_filled(rect, CornerRadius::same(8), RAISED);
-                            if let Some(t) = self.decal_thumb(src) {
-                                let inner = rect.shrink(side * 0.08);
-                                egui::Image::new((t.id(), inner.size())).paint_at(ui, inner);
-                            }
-                            if self.brush.decal == *src {
-                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
-                            } else if resp.hovered() {
-                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
-                            }
-                            if widgets::tapped(&resp.on_hover_text(src.name())) {
-                                chosen = Some(src.clone());
+        egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (heading, choices) in &sections {
+                widgets::caps_label(ui, heading);
+                ui.add_space(2.0);
+                for row in choices.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for choice in row {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                            let p = ui.painter_at(rect.expand(2.0));
+                            match choice {
+                                Some(src) => {
+                                    p.rect_filled(rect, CornerRadius::same(8), RAISED);
+                                    if let Some(t) = self.decal_thumb(src) {
+                                        let inner = rect.shrink(side * 0.08);
+                                        egui::Image::new((t.id(), inner.size())).paint_at(ui, inner);
+                                    }
+                                    if self.brush.decal == *src {
+                                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                    } else if resp.hovered() {
+                                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                    }
+                                    if widgets::tapped(&resp.on_hover_text(src.name())) {
+                                        chosen = Some(src.clone());
+                                    }
+                                }
+                                None => {
+                                    let fill = if resp.hovered() { RAISED } else { SEG_BG };
+                                    p.rect_filled(rect, CornerRadius::same(8), fill);
+                                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+                                    p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
+                                    let c = commands::get(Cmd::OpenDecal);
+                                    if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
+                                        open = true;
+                                    }
+                                }
                             }
                         }
-                        None => {
-                            let fill = if resp.hovered() { RAISED } else { SEG_BG };
-                            p.rect_filled(rect, CornerRadius::same(8), fill);
-                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
-                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
-                            let c = commands::get(Cmd::OpenDecal);
-                            if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
-                                open = true;
-                            }
-                        }
-                    }
+                    });
+                    ui.add_space(gap - ui.spacing().item_spacing.y);
                 }
-            });
-            ui.add_space(gap - ui.spacing().item_spacing.y);
-        }
+                ui.add_space(4.0);
+            }
+        });
         if let Some(src) = chosen {
             self.choose_decal(src);
         }
