@@ -63,19 +63,6 @@ pub enum Kind {
     Frost,
     CrackedGlass,
     Geode,
-    RoadCracks,
-    Spalling,
-    ConcreteHit,
-    Scorch,
-    Scratches,
-    BootPrint,
-    TyreTrack,
-    OilStain,
-    WaterStain,
-    PaintSplat,
-    Handprint,
-    BloodDrips,
-    Manhole,
 }
 
 /// The headings the picker sorts built-ins under.
@@ -86,13 +73,12 @@ pub enum Group {
     Mechanical,
     Electrical,
     Nature,
-    Marks,
     Organic,
     Crystal,
 }
 
 impl Group {
-    pub const ALL: [Group; 8] = [Group::Hardware, Group::Wear, Group::Marks, Group::Mechanical, Group::Electrical, Group::Nature, Group::Organic, Group::Crystal];
+    pub const ALL: [Group; 7] = [Group::Hardware, Group::Wear, Group::Mechanical, Group::Electrical, Group::Nature, Group::Organic, Group::Crystal];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -101,7 +87,6 @@ impl Group {
             Group::Mechanical => "Mechanical",
             Group::Electrical => "Electrical",
             Group::Nature => "Nature",
-            Group::Marks => "Marks and spills",
             Group::Organic => "Organic",
             Group::Crystal => "Crystal and glass",
         }
@@ -109,7 +94,7 @@ impl Group {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 49] = [
+    pub const ALL: [Kind; 36] = [
         Kind::Rivet,
         Kind::Bolt,
         Kind::Screw,
@@ -118,21 +103,10 @@ impl Kind {
         Kind::Grille,
         Kind::Panel,
         Kind::Hazard,
-        Kind::Manhole,
         Kind::BulletHole,
         Kind::Weld,
         Kind::Rust,
         Kind::Claws,
-        Kind::RoadCracks,
-        Kind::Spalling,
-        Kind::ConcreteHit,
-        Kind::Scorch,
-        Kind::Scratches,
-        Kind::BootPrint,
-        Kind::TyreTrack,
-        Kind::OilStain,
-        Kind::WaterStain,
-        Kind::PaintSplat,
         Kind::Gear,
         Kind::Hinge,
         Kind::Flange,
@@ -151,8 +125,6 @@ impl Kind {
         Kind::Scales,
         Kind::Blood,
         Kind::Slime,
-        Kind::Handprint,
-        Kind::BloodDrips,
         Kind::Veins,
         Kind::Crystals,
         Kind::Gem,
@@ -163,13 +135,12 @@ impl Kind {
 
     pub fn group(self) -> Group {
         match self {
-            Kind::Rivet | Kind::Bolt | Kind::Screw | Kind::FlatScrew | Kind::Vent | Kind::Grille | Kind::Panel | Kind::Hazard | Kind::Manhole => Group::Hardware,
-            Kind::BulletHole | Kind::Weld | Kind::Rust | Kind::Claws | Kind::RoadCracks | Kind::Spalling | Kind::ConcreteHit | Kind::Scorch | Kind::Scratches => Group::Wear,
-            Kind::BootPrint | Kind::TyreTrack | Kind::OilStain | Kind::WaterStain | Kind::PaintSplat => Group::Marks,
+            Kind::Rivet | Kind::Bolt | Kind::Screw | Kind::FlatScrew | Kind::Vent | Kind::Grille | Kind::Panel | Kind::Hazard => Group::Hardware,
+            Kind::BulletHole | Kind::Weld | Kind::Rust | Kind::Claws => Group::Wear,
             Kind::Gear | Kind::Hinge | Kind::Flange | Kind::Gauge | Kind::TreadPlate => Group::Mechanical,
             Kind::Circuit | Kind::Socket | Kind::Light | Kind::Voltage | Kind::Cable => Group::Electrical,
             Kind::Leaf | Kind::Moss | Kind::Pebble | Kind::Lichen | Kind::Puddle => Group::Nature,
-            Kind::Scales | Kind::Blood | Kind::Slime | Kind::Veins | Kind::Handprint | Kind::BloodDrips => Group::Organic,
+            Kind::Scales | Kind::Blood | Kind::Slime | Kind::Veins => Group::Organic,
             Kind::Crystals | Kind::Gem | Kind::Frost | Kind::CrackedGlass | Kind::Geode => Group::Crystal,
         }
     }
@@ -212,39 +183,6 @@ impl Kind {
             Kind::Frost => "Frost",
             Kind::CrackedGlass => "Cracked glass",
             Kind::Geode => "Geode",
-            Kind::RoadCracks => "Road cracks",
-            Kind::Spalling => "Chipped concrete",
-            Kind::ConcreteHit => "Bullet hit, concrete",
-            Kind::Scorch => "Scorch mark",
-            Kind::Scratches => "Scratches",
-            Kind::BootPrint => "Boot print",
-            Kind::TyreTrack => "Tyre track",
-            Kind::OilStain => "Oil stain",
-            Kind::WaterStain => "Water stain",
-            Kind::PaintSplat => "Paint splatter",
-            Kind::Handprint => "Bloody handprint",
-            Kind::BloodDrips => "Blood drips",
-            Kind::Manhole => "Manhole cover",
-        }
-    }
-
-    /// Pixels down the picture: the finer, newer ones are drawn at twice the size.
-    fn res(self) -> u32 {
-        match self {
-            Kind::RoadCracks
-            | Kind::Spalling
-            | Kind::ConcreteHit
-            | Kind::Scorch
-            | Kind::Scratches
-            | Kind::BootPrint
-            | Kind::TyreTrack
-            | Kind::OilStain
-            | Kind::WaterStain
-            | Kind::PaintSplat
-            | Kind::Handprint
-            | Kind::BloodDrips
-            | Kind::Manhole => BUILT_IN * 2,
-            _ => BUILT_IN,
         }
     }
 
@@ -256,9 +194,6 @@ impl Kind {
             Kind::Hazard => 3.0,
             Kind::Hinge => 2.0,
             Kind::Cable => 4.0,
-            Kind::TyreTrack => 3.0,
-            Kind::BootPrint => 0.42,
-            Kind::Handprint => 0.8,
             _ => 1.0,
         }
     }
@@ -365,14 +300,9 @@ struct Texel {
     metal: f32,
 }
 
-thread_local! {
-    /// Pixels down the built-in being drawn, for smoothing edges over one texel.
-    static DRAWING_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(BUILT_IN) };
-}
-
 /// Coverage of a shape whose edge is `d` away (negative inside), smoothed over about a texel.
 fn edge(d: f32) -> f32 {
-    let texel = 2.0 / DRAWING_AT.get() as f32;
+    let texel = 2.0 / BUILT_IN as f32;
     (0.5 - d / texel).clamp(0.0, 1.0)
 }
 
@@ -1021,185 +951,6 @@ fn texel(kind: Kind, p: Vec2) -> Texel {
             let alpha = line.max(heart) * (1.0 - smoothstep(0.85, 1.0, r));
             Texel { alpha: alpha * 0.9, colour: [0.9, 0.93, 0.96], height: 0.5 - 0.03 * alpha, rough: 0.1, metal: 0.0 }
         }
-        Kind::RoadCracks => {
-            // A broken patch in the middle, cracks branching out from it, chipped at their lips.
-            let (d, _) = crack_lines(kind).distance(p, 1.0);
-            let crack = edge(d);
-            let lip = edge(d - 0.012) * 0.45;
-            let hole = blob(p, 0.3, 0.12, 4, 303);
-            let (stone, _, _, id) = cells(p, 26.0, 305);
-            let gravel = smoothstep(0.03, 0.012, stone) * (0.5 + 0.5 * id);
-            let tone = grime(p, 10, 3, 307);
-            let colour = if crack > 0.5 {
-                [0.04, 0.04, 0.035]
-            } else {
-                mix3(mix3([0.13, 0.12, 0.11], [0.22, 0.21, 0.19], tone), [0.42, 0.4, 0.37], gravel * hole)
-            };
-            let alpha = crack.max(lip).max(hole * 0.96);
-            let height = 0.5 - 0.3 * crack - 0.1 * hole + 0.04 * gravel * hole;
-            Texel { alpha, colour, height, rough: 0.92, metal: 0.0 }
-        }
-        Kind::Spalling => {
-            // Patches where the face has flaked off, showing the stones set in the concrete.
-            let mut chip = 0.0f32;
-            let mut depth = 0.0f32;
-            for i in 0..4 {
-                let c = Vec2::new(hash(i, 0, 321) - 0.5, hash(i, 1, 321) - 0.5) * 0.9;
-                let rad = 0.18 + 0.2 * hash(i, 2, 321);
-                let q = p - c;
-                let at = rad + rad * 0.45 * (grime(q * 1.3, 5, 4, 323 + i as u32) - 0.5) * 2.0;
-                chip = chip.max(edge(q.length() - at));
-                depth = depth.max(smoothstep(at, at * 0.55, q.length()));
-            }
-            let (stone, _, _, id) = cells(p, 22.0, 325);
-            let rock = smoothstep(0.024, 0.012, stone) * 0.8;
-            let matrix = mix3([0.6, 0.57, 0.52], [0.5, 0.47, 0.42], grime(p, 16, 3, 327));
-            let colour = mix3(shade3(matrix, 0.85 + 0.15 * depth), mix3([0.42, 0.4, 0.37], [0.7, 0.66, 0.6], id), rock);
-            Texel { alpha: chip, colour, height: 0.47 - 0.12 * depth + 0.06 * rock, rough: 0.96, metal: 0.0 }
-        }
-        Kind::ConcreteHit => {
-            // A dark hole, a crater of broken aggregate round it, short cracks, and dust.
-            let crater_at = 0.32 + 0.1 * (grime(p, 4, 4, 313) - 0.5) * 2.0;
-            let crater = edge(r - crater_at);
-            let hole = edge(r - 0.07);
-            let (d, _) = crack_lines(kind).distance(p, 1.0);
-            let crack = edge(d);
-            let dust = (1.0 - smoothstep(0.3, 0.75, r)) * smoothstep(0.35, 0.6, grime(p, 8, 3, 315)) * 0.35;
-            let (stone, _, _, id) = cells(p, 30.0, 317);
-            let rock = smoothstep(0.02, 0.008, stone) * crater;
-            let colour = if hole > 0.5 || crack > 0.5 {
-                [0.05, 0.05, 0.05]
-            } else if crater > 0.0 {
-                mix3(mix3([0.55, 0.53, 0.5], [0.7, 0.68, 0.64], grime(p, 20, 2, 319)), mix3([0.4, 0.38, 0.35], [0.75, 0.72, 0.68], id), rock)
-            } else {
-                [0.82, 0.8, 0.76]
-            };
-            let alpha = hole.max(crack).max(crater).max(dust);
-            let bowl = crater * (1.0 - r / crater_at.max(0.01)).max(0.0);
-            Texel { alpha, colour, height: 0.5 - 0.25 * bowl - 0.25 * hole - 0.15 * crack + 0.03 * rock, rough: 0.95, metal: 0.0 }
-        }
-        Kind::Scorch => {
-            // Soot thrown out from a blast: streaked outwards, black at the heart, brown at its edge.
-            let ang = p.y.atan2(p.x);
-            let streak = grime(Vec2::new(ang / std::f32::consts::TAU * 8.0, r * 0.6), 6, 4, 341);
-            let reach = 0.55 + 0.35 * streak;
-            let soot = (1.0 - smoothstep(0.1, reach, r)).powf(0.8);
-            let speck = smoothstep(0.55, 0.75, grime(p, 30, 2, 343)) * (1.0 - smoothstep(0.4, 0.9, r)) * 0.4;
-            let alpha = (soot * (0.75 + 0.25 * grime(p, 12, 3, 345))).max(speck).min(0.97);
-            let colour = mix3([0.02, 0.02, 0.02], [0.2, 0.13, 0.08], smoothstep(0.15, 0.8, r));
-            Texel { alpha, colour, height: 0.5, rough: 0.97, metal: 0.0 }
-        }
-        Kind::Scratches => {
-            // Fine bright grooves through the paint down to bare metal.
-            let (d, _) = crack_lines(kind).distance(p, 1.0);
-            let line = edge(d);
-            let halo = edge(d - 0.006) * 0.25;
-            Texel { alpha: line.max(halo), colour: mix3([0.35, 0.34, 0.33], [0.78, 0.77, 0.75], line), height: 0.5 - 0.06 * line, rough: 0.35, metal: line }
-        }
-        Kind::BootPrint => {
-            // A muddy boot sole: chevron lugs under the ball, bars under the heel, a gap at the arch.
-            let ball = ellipse(p, Vec2::new(0.0, -0.4), Vec2::new(0.36, 0.55));
-            let heel = ellipse(p, Vec2::new(0.02, 0.66), Vec2::new(0.29, 0.3));
-            let waist = rounded_rect(p - Vec2::new(0.04, 0.17), Vec2::new(0.2, 0.3), 0.15);
-            let sole = smooth_min(smooth_min(ball, heel, 0.1), waist, 0.12);
-            let lugs = if p.y < 0.2 { ((p.y * 6.5 + p.x.abs() * 3.0).rem_euclid(1.0) < 0.55) as u8 as f32 } else { ((p.y * 9.0).rem_euclid(1.0) < 0.6) as u8 as f32 };
-            let rim = edge(sole + 0.04) * (1.0 - edge(sole + 0.07));
-            let arch = 1.0 - 0.75 * smoothstep(0.05, 0.25, p.y) * smoothstep(0.42, 0.25, p.y);
-            let mud = smoothstep(0.3, 0.5, grime(p, 10, 4, 351));
-            let alpha = edge(sole) * (lugs * 0.95).max(rim) * arch * (0.45 + 0.55 * mud);
-            Texel { alpha, colour: mix3([0.2, 0.14, 0.09], [0.32, 0.24, 0.15], grime(p, 18, 2, 353)), height: 0.5 - 0.04 * alpha, rough: 0.95, metal: 0.0 }
-        }
-        Kind::TyreTrack => {
-            // Tread pressed into mud along the strip: angled blocks either side of a centre groove.
-            let band = edge(p.y.abs() - 0.6);
-            let blocks = ((p.x * 3.6 + p.y.abs() * 1.6).rem_euclid(1.0) < 0.5) as u8 as f32 * edge(0.07 - p.y.abs());
-            let ends = smoothstep(a, a - 0.5, p.x.abs());
-            let mud = smoothstep(0.25, 0.5, grime(p, 8, 4, 361));
-            let alpha = band * blocks * ends * (0.5 + 0.5 * mud);
-            Texel { alpha, colour: mix3([0.18, 0.13, 0.08], [0.29, 0.21, 0.13], grime(p, 14, 2, 363)), height: 0.5 - 0.05 * alpha, rough: 0.95, metal: 0.0 }
-        }
-        Kind::OilStain => {
-            // A dark glossy pool with a darker tide line, and a few drips beside it.
-            let edge_at = 0.6 + 0.25 * (grime(p, 3, 4, 371) - 0.5) * 2.0;
-            let pool = edge(r - edge_at);
-            let tide = smoothstep(edge_at - 0.08, edge_at, r) * pool;
-            let mut drops = 0.0f32;
-            for i in 0..7 {
-                let c = Vec2::from_angle(hash(i, 0, 373) * std::f32::consts::TAU) * (0.7 + 0.25 * hash(i, 1, 373));
-                drops = drops.max(edge((p - c).length() - 0.02 - 0.05 * hash(i, 2, 373)));
-            }
-            let sheen = smoothstep(0.45, 0.7, grime(p, 4, 3, 375)) * 0.25;
-            let colour = mix3([0.07, 0.065, 0.06], [0.02, 0.02, 0.02], tide);
-            let colour = mix3(colour, [0.12, 0.1, 0.16], sheen);
-            Texel { alpha: (pool * (0.78 + 0.2 * tide)).max(drops * 0.85), colour, height: 0.5, rough: 0.08, metal: 0.0 }
-        }
-        Kind::WaterStain => {
-            // Rings left as puddles dried back, darkest at each old edge.
-            let wander = 0.18 * (grime(p, 3, 4, 381) - 0.5) * 2.0;
-            let rr = r + wander;
-            let mut lines = 0.0f32;
-            for (k, at) in [0.88f32, 0.72, 0.6, 0.44].into_iter().enumerate() {
-                let w = 0.012 + 0.01 * hash(k as i32, 0, 383);
-                lines = lines.max(smoothstep(at - w * 4.0, at - w * 1.5, rr) * (1.0 - smoothstep(at, at + w * 0.5, rr)) * (1.0 - 0.06 * k as f32));
-            }
-            let fill = (1.0 - smoothstep(0.85, 0.9, rr)) * 0.16;
-            Texel { alpha: (lines * 0.9).max(fill), colour: mix3([0.5, 0.42, 0.3], [0.35, 0.28, 0.18], lines), height: 0.5, rough: 0.85, metal: 0.0 }
-        }
-        Kind::PaintSplat => {
-            // Thrown paint: a splash, its spatter, and a fine mist of dots.
-            let wet = splash(p, 0.42, 36, 391);
-            let (dot, _, _, id) = cells(p, 40.0, 393);
-            let mist = smoothstep(0.01, 0.004, dot) * (id < 0.35) as u8 as f32 * (1.0 - smoothstep(0.4, 0.95, r));
-            let thick = blob(p, 0.26, 0.1, 4, 395);
-            Texel { alpha: wet.max(mist), colour: mix3([0.08, 0.5, 0.58], [0.06, 0.44, 0.52], thick * 0.5), height: 0.5 + 0.03 * thick, rough: 0.35, metal: 0.0 }
-        }
-        Kind::Handprint => {
-            // A right hand pressed flat: heavy at the palm and fingertips, patchy between, a drip.
-            let palm = rounded_rect(p - Vec2::new(-0.02, 0.42), Vec2::new(0.4, 0.34), 0.26);
-            let mut hand = palm;
-            for (x, tip, top) in [(-0.32f32, -0.5f32, 0.12f32), (-0.12, -0.84, 0.06), (0.09, -0.8, 0.06), (0.29, -0.55, 0.12)] {
-                hand = smooth_min(hand, segment(p, Vec2::new(x, top), Vec2::new(x * 1.1, tip)).0 - 0.068, 0.04);
-            }
-            hand = smooth_min(hand, segment(p, Vec2::new(0.36, 0.5), Vec2::new(0.7, 0.02)).0 - 0.08, 0.06);
-            let (drip, t) = segment(p, Vec2::new(-0.15, 0.7), Vec2::new(-0.17, 0.98));
-            let shape = edge(hand).max(edge(drip - 0.025 * (1.0 - 0.5 * t)));
-            let press = smoothstep(0.3, 0.42, grime(p, 9, 4, 401)).max(edge(hand + 0.04) * 0.5);
-            let alpha = shape * press.max(edge(drip - 0.02));
-            Texel { alpha, colour: mix3([0.42, 0.03, 0.03], [0.25, 0.01, 0.02], grime(p, 6, 2, 403)), height: 0.5 + 0.02 * alpha, rough: 0.15, metal: 0.0 }
-        }
-        Kind::BloodDrips => {
-            // A smear along the top with runs down from it, each ending in a bead.
-            let top = -0.62 + 0.12 * (grime(Vec2::new(p.x, 0.0), 4, 3, 411) - 0.5) * 2.0;
-            let mut wet = edge(p.y - top) * edge(-0.95 - p.y) * edge(p.x.abs() - 0.9);
-            let mut thick = 0.0f32;
-            for i in 0..11 {
-                let x = -0.82 + 0.164 * i as f32 + 0.06 * (hash(i, 0, 413) - 0.5);
-                let len = 0.2 + 1.2 * hash(i, 1, 413).powi(2);
-                let w = 0.012 + 0.022 * hash(i, 2, 413);
-                let (d, t) = segment(p, Vec2::new(x, top - 0.02), Vec2::new(x + 0.02 * (hash(i, 3, 413) - 0.5), (top + len).min(0.92)));
-                wet = wet.max(edge(d - w * (1.0 - 0.35 * t)));
-                let bead = (p - Vec2::new(x, (top + len).min(0.92))).length();
-                wet = wet.max(edge(bead - w * 1.45));
-                thick = thick.max(dome(bead, w * 1.45));
-            }
-            let colour = mix3([0.45, 0.03, 0.03], [0.24, 0.01, 0.02], thick * 0.7 + 0.3 * grime(p, 6, 2, 415));
-            Texel { alpha: wet, colour, height: 0.5 + 0.06 * thick, rough: 0.1, metal: 0.0 }
-        }
-        Kind::Manhole => {
-            // Cast iron: a raised rim, a grid of raised studs, two lifting holes, rust in the gaps.
-            let disc = edge(r - 0.94);
-            let rim = smoothstep(0.8, 0.83, r) * (1.0 - smoothstep(0.9, 0.94, r));
-            let q = Vec2::new(p.x + p.y, p.x - p.y) * 0.7071 * 9.0;
-            let cell = q - q.round();
-            let stud = edge(cell.abs().max_element() - 0.28) * (1.0 - smoothstep(0.72, 0.78, r));
-            let ring = smoothstep(0.34, 0.36, r) * (1.0 - smoothstep(0.4, 0.42, r));
-            let holes = edge((p - Vec2::new(-0.58, 0.0)).length() - 0.05).max(edge((p - Vec2::new(0.58, 0.0)).length() - 0.05));
-            let raised = rim.max(stud).max(ring);
-            let rust = smoothstep(0.45, 0.7, grime(p, 8, 4, 421)) * (1.0 - raised);
-            let iron = mix3([0.2, 0.2, 0.21], [0.33, 0.32, 0.31], raised * 0.6 + 0.4 * grime(p, 20, 2, 423));
-            let colour = mix3(mix3(iron, [0.36, 0.17, 0.08], rust), [0.02, 0.02, 0.02], holes);
-            Texel { alpha: disc, colour, height: 0.5 + 0.12 * raised - 0.3 * holes, rough: 0.55 + 0.35 * rust, metal: 0.75 * (1.0 - rust) * (1.0 - holes) }
-        }
         Kind::Geode => {
             // A broken stone: rough rind, a band of white quartz, and purple points inside.
             let edge_at = 0.88 + 0.1 * (grime(p, 4, 3, 211) - 0.5);
@@ -1225,143 +976,6 @@ fn segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
     ((p - a - ab * t).length(), t)
-}
-
-/// Lines (start, end, half width at start, at end) and a grid of which lie near each cell,
-/// so a texel only measures the few close to it.
-struct Lines {
-    segs: Vec<(Vec2, Vec2, f32, f32)>,
-    grid: Vec<Vec<u32>>,
-}
-
-const LINE_GRID: usize = 24;
-
-impl Lines {
-    fn new(segs: Vec<(Vec2, Vec2, f32, f32)>, reach: f32) -> Self {
-        let mut grid = vec![Vec::new(); LINE_GRID * LINE_GRID];
-        let cell = |v: f32| (((v + reach) / (2.0 * reach) * LINE_GRID as f32).floor() as i32).clamp(0, LINE_GRID as i32 - 1) as usize;
-        for (i, (a, b, wa, wb)) in segs.iter().enumerate() {
-            // Padded by the width and a little for the soft edge.
-            let pad = wa.max(*wb) + 0.03;
-            let (lo, hi) = (a.min(*b) - Vec2::splat(pad), a.max(*b) + Vec2::splat(pad));
-            for y in cell(lo.y)..=cell(hi.y) {
-                for x in cell(lo.x)..=cell(hi.x) {
-                    grid[y * LINE_GRID + x].push(i as u32);
-                }
-            }
-        }
-        Lines { segs, grid }
-    }
-
-    /// Distance outside the nearest line (negative inside it), and how far along it is (0..1).
-    fn distance(&self, p: Vec2, reach: f32) -> (f32, f32) {
-        let cell = |v: f32| (((v + reach) / (2.0 * reach) * LINE_GRID as f32).floor() as i32).clamp(0, LINE_GRID as i32 - 1) as usize;
-        let mut best = (f32::MAX, 0.0);
-        for &i in &self.grid[cell(p.y) * LINE_GRID + cell(p.x)] {
-            let (a, b, wa, wb) = self.segs[i as usize];
-            let (d, t) = segment(p, a, b);
-            let d = d - (wa + (wb - wa) * t);
-            if d < best.0 {
-                best = (d, t);
-            }
-        }
-        best
-    }
-}
-
-/// Cracks grown out from near `centre`: `arms` main ones wandering outwards about `reach`,
-/// splitting now and then (`branchy` is the chance at each step), thinning as they go.
-fn grow_cracks(centre: Vec2, arms: i32, reach: f32, width: f32, branchy: f32, wander: f32, seed: u32) -> Vec<(Vec2, Vec2, f32, f32)> {
-    let mut segs = Vec::new();
-    let mut n = 0i32;
-    let mut rnd = || {
-        n += 1;
-        hash(n, 0, seed)
-    };
-    // (start, heading, width, length left, its full length, generation)
-    let mut todo: Vec<(Vec2, f32, f32, f32, f32, u32)> = Vec::new();
-    for i in 0..arms {
-        let a = (i as f32 + 0.7 * rnd()) / arms as f32 * std::f32::consts::TAU;
-        let len = reach * (0.6 + 0.4 * rnd());
-        todo.push((centre + Vec2::from_angle(a) * 0.05, a, width, len, len, 0));
-    }
-    let step = 0.025;
-    while let Some((mut at, mut heading, w, mut left, full, generation)) = todo.pop() {
-        while left > 0.0 {
-            heading += (rnd() - 0.5) * wander;
-            let next = at + Vec2::from_angle(heading) * step;
-            let (wa, wb) = (w * (left / full).max(0.15), w * ((left - step) / full).max(0.15));
-            segs.push((at, next, wa, wb));
-            if generation < 3 && rnd() < branchy {
-                let side = if rnd() < 0.5 { -1.0 } else { 1.0 };
-                let len = left * (0.4 + 0.4 * rnd());
-                todo.push((next, heading + side * (0.5 + 0.6 * rnd()), wb * 0.7, len, len, generation + 1));
-            }
-            at = next;
-            left -= step;
-        }
-    }
-    segs
-}
-
-/// A crack network kept once per kind (drawing reads it for every texel).
-fn crack_lines(kind: Kind) -> &'static Lines {
-    use std::sync::OnceLock;
-    static ROAD: OnceLock<Lines> = OnceLock::new();
-    static HIT: OnceLock<Lines> = OnceLock::new();
-    static SCRATCH: OnceLock<Lines> = OnceLock::new();
-    match kind {
-        Kind::ConcreteHit => HIT.get_or_init(|| Lines::new(grow_cracks(Vec2::ZERO, 8, 0.75, 0.012, 0.06, 0.5, 311), 1.0)),
-        Kind::Scratches => SCRATCH.get_or_init(|| {
-            // Mostly one way, as a scrape or a dragged edge leaves them, a few across.
-            let mut segs = Vec::new();
-            for i in 0..34 {
-                let along = if i % 9 == 0 { 1.1 } else { 0.35 };
-                let a = along + 0.25 * (hash(i, 0, 331) - 0.5);
-                let c = Vec2::new(hash(i, 1, 331) - 0.5, hash(i, 2, 331) - 0.5) * 1.1;
-                let half = 0.15 + 0.45 * hash(i, 3, 331);
-                let w = 0.003 + 0.007 * hash(i, 4, 331);
-                // A slight curve, as a scratch is rarely ruler straight: three runs.
-                let dir = Vec2::from_angle(a);
-                let bend = Vec2::new(-dir.y, dir.x) * 0.03 * (hash(i, 5, 331) - 0.5);
-                let pts = [c - dir * half, c - dir * half * 0.33 + bend, c + dir * half * 0.33 + bend, c + dir * half];
-                for k in 0..3 {
-                    let taper = |t: f32| w * (1.0 - (2.0 * t - 1.0).abs()).sqrt().max(0.1);
-                    segs.push((pts[k], pts[k + 1], taper(k as f32 / 3.0), taper((k + 1) as f32 / 3.0)));
-                }
-            }
-            Lines::new(segs, 1.0)
-        }),
-        _ => ROAD.get_or_init(|| Lines::new(grow_cracks(Vec2::ZERO, 5, 1.0, 0.026, 0.035, 0.32, 301), 1.0)),
-    }
-}
-
-/// Signed distance to an ellipse centred at `c` with radii `r` (close enough for edges).
-fn ellipse(p: Vec2, c: Vec2, r: Vec2) -> f32 {
-    (((p - c) / r).length() - 1.0) * r.min_element()
-}
-
-/// The smooth union of two distances, rounded over `k`.
-fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
-    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
-    b + (a - b) * h - k * h * (1.0 - h)
-}
-
-/// A splash: a pool `rad` across with droplets thrown round it and a few streaks; 0..1 cover.
-fn splash(p: Vec2, rad: f32, drops: i32, seed: u32) -> f32 {
-    let mut wet = blob(p, rad, rad * 0.35, 4, seed);
-    for i in 0..drops {
-        let ang = hash(i, 0, seed + 2) * std::f32::consts::TAU;
-        let dist = rad * 1.2 + (0.95 - rad * 1.2) * hash(i, 1, seed + 2).powf(0.7);
-        let c = Vec2::from_angle(ang) * dist;
-        let r = (0.008 + 0.045 * hash(i, 2, seed + 2).powi(2)) * (1.0 - dist * 0.5);
-        wet = wet.max(edge((p - c).length() - r));
-        if i < drops / 4 {
-            let (d, t) = segment(p, Vec2::from_angle(ang) * rad * 0.8, c);
-            wet = wet.max(edge(d - r * 0.6 * (1.0 - t)));
-        }
-    }
-    wet
 }
 
 /// Signed distance to a closed polygon (negative inside).
@@ -1443,9 +1057,7 @@ fn built_in(kind: Kind) -> Pixels {
     if let Some((_, px)) = drawn.iter().find(|(k, _)| *k == kind) {
         return px.clone();
     }
-    let n = kind.res();
-    let w = (n as f32 * kind.aspect()).round() as u32;
-    DRAWING_AT.set(n);
+    let (w, n) = ((BUILT_IN as f32 * kind.aspect()).round() as u32, BUILT_IN);
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut colour = Vec::with_capacity((w * n * 4) as usize);
     let mut surface = Vec::with_capacity((w * n * 4) as usize);
@@ -1717,7 +1329,7 @@ mod tests {
 #[ignore]
 fn decal_sheet() {
     let Ok(out) = std::env::var("UMBER_DECAL_SHEET") else { return };
-    let only: Option<Vec<String>> = std::env::var("UMBER_DECAL_ONLY").ok().map(|s| s.split(';').map(str::to_owned).collect());
+    let only: Option<Vec<String>> = std::env::var("UMBER_DECAL_ONLY").ok().map(|s| s.split(',').map(str::to_owned).collect());
     let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| only.as_ref().is_none_or(|o| o.iter().any(|n| n == k.name()))).collect();
     let (cell, cols) = (BUILT_IN * 2 + 16, 4u32);
     let rows = (kinds.len() as u32).div_ceil(cols);
