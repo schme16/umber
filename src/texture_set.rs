@@ -42,7 +42,7 @@ fn kind_of(token: &str) -> Option<Kind> {
     })
 }
 
-const IMAGE_EXTS: [&str; 3] = ["png", "jpg", "jpeg"];
+const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "tga"];
 
 /// A file's map kind and the name its set shares: the name with the kind's words taken out.
 /// The last kind word wins, so `metal_plate_diff` is a colour map of the set `metal_plate`.
@@ -91,7 +91,7 @@ pub fn find_set(picked: &Path) -> Option<SetFiles> {
     if members.len() < 2 {
         return None;
     }
-    // PNG before JPEG when a set comes in both; the same order every time.
+    // PNG before JPEG or TGA when a set comes in more than one; the same order every time.
     members.sort_by_key(|(_, p)| (!p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")), p.clone()));
     let mut set = SetFiles::default();
     for (kind, p) in members {

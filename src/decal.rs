@@ -229,7 +229,8 @@ impl Source {
 pub fn pixels(source: &Source) -> anyhow::Result<Pixels> {
     match source {
         Source::BuiltIn(k) => Ok(built_in(*k)),
-        Source::File(p) => crate::brush_texture::load_file(p),
+        // Decals are painted through a 1024 px view, so a 4K set only costs time.
+        Source::File(p) => crate::brush_texture::load_file_within(p, Some(2048)),
         Source::Pasted(n) => {
             let clip = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             match &*clip {
@@ -255,16 +256,33 @@ pub fn copy(px: Pixels) -> Source {
 /// A small picture for the picker and the pointer, the whole decal fitted in a square, still
 /// see-through where it is.
 pub fn thumbnail(img: &Image, size: u32) -> egui::ColorImage {
-    let src = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).expect("sized to match");
+    // Shrunk premultiplied, so the colour of see-through texels doesn't bleed in.
+    let pre: Vec<f32> = img
+        .rgba
+        .chunks_exact(4)
+        .flat_map(|p| {
+            let a = p[3] as f32 / 255.0;
+            [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a, a]
+        })
+        .collect();
+    let src = image::Rgba32FImage::from_raw(img.width, img.height, pre).expect("sized to match");
     let scale = size as f32 / img.width.max(img.height) as f32;
     let (w, h) = (((img.width as f32 * scale).round() as u32).max(1), ((img.height as f32 * scale).round() as u32).max(1));
     let small = image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
     let (ox, oy) = ((size - w.min(size)) / 2, (size - h.min(size)) / 2);
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     for y in 0..size {
         for x in 0..size {
-            let p = if x >= ox && y >= oy && x - ox < w && y - oy < h { *small.get_pixel(x - ox, y - oy) } else { image::Rgba([0, 0, 0, 0]) };
-            rgba.extend_from_slice(&p.0);
+            if x >= ox && y >= oy && x - ox < w && y - oy < h {
+                let [r, g, b, a] = small.get_pixel(x - ox, y - oy).0;
+                // Thin lines (cracks, drips, rust flecks) thin out when shrunk: lift what's left.
+                let shown = 1.0 - (1.0 - a.clamp(0.0, 1.0)).powi(3);
+                let k = if a > 1e-4 { 1.0 / a } else { 0.0 };
+                rgba.extend_from_slice(&[byte(r * k), byte(g * k), byte(b * k), byte(shown)]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
         }
     }
     egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba)

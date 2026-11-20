@@ -15,6 +15,7 @@ use crate::brush_tip::{self, Grain};
 use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
+use crate::decal_library;
 use crate::bake;
 use crate::export;
 use crate::maps;
@@ -590,6 +591,11 @@ pub struct UmberApp {
     /// a height map.
     decal_picture: Option<(decal::Source, egui::TextureHandle, f32, bool)>,
     decal_thumbs: Vec<(decal::Source, egui::TextureHandle)>,
+    /// Thumbnails made this frame (when, how many), so a big pack fills in over a few frames.
+    thumb_budget: (f64, u32),
+    /// Your decals, by pack, and a pack being added.
+    decal_packs: Vec<decal_library::Pack>,
+    decal_import: Option<(decal_library::Progress, std::thread::JoinHandle<anyhow::Result<decal_library::Report>>)>,
     /// The decal picture popover is open.
     decal_open: bool,
     /// Where the next decal would land under the pointer: the pointer and camera it was worked
@@ -789,6 +795,9 @@ impl UmberApp {
             decal: None,
             decal_picture: None,
             decal_thumbs: Vec::new(),
+            thumb_budget: (0.0, 0),
+            decal_packs: decal_library::packs(),
+            decal_import: None,
             decal_open: false,
             decal_ghost: None,
             thumbs_generation: 0,
@@ -2236,6 +2245,7 @@ impl UmberApp {
                 self.decal_open = true;
             }
             Cmd::OpenDecal => self.open_decal(),
+            Cmd::AddDecals => self.add_decals(),
             Cmd::SetDownDecal => self.set_down_decal(),
             Cmd::RemoveDecal => self.remove_decal(),
             Cmd::ReachAll => self.brush.stroke_reach = Reach::All,
@@ -4274,8 +4284,73 @@ impl UmberApp {
             && let Ok(px) = decal::pixels(&source)
             && !px.found.is_empty()
         {
-            self.toast = Some((format!("Placing {}: {}.", source.name(), px.found.join(", ")), self.now));
+            let name = match &source {
+                decal::Source::File(p) => self.decal_packs.iter().flat_map(|k| &k.decals).find(|e| e.path == *p).map(|e| e.name.clone()),
+                _ => None,
+            };
+            self.toast = Some((format!("Placing {}: {}.", name.unwrap_or_else(|| source.name()), px.found.join(", ")), self.now));
         }
+    }
+
+    /// Pick a folder of decals and add it to Your decals, on a worker thread.
+    fn add_decals(&mut self) {
+        if self.decal_import.is_some() {
+            return;
+        }
+        // Captures preset the folder, since the dialog would open on the real desktop.
+        let folder = std::env::var_os("UMBER_DECALS_DIR").map(PathBuf::from).or_else(|| {
+            let mut dialog = self.dialog().set_title("Add a folder of decals");
+            if let Some(dir) = self.tips.recent_decals().first().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog.pick_folder()
+        });
+        let Some(folder) = folder else { return };
+        let progress = decal_library::Progress::default();
+        let p = progress.clone();
+        let ctx = self.ctx.clone();
+        let job = std::thread::spawn(move || {
+            let r = decal_library::import(&folder, &p);
+            ctx.request_repaint();
+            r
+        });
+        self.decal_import = Some((progress, job));
+    }
+
+    /// While a pack is being added, say how far along; when it's done, show it in the picker.
+    fn poll_decal_import(&mut self) {
+        let Some((progress, job)) = &self.decal_import else { return };
+        if !job.is_finished() {
+            let (done, total) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.total.load(std::sync::atomic::Ordering::Relaxed));
+            let msg = if total == 0 { "Looking for decals…".to_owned() } else { format!("Adding decals: {done} of {total}…") };
+            self.toast = Some((msg, self.now));
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+        let Some((_, job)) = self.decal_import.take() else { return };
+        self.decal_packs = decal_library::packs();
+        self.toast = Some((
+            match job.join() {
+                Ok(Ok(r)) if r.added == 0 && r.failed.is_empty() => "Found no decals in that folder: it needs texture sets or see-through pictures.".to_owned(),
+                Ok(Ok(r)) => {
+                    let failed = match r.failed.len() {
+                        0 => String::new(),
+                        1 => format!(" Couldn't read {}: {}.", r.failed[0].0, r.failed[0].1),
+                        n => format!(" Couldn't read {n} of them (first {}: {}).", r.failed[0].0, r.failed[0].1),
+                    };
+                    format!(
+                        "Added {} decals as {} in the decal picker, {:.0} MB from {}.{failed}",
+                        r.added,
+                        r.pack,
+                        r.bytes_out as f64 / 1e6,
+                        if r.bytes_in > 1_000_000_000 { format!("{:.1} GB", r.bytes_in as f64 / 1e9) } else { format!("{:.0} MB", r.bytes_in as f64 / 1e6) }
+                    )
+                }
+                Ok(Err(e)) => format!("Couldn't add the decals: {e:#}"),
+                Err(_) => "Adding the decals stopped unexpectedly.".to_owned(),
+            },
+            self.now,
+        ));
     }
 
     fn open_decal(&mut self) {
@@ -4296,8 +4371,21 @@ impl UmberApp {
         if let Some((_, t)) = self.decal_thumbs.iter().find(|(s, _)| s == source) {
             return Some(t.clone());
         }
-        let px = decal::pixels(source).ok()?;
-        let t = self.ctx.load_texture("decal thumb", decal::thumbnail(&px.colour, 96), egui::TextureOptions::LINEAR);
+        // A few new ones a frame, so opening a picker with a big pack in it doesn't stall.
+        if self.thumb_budget.0 != self.now {
+            self.thumb_budget = (self.now, 0);
+        }
+        if self.thumb_budget.1 >= 6 {
+            self.ctx.request_repaint();
+            return None;
+        }
+        self.thumb_budget.1 += 1;
+        // A kept decal's colour carries its own see-through parts: no need to read the rest.
+        let colour = match source {
+            decal::Source::File(p) if self.decal_packs.iter().any(|k| k.decals.iter().any(|e| e.path == *p)) => crate::texture_set::read(p, None).ok()?,
+            _ => decal::pixels(source).ok()?.colour,
+        };
+        let t = self.ctx.load_texture("decal thumb", decal::thumbnail(&colour, 96), egui::TextureOptions::LINEAR);
         self.decal_thumbs.push((source.clone(), t.clone()));
         Some(t)
     }
@@ -5074,13 +5162,21 @@ impl UmberApp {
         let side = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         // Your own pictures first, with the way to add one, then the built-ins by kind.
         let mut yours: Vec<Option<decal::Source>> = self.tips.recent_decals().iter().cloned().map(|p| Some(decal::Source::File(p))).collect();
-        yours.push(None);
-        let mut sections = vec![("Your pictures", yours)];
-        for g in decal::Group::ALL {
-            sections.push((g.name(), decal::Kind::ALL.into_iter().filter(|k| k.group() == g).map(|k| Some(decal::Source::BuiltIn(k))).collect()));
+        yours.extend([None, None]);
+        let mut sections: Vec<(String, Vec<Option<decal::Source>>)> = vec![("Your pictures".to_owned(), yours)];
+        // Your packs, then the built-ins by kind.
+        for pack in &self.decal_packs {
+            sections.push((pack.name.clone(), pack.decals.iter().map(|e| Some(decal::Source::File(e.path.clone()))).collect()));
         }
+        for g in decal::Group::ALL {
+            sections.push((g.name().to_owned(), decal::Kind::ALL.into_iter().filter(|k| k.group() == g).map(|k| Some(decal::Source::BuiltIn(k))).collect()));
+        }
+        let names: std::collections::HashMap<PathBuf, String> =
+            self.decal_packs.iter().flat_map(|k| k.decals.iter().map(|e| (e.path.clone(), e.name.clone()))).collect();
         let mut chosen = None;
         let mut open = false;
+        let mut add_pack = false;
+        let mut remove_pack = None;
         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
             for (heading, choices) in &sections {
                 widgets::caps_label(ui, heading);
@@ -5103,18 +5199,41 @@ impl UmberApp {
                                     } else if resp.hovered() {
                                         p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
                                     }
-                                    if widgets::tapped(&resp.on_hover_text(src.name())) {
+                                    let name = match src {
+                                        decal::Source::File(p) => names.get(p).cloned().unwrap_or_else(|| src.name()),
+                                        _ => src.name(),
+                                    };
+                                    let resp = resp.on_hover_text(name);
+                                    if widgets::tapped(&resp) {
                                         chosen = Some(src.clone());
+                                    }
+                                    if names.contains_key(&match src {
+                                        decal::Source::File(p) => p.clone(),
+                                        _ => PathBuf::new(),
+                                    }) {
+                                        resp.context_menu(|ui| {
+                                            if ui.button(format!("Remove the {heading} pack")).clicked() {
+                                                remove_pack = Some(heading.clone());
+                                                ui.close();
+                                            }
+                                        });
                                     }
                                 }
                                 None => {
                                     let fill = if resp.hovered() { RAISED } else { SEG_BG };
                                     p.rect_filled(rect, CornerRadius::same(8), fill);
                                     p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
-                                    p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
-                                    let c = commands::get(Cmd::OpenDecal);
+                                    // The last tile adds a whole folder of decals; the one before, one picture.
+                                    let folder = choices.last().is_some_and(|l| std::ptr::eq(l, choice));
+                                    let (icon, cmd) = if folder { (icons::FOLDER_OPEN, Cmd::AddDecals) } else { (icons::IMAGE_PLUS, Cmd::OpenDecal) };
+                                    p.text(rect.center(), Align2::CENTER_CENTER, icon, theme::icon_font(20.0), ICON);
+                                    let c = commands::get(cmd);
                                     if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
-                                        open = true;
+                                        if folder {
+                                            add_pack = true;
+                                        } else {
+                                            open = true;
+                                        }
                                     }
                                 }
                             }
@@ -5130,6 +5249,18 @@ impl UmberApp {
         }
         if open {
             self.open_decal();
+        }
+        if add_pack {
+            self.add_decals();
+        }
+        if let Some(name) = remove_pack
+            && let Some(pack) = self.decal_packs.iter().find(|k| k.name == name).cloned()
+        {
+            match decal_library::remove_pack(&pack) {
+                Ok(()) => self.toast = Some((format!("Removed the {name} pack."), self.now)),
+                Err(e) => self.toast = Some((format!("Couldn't remove {name}: {e:#}"), self.now)),
+            }
+            self.decal_packs = decal_library::packs();
         }
     }
 
@@ -7144,6 +7275,7 @@ impl eframe::App for UmberApp {
             self.handle_shortcuts(&ctx);
         }
         self.poll_unwrap(&ctx);
+        self.poll_decal_import();
         self.poll_export(&ctx);
         self.poll_maps(&ctx);
         self.poll_saves(&ctx);

@@ -151,12 +151,50 @@ impl Pixels {
 
 /// Read an image file for the brush, with the rest of its texture set if it has one.
 pub fn load_file(path: &Path) -> anyhow::Result<Pixels> {
+    load_file_within(path, None)
+}
+
+/// [`load_file`], shrunk to fit `max` pixels on its longer side if it's bigger. Every map is
+/// shrunk before anything is worked out from it, so a 4K or 8K set costs what a 2K one does.
+pub fn load_file_within(path: &Path, max: Option<u32>) -> anyhow::Result<Pixels> {
+    load_file_part(path, max, None)
+}
+
+/// [`load_file_within`], of just the part `region` covers (left, top, right, bottom, 0 to 1
+/// of the picture), cut from every map at its own full size before shrinking.
+pub fn load_file_part(path: &Path, max: Option<u32>, region: Option<[f32; 4]>) -> anyhow::Result<Pixels> {
     use crate::texture_set::{find_set, height_from_normals, read};
-    let Some(set) = find_set(path) else {
-        return Ok(Pixels::from_image(read(path, None)?));
+    // Cut out the region, then size to `to` (the colour map's final size), or to fit `max`.
+    let shape = |img: Image, to: Option<(u32, u32)>| -> Image {
+        let mut src = image::RgbaImage::from_raw(img.width, img.height, img.rgba).expect("sized to match");
+        if let Some([l, t, r, b]) = region {
+            let (w, h) = (src.width() as f32, src.height() as f32);
+            let (x0, y0) = ((l * w).floor().max(0.0) as u32, (t * h).floor().max(0.0) as u32);
+            let (x1, y1) = ((r * w).ceil().min(w) as u32, (b * h).ceil().min(h) as u32);
+            if x1 > x0 && y1 > y0 {
+                src = image::imageops::crop_imm(&src, x0, y0, x1 - x0, y1 - y0).to_image();
+            }
+        }
+        let (w, h) = src.dimensions();
+        let (nw, nh) = match (to, max) {
+            (Some(size), _) => size,
+            (None, Some(m)) if w.max(h) > m => {
+                let k = m as f32 / w.max(h) as f32;
+                (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+            }
+            _ => (w, h),
+        };
+        if (nw, nh) != (w, h) {
+            src = image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle);
+        }
+        Image { width: nw, height: nh, rgba: src.into_raw() }
     };
-    let mut colour = read(set.colour.as_deref().unwrap_or(path), None)?;
+    let Some(set) = find_set(path) else {
+        return Ok(Pixels::from_image(shape(read(path, None)?, None)));
+    };
+    let mut colour = shape(read(set.colour.as_deref().unwrap_or(path), None)?, None);
     let size = Some((colour.width, colour.height));
+    let read = |p: &Path, _: Option<(u32, u32)>| -> anyhow::Result<Image> { Ok(shape(read(p, None)?, size)) };
     let mut px = Pixels::from_image(colour.clone());
     if set.colour.is_some() {
         px.found.push("colour");

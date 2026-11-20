@@ -8,6 +8,7 @@ mod brush_tip;
 mod camera;
 mod commands;
 mod decal;
+mod decal_library;
 mod export;
 mod formats;
 mod generators;
@@ -78,7 +79,36 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    let initial_file = std::env::args().nth(1).map(std::path::PathBuf::from);
+    // `umber --import-decals <folder>` adds a pack to Your decals without opening a window.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--import-decals") {
+        let Some(folder) = args.get(2) else {
+            eprintln!("usage: umber --import-decals <folder>");
+            std::process::exit(2);
+        };
+        let started = std::time::Instant::now();
+        match decal_library::import(std::path::Path::new(folder), &Default::default()) {
+            Ok(r) => {
+                println!(
+                    "Added {} decals to {} in {:.0} s: {:.1} GB read, {:.0} MB kept.",
+                    r.added,
+                    r.pack,
+                    started.elapsed().as_secs_f32(),
+                    r.bytes_in as f64 / 1e9,
+                    r.bytes_out as f64 / 1e6
+                );
+                for (name, why) in &r.failed {
+                    println!("  couldn't add {name}: {why}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("couldn't add the decals: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let initial_file = args.get(1).map(std::path::PathBuf::from);
 
     eframe::run_native(
         "Umber",
