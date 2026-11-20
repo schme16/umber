@@ -699,6 +699,8 @@ pub struct UmberApp {
     /// Ctrl+Z is held down (`Some`), and whether a drag has happened since (then letting go doesn't
     /// undo). Huion's driver sends Ctrl+Z from a pen button, and holding it while dragging pans.
     undo_held: Option<bool>,
+    /// The undo shortcut being held, which runs undo when it's let go.
+    undo_key: Option<commands::Shortcut>,
     tips: help::Tips,
     /// The brush settings and pressure curve as of the last change, and when it was, so they are
     /// written to the preferences once they settle rather than every frame of a slider drag.
@@ -717,6 +719,7 @@ impl UmberApp {
         let tips = help::Tips::load();
         let stats = Stats::new(tips.stats_open(), &info);
         cc.egui_ctx.set_zoom_factor(tips.ui_scale());
+        commands::load_bindings(tips.bindings());
         let renderer = ViewportRenderer::new(&rs);
         let compositor = Compositor::new(&rs.device, &rs.queue);
         let brush_engine = BrushEngine::new(&rs.device, &rs.queue);
@@ -824,6 +827,7 @@ impl UmberApp {
             shortcuts_open: false,
             space_held: false,
             undo_held: None,
+            undo_key: None,
             tips,
             brush_change: None,
             stats,
@@ -1782,8 +1786,8 @@ impl UmberApp {
         });
         // Undo runs when Ctrl+Z is let go, not pressed, and not at all if the view was dragged
         // while it was held: that drag was a pan. Holding it never repeats.
-        let undo = commands::COMMANDS.iter().find(|c| c.cmd == Cmd::Undo).expect("undo is a command");
-        let (events, focused, z_down) = ctx.input(|i| (i.events.clone(), i.focused, i.key_down(egui::Key::Z)));
+        let undo_keys = commands::keys(Cmd::Undo);
+        let (events, focused) = ctx.input(|i| (i.events.clone(), i.focused));
         let mut pressed: Vec<(egui::Key, egui::Modifiers)> = Vec::new();
         // Clipboard keys come through as keys (see main.rs); a text field being typed in gets
         // them as the clipboard requests it listens for instead.
@@ -1806,24 +1810,31 @@ impl UmberApp {
         }
         for e in &events {
             let egui::Event::Key { key, pressed: down, repeat, modifiers, .. } = e else { continue };
-            if !typing && undo.keys.iter().any(|k| k.matches(*key, *modifiers)) && *down {
+            if !typing && let Some(k) = undo_keys.iter().find(|k| k.matches(*key, *modifiers)) && *down {
                 if !repeat && self.undo_held.is_none() {
                     self.undo_held = Some(false);
+                    self.undo_key = Some(*k);
                 }
-            } else if *key == egui::Key::Z && !down {
-                if self.undo_held.take() == Some(false) {
-                    pressed.push((*key, egui::Modifiers::COMMAND));
+            } else if !down && self.undo_key.is_some_and(|k| k.key == *key) {
+                if let (Some(false), Some(k)) = (self.undo_held.take(), self.undo_key.take()) {
+                    let mut m = egui::Modifiers::NONE;
+                    m.command = k.ctrl;
+                    m.ctrl = k.ctrl;
+                    m.shift = k.shift;
+                    pressed.push((k.key, m));
                 }
             } else if *down {
                 pressed.push((*key, *modifiers));
             }
         }
-        if !focused || !z_down && !events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Z, .. })) {
+        let undo_key = self.undo_key.map(|k| k.key);
+        if !focused || undo_key.is_some_and(|uk| !ctx.input(|i| i.key_down(uk)) && !events.iter().any(|e| matches!(e, egui::Event::Key { key, .. } if *key == uk))) {
             self.undo_held = None;
+            self.undo_key = None;
         }
         for (key, mods) in pressed {
-            let Some(c) = commands::COMMANDS.iter().find(|c| c.keys.iter().any(|k| k.matches(key, mods))) else { continue };
-            let k = c.keys.iter().find(|k| k.matches(key, mods)).expect("just matched");
+            let Some((cmd, k)) = commands::command_for(key, mods) else { continue };
+            let c = commands::get(cmd);
             if typing && (!k.ctrl || matches!(c.cmd, Cmd::Undo | Cmd::Redo | Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll)) {
                 continue;
             }
@@ -6297,7 +6308,7 @@ impl eframe::App for UmberApp {
         let now = ctx.input(|i| i.time);
         self.now = now;
         self.handle_close(&ctx);
-        if self.pending.is_none() {
+        if self.pending.is_none() && !help::capturing_key(&ctx) {
             self.handle_shortcuts(&ctx);
         }
         self.poll_unwrap(&ctx);
@@ -6357,7 +6368,10 @@ impl eframe::App for UmberApp {
             let (mut palette, mut sheet) = (std::mem::take(&mut self.palette), self.shortcuts_open);
             let state = |cmd| help::CmdState { reason: self.unavailable(cmd), on: self.cmd_on(cmd) };
             let from_palette = palette.show(&ctx, &state);
-            let from_sheet = help::shortcut_sheet(&ctx, &mut sheet);
+            let (from_sheet, rebound) = help::shortcut_sheet(&ctx, &mut sheet);
+            if rebound {
+                self.tips.set_bindings(commands::saved_bindings());
+            }
             (self.palette, self.shortcuts_open) = (palette, sheet);
             from_palette.or(from_sheet)
         };

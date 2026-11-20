@@ -145,6 +145,24 @@ impl Shortcut {
         key == self.key && m.command == self.ctrl && !m.alt && (self.shifted_symbol() || m.shift == self.shift)
     }
 
+    /// Read back a label written by [`Shortcut::label`].
+    pub fn parse(label: &str) -> Option<Shortcut> {
+        let (mut ctrl, mut shift) = (false, false);
+        let mut rest = label;
+        loop {
+            if let Some(r) = rest.strip_prefix("Ctrl+") {
+                ctrl = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("Shift+") {
+                shift = true;
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        Some(Shortcut { ctrl, shift, key: Key::from_name(rest)? })
+    }
+
     /// The way it's written in the app: "Ctrl+Shift+S", "[", "F1".
     pub fn label(self) -> String {
         let mut s = String::new();
@@ -307,9 +325,64 @@ pub fn get(cmd: Cmd) -> &'static Command {
     COMMANDS.iter().find(|c| c.cmd == cmd).expect("every command is in the registry")
 }
 
+/// Keys set by the person, in place of a command's own (an empty list takes its keys away).
+static OVERRIDES: std::sync::RwLock<Vec<(Cmd, Vec<Shortcut>)>> = std::sync::RwLock::new(Vec::new());
+
+/// The keys that run `cmd` now: the person's, else the registry's.
+pub fn keys(cmd: Cmd) -> Vec<Shortcut> {
+    let o = OVERRIDES.read().unwrap_or_else(|e| e.into_inner());
+    o.iter().find(|(c, _)| *c == cmd).map_or_else(|| get(cmd).keys.to_vec(), |(_, k)| k.clone())
+}
+
+/// Which command a key press runs, and the shortcut it matched.
+pub fn command_for(key: Key, m: egui::Modifiers) -> Option<(Cmd, Shortcut)> {
+    COMMANDS.iter().find_map(|c| keys(c.cmd).into_iter().find(|k| k.matches(key, m)).map(|k| (c.cmd, k)))
+}
+
+/// Give `cmd` just this key (or none), taking it from whatever had it before.
+pub fn bind(cmd: Cmd, key: Option<Shortcut>) {
+    let mut changes: Vec<(Cmd, Vec<Shortcut>)> = Vec::new();
+    if let Some(k) = key {
+        for c in COMMANDS.iter().filter(|c| c.cmd != cmd) {
+            let had = keys(c.cmd);
+            if had.contains(&k) {
+                changes.push((c.cmd, had.into_iter().filter(|x| *x != k).collect()));
+            }
+        }
+    }
+    changes.push((cmd, key.into_iter().collect()));
+    let mut o = OVERRIDES.write().unwrap_or_else(|e| e.into_inner());
+    for (c, k) in changes {
+        o.retain(|(x, _)| *x != c);
+        o.push((c, k));
+    }
+}
+
+/// Every key back as Umber comes.
+pub fn reset_bindings() {
+    OVERRIDES.write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The person's keys, by command name, for the preferences file.
+pub fn saved_bindings() -> Vec<(String, Vec<String>)> {
+    let o = OVERRIDES.read().unwrap_or_else(|e| e.into_inner());
+    o.iter().map(|(c, k)| (get(*c).name.to_owned(), k.iter().map(|k| k.label()).collect())).collect()
+}
+
+/// Put back keys saved by [`saved_bindings`]; names or keys that no longer exist are skipped.
+pub fn load_bindings(saved: &[(String, Vec<String>)]) {
+    let mut o = OVERRIDES.write().unwrap_or_else(|e| e.into_inner());
+    o.clear();
+    for (name, labels) in saved {
+        if let Some(c) = COMMANDS.iter().find(|c| c.name == name) {
+            o.push((c.cmd, labels.iter().filter_map(|l| Shortcut::parse(l)).collect()));
+        }
+    }
+}
+
 /// The main shortcut, written the way the app shows it.
 pub fn key_label(cmd: Cmd) -> Option<String> {
-    get(cmd).keys.first().map(|k| k.label())
+    keys(cmd).first().map(|k| k.label())
 }
 
 /// "Save (Ctrl+S)", for tooltips.
@@ -608,6 +681,18 @@ mod tests {
         for (method, _) in UnwrapMethod::ALL {
             get(Cmd::Unwrap(method));
         }
+    }
+
+    /// Saved keys read back as they were written.
+    #[test]
+    fn shortcut_labels_read_back() {
+        for c in COMMANDS {
+            for k in c.keys {
+                assert_eq!(Shortcut::parse(&k.label()), Some(*k), "{}", k.label());
+            }
+        }
+        assert_eq!(Shortcut::parse("Ctrl+Shift+I"), Some(ctrl_shift(Key::I)));
+        assert_eq!(Shortcut::parse("Nonsense"), None);
     }
 
     /// Prose that names a shortcut must name one that exists, so help can't drift from the keys.

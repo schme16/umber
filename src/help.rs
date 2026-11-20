@@ -188,18 +188,29 @@ fn palette_row(ui: &mut egui::Ui, cmd: Cmd, st: &CmdState, selected: bool) -> eg
         Some(r) => (r.as_str(), ACCENT_SOFT_TEXT),
         None => (c.about, TEXT_3),
     };
-    let keys_w = c.keys.first().map_or(0.0, |k| keycaps_width(ui, *k)) + 12.0;
+    let current = commands::keys(c.cmd);
+    let keys_w = current.first().map_or(0.0, |k| keycaps_width(ui, *k)) + 12.0;
     let room = rect.width() - (name_x - rect.left()) - keys_w - 8.0;
     // One line only; a long sentence ends in an ellipsis.
     let mut job = egui::text::LayoutJob::simple_singleline(detail.to_owned(), egui::FontId::proportional(12.0), colour);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(80.0));
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(egui::pos2(name_x, rect.top() + 25.0), galley, colour);
-    if let Some(k) = c.keys.first() {
+    if let Some(k) = current.first() {
         let w = keycaps_width(ui, *k);
         keycaps(ui, egui::pos2(rect.right() - 12.0 - w, rect.center().y), *k, !off);
     }
     resp
+}
+
+fn capture_id() -> egui::Id {
+    egui::Id::unique("umber rebinding")
+}
+
+/// A key is being chosen for a command in the shortcut sheet, so key presses shouldn't run
+/// anything.
+pub fn capturing_key(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Cmd>(capture_id())).is_some()
 }
 
 const CAP_FONT: f32 = 11.5;
@@ -238,12 +249,41 @@ const GESTURES: &[(&str, &str)] = &[
     ("Fill the whole material", "Shift+click with Fill"),
 ];
 
-/// Every command that has a key, by group. Returns a command if one was clicked.
-pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> Option<Cmd> {
+/// Every command that has a key, by group (or every command, to give one a key). Returns a
+/// command if one was clicked, and whether any key was changed (so it can be saved).
+pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, bool) {
     if !*open {
-        return None;
+        ctx.data_mut(|d| d.remove::<Cmd>(capture_id()));
+        return (None, false);
     }
     let mut chosen = None;
+    let mut changed = false;
+    // A key being chosen: the next press is it; Esc leaves it, Backspace takes the key away.
+    let capturing = ctx.data(|d| d.get_temp::<Cmd>(capture_id()));
+    if let Some(cmd) = capturing {
+        let press = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, m)) = press {
+            match key {
+                egui::Key::Escape => {}
+                egui::Key::Backspace | egui::Key::Delete => {
+                    commands::bind(cmd, None);
+                    changed = true;
+                }
+                k => {
+                    commands::bind(cmd, Some(commands::Shortcut { ctrl: m.command, shift: m.shift, key: k }));
+                    changed = true;
+                }
+            }
+            ctx.data_mut(|d| d.remove::<Cmd>(capture_id()));
+        }
+    }
+    let every = egui::Id::unique("umber sheet every");
+    let mut show_all = ctx.data(|d| d.get_temp::<bool>(every)).unwrap_or(false);
     let id = egui::Id::unique("shortcut sheet");
     let modal = egui::Modal::new(id)
         .backdrop_color(Color32::from_black_alpha(90))
@@ -255,11 +295,19 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> Option<Cmd> {
                     if widgets::icon_button(ui, crate::icons::X, false, 30.0, "Close (Esc)").clicked() {
                         *open = false;
                     }
+                    if widgets::button(ui, "Reset keys", false, 28.0).on_hover_text("Every key back as Umber comes").clicked() {
+                        commands::reset_bindings();
+                        changed = true;
+                    }
+                    widgets::chip(ui, "Every command", &mut show_all).on_hover_text("List the commands without a key too, to give one a key");
                 });
             });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Click a key to change it, then press the new one: Backspace takes it away, Esc leaves it. Express keys and pen buttons that send keys work the same way.").color(TEXT_3).size(12.0));
             ui.add_space(14.0);
             let col_w = 290.0;
-            let groups: Vec<Group> = Group::ALL.into_iter().filter(|g| COMMANDS.iter().any(|c| c.group == *g && !c.keys.is_empty())).collect();
+            let listed = |c: &&commands::Command| show_all || !commands::keys(c.cmd).is_empty();
+            let groups: Vec<Group> = Group::ALL.into_iter().filter(|g| COMMANDS.iter().filter(listed).any(|c| c.group == *g)).collect();
             // Three columns, groups flowing down each in turn.
             let columns: [&[Group]; 3] = {
                 let n = groups.len();
@@ -275,17 +323,32 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> Option<Cmd> {
                         for g in col.iter() {
                             widgets::caps_label(ui, g.name());
                             ui.add_space(4.0);
-                            for c in COMMANDS.iter().filter(|c| c.group == *g && !c.keys.is_empty()) {
+                            for c in COMMANDS.iter().filter(listed).filter(|c| c.group == *g) {
+                                let keys = commands::keys(c.cmd);
                                 let (row, resp) = ui.allocate_exact_size(egui::vec2(col_w, 28.0), Sense::click());
                                 if resp.hovered() {
                                     ui.painter().rect_filled(row, CornerRadius::same(6), RAISED);
                                 }
                                 ui.painter().text(egui::pos2(row.left() + 6.0, row.center().y), Align2::LEFT_CENTER, c.name, egui::FontId::proportional(13.0), TEXT_2);
-                                let k = c.keys[0];
-                                keycaps(ui, egui::pos2(row.right() - 6.0 - keycaps_width(ui, k), row.center().y), k, true);
+                                // The key end of the row changes the key; the rest runs the command.
+                                let caps_w = keys.first().map_or(64.0, |k| keycaps_width(ui, *k)).max(if capturing == Some(c.cmd) { 84.0 } else { 0.0 });
+                                let caps = egui::Rect::from_min_max(egui::pos2(row.right() - 10.0 - caps_w, row.top()), row.max);
+                                let caps_resp = ui.interact(caps, ui.scope_id().with(("rebind", c.name)), Sense::click());
+                                if capturing == Some(c.cmd) {
+                                    ui.painter().rect(caps, CornerRadius::same(6), ACCENT_SOFT_BG, Stroke::new(1.0, ACCENT_SOFT_LINE), egui::StrokeKind::Inside);
+                                    ui.painter().text(egui::pos2(caps.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "press a key", egui::FontId::proportional(12.0), ACCENT_SOFT_TEXT);
+                                } else if let Some(k) = keys.first() {
+                                    keycaps(ui, egui::pos2(row.right() - 6.0 - keycaps_width(ui, *k), row.center().y), *k, true);
+                                } else {
+                                    ui.painter().text(egui::pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "set key", egui::FontId::proportional(12.0), TEXT_3);
+                                }
+                                if caps_resp.on_hover_text("Change this key").clicked() {
+                                    ctx.data_mut(|d| d.insert_temp(capture_id(), c.cmd));
+                                    continue;
+                                }
                                 let mut tip = c.about.to_owned();
-                                if c.keys.len() > 1 {
-                                    let more: Vec<String> = c.keys[1..].iter().map(|k| k.label()).collect();
+                                if keys.len() > 1 {
+                                    let more: Vec<String> = keys[1..].iter().map(|k| k.label()).collect();
                                     tip.push_str(&format!("\nAlso {}", more.join(", ")));
                                 }
                                 if resp.on_hover_text(tip).clicked() {
@@ -316,10 +379,12 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> Option<Cmd> {
             let palette = commands::key_label(Cmd::Palette).unwrap_or_default();
             ui.label(egui::RichText::new(format!("Commands without a key are in the command palette: {palette}, then type what you want.")).color(TEXT_3).size(12.0));
         });
-    if modal.should_close() || chosen.is_some() {
+    ctx.data_mut(|d| d.insert_temp(every, show_all));
+    // Esc while choosing a key only stops choosing.
+    if (modal.should_close() && capturing.is_none()) || chosen.is_some() {
         *open = false;
     }
-    chosen
+    (chosen, changed)
 }
 
 // ---------------------------------------------------------------- tips
@@ -405,6 +470,8 @@ struct Prefs {
     /// pressure curve, so a new session picks up where the last one stopped.
     brush: Option<serde_json::Value>,
     pen_curve: Option<crate::pen::PressureCurve>,
+    /// Keys the person changed, by command name.
+    bindings: Vec<(String, Vec<String>)>,
     /// How big the interface is drawn (1 is normal), for small tablets and big monitors.
     ui_scale: Option<f32>,
     /// The side panels are folded away.
@@ -489,6 +556,15 @@ impl Tips {
 
     pub fn stats_open(&self) -> bool {
         self.prefs.stats_open
+    }
+
+    pub fn bindings(&self) -> &[(String, Vec<String>)] {
+        &self.prefs.bindings
+    }
+
+    pub fn set_bindings(&mut self, b: Vec<(String, Vec<String>)>) {
+        self.prefs.bindings = b;
+        self.write();
     }
 
     pub fn ui_scale(&self) -> f32 {
