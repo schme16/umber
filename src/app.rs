@@ -2118,6 +2118,7 @@ impl UmberApp {
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
+            Cmd::ExportGraphShader => self.export_graph_shader(),
             Cmd::MarkSeams => {
                 self.marking_seams = !self.marking_seams;
                 if self.marking_seams {
@@ -6340,6 +6341,32 @@ impl UmberApp {
         }
     }
 
+    /// The graph as a Godot shader and material, in a folder chosen (starting at the export
+    /// folder, so it lands in the Godot project).
+    fn export_graph_shader(&mut self) {
+        let start = self.export_dir.clone().or_else(|| self.maps_dir.clone());
+        let mut dialog = self.dialog().set_title("Write the material's Godot shader to which folder?");
+        if let Some(s) = start {
+            dialog = dialog.set_directory(s);
+        }
+        let dir = match std::env::var_os("UMBER_SHADER_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => match dialog.pick_folder() {
+                Some(d) => d,
+                None => return,
+            },
+        };
+        let name = self.mesh.as_ref().map(|m| Path::new(&m.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_default();
+        let name = if name.is_empty() { "material".to_owned() } else { format!("{name} material") };
+        self.toast = Some((
+            match self.graph.write_godot_shader(&dir, &name) {
+                Ok(files) => format!("Wrote a Godot shader, its material and {} textures to {}.", files.len().saturating_sub(2), home_relative(&dir)),
+                Err(e) => format!("Couldn't write the shader: {e:#}"),
+            },
+            self.now,
+        ));
+    }
+
     /// The material graph: nodes wired into a material, previewed, then painted or filled.
     fn graph_editor(&mut self, ctx: &egui::Context, vp: Rect) {
         if self.graph_preview.as_ref().is_none_or(|(g, _)| *g != self.graph) {
@@ -6349,6 +6376,7 @@ impl UmberApp {
         }
         let area = Rect::from_min_max(vp.min + egui::vec2(92.0, 16.0), egui::pos2(vp.right() - 352.0 - 16.0, vp.bottom() - 80.0));
         let (mut back, mut paint, mut fill, mut add, mut remove) = (false, false, false, None, None);
+        let mut shader = false;
         let mut connect = None;
         let mut unplug = None;
         egui::Area::new(egui::Id::unique("graph editor")).order(Order::Foreground).fixed_pos(area.min).show(ctx, |ui| {
@@ -6508,6 +6536,11 @@ impl UmberApp {
                         paint = widgets::button(ui, "Paint with it", false, 32.0).clicked();
                         fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
                         hint(ui, "Drag from an output to an input to wire them; drag a wire off an input to unplug it.");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, "Export as Godot shader…", false, 32.0).on_hover_text(commands::get(Cmd::ExportGraphShader).about).clicked() {
+                                shader = true;
+                            }
+                        });
                     });
                 });
                 ui.allocate_space(egui::vec2(canvas.width(), 34.0));
@@ -6529,6 +6562,9 @@ impl UmberApp {
         }
         if back {
             self.graph_open = false;
+        }
+        if shader {
+            self.export_graph_shader();
         }
         if paint || fill {
             self.choose_texture(Source::Graph(self.graph.clone()));

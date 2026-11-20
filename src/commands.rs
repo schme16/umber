@@ -74,6 +74,7 @@ pub enum Cmd {
     FlatView,
     TextureSize(u8),
     MarkSeams,
+    ExportGraphShader,
     UiScale(u8),
     TogglePanels,
     RadialMenu,
@@ -218,6 +219,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Export, "Export to Godot", G::File, &[ctrl(Key::E)], "glb gltf textures maps output engine game send write", "Write a .glb, a Godot material and its texture maps"),
     c(Cmd::ExportFolder, "Choose export folder…", G::File, &[], "destination location directory where godot export", "Pick where Export to Godot writes its files"),
     c(Cmd::ExportMaps, "Export texture maps…", G::File, &[], "unity unreal urp hdrp png tga exr textures maps channel pack orm mask smoothness directx separate", "Write just the maps, packed and named for Godot, Unity, Unreal or as separate maps"),
+    c(Cmd::ExportGraphShader, "Export material graph as Godot shader…", G::File, &[], "gdshader shader godot material graph nodes uniforms", "Write the material graph as a Godot shader and material, its colours and levels as settings to change in Godot"),
     c(Cmd::Quit, "Quit", G::File, &[ctrl(Key::Q)], "exit close leave", "Close Umber, asking first about unsaved work"),
     // Edit
     c(Cmd::Undo, "Undo", G::Edit, &[ctrl(Key::Z)], "back revert oops mistake step", "Take back the last change"),

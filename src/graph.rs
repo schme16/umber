@@ -311,3 +311,181 @@ mod tests {
         assert!(g.output().is_some(), "the output stays");
     }
 }
+
+// ---------------------------------------------------------------- Godot shader
+
+/// Tidy names for files and shader identifiers.
+fn ident(name: &str) -> String {
+    let mut s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    s.trim_matches('_').to_owned()
+}
+
+impl Graph {
+    /// Write the graph as a Godot 4 shader into `dir`: `<name>.gdshader` redoes the mixes,
+    /// levels and inverts in the shader, with the colours, values and levels as uniforms to
+    /// change in Godot, and each noise, pattern and material as a small PNG it samples.
+    /// `<name>.tres` is a ShaderMaterial wired to them. Returns the files written.
+    pub fn write_godot_shader(&self, dir: &std::path::Path, name: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        use std::fmt::Write as _;
+        std::fs::create_dir_all(dir)?;
+        let base = ident(name);
+        let out = self.output().ok_or_else(|| anyhow::anyhow!("the graph has no output"))?;
+        let mut files = Vec::new();
+        let mut uniforms = String::new();
+        let mut body = String::new();
+        let mut tres_params = String::new();
+        let mut tres_ext = String::new();
+        let mut ext_id = 1;
+        let mut done = vec![false; self.nodes.len()];
+        // Each node's outputs become shader variables, in an order where inputs come first.
+        fn visit(g: &Graph, n: usize, done: &mut Vec<bool>, order: &mut Vec<usize>) {
+            if done[n] {
+                return;
+            }
+            done[n] = true;
+            for l in g.links.iter().filter(|l| l.to.0 == n) {
+                visit(g, l.from.0, done, order);
+            }
+            order.push(n);
+        }
+        let mut order = Vec::new();
+        visit(self, out, &mut done, &mut order);
+        let input = |n: usize, i: usize, want: Kind| -> String {
+            match self.links.iter().find(|l| l.to == (n, i)) {
+                Some(l) => {
+                    let have = self.nodes[l.from.0].node.outputs()[l.from.1].1;
+                    let v = format!("n{}_{}", l.from.0, l.from.1);
+                    match (have, want) {
+                        (Kind::Colour, Kind::Value) => format!("dot({v}, vec3(0.2126, 0.7152, 0.0722))"),
+                        (Kind::Value, Kind::Colour) => format!("vec3({v})"),
+                        _ => v,
+                    }
+                }
+                None => match self.nodes[n].node.default_input(i) {
+                    Val::C(c) => format!("vec3({:.3}, {:.3}, {:.3})", c[0], c[1], c[2]),
+                    Val::V(v) => format!("{v:.3}"),
+                },
+            }
+        };
+        for &n in &order {
+            let node = &self.nodes[n].node;
+            match node {
+                Node::Output => {}
+                Node::Colour(c) => {
+                    let _ = writeln!(uniforms, "uniform vec3 colour_{n} : source_color = vec3({:.3}, {:.3}, {:.3});", c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+                    let _ = writeln!(body, "\tvec3 n{n}_0 = colour_{n};");
+                }
+                Node::Value(v) => {
+                    let _ = writeln!(uniforms, "uniform float value_{n} : hint_range(0.0, 1.0) = {v:.3};");
+                    let _ = writeln!(body, "\tfloat n{n}_0 = value_{n};");
+                }
+                Node::Noise { .. } | Node::Pattern(_) | Node::Material(_) => {
+                    // The node drawn into a small tiling image, sampled in place.
+                    let size = 512;
+                    let sub = Graph { nodes: vec![Placed { node: node.clone(), at: [0.0; 2] }, Placed { node: Node::Output, at: [0.0; 2] }], links: Vec::new() };
+                    let mut sub = sub;
+                    for (k, _) in node.outputs().iter().enumerate() {
+                        let to = match (node, k) {
+                            (Node::Noise { .. }, _) => 0,
+                            (Node::Pattern(_), 0) | (Node::Material(_), 0) => 0,
+                            (Node::Pattern(_), 1) => 3,
+                            (Node::Pattern(_), _) => 1,
+                            (Node::Material(_), 1) => 1,
+                            (Node::Material(_), 2) => 2,
+                            (Node::Material(_), _) => 3,
+                            _ => continue,
+                        };
+                        sub.links.push(Link { from: (0, k), to: (1, to) });
+                    }
+                    let px = sub.render(size);
+                    let colour_file = format!("{base}_{n}_colour.png");
+                    let surface_file = format!("{base}_{n}_surface.png");
+                    image::RgbaImage::from_raw(size, size, px.colour.rgba.clone()).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&colour_file))?;
+                    image::RgbaImage::from_raw(size, size, px.height.rgba.clone()).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&surface_file))?;
+                    files.push(dir.join(&colour_file));
+                    files.push(dir.join(&surface_file));
+                    let _ = writeln!(uniforms, "uniform sampler2D colour_tex_{n} : source_color, repeat_enable, filter_linear_mipmap;");
+                    let _ = writeln!(uniforms, "uniform sampler2D surface_tex_{n} : repeat_enable, filter_linear_mipmap;");
+                    let _ = writeln!(body, "\tvec3 c{n} = texture(colour_tex_{n}, uv).rgb;\n\tvec3 s{n} = texture(surface_tex_{n}, uv).rgb;");
+                    // Surface images hold height, roughness, metal in red, green, blue.
+                    match node {
+                        Node::Noise { .. } => {
+                            let _ = writeln!(body, "\tfloat n{n}_0 = c{n}.r;");
+                        }
+                        Node::Pattern(_) => {
+                            let _ = writeln!(body, "\tvec3 n{n}_0 = c{n};\n\tfloat n{n}_1 = s{n}.r;\n\tfloat n{n}_2 = s{n}.g;");
+                        }
+                        _ => {
+                            let _ = writeln!(body, "\tvec3 n{n}_0 = c{n};\n\tfloat n{n}_1 = s{n}.g;\n\tfloat n{n}_2 = s{n}.b;\n\tfloat n{n}_3 = s{n}.r;");
+                        }
+                    }
+                    for (param, file) in [(format!("colour_tex_{n}"), &colour_file), (format!("surface_tex_{n}"), &surface_file)] {
+                        let _ = writeln!(tres_ext, "[ext_resource type=\"Texture2D\" path=\"{file}\" id=\"{ext_id}\"]");
+                        let _ = writeln!(tres_params, "shader_parameter/{param} = ExtResource(\"{ext_id}\")");
+                        ext_id += 1;
+                    }
+                }
+                Node::Mix => {
+                    let _ = writeln!(body, "\tvec3 n{n}_0 = mix({}, {}, clamp({}, 0.0, 1.0));", input(n, 0, Kind::Colour), input(n, 1, Kind::Colour), input(n, 2, Kind::Value));
+                }
+                Node::Levels { low, high } => {
+                    let _ = writeln!(uniforms, "uniform float low_{n} : hint_range(0.0, 1.0) = {low:.3};\nuniform float high_{n} : hint_range(0.0, 1.0) = {high:.3};");
+                    let _ = writeln!(body, "\tfloat n{n}_0 = clamp(({} - low_{n}) / max(high_{n} - low_{n}, 0.0001), 0.0, 1.0);", input(n, 0, Kind::Value));
+                }
+                Node::Invert => {
+                    let _ = writeln!(body, "\tfloat n{n}_0 = 1.0 - {};", input(n, 0, Kind::Value));
+                }
+            }
+        }
+        let shader = format!(
+            "// Made in Umber from a material graph. The colours, values and levels are uniforms:\n// change them in the material's Shader Parameters.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\n{uniforms}\nvoid fragment() {{\n\tvec2 uv = UV * tiling;\n{body}\tALBEDO = {};\n\tROUGHNESS = clamp({}, 0.0, 1.0);\n\tMETALLIC = clamp({}, 0.0, 1.0);\n}}\n",
+            input(out, 0, Kind::Colour),
+            input(out, 1, Kind::Value),
+            input(out, 2, Kind::Value)
+        );
+        let shader_file = format!("{base}.gdshader");
+        std::fs::write(dir.join(&shader_file), shader)?;
+        files.push(dir.join(&shader_file));
+        let tres = format!(
+            "[gd_resource type=\"ShaderMaterial\" load_steps={} format=3]\n\n[ext_resource type=\"Shader\" path=\"{shader_file}\" id=\"{ext_id}\"]\n{tres_ext}\n[resource]\nshader = ExtResource(\"{ext_id}\")\n{tres_params}",
+            ext_id + 1
+        );
+        let tres_file = format!("{base}.tres");
+        std::fs::write(dir.join(&tres_file), tres)?;
+        files.push(dir.join(&tres_file));
+        Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    use super::*;
+
+    /// `UMBER_SHADER_DIR=dir cargo test write_shader_for_godot -- --ignored` writes the starting
+    /// graph's shader there, to open in Godot.
+    #[test]
+    #[ignore]
+    fn write_shader_for_godot() {
+        let Some(dir) = std::env::var_os("UMBER_SHADER_DIR") else { return };
+        Graph::default().write_godot_shader(std::path::Path::new(&dir), "Grimy Brass").unwrap();
+    }
+
+    #[test]
+    fn the_starting_graph_writes_a_shader_and_its_textures() {
+        let dir = std::env::temp_dir().join(format!("umber-shader-{}", std::process::id()));
+        let files = Graph::default().write_godot_shader(&dir, "Grimy Brass").unwrap();
+        let shader = std::fs::read_to_string(dir.join("grimy_brass.gdshader")).unwrap();
+        assert!(shader.starts_with("// Made in Umber"));
+        assert!(shader.contains("shader_type spatial;"));
+        assert!(shader.contains("ALBEDO = n4_0;"), "the output reads the mix: {shader}");
+        assert!(shader.contains("uniform float low_3"));
+        let tres = std::fs::read_to_string(dir.join("grimy_brass.tres")).unwrap();
+        assert!(tres.contains("type=\"ShaderMaterial\""));
+        // Brass (colour, surface) and noise (colour, surface), then the shader and material.
+        assert_eq!(files.len(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
