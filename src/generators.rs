@@ -1,5 +1,6 @@
-//! Pattern generators: bricks, planks, tiles, hexagons, stones, noise, stripes, checks and
-//! dots, each with a few settings (how many across, the gap between, how much each piece
+//! Pattern generators: bricks, planks, tiles, hexagons, stones, noise, stripes, checks, dots,
+//! herringbone, basket weave, tread plate, chevrons, panels, grating, perforated plate, scales,
+//! ashlar, diamonds, waves and triangles, each with a few settings (how many across, the gap between, how much each piece
 //! varies, how raised it is, two colours and a seed). They draw tiling texture sets, so the
 //! brush paints with one and a layer can be filled with one.
 
@@ -22,10 +23,44 @@ pub enum Kind {
     Stripes,
     Checker,
     Dots,
+    Herringbone,
+    Basketweave,
+    TreadPlate,
+    Chevron,
+    Panels,
+    Grating,
+    Perforated,
+    Scales,
+    Ashlar,
+    Diamonds,
+    Waves,
+    Triangles,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [Kind::Bricks, Kind::Planks, Kind::Tiles, Kind::Hexagons, Kind::Stones, Kind::Noise, Kind::Stripes, Kind::Checker, Kind::Dots];
+    pub const ALL: [Kind; 21] = [
+        Kind::Bricks,
+        Kind::Planks,
+        Kind::Tiles,
+        Kind::Hexagons,
+        Kind::Stones,
+        Kind::Noise,
+        Kind::Stripes,
+        Kind::Checker,
+        Kind::Dots,
+        Kind::Herringbone,
+        Kind::Basketweave,
+        Kind::TreadPlate,
+        Kind::Chevron,
+        Kind::Panels,
+        Kind::Grating,
+        Kind::Perforated,
+        Kind::Scales,
+        Kind::Ashlar,
+        Kind::Diamonds,
+        Kind::Waves,
+        Kind::Triangles,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +73,18 @@ impl Kind {
             Kind::Stripes => "Stripes",
             Kind::Checker => "Checker",
             Kind::Dots => "Dots",
+            Kind::Herringbone => "Herringbone",
+            Kind::Basketweave => "Basket weave",
+            Kind::TreadPlate => "Tread plate",
+            Kind::Chevron => "Chevron",
+            Kind::Panels => "Panels",
+            Kind::Grating => "Grating",
+            Kind::Perforated => "Perforated",
+            Kind::Scales => "Scales",
+            Kind::Ashlar => "Ashlar",
+            Kind::Diamonds => "Diamonds",
+            Kind::Waves => "Waves",
+            Kind::Triangles => "Triangles",
         }
     }
 
@@ -54,6 +101,18 @@ impl Kind {
             Kind::Stripes => Generator { count: 8, colour: [230, 180, 30], joint: [25, 25, 25], gap: 0.5, variation: 0.1, bevel: 0.1, rough: 0.6, ..g },
             Kind::Checker => Generator { count: 8, colour: [230, 230, 225], joint: [30, 30, 32], gap: 0.0, variation: 0.05, bevel: 0.1, rough: 0.4, ..g },
             Kind::Dots => Generator { count: 10, colour: [200, 60, 40], joint: [235, 225, 210], gap: 0.4, variation: 0.1, rough: 0.5, ..g },
+            Kind::Herringbone => Generator { count: 12, colour: [160, 108, 64], joint: [50, 34, 22], gap: 0.04, variation: 0.5, rough: 0.6, ..g },
+            Kind::Basketweave => Generator { count: 8, colour: [150, 72, 50], joint: [150, 142, 130], gap: 0.06, ..g },
+            Kind::TreadPlate => Generator { count: 8, colour: [150, 152, 156], joint: [120, 122, 126], gap: 0.0, variation: 0.05, bevel: 0.7, rough: 0.45, ..g },
+            Kind::Chevron => Generator { count: 6, colour: [40, 44, 52], joint: [230, 225, 215], gap: 0.5, variation: 0.05, bevel: 0.1, rough: 0.5, ..g },
+            Kind::Panels => Generator { count: 3, colour: [110, 116, 122], joint: [30, 32, 36], gap: 0.015, variation: 0.25, bevel: 0.4, rough: 0.5, ..g },
+            Kind::Grating => Generator { count: 12, colour: [120, 122, 124], joint: [12, 12, 14], gap: 0.25, variation: 0.05, bevel: 0.6, rough: 0.55, ..g },
+            Kind::Perforated => Generator { count: 16, colour: [170, 172, 176], joint: [10, 10, 12], gap: 0.45, variation: 0.03, bevel: 0.5, rough: 0.4, ..g },
+            Kind::Scales => Generator { count: 8, colour: [96, 88, 82], joint: [40, 36, 34], gap: 0.04, variation: 0.35, bevel: 0.6, rough: 0.7, ..g },
+            Kind::Ashlar => Generator { count: 6, colour: [176, 166, 148], joint: [96, 90, 80], gap: 0.05, variation: 0.35, rough: 0.85, ..g },
+            Kind::Diamonds => Generator { count: 6, colour: [220, 214, 200], joint: [60, 58, 54], gap: 0.03, variation: 0.1, rough: 0.3, ..g },
+            Kind::Waves => Generator { count: 8, colour: [40, 90, 140], joint: [220, 230, 235], gap: 0.5, variation: 0.05, bevel: 0.15, rough: 0.5, ..g },
+            Kind::Triangles => Generator { count: 6, colour: [200, 150, 60], joint: [40, 36, 30], gap: 0.03, variation: 0.4, rough: 0.5, ..g },
         }
     }
 }
@@ -181,6 +240,169 @@ fn layout(g: &Generator, p: Vec2) -> Cell {
             let v = fbm(p.x, p.y, ni, 5, g.seed);
             Cell { edge: v, id: v }
         }
+        Kind::Herringbone => {
+            // Boards two units long, laid in a staircase: by (x - y) mod 4 a unit is the left or
+            // right of a flat board, or the top or bottom of an upright one. Tiles in fours.
+            let n = (n / 4.0).round().max(1.0) * 4.0;
+            let ni = n as i32;
+            let (x, y) = (p.x * n, p.y * n);
+            let (i, j) = (x.floor() as i32, y.floor() as i32);
+            let ((x0, y0), (w, h)) = match (i - j).rem_euclid(4) {
+                0 => ((i, j), (2, 1)),
+                1 => ((i - 1, j), (2, 1)),
+                2 => ((i, j - 1), (1, 2)),
+                _ => ((i, j), (1, 2)),
+            };
+            let (lx, ly) = (x - x0 as f32, y - y0 as f32);
+            let edge = lx.min(w as f32 - lx).min(ly).min(h as f32 - ly);
+            Cell { edge, id: cell_hash(x0, y0, ni, g.seed) }
+        }
+        Kind::Basketweave => {
+            // Squares of two bricks side by side, turned a quarter each square along.
+            let n = (n / 2.0).round().max(1.0) * 2.0;
+            let ni = n as i32;
+            let (x, y) = (p.x * n, p.y * n);
+            let (bx, by) = ((x / 2.0).floor(), (y / 2.0).floor());
+            let (lx, ly) = (x - bx * 2.0, y - by * 2.0);
+            let across = (bx as i32 + by as i32).rem_euclid(2) == 0;
+            let (along, side, sub) = if across { (lx, ly.fract(), ly.floor()) } else { (ly, lx.fract(), lx.floor()) };
+            let edge = (along.min(2.0 - along) * 0.5).min(side.min(1.0 - side));
+            Cell { edge, id: hash((bx as i32 * 2 + sub as i32).rem_euclid(ni), (by as i32).rem_euclid(ni / 2), g.seed) }
+        }
+        Kind::TreadPlate => {
+            // Raised lozenges on steel, each square's turned the other way to the next.
+            let n = (n / 2.0).round().max(1.0) * 2.0;
+            let (x, y) = (p.x * n, p.y * n);
+            let (fx, fy) = (x.fract() - 0.5, y.fract() - 0.5);
+            let turn = if (x.floor() as i32 + y.floor() as i32).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+            let (u, v) = ((fx + turn * fy) * 0.7071, (fx - turn * fy) * 0.7071);
+            let d = ((u / 0.44).powi(2) + (v / 0.13).powi(2)).sqrt();
+            Cell { edge: ((1.0 - d) * 0.13).max(0.0), id: 0.5 }
+        }
+        Kind::Chevron => {
+            // Stripes bent into a zigzag.
+            let zig = ((p.x * n).fract() - 0.5).abs();
+            let s = p.y * n + zig * 1.2;
+            let on = s.rem_euclid(1.0) < 1.0 - g.gap.clamp(0.05, 0.95);
+            Cell { edge: if on { 0.5 } else { 0.0 }, id: (s.floor() as i32).rem_euclid(ni) as f32 / n }
+        }
+        Kind::Panels => {
+            // Hull panels: squares split in two or four, some of the halves split again.
+            let (x, y) = (p.x * n, p.y * n);
+            let (i, j) = (x.floor() as i32, y.floor() as i32);
+            let (mut lo, mut hi) = (Vec2::new(i as f32, j as f32), Vec2::new(i as f32 + 1.0, j as f32 + 1.0));
+            let q = Vec2::new(x, y);
+            let (wi, wj) = (i.rem_euclid(ni), j.rem_euclid(ni));
+            let mut key = (wi * 7 + wj * 13) as u32;
+            for depth in 0..3 {
+                let h = cell_hash(i, j, ni, g.seed + key % 97 + depth * 31);
+                if depth > 0 && h < 0.35 {
+                    break;
+                }
+                let size = hi - lo;
+                let cut = 0.35 + 0.3 * cell_hash(i, j, ni, g.seed + 5 + key % 89);
+                if size.x >= size.y {
+                    let at = lo.x + size.x * cut;
+                    if q.x < at { hi.x = at } else { lo.x = at; key += 1 }
+                } else {
+                    let at = lo.y + size.y * cut;
+                    if q.y < at { hi.y = at } else { lo.y = at; key += 2 }
+                }
+                key = key.wrapping_mul(3).wrapping_add(depth);
+            }
+            let edge = (q.x - lo.x).min(hi.x - q.x).min(q.y - lo.y).min(hi.y - q.y);
+            // Numbered by where it sits in its square, so the same panel a tile along matches.
+            let at = lo - Vec2::new(i as f32, j as f32);
+            Cell { edge, id: hash(wi * 64 + (at.x * 16.0) as i32, wj * 64 + (at.y * 16.0) as i32, g.seed) }
+        }
+        Kind::Grating => {
+            // Bars round square holes; the gap is how thick the bars are.
+            let (fx, fy) = ((p.x * n).fract() - 0.5, (p.y * n).fract() - 0.5);
+            let hole = 0.5 * (1.0 - g.gap.clamp(0.05, 0.9));
+            let out = (fx.abs() - hole).max(fy.abs() - hole);
+            Cell { edge: out.max(0.0), id: 0.5 }
+        }
+        Kind::Perforated => {
+            // A plate with round holes in a staggered grid; the gap is how big the holes are.
+            let n = (n / 2.0).round().max(1.0) * 2.0;
+            let row = (p.y * n).floor();
+            let x = p.x * n + if row as i32 % 2 == 0 { 0.0 } else { 0.5 };
+            let d = (Vec2::new(x.fract(), (p.y * n).fract()) - Vec2::splat(0.5)).length();
+            let radius = 0.5 * g.gap.clamp(0.05, 0.95);
+            Cell { edge: (d - radius).max(0.0), id: 0.5 }
+        }
+        Kind::Scales => {
+            // Overlapping rounded scales, each row lying over the one above it (an even count
+            // of rows, so the staggering comes round right).
+            let n = (n / 2.0).round().max(1.0) * 2.0;
+            let ni = n as i32;
+            let (x, y) = (p.x * n, p.y * n);
+            let row = y.floor() as i32;
+            let mut best = None;
+            // The row above lies on top, so each scale shows its rounded bottom.
+            for r in [row, row + 1] {
+                let shift = if r.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
+                let cx = (x - shift).round() + shift;
+                let d = (Vec2::new(x, y) - Vec2::new(cx, r as f32)).length();
+                if d < 0.62 && best.is_none() {
+                    best = Some((0.62 - d, cell_hash(((cx - shift) as i32).rem_euclid(ni), r, ni, g.seed)));
+                }
+            }
+            let (edge, id) = best.unwrap_or((0.0, 0.0));
+            Cell { edge, id }
+        }
+        Kind::Ashlar => {
+            // Rows of dressed stone blocks of uneven lengths.
+            let row = (p.y * n).floor() as i32;
+            let fy = (p.y * n).fract();
+            let blocks = ((n / 2.0).round() as i32).max(2);
+            let mut cuts: Vec<f32> = (0..blocks).map(|k| (k as f32 + 0.25 + 0.5 * cell_hash(row, k, ni, g.seed + 7)) / blocks as f32).collect();
+            cuts.sort_by(f32::total_cmp);
+            let x = p.x.rem_euclid(1.0);
+            let mut d = f32::MAX;
+            let mut k_at = 0;
+            for (k, c) in cuts.iter().enumerate() {
+                for wrap in [-1.0, 0.0, 1.0] {
+                    let dd = (x - (c + wrap)).abs();
+                    if dd < d {
+                        d = dd;
+                    }
+                }
+                if x >= *c {
+                    k_at = k + 1;
+                }
+            }
+            Cell { edge: (d * n).min(fy).min(1.0 - fy), id: cell_hash(row, k_at as i32 % blocks, ni, g.seed) }
+        }
+        Kind::Diamonds => {
+            // Tiles turned a quarter of a turn on end.
+            let half = (n * 0.5).round().max(1.0);
+            let (u, v) = ((p.x + p.y) * half, (p.x - p.y) * half);
+            let (fu, fv) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
+            let edge = fu.min(1.0 - fu).min(fv).min(1.0 - fv) * 1.4142;
+            let hi = half as i32;
+            Cell { edge, id: hash((u.floor() as i32).rem_euclid(hi), (v.floor() as i32).rem_euclid(hi), g.seed) }
+        }
+        Kind::Waves => {
+            let bends = (n / 2.0).round().max(1.0);
+            let s = p.y * n + 0.35 * (p.x * bends * std::f32::consts::TAU).sin();
+            let on = s.rem_euclid(1.0) < 1.0 - g.gap.clamp(0.05, 0.95);
+            Cell { edge: if on { 0.5 } else { 0.0 }, id: (s.floor() as i32).rem_euclid(ni) as f32 / n }
+        }
+        Kind::Triangles => {
+            // Squares cut corner to corner, the cut turning each square along (an even count,
+            // so the turns come round right at the edge).
+            let n = (n / 2.0).round().max(1.0) * 2.0;
+            let ni = n as i32;
+            let (x, y) = (p.x * n, p.y * n);
+            let (fx, fy) = (x.fract(), y.fract());
+            let flip = (x.floor() as i32 + y.floor() as i32).rem_euclid(2) == 0;
+            let (a, b) = if flip { (fx, fy) } else { (1.0 - fx, fy) };
+            let upper = a > b;
+            let diag = (a - b).abs() * 0.7071;
+            let edge = fx.min(1.0 - fx).min(fy).min(1.0 - fy).min(diag);
+            Cell { edge, id: hash((x.floor() as i32 * 2 + upper as i32).rem_euclid(ni * 2), (y.floor() as i32).rem_euclid(ni), g.seed) }
+        }
     }
 }
 
@@ -195,7 +417,7 @@ fn texel(g: &Generator, p: Vec2) -> ([f32; 3], f32, f32) {
         return (colour, 0.5 + g.bevel * 0.3 * (c.edge - 0.5) * 2.0, g.rough);
     }
     // Pieces rise from the joint over a bevel; joints are flat and low.
-    let gap = if matches!(g.kind, Kind::Stripes | Kind::Dots) { 0.0 } else { g.gap.max(0.0) * 0.5 };
+    let gap = if matches!(g.kind, Kind::Stripes | Kind::Dots | Kind::Chevron | Kind::Waves | Kind::Grating | Kind::Perforated | Kind::TreadPlate) { 0.0 } else { g.gap.max(0.0) * 0.5 };
     let soft = 0.01 + 0.05 * g.bevel;
     let inside = smoothstep(gap, gap + 0.004, c.edge);
     let rise = smoothstep(gap, gap + soft, c.edge);

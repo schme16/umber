@@ -7645,13 +7645,21 @@ impl UmberApp {
                 }
                 ui.add_space(6.0);
                 let mut count = g.count as f32;
-                labelled_slider(ui, "Across", &mut count, 1.0..=32.0, w, |v| format!("{v:.0}"));
+                row_slider(ui, "Across", &mut count, 1.0..=32.0, w, |v| format!("{v:.0}"));
                 g.count = count.round().max(1.0) as u32;
-                let gap_label = if matches!(g.kind, generators::Kind::Stripes | generators::Kind::Dots) { "Gap" } else { "Joints" };
-                labelled_slider(ui, gap_label, &mut g.gap, 0.0..=0.9, w, pct);
-                labelled_slider(ui, "Variation", &mut g.variation, 0.0..=1.0, w, pct);
-                labelled_slider(ui, "Raised", &mut g.bevel, 0.0..=1.0, w, pct);
-                labelled_slider(ui, "Roughness", &mut g.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
+                let gap_label = match g.kind {
+                    generators::Kind::Stripes | generators::Kind::Dots | generators::Kind::Chevron | generators::Kind::Waves => "Gap",
+                    generators::Kind::Grating => "Bars",
+                    generators::Kind::Perforated => "Holes",
+                    _ => "Joints",
+                };
+                // Tread plate has no joints to size.
+                if g.kind != generators::Kind::TreadPlate {
+                    row_slider(ui, gap_label, &mut g.gap, 0.0..=0.9, w, pct);
+                }
+                row_slider(ui, "Variation", &mut g.variation, 0.0..=1.0, w, pct);
+                row_slider(ui, "Raised", &mut g.bevel, 0.0..=1.0, w, pct);
+                row_slider(ui, "Roughness", &mut g.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Colours").color(TEXT_2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
