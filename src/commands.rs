@@ -7,7 +7,7 @@ use egui::Key;
 
 use crate::app::{Tool, UnwrapMethod, Workspace};
 use crate::camera::{Pivot, Turning};
-use crate::renderer::ViewMode;
+use crate::renderer::{LightPreset, ViewMode};
 use crate::selection::Shape;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +64,10 @@ pub enum Cmd {
     ZoomToCursor,
     SpinOnFlick,
     View(ViewMode),
+    Light(LightPreset),
+    LightingPanel,
+    LoadEnvironment,
+    Turntable,
     Workspace(Workspace),
     Unwrap(UnwrapMethod),
     Repack,
@@ -247,6 +251,13 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Turning(Turning::Free), "Free turning", G::View, &[], "trackball arcball tumble roll rotate orbit any direction upside down camera", "The model rolls whichever way you drag, like a ball under your hand"),
     c(Cmd::ZoomToCursor, "Zoom towards the cursor", G::View, &[], "scroll wheel dolly zoom mouse point camera", "Scrolling zooms towards what's under the cursor, not the middle of the view"),
     c(Cmd::SpinOnFlick, "Keep turning after a flick", G::View, &[], "momentum inertia spin spinning stop throw coast ease glide camera", "Let go mid-drag and the model turns on for a moment, then settles"),
+    c(Cmd::LightingPanel, "Lighting…", G::View, &[], "light lights rig environment hdri sun lamp studio shadow turntable", "How the model is lit: a light rig or an HDRI, a floor shadow and the turntable"),
+    c(Cmd::Light(LightPreset::Studio), "Studio light", G::View, &[], "lighting rig even warm key cool fill rim", "A warm key, a cool fill and a rim light: even, for painting"),
+    c(Cmd::Light(LightPreset::Outdoor), "Outdoor light", G::View, &[], "lighting sun sunlight sunny sky daylight outside", "High sun and blue sky, as a prop sits in a game's daylight"),
+    c(Cmd::Light(LightPreset::Dramatic), "Dramatic light", G::View, &[], "lighting low strong rim moody contrast", "A low, strong key with a bright rim and little fill, to check height and edges"),
+    c(Cmd::Light(LightPreset::Soft), "Soft light", G::View, &[], "lighting overcast even flat diffuse", "Overcast: light from everywhere, few shadows, to judge colour"),
+    c(Cmd::LoadEnvironment, "Load HDRI environment…", G::View, &[], "hdr exr panorama skybox ibl image based lighting reflection", "Light the model from an HDR panorama, the way a game scene would"),
+    c(Cmd::Turntable, "Turntable", G::View, &[key(Key::T)], "spin model rotate turn around orbit showcase present spinning", "Turn the model slowly round, to look it over"),
     c(Cmd::View(ViewMode::Lit), "Lit view", G::View, &[], "lighting shaded render pbr material", "See the model lit, as it will look in the game"),
     c(Cmd::View(ViewMode::Colour), "Colour view", G::View, &[], "albedo base unlit flat diffuse color", "See only the base colour, without lighting"),
     c(Cmd::View(ViewMode::UvCheck), "UV checker view", G::View, &[], "checker grid stretch distortion", "Cover the model in a checker to show how its UVs stretch"),
@@ -445,6 +456,11 @@ mod tests {
         ("export for unity", Cmd::ExportMaps),
         ("unreal", Cmd::ExportMaps),
         ("export textures", Cmd::ExportMaps),
+        ("hdri", Cmd::LoadEnvironment),
+        ("skybox", Cmd::LoadEnvironment),
+        ("spin the model", Cmd::Turntable),
+        ("light", Cmd::LightingPanel),
+        ("sunlight", Cmd::Light(LightPreset::Outdoor)),
         ("move a selection", Cmd::Cut),
         ("duplicate part", Cmd::Copy),
         ("only paint here", Cmd::Tool(Tool::Select)),

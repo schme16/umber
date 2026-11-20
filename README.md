@@ -36,6 +36,7 @@ Linux only for now. You need a Vulkan driver.
 | Swap colours | | X |
 | Undo, redo | | Ctrl+Z, Ctrl+Shift+Z |
 | Texture maps for Unity, Unreal or anything | **Export maps…** in the Export workspace: packed for Godot, Unity URP or HDRP, Unreal, or as separate maps; PNG, TGA or EXR; file names from a template | |
+| Lighting | The sun button on the view bar: Studio, Outdoor, Dramatic or Soft, or light from an HDR panorama shown behind the model; a floor shadow | T turns the model round |
 | Export to Godot | **Export to Godot** (asks for a folder the first time) | Ctrl+E |
 
 ## Formats

@@ -26,22 +26,104 @@ pub enum ViewMode {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Globals {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     key_dir: [f32; 4],
     fill_dir: [f32; 4],
-    /// unused, unused, view mode, unused
+    /// mask overlay, mask inverted, view mode, unused
     params: [f32; 4],
     /// exposure, unused...
     misc: [f32; 4],
+    /// The rig's light colours times their strength, and the ambient sky and ground.
+    key_col: [f32; 4],
+    fill_col: [f32; 4],
+    rim_col: [f32; 4],
+    sky: [f32; 4],
+    ground: [f32; 4],
+    /// Environment: on, its last mip level, blur 0..1, shown behind the model.
+    env: [f32; 4],
+    /// The environment's turn as cosine and sine, and the ground shadow's strength.
+    env_rot: [f32; 4],
+    /// The ground shadow: centre x, floor height, centre z, radius.
+    shadow: [f32; 4],
+}
+
+/// Ready-made light rigs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum LightPreset {
+    #[default]
+    Studio,
+    Outdoor,
+    Dramatic,
+    Soft,
+}
+
+impl LightPreset {
+    pub const ALL: [LightPreset; 4] = [LightPreset::Studio, LightPreset::Outdoor, LightPreset::Dramatic, LightPreset::Soft];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LightPreset::Studio => "Studio",
+            LightPreset::Outdoor => "Outdoor",
+            LightPreset::Dramatic => "Dramatic",
+            LightPreset::Soft => "Soft",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            LightPreset::Studio => "A warm key, a cool fill and a rim light: even, for painting",
+            LightPreset::Outdoor => "High sun and blue sky, as a prop sits in a game's daylight",
+            LightPreset::Dramatic => "A low, strong key with a bright rim and little fill, to check height and edges",
+            LightPreset::Soft => "Overcast: light from everywhere, few shadows, to judge colour",
+        }
+    }
+
+    /// Radians the key sits round from the light rotation: the dramatic one comes from the side.
+    fn key_turn(self) -> f32 {
+        match self {
+            LightPreset::Studio | LightPreset::Soft => 0.0,
+            LightPreset::Outdoor => 0.5,
+            LightPreset::Dramatic => 1.7,
+        }
+    }
+
+    /// Key, fill and rim colours times strength, how high the key sits (0 level, 1 overhead),
+    /// and the ambient sky and ground.
+    fn rig(self) -> ([f32; 3], [f32; 3], [f32; 3], f32, [f32; 3], [f32; 3]) {
+        let k = |c: [f32; 3], s: f32| c.map(|v| v * s);
+        match self {
+            LightPreset::Studio => (k([1.0, 0.95, 0.88], 3.2), k([0.55, 0.65, 0.85], 0.9), k([0.9, 0.92, 1.0], 0.8), 0.62, [0.30, 0.33, 0.38], [0.11, 0.10, 0.09]),
+            LightPreset::Outdoor => (k([1.0, 0.90, 0.72], 4.6), k([0.40, 0.58, 1.0], 0.7), k([0.9, 0.95, 1.0], 0.2), 1.6, [0.30, 0.42, 0.68], [0.22, 0.17, 0.10]),
+            LightPreset::Dramatic => (k([1.0, 0.82, 0.62], 5.5), k([0.30, 0.40, 0.60], 0.08), k([0.75, 0.88, 1.0], 3.0), 0.25, [0.04, 0.05, 0.07], [0.02, 0.02, 0.02]),
+            LightPreset::Soft => (k([1.0, 0.98, 0.95], 1.1), k([0.90, 0.92, 1.0], 1.0), k([1.0, 1.0, 1.0], 0.3), 0.9, [0.62, 0.63, 0.66], [0.40, 0.38, 0.36]),
+        }
+    }
+}
+
+/// How the model is lit.
+#[derive(Clone, Copy, Debug)]
+pub struct Lighting {
+    pub preset: LightPreset,
+    /// Radians: turns the key light, or the environment.
+    pub yaw: f32,
+    pub exposure: f32,
+    /// Light from the loaded environment image instead of the rig.
+    pub env: bool,
+    /// 0..1: how blurred the environment looks behind the model.
+    pub blur: f32,
+    pub background: bool,
+    /// 0..1, with the floor's centre, height and radius.
+    pub shadow: f32,
+    pub floor: (Vec3, f32),
 }
 
 pub struct FrameParams {
     pub view: Mat4,
     pub proj: Mat4,
     pub eye: Vec3,
-    pub light_yaw: f32,
+    pub light: Lighting,
     pub view_mode: ViewMode,
-    pub exposure: f32,
     /// How the mask bound with [`ViewportRenderer::sync`] shows.
     pub overlay: Overlay,
 }
@@ -76,6 +158,13 @@ struct Targets {
 
 pub struct ViewportRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// The environment behind the model, and the shadow on the floor under it.
+    sky_pipeline: wgpu::RenderPipeline,
+    ground_pipeline: wgpu::RenderPipeline,
+    globals_layout: wgpu::BindGroupLayout,
+    env_sampler: wgpu::Sampler,
+    /// The environment image's mip count, 0 with none loaded.
+    env_levels: u32,
     /// Draws each pixel's UV and texture set, for reading back.
     uv_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -101,18 +190,37 @@ impl ViewportRenderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into()),
         });
 
+        // The frame's camera and lights, and the environment image with its sampler.
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -149,11 +257,33 @@ impl ViewportRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals bg"),
-            layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("environment"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
+        let no_env = device
+            .create_texture_with_data(
+                &rs.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("no environment"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0u8; 8],
+            )
+            .create_view(&Default::default());
+        let globals_bg = Self::globals_group(device, &globals_layout, &globals, &no_env, &env_sampler);
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport layout"),
@@ -200,6 +330,33 @@ impl ViewportRenderer {
             multiview_mask: None,
             cache: None,
         });
+
+        let plain = |entry: &str, label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, compare: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&uv_layout_for_extras(device, &globals_layout)),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(&format!("vs_{entry}")), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(&format!("fs_{entry}")),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let sky_pipeline = plain("sky", "sky", None, false, wgpu::CompareFunction::Always);
+        let ground_pipeline = plain("ground", "ground shadow", Some(wgpu::BlendState::ALPHA_BLENDING), false, wgpu::CompareFunction::Less);
 
         let uv_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("uv id layout"),
@@ -265,7 +422,72 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay_inverted: false, bound: Vec::new() }
+    }
+
+    fn globals_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, env: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(env) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    }
+
+    /// Light from an equirectangular image (`width` x `height` linear RGBA floats), or none.
+    /// Its mips stand in for blurring: rougher surfaces and a blurred background read further
+    /// down them.
+    pub fn set_environment(&mut self, rs: &egui_wgpu::RenderState, image: Option<(u32, u32, &[f32])>) {
+        let device = &rs.device;
+        let Some((w, h, px)) = image else {
+            self.env_levels = 0;
+            return;
+        };
+        let levels = 32 - w.max(h).leading_zeros();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("environment"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut level: Vec<f32> = px.to_vec();
+        let (mut lw, mut lh) = (w, h);
+        for l in 0..levels {
+            let bytes: Vec<u8> = level.iter().flat_map(|&v| half::f16::from_f32(v.min(60000.0)).to_le_bytes()).collect();
+            rs.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: l, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 8), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+            );
+            // Box filter down to the next level.
+            let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+            let mut next = vec![0f32; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let at = |xx: u32, yy: u32| level[((yy.min(lh - 1) * lw + xx.min(lw - 1)) * 4 + c) as usize];
+                        next[((y * nw + x) * 4 + c) as usize] = (at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1)) * 0.25;
+                    }
+                }
+            }
+            level = next;
+            (lw, lh) = (nw, nh);
+        }
+        let view = texture.create_view(&Default::default());
+        self.globals_bg = Self::globals_group(device, &self.globals_layout, &self.globals, &view, &self.env_sampler);
+        self.env_levels = levels;
+    }
+
+    pub fn has_environment(&self) -> bool {
+        self.env_levels > 0
     }
 
     fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
@@ -349,15 +571,30 @@ impl ViewportRenderer {
         self.ensure_targets(rs, size);
         let targets = self.targets.as_ref().expect("targets just created");
 
-        let key = Vec3::new(p.light_yaw.sin() * 0.75, 0.62, p.light_yaw.cos() * 0.75).normalize();
+        let l = &p.light;
+        let (key_col, fill_col, rim_col, up, sky, ground) = l.preset.rig();
+        let yaw = l.yaw + l.preset.key_turn();
+        let key = Vec3::new(yaw.sin() * 0.75, up, yaw.cos() * 0.75).normalize();
         let fill = Vec3::new(-key.x, 0.25, -key.z).normalize();
+        let env = l.env && self.env_levels > 0;
+        let vp = p.proj * p.view;
+        let four = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
         let g = Globals {
-            view_proj: (p.proj * p.view).to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
             cam_pos: p.eye.extend(1.0).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
             params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, 0.0],
-            misc: [p.exposure, 0.0, 0.0, 0.0],
+            misc: [l.exposure, 0.0, 0.0, 0.0],
+            key_col: four(key_col),
+            fill_col: four(fill_col),
+            rim_col: four(rim_col),
+            sky: four(sky),
+            ground: four(ground),
+            env: [env as u32 as f32, self.env_levels.saturating_sub(1) as f32, l.blur, (env && l.background) as u32 as f32],
+            env_rot: [l.yaw.cos(), l.yaw.sin(), l.shadow, 0.0],
+            shadow: [l.floor.0.x, l.floor.0.y, l.floor.0.z, l.floor.1],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 
@@ -384,6 +621,11 @@ impl ViewportRenderer {
                 timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                 ..Default::default()
             });
+            if env && l.background {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if let Some(mesh) = &self.mesh {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
@@ -395,6 +637,11 @@ impl ViewportRenderer {
                         pass.draw_indexed(range.clone(), 0, 0..1);
                     }
                 }
+            }
+            if l.shadow > 0.0 && self.mesh.is_some() && p.view_mode == ViewMode::Lit {
+                pass.set_pipeline(&self.ground_pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.draw(0..6, 0..1);
             }
         }
         rs.queue.submit([encoder.finish()]);
@@ -416,10 +663,8 @@ impl ViewportRenderer {
         let g = Globals {
             view_proj: (p.proj * p.view).to_cols_array_2d(),
             cam_pos: p.eye.extend(1.0).to_array(),
-            key_dir: [0.0; 4],
-            fill_dir: [0.0; 4],
-            params: [0.0; 4],
             misc: [1.0, 0.0, 0.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("uv id") });
@@ -520,6 +765,11 @@ impl ViewportRenderer {
         };
         self.targets = Some(Targets { size, msaa, resolve, depth, egui_id });
     }
+}
+
+/// A pipeline layout with just the frame's globals, for the passes that draw no material.
+fn uv_layout_for_extras(device: &wgpu::Device, globals: &wgpu::BindGroupLayout) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("globals only"), bind_group_layouts: &[Some(globals)], ..Default::default() })
 }
 
 fn srgb_to_linear(c: egui::Color32) -> [f64; 3] {

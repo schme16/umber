@@ -3,14 +3,37 @@
 
 struct Globals {
     view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
     key_dir: vec4<f32>,
     fill_dir: vec4<f32>,
     params: vec4<f32>, // mask overlay (0 off, 1 tint, 2 alone), mask inverted, view mode, unused
     misc: vec4<f32>,   // exposure
+    key_col: vec4<f32>,
+    fill_col: vec4<f32>,
+    rim_col: vec4<f32>,
+    sky: vec4<f32>,
+    ground: vec4<f32>,
+    env: vec4<f32>,     // on, last mip, blur, shown behind
+    env_rot: vec4<f32>, // cos, sin of its turn; ground shadow strength
+    shadow: vec4<f32>,  // floor centre x, height, centre z, radius
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+// An equirectangular environment, linear; its mips stand in for blur.
+@group(0) @binding(1) var env_tex: texture_2d<f32>;
+@group(0) @binding(2) var env_samp: sampler;
+
+const TAU: f32 = 6.2831853;
+
+/// The environment seen along `d`, blurred to mip `lod`.
+fn env_at(d: vec3<f32>, lod: f32) -> vec3<f32> {
+    let c = g.env_rot.x;
+    let s = g.env_rot.y;
+    let r = vec3<f32>(c * d.x - s * d.z, d.y, s * d.x + c * d.z);
+    let uv = vec2<f32>(atan2(r.z, r.x) / TAU + 0.5, acos(clamp(r.y, -1.0, 1.0)) / 3.14159265);
+    return textureSampleLevel(env_tex, env_samp, uv, lod).rgb;
+}
 // The texture set's maps: colour (sRGB view, so samples are linear), material
 // (roughness, metalness, height, AO) and a tangent-space normal map (OpenGL convention).
 @group(1) @binding(0) var color_tex: texture_2d<f32>;
@@ -171,16 +194,23 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // Rim light sits behind the model relative to the camera.
     let rim = normalize(-v + vec3<f32>(0.0, 0.6, 0.0));
 
-    var color = shade(n, v, key, vec3<f32>(1.0, 0.95, 0.88) * 3.2, albedo, f0, rough, metal);
-    color += shade(n, v, fill, vec3<f32>(0.55, 0.65, 0.85) * 0.9, albedo, f0, rough, metal);
-    color += shade(n, v, rim, vec3<f32>(0.9, 0.92, 1.0) * 0.8, albedo, f0, rough, metal);
-
-    let sky = vec3<f32>(0.30, 0.33, 0.38);
-    let ground = vec3<f32>(0.11, 0.10, 0.09);
-    let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
     let r = reflect(-v, n);
-    let env_spec = mix(ground, sky * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
-    color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
+    var color = vec3<f32>(0.0);
+    if (g.env.x > 0.5 && mode != 2u) {
+        // Lit by the environment alone: blurred far down its mips for the diffuse, and down
+        // by roughness for reflections.
+        let top = g.env.y;
+        let diffuse = env_at(n, max(top - 1.0, 0.0)) * albedo * (1.0 - metal);
+        let spec = env_at(r, rough * top * 0.85) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.5);
+        color = (diffuse + spec) * ao;
+    } else {
+        color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal);
+        color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
+        color += shade(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal);
+        let hemi = mix(g.ground.rgb, g.sky.rgb, n.y * 0.5 + 0.5);
+        let env_spec = mix(g.ground.rgb, g.sky.rgb * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
+        color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
+    }
 
     return with_selection(with_mask(aces(color * g.misc.x), i.uv), i.uv, i.clip.xy);
 }
@@ -207,4 +237,55 @@ fn vs_uv_id(v: VsIn, @builtin(instance_index) material: u32) -> UvIdOut {
 @fragment
 fn fs_uv_id(i: UvIdOut) -> @location(0) vec4<f32> {
     return vec4<f32>(i.uv, f32(i.material), 1.0);
+}
+
+// ---------------------------------------------------------------- environment and floor
+
+struct SkyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+/// One triangle over the whole view, at the far plane.
+@vertex
+fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - vec2<f32>(1.0);
+    var o: SkyOut;
+    o.clip = vec4<f32>(p, 1.0, 1.0);
+    o.ndc = p;
+    return o;
+}
+
+@fragment
+fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+    let near = g.inv_view_proj * vec4<f32>(i.ndc, 0.0, 1.0);
+    let far = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
+    let d = normalize(far.xyz / far.w - near.xyz / near.w);
+    let c = env_at(d, g.env.z * g.env.y);
+    return vec4<f32>(aces(c * g.misc.x), 1.0);
+}
+
+struct GroundOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec2<f32>,
+};
+
+/// A square on the floor under the model, two triangles.
+@vertex
+fn vs_ground(@builtin(vertex_index) i: u32) -> GroundOut {
+    let corners = array<vec2<f32>, 6>(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
+    let c = corners[i];
+    let world = vec3<f32>(g.shadow.x + c.x * g.shadow.w, g.shadow.y, g.shadow.z + c.y * g.shadow.w);
+    var o: GroundOut;
+    o.clip = g.view_proj * vec4<f32>(world, 1.0);
+    o.local = c;
+    return o;
+}
+
+/// A soft dark pool, darkest under the middle, gone by the square's edge.
+@fragment
+fn fs_ground(i: GroundOut) -> @location(0) vec4<f32> {
+    let r = length(i.local);
+    let a = g.env_rot.z * (1.0 - smoothstep(0.15, 1.0, r)) * 0.85;
+    return vec4<f32>(0.0, 0.0, 0.0, a);
 }

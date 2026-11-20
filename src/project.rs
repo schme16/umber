@@ -123,6 +123,13 @@ pub struct Settings {
     pub active_set: usize,
     pub view_mode: String,
     pub light_yaw: Option<f32>,
+    pub light_preset: Option<crate::renderer::LightPreset>,
+    /// An HDR panorama lighting the model, and how it's used.
+    pub env_path: Option<PathBuf>,
+    pub env_on: Option<bool>,
+    pub env_blur: Option<f32>,
+    pub env_background: Option<bool>,
+    pub shadow: Option<f32>,
     pub exposure: Option<f32>,
     /// The file the model was first opened from.
     pub model_path: Option<PathBuf>,

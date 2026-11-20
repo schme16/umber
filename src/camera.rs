@@ -121,6 +121,11 @@ impl OrbitCamera {
 
     /// Turn the model by a drag of `dx`, `dy` points about `pivot`, which stays where it is on
     /// screen. The model follows the drag.
+    /// Swing round the target by `radians`, up staying up: for the turntable.
+    pub fn orbit(&mut self, radians: f32) {
+        self.turn(radians / TURN_PER_POINT, 0.0, self.target, Turning::Turntable);
+    }
+
     pub fn turn(&mut self, dx: f32, dy: f32, pivot: Vec3, turning: Turning) {
         let old = self.rot;
         let new = match turning {

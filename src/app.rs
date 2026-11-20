@@ -24,7 +24,7 @@ use crate::mesh::{self, Mesh};
 use crate::pen::{PenInput, PressureCurve};
 use crate::project;
 use crate::stats::{self, Stats};
-use crate::renderer::{FrameParams, Overlay, ViewMode, ViewportRenderer};
+use crate::renderer::{FrameParams, LightPreset, Lighting, Overlay, ViewMode, ViewportRenderer};
 use crate::selection::{self, Combine, Selection, Shape};
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
@@ -585,6 +585,19 @@ pub struct UmberApp {
 
     view_mode: ViewMode,
     light_yaw: f32,
+    light_preset: LightPreset,
+    /// The environment image lighting the model, if one is loaded, and how it's used.
+    env_path: Option<PathBuf>,
+    env_on: bool,
+    env_blur: f32,
+    env_background: bool,
+    /// 0..1: the soft shadow on the floor under the model.
+    shadow: f32,
+    /// The camera swings slowly round the model.
+    turntable: bool,
+    light_open: bool,
+    /// The floor under the model: centre, radius, and the mesh it was worked out for.
+    floor: (Vec3, f32, u64),
     exposure: f32,
 
     /// Where the open model came from, so the export folder picker can start beside it.
@@ -713,6 +726,15 @@ impl UmberApp {
             round_axis: UnwrapAxis::Y,
             view_mode: ViewMode::Lit,
             light_yaw: 0.8,
+            light_preset: LightPreset::Studio,
+            env_path: None,
+            env_on: false,
+            env_blur: 0.6,
+            env_background: true,
+            shadow: 0.5,
+            turntable: false,
+            light_open: false,
+            floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
             model_path: None,
             // Scripted captures set this, since a folder picker would open on the real desktop.
@@ -1348,6 +1370,14 @@ impl UmberApp {
             self.view_mode = mode;
         }
         self.light_yaw = s.light_yaw.unwrap_or(self.light_yaw);
+        self.light_preset = s.light_preset.unwrap_or(self.light_preset);
+        self.env_blur = s.env_blur.unwrap_or(self.env_blur);
+        self.env_background = s.env_background.unwrap_or(self.env_background);
+        self.shadow = s.shadow.unwrap_or(self.shadow);
+        if let Some(path) = s.env_path.filter(|p| p.is_file()) {
+            self.load_environment(&path);
+            self.env_on = s.env_on.unwrap_or(true);
+        }
         self.exposure = s.exposure.unwrap_or(self.exposure);
         self.model_path = s.model_path;
         if s.export_dir.is_some() {
@@ -1379,6 +1409,12 @@ impl UmberApp {
             active_set: self.active_set,
             view_mode: format!("{:?}", self.view_mode),
             light_yaw: Some(self.light_yaw),
+            light_preset: Some(self.light_preset),
+            env_path: self.env_path.clone(),
+            env_on: Some(self.env_on),
+            env_blur: Some(self.env_blur),
+            env_background: Some(self.env_background),
+            shadow: Some(self.shadow),
             exposure: Some(self.exposure),
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
@@ -1793,6 +1829,8 @@ impl UmberApp {
             Cmd::Tool(t) => self.tool == t,
             Cmd::SelectShape(shape) => self.tool == Tool::Select && self.brush.select_shape == shape,
             Cmd::MaskMode => self.mask_mode,
+            Cmd::Turntable => self.turntable,
+            Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
             Cmd::PaintColour if self.tool == Tool::Decal => b.decal_channels[0],
@@ -1856,6 +1894,16 @@ impl UmberApp {
             }
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
+            Cmd::Turntable => self.turntable = !self.turntable,
+            Cmd::LightingPanel => {
+                self.light_open = !self.light_open;
+                self.camera_open = false;
+            }
+            Cmd::Light(p) => {
+                self.light_preset = p;
+                self.env_on = false;
+            }
+            Cmd::LoadEnvironment => self.open_environment(),
             Cmd::ExportFolder => {
                 self.pick_export_dir();
             }
@@ -2216,6 +2264,12 @@ impl UmberApp {
             }
             self.nav.recent.clear();
         }
+        if self.turntable && !self.nav.dragging {
+            // One turn every twelve seconds.
+            self.camera.orbit(dt * std::f32::consts::TAU / 12.0);
+            self.nav.zoom_at = None;
+            ui.ctx().request_repaint();
+        }
         if !self.nav.dragging && self.nav.spin != Vec2::ZERO {
             let step = self.nav.spin * dt;
             self.camera.turn(step.x, step.y, self.nav.pivot, self.cam_prefs.turning);
@@ -2297,9 +2351,8 @@ impl UmberApp {
             view,
             proj,
             eye: self.camera.eye(),
-            light_yaw: self.light_yaw,
+            light: self.lighting(),
             view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
-            exposure: self.exposure,
             overlay: match (self.mask_mode, self.mask_alone) {
                 (false, _) => Overlay::Off,
                 (true, false) => Overlay::Tint,
@@ -2518,6 +2571,65 @@ impl UmberApp {
             }),
             decal: false,
             square: false,
+        }
+    }
+
+    /// How the model is lit this frame.
+    fn lighting(&mut self) -> Lighting {
+        if self.floor.2 != self.mesh_generation
+            && let Some(m) = &self.mesh
+        {
+            let (lo, hi) = m.bounds();
+            let size = hi - lo;
+            let centre = Vec3::new((lo.x + hi.x) * 0.5, lo.y - size.y.max(1e-3) * 0.002, (lo.z + hi.z) * 0.5);
+            self.floor = (centre, size.x.max(size.z) * 1.1 + size.length() * 0.05, self.mesh_generation);
+        }
+        Lighting {
+            preset: self.light_preset,
+            yaw: self.light_yaw,
+            exposure: self.exposure,
+            env: self.env_on && self.renderer.has_environment(),
+            blur: self.env_blur,
+            background: self.env_background,
+            shadow: self.shadow,
+            floor: (self.floor.0, self.floor.1),
+        }
+    }
+
+    /// Light the model with an HDR (or EXR) panorama.
+    fn load_environment(&mut self, path: &Path) {
+        let loaded = image::open(path).map(|img| {
+            let img = img.to_rgba32f();
+            // Wider than 2048 adds nothing a viewport can show, and costs memory and time.
+            if img.width() > 2048 {
+                let h = (2048 * img.height() / img.width()).max(1);
+                image::imageops::resize(&img, 2048, h, image::imageops::FilterType::Triangle)
+            } else {
+                img
+            }
+        });
+        match loaded {
+            Ok(img) => {
+                self.renderer.set_environment(&self.rs, Some((img.width(), img.height(), img.as_raw())));
+                self.env_path = Some(path.to_owned());
+                self.env_on = true;
+            }
+            Err(e) => {
+                self.toast = Some((format!("Couldn't use {} as an environment: {e}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()), self.now));
+            }
+        }
+    }
+
+    fn open_environment(&mut self) {
+        let start = self.env_path.as_ref().and_then(|p| p.parent().map(Path::to_owned));
+        let mut dialog = self.dialog().set_title("Light the model with which environment?").add_filter("HDR panorama", &["hdr", "exr"]);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        // Captures preset the file, since the dialog would open on the real desktop.
+        let path = std::env::var_os("UMBER_ENV_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
+        if let Some(path) = path {
+            self.load_environment(&path);
         }
     }
 
@@ -3318,6 +3430,7 @@ impl UmberApp {
         self.set_down_decal();
         let (rect, ppp) = self.view;
         let set = self.active_set;
+        let light = self.lighting();
         let Some(s) = self.sets.get(set) else { return };
         let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
         let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
@@ -3326,9 +3439,8 @@ impl UmberApp {
             view: self.camera.view(),
             proj: self.camera.projection(aspect),
             eye: self.camera.eye(),
-            light_yaw: 0.0,
+            light,
             view_mode: ViewMode::Lit,
-            exposure: 1.0,
             overlay: Overlay::Off,
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
@@ -4664,16 +4776,6 @@ impl UmberApp {
                     panel_divider(ui);
                     self.layer_properties(ui);
                 }
-                panel_divider(ui);
-
-                widgets::caps_label(ui, "Lighting");
-                ui.add_space(4.0);
-                let w = ui.available_width();
-                let mut deg = self.light_yaw.to_degrees().rem_euclid(360.0);
-                if labelled_slider(ui, "Light rotation", &mut deg, 0.0..=360.0, w, |v| format!("{v:.0}°")).changed() {
-                    self.light_yaw = deg.to_radians();
-                }
-                labelled_slider(ui, "Exposure", &mut self.exposure, 0.25..=3.0, w, |v| format!("{v:.2}"));
             });
         });
     }
@@ -5132,6 +5234,7 @@ impl UmberApp {
         // Centre in the space left free between the tool rail and the layers panel.
         let free_center_x = (vp.left() + 92.0 + vp.right() - 352.0) * 0.5;
         let mut camera_button = None;
+        let mut light_button = None;
         egui::Area::new(egui::Id::unique("view_bar"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -5161,13 +5264,103 @@ impl UmberApp {
                         let b = widgets::icon_button(ui, icons::ROTATE_3D, self.camera_open, 36.0, tip);
                         if b.clicked() {
                             self.camera_open = !self.camera_open;
+                            self.light_open = false;
                         }
                         camera_button = Some(b.rect);
+                        let l = widgets::icon_button(ui, icons::SUN, self.light_open, 36.0, &self.tip(Cmd::LightingPanel));
+                        if l.clicked() {
+                            self.light_open = !self.light_open;
+                            self.camera_open = false;
+                        }
+                        light_button = Some(l.rect);
                     });
                 });
             });
         if let (true, Some(button)) = (self.camera_open, camera_button) {
             self.camera_popover(ctx, button);
+        }
+        if let (true, Some(button)) = (self.light_open, light_button) {
+            self.light_popover(ctx, button);
+        }
+    }
+
+    /// How the model is lit, opened from the view bar: a rig or an environment image, the
+    /// floor shadow and the turntable.
+    fn light_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let mut load = false;
+        let popover = egui::Area::new(egui::Id::unique("light_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(button.center_top() - egui::vec2(0.0, 18.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    let w = 280.0;
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "Lighting");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.light_open = false;
+                            }
+                        });
+                    });
+                    let with_env = self.env_on && self.renderer.has_environment();
+                    ui.add_enabled_ui(!with_env, |ui| {
+                        let presets = LightPreset::ALL.map(|p| (p, p.name()));
+                        widgets::segmented_fill(ui, &mut self.light_preset, &presets, 30.0);
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(self.light_preset.about()).color(TEXT_3));
+                    });
+                    ui.add_space(6.0);
+                    let mut deg = self.light_yaw.to_degrees().rem_euclid(360.0);
+                    if labelled_slider(ui, "Light rotation", &mut deg, 0.0..=360.0, w, |v| format!("{v:.0}°")).changed() {
+                        self.light_yaw = deg.to_radians();
+                    }
+                    labelled_slider(ui, "Exposure", &mut self.exposure, 0.25..=3.0, w, |v| format!("{v:.2}"));
+                    panel_divider(ui);
+                    widgets::caps_label(ui, "Environment");
+                    ui.add_space(4.0);
+                    match self.env_path.clone().filter(|_| self.renderer.has_environment()) {
+                        Some(path) => {
+                            ui.horizontal(|ui| {
+                                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(TEXT)).on_hover_text(path.display().to_string());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::icon_action(ui, icons::TRASH, true, 26.0, "Stop using it").clicked() {
+                                        self.renderer.set_environment(&self.rs, None);
+                                        self.env_path = None;
+                                        self.env_on = false;
+                                    }
+                                    if widgets::icon_action(ui, icons::FOLDER_OPEN, true, 26.0, "Load another").clicked() {
+                                        load = true;
+                                    }
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                widgets::chip(ui, "Light with it", &mut self.env_on).on_hover_text("Light the model from the image instead of the rig above");
+                                widgets::chip(ui, "Show behind", &mut self.env_background).on_hover_text("See the image behind the model");
+                            });
+                            labelled_slider(ui, "Background blur", &mut self.env_blur, 0.0..=1.0, w, pct);
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Light the model from an HDR panorama (.hdr or .exr), the way a game scene would.").color(TEXT_3));
+                            ui.add_space(4.0);
+                            load = widgets::button(ui, "Load HDRI…", false, 30.0).clicked();
+                        }
+                    }
+                    panel_divider(ui);
+                    labelled_slider(ui, "Floor shadow", &mut self.shadow, 0.0..=1.0, w, pct);
+                    ui.add_space(4.0);
+                    let key = commands::key_label(Cmd::Turntable).unwrap_or_default();
+                    widgets::chip(ui, &format!("Turntable  {key}"), &mut self.turntable).on_hover_text("Turn the model slowly round, to look it over");
+                });
+            });
+        if load {
+            self.open_environment();
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.light_open = false;
         }
     }
 

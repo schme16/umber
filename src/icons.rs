@@ -26,6 +26,7 @@ pub const ARROW_DOWN: char = '\u{e046}';
 pub const CHEVRON_DOWN: char = '\u{e071}';
 pub const SEARCH: char = '\u{e155}';
 pub const LIGHTBULB: char = '\u{e1c2}';
+pub const SUN: char = '\u{e17c}';
 pub const SWAP: char = '\u{e41c}'; // arrow-right-left
 pub const IMAGE_PLUS: char = '\u{e1f7}';
 pub const ROTATE_3D: char = '\u{e2ea}';

@@ -43,6 +43,12 @@ Texture maps on their own (Export maps) take `UMBER_MAPS_DIR` the same way:
 UMBER_MAPS_DIR=$PWD/target/maps-test scripts/capture.sh scripts/captures/maps-export.sh
 ```
 
+An HDR panorama for lighting (Load HDRI) is preset with `UMBER_ENV_FILE`:
+
+```bash
+UMBER_ENV_FILE=$PWD/target/env/sky.hdr scripts/capture.sh scripts/captures/lighting.sh
+```
+
 `scripts/godot-check.gd` loads everything in that project's `res://models` with a headless Godot
 and prints which texture fills each material slot.
 
