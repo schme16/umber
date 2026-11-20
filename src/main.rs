@@ -10,6 +10,7 @@ mod commands;
 mod decal;
 mod decal_library;
 mod export;
+mod fbx;
 mod formats;
 mod generators;
 mod graph;

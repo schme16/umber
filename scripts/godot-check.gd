@@ -1,4 +1,4 @@
-# Loads every .tres and .glb in a Godot project's res://models and prints what Godot made of
+# Loads every .tres, .glb and .fbx in a Godot project's res://models and prints what Godot made of
 # them: material class, which texture fills each slot, and for each model its surfaces.
 #   godot --headless --path target/godot-test --import
 #   godot --headless --path target/godot-test --script ../../scripts/godot-check.gd
@@ -20,7 +20,7 @@ func _init() -> void:
 		if file.ends_with(".tres"):
 			print(path)
 			describe(load(path), "  ")
-		elif file.ends_with(".glb"):
+		elif file.ends_with(".glb") or file.ends_with(".fbx"):
 			print(path)
 			var scene = load(path).instantiate()
 			for node in scene.find_children("*", "MeshInstance3D", true, false):

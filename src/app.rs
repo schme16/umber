@@ -18,6 +18,7 @@ use crate::decal;
 use crate::decal_library;
 use crate::bake;
 use crate::export;
+use crate::fbx;
 use crate::maps;
 use crate::materials;
 use crate::generators;
@@ -694,6 +695,8 @@ pub struct UmberApp {
     maps_template: String,
     /// Write the model as a .glb beside the maps.
     maps_with_model: bool,
+    /// And the model as an .fbx, for Unity, Unreal and Godot's FBX import.
+    maps_with_fbx: bool,
     maps_job: Option<MapsJob>,
     export_job: Option<ExportJob>,
     /// What the last export wrote, and when.
@@ -856,6 +859,7 @@ impl UmberApp {
             maps_format: maps::Format::Png,
             maps_template: maps::DEFAULT_TEMPLATE.to_owned(),
             maps_with_model: true,
+            maps_with_fbx: true,
             maps_job: None,
             export_job: None,
             last_export: None,
@@ -1157,14 +1161,38 @@ impl UmberApp {
             }
             _ => None,
         };
+        // The FBX points each material at its colour and normal maps among the files written.
+        let fbx = match (self.maps_with_fbx, &self.mesh) {
+            (true, Some(mesh)) => {
+                let maps: Vec<fbx::MaterialMaps> = (0..mesh.materials.len())
+                    .map(|i| {
+                        let mine = || plan.files.iter().filter(move |(set, ..)| *set == i);
+                        fbx::MaterialMaps {
+                            colour: mine().find(|(_, spec, _)| spec.srgb).map(|(.., f)| f.clone()),
+                            normal: mine().find(|(_, spec, _)| spec.name.eq_ignore_ascii_case("normal")).map(|(.., f)| f.clone()),
+                        }
+                    })
+                    .collect();
+                let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+                let file = Path::new(&export::Plan::new(&dir, &mesh.name, &names).glb).with_extension("fbx");
+                let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                Some((mesh.clone(), dir.join(file), stem, maps))
+            }
+            _ => None,
+        };
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
         let (job_plan, job_done) = (plan.clone(), done.clone());
         std::thread::spawn(move || {
-            let result = maps::write(&job_plan, &raws, &job_done).and_then(|()| match &model {
-                Some((mesh, set_maps)) => export::write_glb(&job_plan.dir, &mesh.name, mesh, set_maps).map(|_| ()),
-                None => Ok(()),
-            });
+            let result = maps::write(&job_plan, &raws, &job_done)
+                .and_then(|()| match &model {
+                    Some((mesh, set_maps)) => export::write_glb(&job_plan.dir, &mesh.name, mesh, set_maps).map(|_| ()),
+                    None => Ok(()),
+                })
+                .and_then(|()| match &fbx {
+                    Some((mesh, path, stem, maps)) => fbx::write(path, mesh, stem, maps),
+                    None => Ok(()),
+                });
             let _ = tx.send(result);
         });
         self.maps_job = Some(MapsJob { plan, done, result: rx });
@@ -1187,7 +1215,12 @@ impl UmberApp {
                     "Wrote {} {} maps{} to {}.",
                     job.plan.files.len(),
                     self.maps_preset.name(),
-                    if self.maps_with_model { " and the model as a .glb" } else { "" },
+                    match (self.maps_with_model, self.maps_with_fbx) {
+                        (true, true) => " and the model as .glb and .fbx",
+                        (true, false) => " and the model as a .glb",
+                        (false, true) => " and the model as an .fbx",
+                        (false, false) => "",
+                    },
                     home_relative(&job.plan.dir)
                 ),
                 Err(e) => {
@@ -1395,7 +1428,7 @@ impl UmberApp {
     /// The Export panel's second half: just the texture maps, packed for an engine.
     fn maps_section(&mut self, ui: &mut egui::Ui, has_uvs: bool) {
         ui.label(egui::RichText::new("For other engines").font(theme::semibold(14.0)));
-        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above, and the model as a .glb if you want it.").color(TEXT_2));
+        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above, and the model as .glb or .fbx if you want it.").color(TEXT_2));
         ui.add_space(8.0);
         widgets::caps_label(ui, "Packed for");
         ui.add_space(4.0);
@@ -1432,8 +1465,12 @@ impl UmberApp {
             }
         }
         ui.add_space(6.0);
-        widgets::chip(ui, "With the model (.glb)", &mut self.maps_with_model)
-            .on_hover_text("Write the model beside the maps as a .glb with them inside: Unreal reads it as it is, Unity with its glTF importer");
+        ui.horizontal(|ui| {
+            widgets::chip(ui, "With the model (.glb)", &mut self.maps_with_model)
+                .on_hover_text("Write the model beside the maps as a .glb with them inside: Godot and Unreal read it as it is, Unity with its glTF importer");
+            widgets::chip(ui, "As .fbx too", &mut self.maps_with_fbx)
+                .on_hover_text("Also write the model as an .fbx, in metres, its materials pointing at the colour and normal maps: Unity, Unreal and Godot all import it");
+        });
         ui.add_space(8.0);
         match self.maps_job.as_ref().map(|j| j.done.load(Ordering::Relaxed) as f32 / j.plan.files.len().max(1) as f32) {
             Some(fraction) => {
