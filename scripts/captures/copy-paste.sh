@@ -1,4 +1,4 @@
-# Cut and paste on the built-in cube: two stripes painted, a rectangle selected over part of
+# Cut and paste on the built-in cube (records copy-paste.mp4): two stripes painted, a rectangle selected over part of
 # them, Ctrl+X, Ctrl+V, the piece dragged across the face, and a click away to set it down.
 click 842 641
 pause 1
@@ -13,15 +13,19 @@ click 838 277
 drag 470 420 640 700 30
 pause 1
 shot cut-selected
+record copy-paste
+pause 0.8
 key ctrl+x
 pause 1
 shot cut-done
 key ctrl+v
 pause 1
 shot pasted
-drag 555 560 760 760 40
+drag 555 560 760 760 80
 pause 1
 shot pasted-moved
 click 1150 850
 pause 1
 shot pasted-set
+pause 1.5
+stop_record
