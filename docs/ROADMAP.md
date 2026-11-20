@@ -78,8 +78,9 @@ with the pen, see it lit, export to Godot.
    hidden surfaces, and fade on faces turned edge-on. A stroke builds up in its own buffer
    capped at its opacity, so overlapping dabs don't darken; flow sets how fast it builds.
    Size, opacity, flow, hardness, pen pressure and tilt; paints any of colour, roughness,
-   metalness and height. Eraser (on a fill layer it paints the mask instead), mask tool and
-   **Add mask**, fill (a UV island, or Shift for the whole material), colour and material
+   metalness and height. Eraser (on a fill layer it paints the mask instead), **Mask mode**
+   (M: brush, eraser, fill, decals and the picker all work on the layer's mask, shown as a red
+   tint or alone) and **Add mask**, fill (a UV island, or Shift for the whole material), colour and material
    picker. Each stroke is one undo step; the shader marks the 256 px tiles it touches, so only
    those are saved, and the history drops its oldest steps past 1.5 GB. Maps are padded past
    UV island edges (a jump flood finds each texel's nearest island texel), so filtering

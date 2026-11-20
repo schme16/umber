@@ -23,7 +23,7 @@ use crate::mesh::{self, Mesh};
 use crate::pen::{PenInput, PressureCurve};
 use crate::project;
 use crate::stats::{self, Stats};
-use crate::renderer::{FrameParams, ViewMode, ViewportRenderer};
+use crate::renderer::{FrameParams, Overlay, ViewMode, ViewportRenderer};
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
 use crate::unwrap::{self, Health};
@@ -98,13 +98,12 @@ pub(crate) enum Tool {
     Fill,
     Clone,
     Decal,
-    Mask,
     Picker,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Tool; 8] =
-        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Fill, Tool::Clone, Tool::Decal, Tool::Mask, Tool::Picker];
+    pub(crate) const ALL: [Tool; 7] =
+        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Fill, Tool::Clone, Tool::Decal, Tool::Picker];
 
     fn icon(self) -> char {
         match self {
@@ -114,7 +113,6 @@ impl Tool {
             Tool::Fill => icons::FILL,
             Tool::Clone => icons::CLONE,
             Tool::Decal => icons::DECAL,
-            Tool::Mask => icons::MASK,
             Tool::Picker => icons::PICKER,
         }
     }
@@ -130,7 +128,12 @@ impl Tool {
 
     /// Tools that paint strokes.
     fn strokes(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Mask)
+        matches!(self, Tool::Brush | Tool::Eraser)
+    }
+
+    /// Tools that work in mask mode.
+    fn paints_masks(self) -> bool {
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Decal | Tool::Picker)
     }
 
     /// Tools on the rail that don't work yet.
@@ -302,10 +305,37 @@ struct StrokeState {
 
 /// A decal being placed. It is painted onto the layer for real, and painted afresh whenever it
 /// moves or its settings change, until it's set down (one undo step) or removed.
+/// What a decal being placed paints into: a layer's paint, or its mask.
+enum Painted {
+    Layer(Rc<texset::PaintPixels>),
+    Mask(Rc<Mask>),
+}
+
+impl Painted {
+    fn of(layer: &Layer, mask: bool) -> Option<Self> {
+        if mask { layer.mask.clone().map(Painted::Mask) } else { layer.pixels.clone().map(Painted::Layer) }
+    }
+
+    fn is(&self, layer: &Layer, mask: bool) -> bool {
+        match (self, mask) {
+            (Painted::Layer(p), false) => layer.pixels.as_ref().is_some_and(|l| Rc::ptr_eq(l, p)),
+            (Painted::Mask(m), true) => layer.mask.as_ref().is_some_and(|l| Rc::ptr_eq(l, m)),
+            _ => false,
+        }
+    }
+
+    fn target(&self) -> brush::Target<'_> {
+        match self {
+            Painted::Layer(p) => brush::Target::Layer(p),
+            Painted::Mask(m) => brush::Target::Mask(m),
+        }
+    }
+}
+
 struct DecalState {
     set: usize,
-    /// The layer it paints, to notice when another is chosen.
-    pixels: Rc<texset::PaintPixels>,
+    /// The layer (or mask) it paints, to notice when another is chosen.
+    target: Painted,
     /// The work and the mesh it was placed on.
     document: u64,
     generation: u64,
@@ -441,6 +471,11 @@ pub struct UmberApp {
 
     workspace: Workspace,
     tool: Tool,
+    /// Every tool works on the selected layer's mask instead of its paint, and the viewport
+    /// shows what the mask hides.
+    mask_mode: bool,
+    /// How the mask shows in mask mode: over the paint, or alone.
+    mask_alone: bool,
     brush: BrushSettings,
     pen: PenInput,
     pen_open: bool,
@@ -581,6 +616,8 @@ impl UmberApp {
             now: 0.0,
             workspace: Workspace::Paint,
             tool: Tool::Brush,
+            mask_mode: false,
+            mask_alone: false,
             brush: remembered_brush(&tips),
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
@@ -1507,8 +1544,8 @@ impl UmberApp {
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
             Cmd::NewPaintLayer | Cmd::NewFillLayer if set.is_none() => no_model(),
-            Cmd::AddMask | Cmd::DuplicateLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
-            Cmd::AddMask | Cmd::DuplicateLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
+            Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
+            Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
                 Some("Select a layer first".into())
             }
             Cmd::AddMask if layer.is_some_and(|l| l.mask.is_some()) => Some("This layer has a mask already".into()),
@@ -1530,6 +1567,7 @@ impl UmberApp {
         let b = &self.brush;
         Some(match cmd {
             Cmd::Tool(t) => self.tool == t,
+            Cmd::MaskMode => self.mask_mode,
             Cmd::View(v) => self.view_mode == v,
             Cmd::Workspace(w) => self.workspace == w,
             Cmd::PaintColour if self.tool == Tool::Decal => b.decal_channels[0],
@@ -1654,6 +1692,8 @@ impl UmberApp {
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
+            Cmd::MaskMode if self.mask_mode => self.mask_mode = false,
+            Cmd::MaskMode => self.layer_action(LayerAction::AddMask),
             Cmd::DuplicateLayer => self.layer_action(LayerAction::Duplicate),
             Cmd::DeleteLayer => self.layer_action(LayerAction::Delete),
             Cmd::LayerUp => self.layer_action(LayerAction::Up),
@@ -1744,7 +1784,10 @@ impl UmberApp {
                 if layer.mask.is_none() {
                     layer.mask = Some(Rc::new(Mask::white(device, queue)));
                 }
-                self.tool = Tool::Mask;
+                self.mask_mode = true;
+                if !self.tool.paints_masks() {
+                    self.tool = Tool::Brush;
+                }
             }
             _ => {}
         }
@@ -2009,7 +2052,18 @@ impl UmberApp {
             light_yaw: self.light_yaw,
             view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
             exposure: self.exposure,
+            overlay: match (self.mask_mode, self.mask_alone) {
+                (false, _) => Overlay::Off,
+                (true, false) => Overlay::Tint,
+                (true, true) => Overlay::Alone,
+            },
         };
+        let shown = if self.mask_mode {
+            self.sets.get(self.active_set).and_then(|s| s.selected_layer()).and_then(|l| l.mask.as_ref().map(|m| (self.active_set, m, l.mask_invert)))
+        } else {
+            None
+        };
+        self.renderer.set_overlay(&self.rs.device, &self.sets, shown);
         let drawing = std::time::Instant::now();
         let tex = self.renderer.render(&self.rs, size, &params);
         self.stats.cpu("Drawing the model", drawing.elapsed());
@@ -2429,6 +2483,18 @@ impl UmberApp {
             }
             Some(())
         };
+        if self.mask_mode {
+            ensure_mask(set)?;
+            return match self.tool {
+                // On a mask the eraser hides, as it does everywhere else.
+                Tool::Eraser => Some((true, brush::Paint { colour: [0.0; 3], texture: None, ..base })),
+                Tool::Brush | Tool::Fill | Tool::Decal => {
+                    let grey = 0.2126 * base.colour[0] + 0.7152 * base.colour[1] + 0.0722 * base.colour[2];
+                    Some((true, brush::Paint { colour: [grey; 3], ..base }))
+                }
+                _ => None,
+            };
+        }
         match self.tool {
             Tool::Brush | Tool::Fill | Tool::Decal if !is_paint => {
                 self.add_layer(false);
@@ -2440,13 +2506,8 @@ impl UmberApp {
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
             Tool::Eraser => {
                 ensure_mask(set)?;
-                self.toast = Some(("Erasing a fill layer paints its mask, so the Mask tool can bring it back.".into(), now));
+                self.toast = Some((format!("Erasing a fill layer paints its mask, so Mask mode ({}) can bring it back.", commands::key_label(Cmd::MaskMode).unwrap_or_default()), now));
                 Some((true, brush::Paint { colour: [0.0; 3], texture: None, ..base }))
-            }
-            Tool::Mask => {
-                ensure_mask(set)?;
-                let grey = 0.2126 * base.colour[0] + 0.7152 * base.colour[1] + 0.0722 * base.colour[2];
-                Some((true, brush::Paint { colour: [grey; 3], ..base }))
             }
             _ => None,
         }
@@ -2651,7 +2712,7 @@ impl UmberApp {
     fn fill_at(&mut self, pos: Pos2, rect: Rect, whole: bool, cam: &brush::View) {
         let Some(hit) = self.activate_set_at(pos, rect) else { return };
         self.history.record_stack_changes(&mut self.sets);
-        let Some((_, paint)) = self.prepare_layer() else { return };
+        let Some((mask, paint)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
         let set = self.active_set;
         let (Some(mesh), Some(draw)) = (&self.mesh, self.renderer.mesh_draw(set)) else { return };
@@ -2688,14 +2749,19 @@ impl UmberApp {
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
             brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None }
         };
-        let Some(pixels) = self.sets[set].selected_layer().and_then(|l| l.pixels.as_deref()) else { return };
-        self.brush_engine.begin(device, queue, brush::Target::Layer(pixels));
+        let Some(layer) = self.sets[set].selected_layer() else { return };
+        let target = match (mask, &layer.mask, &layer.pixels) {
+            (true, Some(m), _) => brush::Target::Mask(m),
+            (false, _, Some(p)) => brush::Target::Layer(p),
+            _ => return,
+        };
+        self.brush_engine.begin(device, queue, target);
         self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
             self.history.push(Change::Pixels { set, tiles });
         }
         self.sets[set].dirty = true;
-        if paint.channels[0] {
+        if !mask && paint.channels[0] {
             let s = &mut self.sets[set];
             if let Some(layer) = s.layers.get_mut(s.selected) {
                 layer.swatch.get_or_insert(self.primary);
@@ -2711,6 +2777,15 @@ impl UmberApp {
         let texel = |v: f32| ((v.rem_euclid(1.0) * texset::SIZE as f32) as u32).min(texset::SIZE - 1);
         let (x, y) = (texel(uv.x), texel(uv.y));
         let (device, queue) = (&self.rs.device, &self.rs.queue);
+        // In mask mode the picker takes the mask's grey, to paint more of it.
+        if self.mask_mode
+            && let Some(mask) = set.selected_layer().and_then(|l| l.mask.as_ref())
+        {
+            let g = texset::read_texel(device, queue, &mask.texture, x, y, 4)[0];
+            self.primary = Color32::from_gray(g);
+            self.brush.use_texture = false;
+            return;
+        }
         let [color, mat, _] = set.output_textures();
         let c = texset::read_texel(device, queue, color, x, y, 4);
         let m = texset::read_texel(device, queue, mat, x, y, 8);
@@ -2893,22 +2968,22 @@ impl UmberApp {
         let Some((point, normal, _)) = self.surface_at(pos, rect) else { return };
         self.sync_decal_picture();
         self.history.record_stack_changes(&mut self.sets);
-        let Some((false, _)) = self.prepare_layer() else { return };
+        let Some((mask, _)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return };
-        let Some(pixels) = layer.pixels.clone() else { return };
+        let Some(target) = Painted::of(layer, mask) else { return };
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this decal until you show it.", layer.name), self.now));
         }
-        self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&pixels));
+        self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
         let b = &self.brush;
         let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
         let size_k = 1.0 - b.decal_size_varies.clamp(0.0, 0.9) * j.next();
         let turn_j = b.decal_turn_varies.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
         let normal = self.decal_facing(pos, rect, normal);
         let at = decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, 1.0, 0.0, 1.0);
-        let mut st = DecalState { set, pixels, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None };
+        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None };
         if follow {
             st.grip = Some((decal::Grip::Move, pos, self.decal_placed(&st), false));
         }
@@ -3051,6 +3126,14 @@ impl UmberApp {
         }
     }
 
+    /// Mask mode ends when the selected layer has no mask: another layer was picked, the mask
+    /// was removed or undone, or the work changed.
+    fn settle_mask_mode(&mut self) {
+        if self.mask_mode && !self.sets.get(self.active_set).and_then(|s| s.selected_layer()).is_some_and(|l| l.mask.is_some()) {
+            self.mask_mode = false;
+        }
+    }
+
     /// Set the decal down once something else happens: another tool, workspace, layer or
     /// material, or new work. On work that's gone, it's simply dropped.
     fn settle_decal(&mut self) {
@@ -3061,7 +3144,7 @@ impl UmberApp {
             return;
         }
         let same_layer = self.active_set == st.set
-            && self.sets.get(st.set).and_then(|s| s.selected_layer()).and_then(|l| l.pixels.as_ref()).is_some_and(|p| Rc::ptr_eq(p, &st.pixels));
+            && self.sets.get(st.set).and_then(|s| s.selected_layer()).is_some_and(|l| st.target.is(l, self.mask_mode));
         if self.tool != Tool::Decal || self.workspace != Workspace::Paint || !same_layer || self.unwrap_job.is_some() {
             self.set_down_decal();
         }
@@ -3752,7 +3835,7 @@ impl UmberApp {
         widgets::chip(ui, "Opacity", &mut self.brush.pen_opacity).on_hover_text("Pen pressure changes opacity");
         widgets::chip(ui, "Tilt", &mut self.brush.pen_tilt).on_hover_text("Pen tilt flattens the brush");
         widgets::vdivider(ui, 24.0);
-        if self.tool == Tool::Mask {
+        if self.mask_mode {
             hint(ui, "Dark hides the layer, light shows it");
         } else {
             self.channel_toggles(ui);
@@ -3932,16 +4015,26 @@ impl UmberApp {
             return;
         };
         let mut select = None;
+        let mask_mode = self.mask_mode;
         egui::ScrollArea::vertical().max_height(54.0 * 6.0 + 10.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for i in (0..set.layers.len()).rev() {
-                if layer_row(ui, i, &mut set.layers[i], i == set.selected) {
-                    select = Some(i);
+                let selected = i == set.selected;
+                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode) {
+                    RowClick::Row => select = Some((i, false)),
+                    RowClick::Mask => select = Some((i, true)),
+                    RowClick::None => {}
                 }
             }
         });
-        if let Some(i) = select {
+        if let Some((i, mask)) = select {
+            let toggle = mask && i == set.selected;
             set.selected = i;
+            // The row paints the layer, its badge the mask.
+            self.mask_mode = if toggle { !self.mask_mode } else { mask };
+            if self.mask_mode && !self.tool.paints_masks() {
+                self.tool = Tool::Brush;
+            }
         }
     }
 
@@ -3987,7 +4080,8 @@ impl UmberApp {
         });
         ui.add_space(4.0);
         labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
-        let mut mask_tool = false;
+        let mut mask_mode = None;
+        let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mask").color(TEXT_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3997,20 +4091,27 @@ impl UmberApp {
                         layer.mask = None;
                     }
                     widgets::chip(ui, "Invert", &mut layer.mask_invert).on_hover_text("Swap what the mask hides and shows");
-                    if widgets::chip(ui, "Paint", &mut (self.tool == Tool::Mask)).on_hover_text(format!("Paint the mask ({})", commands::key_label(Cmd::Tool(Tool::Mask)).unwrap_or_default())).clicked() {
-                        mask_tool = true;
+                    let mut on = self.mask_mode;
+                    if widgets::chip(ui, "Edit", &mut on)
+                        .on_hover_text(format!("Mask mode ({mask_key}): every tool paints the mask, and the model shows what it hides"))
+                        .clicked()
+                    {
+                        mask_mode = Some(on);
                     }
                 } else if widgets::button(ui, "Add mask", false, 28.0)
-                    .on_hover_text(format!("Hide parts of this layer by painting with the Mask tool ({})", commands::key_label(Cmd::Tool(Tool::Mask)).unwrap_or_default()))
+                    .on_hover_text(format!("Hide parts of this layer by painting its mask in Mask mode ({mask_key})"))
                     .clicked()
                 {
                     layer.mask = Some(Rc::new(Mask::white(device, queue)));
-                    mask_tool = true;
+                    mask_mode = Some(true);
                 }
             });
         });
-        if mask_tool {
-            self.tool = Tool::Mask;
+        if let Some(on) = mask_mode {
+            self.mask_mode = on;
+            if on && !self.tool.paints_masks() {
+                self.tool = Tool::Brush;
+            }
         }
         ui.add_space(4.0);
 
@@ -4473,7 +4574,7 @@ impl UmberApp {
         let tip = match self.workspace {
             Workspace::Paint if self.tips.wants(Tip::Start) => Tip::Start,
             Workspace::Paint if self.tool == Tool::Eraser && on_fill => Tip::EraseFill,
-            Workspace::Paint if self.tool == Tool::Mask => Tip::Mask,
+            Workspace::Paint if self.mask_mode => Tip::Mask,
             Workspace::Uv => Tip::Uv,
             Workspace::Export => Tip::Export,
             _ => return,
@@ -4490,6 +4591,38 @@ impl UmberApp {
         help::tip_card(ctx, egui::pos2(x, top), tip, &mut self.tips);
     }
 
+    /// While in mask mode: whose mask is being painted, how it shows, and a way out.
+    fn mask_banner(&mut self, ctx: &egui::Context, vp: Rect) {
+        if !self.mask_mode || self.workspace != Workspace::Paint {
+            return;
+        }
+        let Some(name) = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone()) else { return };
+        let mut done = false;
+        egui::Area::new(egui::Id::unique("mask banner"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2((vp.left() + 92.0 + vp.right() - 352.0) * 0.5, vp.bottom() - 16.0 - 48.0 - 10.0))
+            .show(ctx, |ui| {
+                theme::panel_frame()
+                    .fill(ACCENT_SOFT_BG)
+                    .stroke(Stroke::new(1.0, ACCENT_SOFT_LINE))
+                    .inner_margin(Margin { left: 14, right: 6, top: 5, bottom: 5 })
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(egui::RichText::new(icons::MASK).font(theme::icon_font(16.0)).color(ACCENT));
+                            ui.label(egui::RichText::new(format!("Mask of {name}")).font(theme::medium(13.0)).color(ACCENT_SOFT_TEXT));
+                            ui.add_space(4.0);
+                            widgets::segmented(ui, &mut self.mask_alone, &[(false, "Over paint"), (true, "Mask alone")], 32.0);
+                            let key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
+                            done = widgets::button(ui, &format!("Done  {key}"), false, 32.0).on_hover_text("Leave mask mode and paint the layer again").clicked();
+                        });
+                    });
+            });
+        if done {
+            self.mask_mode = false;
+        }
+    }
+
     fn toast(&mut self, ctx: &egui::Context, vp: Rect, now: f64) {
         let Some((msg, at)) = &self.toast else { return };
         if now - at > 6.0 {
@@ -4501,7 +4634,7 @@ impl UmberApp {
             .order(Order::Tooltip)
             // Centred just above the view bar, so it never covers it on narrow windows.
             .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(egui::pos2((vp.left() + 92.0 + vp.right() - 352.0) * 0.5, vp.bottom() - 16.0 - 48.0 - 10.0))
+            .fixed_pos(egui::pos2((vp.left() + 92.0 + vp.right() - 352.0) * 0.5, vp.bottom() - 16.0 - 48.0 - 10.0 - if self.mask_mode { 52.0 } else { 0.0 }))
             .show(ctx, |ui| {
                 theme::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                     ui.set_max_width(420.0);
@@ -4542,6 +4675,7 @@ impl eframe::App for UmberApp {
         self.poll_export(&ctx);
         self.poll_saves(&ctx);
         self.sync_brush_tip();
+        self.settle_mask_mode();
         self.settle_decal();
         if self.tool == Tool::Decal {
             self.sync_decal_picture();
@@ -4570,6 +4704,7 @@ impl eframe::App for UmberApp {
             self.layers_panel(&ctx, vp);
         }
         self.view_bar(&ctx, vp);
+        self.mask_banner(&ctx, vp);
         if self.mesh.is_none() {
             self.welcome(&ctx, vp);
         } else {
@@ -4786,7 +4921,17 @@ fn menu_item(ui: &mut egui::Ui, title: &str, detail: &str) -> egui::Response {
 }
 
 /// One row in the layer stack. Returns true when the row was clicked.
-fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool) -> bool {
+/// What was clicked on a layer's row.
+#[derive(PartialEq)]
+enum RowClick {
+    None,
+    Row,
+    /// Its mask badge: select the layer and paint its mask.
+    Mask,
+}
+
+/// One layer in the list. `masking` is set while its mask is being painted.
+fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool) -> RowClick {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
     let p = ui.painter_at(rect.expand(1.0));
     if selected {
@@ -4808,7 +4953,24 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool)
     }
     let x = thumb.right() + 10.0;
     let name_color = if layer.visible { TEXT } else { TEXT_3 };
-    let name_w = rect.right() - 92.0 - x;
+    let mut mask_clicked = false;
+    let badge_w = if layer.mask.is_some() {
+        let r = Rect::from_center_size(egui::pos2(rect.right() - 90.0, rect.center().y), Vec2::splat(26.0));
+        let b = ui.interact(r, ui.scope_id().with(("layer_mask", index)), Sense::click());
+        if masking {
+            p.rect(r, CornerRadius::same(7), ACCENT_SOFT_BG, Stroke::new(1.0, ACCENT_SOFT_LINE), egui::StrokeKind::Inside);
+        } else if b.hovered() {
+            p.rect_filled(r, CornerRadius::same(7), SEG_ON);
+        }
+        let colour = if masking { ACCENT } else if b.hovered() { TEXT } else { ICON };
+        p.text(r.center(), Align2::CENTER_CENTER, icons::MASK, theme::icon_font(15.0), colour);
+        let tip = if masking { "Painting this mask. Click to paint the layer again" } else { "This layer has a mask. Click to paint it" };
+        mask_clicked = b.on_hover_text(tip).clicked();
+        30.0
+    } else {
+        0.0
+    };
+    let name_w = rect.right() - 92.0 - badge_w - x;
     let name = ui.fonts_mut(|f| {
         let galley = f.layout_no_wrap(layer.name.clone(), theme::medium(13.0), name_color);
         if galley.size().x <= name_w { galley } else {
@@ -4834,7 +4996,13 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool)
         theme::mono(12.0),
         TEXT_2,
     );
-    resp.clicked()
+    if mask_clicked {
+        RowClick::Mask
+    } else if resp.clicked() {
+        RowClick::Row
+    } else {
+        RowClick::None
+    }
 }
 
 /// Checkerboard for a layer with nothing painted yet.

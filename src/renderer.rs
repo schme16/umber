@@ -40,6 +40,19 @@ pub struct FrameParams {
     pub light_yaw: f32,
     pub view_mode: ViewMode,
     pub exposure: f32,
+    /// How the mask bound with [`ViewportRenderer::set_overlay`] shows.
+    pub overlay: Overlay,
+}
+
+/// How a layer's mask shows on the model while it's being painted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Overlay {
+    #[default]
+    Off = 0,
+    /// A red tint over what the mask hides, on top of the paint.
+    Tint = 1,
+    /// The mask alone, in grey: white shows the layer, black hides it.
+    Alone = 2,
 }
 
 struct GpuMesh {
@@ -67,6 +80,10 @@ pub struct ViewportRenderer {
     sampler: wgpu::Sampler,
     mesh: Option<GpuMesh>,
     targets: Option<Targets>,
+    /// A clear texel, bound where no mask is shown.
+    no_overlay: wgpu::TextureView,
+    /// The texture set whose bind group shows a mask, the mask, and whether it's inverted.
+    overlay: Option<(usize, std::rc::Rc<crate::texset::Mask>, bool)>,
 }
 
 impl ViewportRenderer {
@@ -100,7 +117,8 @@ impl ViewportRenderer {
             },
             count: None,
         };
-        // Colour, sampler, material (rough, metal, height, AO), normal.
+        // Colour, sampler, material (rough, metal, height, AO), normal, and a mask to show
+        // over it (grey in red; alpha 0 where none is shown).
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material layout"),
             entries: &[
@@ -113,6 +131,7 @@ impl ViewportRenderer {
                 },
                 texture_entry(2),
                 texture_entry(3),
+                texture_entry(4),
             ],
         });
 
@@ -185,7 +204,61 @@ impl ViewportRenderer {
             ..Default::default()
         });
 
-        Self { pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None }
+        let no_overlay = device.create_texture_with_data(
+            &rs.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("no overlay"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[255, 255, 255, 0],
+        );
+        let no_overlay = no_overlay.create_view(&Default::default());
+        Self { pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, no_overlay, overlay: None }
+    }
+
+    fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, overlay: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material bg"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(set.color_view()) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(set.mat_view()) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(set.normal_view()) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(overlay.unwrap_or(&self.no_overlay)) },
+            ],
+        })
+    }
+
+    /// Show `mask` over texture set `set` (inverted or not), or no mask at all. Cheap to call
+    /// every frame: bind groups are only rebuilt when it changes.
+    pub fn set_overlay(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlay: Option<(usize, &std::rc::Rc<crate::texset::Mask>, bool)>) {
+        let same = match (&self.overlay, overlay) {
+            (None, None) => true,
+            (Some((a, m, i)), Some((b, n, j))) => *a == b && std::rc::Rc::ptr_eq(m, n) && *i == j,
+            _ => false,
+        };
+        if same || self.mesh.is_none() {
+            return;
+        }
+        let old = self.overlay.take().map(|(s, ..)| s);
+        let new = overlay.map(|(s, m, i)| (s, m.clone(), i));
+        for i in old.into_iter().chain(new.as_ref().map(|(s, ..)| *s)) {
+            let Some(set) = sets.get(i) else { continue };
+            let view = new.as_ref().filter(|(s, ..)| *s == i).map(|(_, m, _)| m.view());
+            let bg = self.material_bg(device, set, view);
+            if let Some(slot) = self.mesh.as_mut().and_then(|m| m.materials.get_mut(i)) {
+                *slot = bg;
+            }
+        }
+        self.overlay = new;
     }
 
     /// `sets` holds one texture set per mesh material, in the same order.
@@ -201,27 +274,14 @@ impl ViewportRenderer {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let materials = sets
-            .iter()
-            .map(|set| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("material bg"),
-                    layout: &self.material_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(set.color_view()) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(set.mat_view()) },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(set.normal_view()) },
-                    ],
-                })
-            })
-            .collect();
+        let materials = sets.iter().map(|set| self.material_bg(device, set, None)).collect();
         let submeshes = mesh
             .submeshes
             .iter()
             .map(|s| (s.index_start..s.index_start + s.index_count, s.material.min(sets.len().saturating_sub(1))))
             .collect();
         self.mesh = Some(GpuMesh { vertex, index, submeshes, materials });
+        self.overlay = None;
     }
 
     /// The mesh's vertex and index buffers, and the index ranges each texture set draws.
@@ -252,7 +312,7 @@ impl ViewportRenderer {
             cam_pos: p.eye.extend(1.0).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
-            params: [0.0, 0.0, p.view_mode as u32 as f32, 0.0],
+            params: [p.overlay as u32 as f32, self.overlay.as_ref().map_or(0.0, |o| o.2 as u32 as f32), p.view_mode as u32 as f32, 0.0],
             misc: [p.exposure, 0.0, 0.0, 0.0],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));

@@ -25,8 +25,9 @@ Linux only for now. You need a Vulkan driver.
 | Zoom | Scroll | |
 | Frame the model | | F |
 | Open a model | Drop a file on the window | Ctrl+O |
-| Tools | Tool rail on the left | B E S G C D M I |
-| Paint | Left drag with Brush, Eraser or Mask | |
+| Tools | Tool rail on the left | B E S G C D I |
+| Paint | Left drag with Brush or Eraser | |
+| Paint a layer's mask | **Edit** beside **Mask** in the layer's settings, or its mask badge in the list: every tool then paints the mask | M |
 | Fill a UV island | Click with Fill (Shift + click: the whole material) | |
 | Pick colour and material | Click with the Colour picker | |
 | Brush size | | [ and ] |

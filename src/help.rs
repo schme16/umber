@@ -358,10 +358,14 @@ impl Tip {
                 key(Cmd::Palette),
                 key(Cmd::Shortcuts)
             ),
-            Tip::EraseFill => "A fill layer covers everything, so the eraser paints its mask instead: where you erase, the fill stops showing. The Mask tool paints it back.".to_owned(),
+            Tip::EraseFill => format!(
+                "A fill layer covers everything, so the eraser paints its mask instead: where you erase, the fill stops showing. Mask mode ({}) paints it back.",
+                key(Cmd::MaskMode)
+            ),
             Tip::Mask => format!(
-                "Dark paint hides this layer and light paint shows it again. {} swaps your two colours, so you can switch between hiding and showing.",
-                key(Cmd::SwapColours)
+                "Every tool paints the mask now: dark hides this layer, light shows it again, and red on the model marks what's hidden. The eraser hides, {} swaps your two colours, and {} goes back to painting the layer.",
+                key(Cmd::SwapColours),
+                key(Cmd::MaskMode)
             ),
             Tip::Uv => "The square is the model's texture, unrolled: brass is where paint can go, red is where two parts share the same spot. Unwrap lays it out again, and your paint moves with it.".to_owned(),
             Tip::Export => format!(

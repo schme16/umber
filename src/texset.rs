@@ -174,6 +174,10 @@ pub struct Mask {
 }
 
 impl Mask {
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
     pub fn white(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let texture = layer_texture(device, "layer mask", MASK_FORMAT, SIZE);
         write_full(queue, &texture, &vec![255u8; (SIZE * SIZE * 4) as usize], 4);

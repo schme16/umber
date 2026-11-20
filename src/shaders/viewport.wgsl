@@ -6,7 +6,7 @@ struct Globals {
     cam_pos: vec4<f32>,
     key_dir: vec4<f32>,
     fill_dir: vec4<f32>,
-    params: vec4<f32>, // unused, unused, view mode, unused
+    params: vec4<f32>, // mask overlay (0 off, 1 tint, 2 alone), mask inverted, view mode, unused
     misc: vec4<f32>,   // exposure
 };
 
@@ -17,6 +17,8 @@ struct Globals {
 @group(1) @binding(1) var samp: sampler;
 @group(1) @binding(2) var mat_tex: texture_2d<f32>;
 @group(1) @binding(3) var normal_tex: texture_2d<f32>;
+// A layer mask being painted: grey in red, alpha 0 where none is shown.
+@group(1) @binding(4) var overlay_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -85,6 +87,22 @@ fn uv_checker(uv: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(base) * mix(vec3<f32>(1.0), tint, 0.45);
 }
 
+/// Show the mask being painted over the finished colour: a red tint over what it hides, or
+/// the mask alone in grey.
+fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let how = u32(g.params.x + 0.5);
+    let o = textureSample(overlay_tex, samp, uv);
+    if (how == 0u || o.a < 0.5) {
+        return vec4<f32>(c, 1.0);
+    }
+    let shown = select(o.r, 1.0 - o.r, g.params.y > 0.5);
+    if (how == 2u) {
+        // Linear, so the grey on screen is the grey painted.
+        return vec4<f32>(vec3<f32>(pow(shown, 2.2)), 1.0);
+    }
+    return vec4<f32>(mix(c, vec3<f32>(0.75, 0.06, 0.04), (1.0 - shown) * 0.6), 1.0);
+}
+
 @fragment
 fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var ng = normalize(i.normal);
@@ -106,10 +124,10 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         albedo = uv_checker(i.uv);
     }
     if (mode == 1u) {
-        return vec4<f32>(albedo, 1.0);
+        return with_mask(albedo, i.uv);
     }
     if (mode == 3u) {
-        return vec4<f32>(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), 1.0);
+        return with_mask(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), i.uv);
     }
 
     if (mode == 2u) {
@@ -136,5 +154,5 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let env_spec = mix(ground, sky * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
     color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
 
-    return vec4<f32>(aces(color * g.misc.x), 1.0);
+    return with_mask(aces(color * g.misc.x), i.uv);
 }
