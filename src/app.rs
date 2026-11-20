@@ -417,6 +417,9 @@ pub struct UmberApp {
     shortcuts_open: bool,
     /// Space is down: a left drag turns the model.
     space_held: bool,
+    /// Ctrl+Z is held down (`Some`), and whether a drag has happened since (then letting go doesn't
+    /// undo). Huion's driver sends Ctrl+Z from a pen button, and holding it while dragging pans.
+    undo_held: Option<bool>,
     tips: help::Tips,
     /// The F3 overlay and the numbers behind it.
     stats: Stats,
@@ -497,6 +500,7 @@ impl UmberApp {
             palette: help::Palette::default(),
             shortcuts_open: false,
             space_held: false,
+            undo_held: None,
             tips,
             stats,
         };
@@ -1277,15 +1281,28 @@ impl UmberApp {
             while i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {}
             i.key_down(egui::Key::Space)
         });
-        let pressed: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-                .collect()
-        });
+        // Undo runs when Ctrl+Z is let go, not pressed, and not at all if the view was dragged
+        // while it was held: that drag was a pan. Holding it never repeats.
+        let undo = commands::COMMANDS.iter().find(|c| c.cmd == Cmd::Undo).expect("undo is a command");
+        let (events, focused, z_down) = ctx.input(|i| (i.events.clone(), i.focused, i.key_down(egui::Key::Z)));
+        let mut pressed: Vec<(egui::Key, egui::Modifiers)> = Vec::new();
+        for e in &events {
+            let egui::Event::Key { key, pressed: down, repeat, modifiers, .. } = e else { continue };
+            if !typing && undo.keys.iter().any(|k| k.matches(*key, *modifiers)) && *down {
+                if !repeat && self.undo_held.is_none() {
+                    self.undo_held = Some(false);
+                }
+            } else if *key == egui::Key::Z && !down {
+                if self.undo_held.take() == Some(false) {
+                    pressed.push((*key, egui::Modifiers::COMMAND));
+                }
+            } else if *down {
+                pressed.push((*key, *modifiers));
+            }
+        }
+        if !focused || !z_down && !events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Z, .. })) {
+            self.undo_held = None;
+        }
         for (key, mods) in pressed {
             let Some(c) = commands::COMMANDS.iter().find(|c| c.keys.iter().any(|k| k.matches(key, mods))) else { continue };
             let k = c.keys.iter().find(|k| k.matches(key, mods)).expect("just matched");
@@ -1644,23 +1661,23 @@ impl UmberApp {
 
         // Navigation: right, middle or a pen's extra button drag turns the model, Shift pans. For
         // pen-only use, holding Alt or Space turns a left drag into one too (Huion's driver can
-        // send Space from a pen button).
+        // send Space from a pen button), and holding Ctrl+Z (another of its pen buttons) pans.
         let (shift, alt, space) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt, self.space_held));
-        let hand = alt || space;
+        let undo_held = self.undo_held.is_some();
+        let hand = alt || space || undo_held;
         let delta = response.drag_delta();
         let nav_drag = response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
             || response.dragged_by(egui::PointerButton::Extra1)
             || response.dragged_by(egui::PointerButton::Extra2)
             || (hand && self.stroke.is_none() && response.dragged_by(egui::PointerButton::Primary));
-        // Shift moves instead of turning. So do two navigation inputs at once, so a pen can pan
-        // with two buttons: Space (Huion's third button) with Alt or a right, middle or extra
-        // button (what Huion's driver gives its second).
+        // Shift or a held Ctrl+Z moves instead of turning. So do Space with Alt or a right, middle
+        // or extra button, for a pen whose driver can send two buttons at once.
         let other_button = response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
             || response.dragged_by(egui::PointerButton::Extra1)
             || response.dragged_by(egui::PointerButton::Extra2);
-        let pan = shift || (space && (alt || other_button));
+        let pan = shift || undo_held || (space && (alt || other_button));
         let (now, dt, hover, pressed_any) =
             ui.input(|i| (i.time, i.stable_dt.min(0.05), i.pointer.hover_pos(), i.pointer.any_pressed()));
         if pressed_any && response.hovered() {
@@ -1668,6 +1685,9 @@ impl UmberApp {
             self.nav.spin = Vec2::ZERO;
         }
         if nav_drag {
+            if let Some(dragged) = self.undo_held.as_mut() {
+                *dragged = true;
+            }
             if !self.nav.dragging {
                 let origin = ui.input(|i| i.pointer.press_origin()).or(hover);
                 self.start_nav(origin, rect);
