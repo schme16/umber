@@ -306,7 +306,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Stats, "Frame and GPU stats", G::View, &[key(Key::F3)], "fps performance profiler frame time speed slow lag debug overlay hud gpu cpu memory vram triangles draw calls", "Show how long each frame takes, and where the time and memory go"),
     c(Cmd::Workspace(Workspace::Paint), "Paint workspace", G::View, &[], "painting layers", "The brush, layers and colour"),
     c(Cmd::Workspace(Workspace::Uv), "UV workspace", G::View, &[], "uvs layout health islands", "Check and redo how the model lies on its texture"),
-    c(Cmd::Workspace(Workspace::Materials), "Materials workspace", G::View, &[], "graph nodes shader", "The material graph, which comes later"),
+    c(Cmd::Workspace(Workspace::Materials), "Materials workspace", G::View, &[], "library materials shelf steel rust wood leather graph nodes", "The material library: starter materials to paint with or fill a layer with"),
     c(Cmd::Workspace(Workspace::Export), "Export workspace", G::View, &[], "output godot files size", "Where exports go, at what size, and every file written"),
     // UVs
     c(Cmd::Unwrap(UnwrapMethod::Auto), "Auto-unwrap", G::Uv, &[], "uv unwrap layout seams flatten atlas", "Cut seams where they show least and lay the pieces out"),

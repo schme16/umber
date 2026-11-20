@@ -6065,21 +6065,84 @@ impl UmberApp {
     }
 
     fn workspace_placard(&mut self, ctx: &egui::Context, vp: Rect) {
-        let (title, body) = match self.workspace {
-            Workspace::Materials => ("Material graph", "The node-based PBR editor comes after the paint loop works end to end."),
-            Workspace::Paint | Workspace::Uv | Workspace::Export => return,
-        };
-        egui::Area::new(egui::Id::unique("placard"))
-            .order(Order::Foreground)
-            .pivot(Align2::CENTER_TOP)
-            .fixed_pos(egui::pos2(vp.center().x, vp.top() + 16.0))
-            .show(ctx, |ui| {
-                theme::panel_frame().inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
-                    ui.set_max_width(460.0);
-                    ui.label(egui::RichText::new(title).font(theme::semibold(14.0)));
-                    ui.label(egui::RichText::new(body).color(TEXT_2));
+        if self.workspace == Workspace::Materials {
+            self.material_library(ctx, vp);
+        }
+    }
+
+    /// The Materials workspace: the starter materials as big swatches, to paint with or fill
+    /// a layer with, and the way to the pattern generator.
+    fn material_library(&mut self, ctx: &egui::Context, vp: Rect) {
+        let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
+        let (mut chosen, mut paint, mut fill, mut generator) = (None, false, false, false);
+        let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
+        egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(TEXT_2));
+                ui.add_space(10.0);
+                let cols = ((width + 10.0) / 98.0).floor().max(3.0) as usize;
+                let side = ((width - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
+                for row in materials::Material::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        for m in row {
+                            let src = Source::Material(*m);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                                if let Some(t) = self.texture_thumb(&src) {
+                                    egui::Image::new((t.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
+                                }
+                                let on = self.brush.texture.as_ref() == Some(&src);
+                                if on {
+                                    ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                }
+                                ui.label(egui::RichText::new(m.name()).color(if on { TEXT } else { TEXT_2 }).size(12.0));
+                                if widgets::tapped(&resp) {
+                                    chosen = Some(src);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let picked = self.brush.texture.clone().filter(|s| matches!(s, Source::Material(_)));
+                    ui.add_enabled_ui(picked.is_some(), |ui| {
+                        paint = widgets::button(ui, "Paint with it", false, 34.0).clicked();
+                        fill = widgets::button(ui, "Fill a new layer", true, 34.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                    });
+                    if let Some(p) = &picked {
+                        ui.label(egui::RichText::new(p.name(&names)).color(TEXT_3));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        generator = widgets::button(ui, "Pattern generator…", false, 34.0).on_hover_text(commands::get(Cmd::Generator).about).clicked();
+                    });
                 });
+                ui.add_space(6.0);
+                hint(ui, "A node graph for building your own materials comes later.");
             });
+        });
+        if let Some(src) = chosen {
+            self.choose_texture(src);
+            self.colour_open = false;
+        }
+        if fill {
+            self.fill_new_layer();
+        }
+        if paint {
+            self.workspace = Workspace::Paint;
+            self.tool = Tool::Brush;
+        }
+        if generator {
+            self.workspace = Workspace::Paint;
+            self.run(Cmd::Generator);
+        }
     }
 
     /// The one tip that applies now and hasn't been seen, below the brush bar.
