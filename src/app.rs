@@ -153,6 +153,8 @@ pub(crate) enum Reach {
 /// The closest dabs may sit, as a fraction of the brush's diameter, so a tiny gap can't flood
 /// a frame with dabs.
 const MIN_SPACING: f32 = 0.02;
+/// The most copies a decal row lays.
+const MAX_DECAL_ROW: u32 = 16;
 /// Seconds of no editing before unsaved work is copied to the recovery folder...
 const AUTOSAVE_PAUSE: f64 = 2.0;
 /// Seconds the brush settings stay put before they're written down for the next session.
@@ -217,6 +219,11 @@ struct BrushSettings {
     decal_channels: [bool; 4],
     /// How deep the picture's bumps go: 1 as its height map has them, 0 flat.
     decal_depth: f32,
+    /// Copies placed side by side along its width, and the gap between them as a share of its width.
+    decal_count: u32,
+    decal_gap: f32,
+    /// Laid on facing the way you look, rather than facing out of the surface.
+    decal_from_view: bool,
 }
 
 /// The brush the last session left, else the default one. A project opened later brings its own.
@@ -263,6 +270,9 @@ impl Default for BrushSettings {
             decal_turn_varies: 0.0,
             decal_channels: [true; 4],
             decal_depth: 1.0,
+            decal_count: 1,
+            decal_gap: 1.0,
+            decal_from_view: false,
         }
     }
 }
@@ -304,9 +314,10 @@ struct DecalState {
     /// Its share of the variety: times the size, and radians added to the turn.
     size_k: f32,
     turn_j: f32,
-    /// What it was last painted as: placement, paint, strength and picture. Picking another
+    /// What it was last painted as: placement, paint, strength, picture, and the row's copies
+    /// and gap. Picking another
     /// picture changes the one being placed.
-    painted: Option<(decal::Placed, brush::Paint, f32, decal::Source)>,
+    painted: Option<(decal::Placed, brush::Paint, f32, decal::Source, u32, f32)>,
     /// A drag on it in progress: what was grabbed, where the press was, how it sat then, and
     /// whether it's still a tap inside it (one that lets go without moving stamps another).
     grip: Option<(decal::Grip, Pos2, decal::Placed, bool)>,
@@ -450,6 +461,7 @@ pub struct UmberApp {
     brush_grain: Grain,
     /// Thumbnails for the tip picker.
     tip_thumbs: Vec<(brush_tip::Tip, egui::TextureHandle)>,
+    grain_thumbs: Vec<(Grain, egui::TextureHandle)>,
     /// The brush tip popover is open.
     tip_open: bool,
     /// The decal being placed, if one is.
@@ -582,6 +594,7 @@ impl UmberApp {
             brush_stamp: None,
             brush_grain: Grain::None,
             tip_thumbs: Vec::new(),
+            grain_thumbs: Vec::new(),
             tip_open: false,
             decal: None,
             decal_picture: None,
@@ -2531,6 +2544,9 @@ impl UmberApp {
         }
         let pen = self.pen.status();
         let (axis, squash) = self.tilt_shape(&pen);
+        // The way the pen leans, to turn the tip by, when it leans enough to tell.
+        let lean = Vec2::from(pen.sample.tilt);
+        let lean = (pen.active && lean.length() > 0.08).then(|| lean.angle());
         let p1 = self.pressure();
         let b = &self.brush;
         let Some(st) = &mut self.stroke else { return };
@@ -2580,6 +2596,11 @@ impl UmberApp {
                 let mut angle = dy.angle.to_radians() + dy.angle_jitter.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
                 if dy.follow && st.heading != Vec2::ZERO {
                     angle += st.heading.angle();
+                }
+                if dy.tilt
+                    && let Some(lean) = lean
+                {
+                    angle += lean;
                 }
                 let fade = 1.0 - dy.opacity_jitter.clamp(0.0, 1.0) * j.next();
                 dabs.push(Dab {
@@ -2837,7 +2858,8 @@ impl UmberApp {
     /// The handles of the decal being placed, on screen.
     fn decal_handles(&self, rect: Rect) -> Option<decal::Handles> {
         let st = self.decal.as_ref()?;
-        decal::Handles::new(&self.decal_placed(st), self.to_screen(rect))
+        let b = &self.brush;
+        decal::Handles::new(&self.decal_placed(st).span(b.decal_count, b.decal_gap), self.to_screen(rect))
     }
 
     /// What a press at `pos` would take hold of on the decal being placed.
@@ -2884,6 +2906,7 @@ impl UmberApp {
         let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
         let size_k = 1.0 - b.decal_size_varies.clamp(0.0, 0.9) * j.next();
         let turn_j = b.decal_turn_varies.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
+        let normal = self.decal_facing(pos, rect, normal);
         let at = decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, 1.0, 0.0, 1.0);
         let mut st = DecalState { set, pixels, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None };
         if follow {
@@ -2919,10 +2942,12 @@ impl UmberApp {
                 let centre = screen(was.at).unwrap_or(from);
                 match grip {
                     decal::Grip::Move => {
+                        // Laid from the view, it keeps facing the way it was laid as it slides.
+                        let from_view = self.brush.decal_from_view;
                         if let Some((point, normal, _)) = self.surface_at(centre + (pos - from), rect)
                             && let Some(st) = self.decal.as_mut()
                         {
-                            st.at = was.moved_to(point, normal);
+                            st.at = was.moved_to(point, if from_view { was.normal } else { normal });
                         }
                     }
                     decal::Grip::Corner(_) => {
@@ -2957,21 +2982,56 @@ impl UmberApp {
         let paint = self.decal_paint();
         let strength = self.brush.decal_opacity.clamp(0.0, 1.0);
         let picture = self.decal_picture.as_ref().map_or_else(decal::Source::default, |(s, ..)| s.clone());
-        let now = Some((placed, paint, strength, picture));
+        let (count, gap) = (self.brush.decal_count.clamp(1, MAX_DECAL_ROW), self.brush.decal_gap);
+        let now = Some((placed, paint, strength, picture, count, gap));
         if st.painted == now {
             return;
         }
         let set = st.set;
-        let view = placed.view(self.model_size() * 2.0);
+        let copies = self.decal_row(&placed);
         if let Some(draw) = self.renderer.mesh_draw(set) {
             let (device, queue) = (&self.rs.device, &self.rs.queue);
             self.brush_engine.restart(device, queue);
-            self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]);
+            for copy in copies {
+                let view = copy.view(self.model_size() * 2.0);
+                self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]);
+            }
             self.sets[set].dirty = true;
         }
         if let Some(st) = self.decal.as_mut() {
             st.painted = now;
         }
+    }
+
+    /// Which way a decal laid at `pos` faces: out of the surface, or back towards the viewer.
+    fn decal_facing(&self, pos: Pos2, rect: Rect, surface: Vec3) -> Vec3 {
+        if self.brush.decal_from_view { -self.ray(pos, rect).1.normalize_or(-surface) } else { surface }
+    }
+
+    /// Every copy in the row a decal heads, each set down on the surface under where it would
+    /// sit. A copy past the edge of the model is left out.
+    fn decal_row(&self, placed: &decal::Placed) -> Vec<decal::Placed> {
+        let b = &self.brush;
+        let count = b.decal_count.clamp(1, MAX_DECAL_ROW);
+        if count == 1 {
+            return vec![*placed];
+        }
+        let Some(mesh) = self.mesh.as_ref() else { return vec![*placed] };
+        let reach = placed.size.max(self.model_size() * 0.05);
+        placed
+            .row(count, b.decal_gap)
+            .into_iter()
+            .filter_map(|offset| {
+                let from = placed.at + offset + placed.normal * reach;
+                let hit = mesh.raycast(from, -placed.normal)?;
+                if hit.t > reach * 2.0 {
+                    return None;
+                }
+                let n = mesh.normal_at(&hit);
+                let n = if n.dot(placed.normal) < 0.0 { -n } else { n };
+                Some(placed.moved_to(from - placed.normal * hit.t, if b.decal_from_view { placed.normal } else { n }))
+            })
+            .collect()
     }
 
     /// Keep the decal being placed as it is now, as one undo step.
@@ -3039,6 +3099,7 @@ impl UmberApp {
                 let b = &self.brush;
                 let aspect = self.decal_picture.as_ref().map_or(1.0, |(_, _, a, _)| *a);
                 let placed = self.surface_at(pos, rect).map(|(point, normal, _)| {
+                    let normal = self.decal_facing(pos, rect, normal);
                     decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, self.model_size() * b.decal_size, b.decal_turn.to_radians(), aspect)
                 });
                 self.decal_ghost = Some((pos, key, placed));
@@ -3046,17 +3107,25 @@ impl UmberApp {
             }
         };
         let (Some(placed), Some((_, thumb, aspect, _))) = (placed, &self.decal_picture) else { return };
-        let Some(h) = decal::Handles::new(&placed, self.to_screen(rect)) else { return };
         // The thumbnail fits the picture in a square: use just the picture's part of it.
         let (u, v) = if *aspect >= 1.0 { (0.5, 0.5 / aspect) } else { (0.5 * aspect, 0.5) };
         let uvs = [egui::pos2(0.5 - u, 0.5 - v), egui::pos2(0.5 + u, 0.5 - v), egui::pos2(0.5 + u, 0.5 + v), egui::pos2(0.5 - u, 0.5 + v)];
         let mut mesh = egui::Mesh::with_texture(thumb.id());
         let tint = Color32::from_white_alpha(150);
-        for (c, uv) in h.corners.iter().zip(uvs) {
-            mesh.vertices.push(egui::epaint::Vertex { pos: *c, uv, color: tint });
+        // A row's copies drawn flat beside it: close enough to aim by.
+        let b = &self.brush;
+        for offset in placed.row(b.decal_count.clamp(1, MAX_DECAL_ROW), b.decal_gap) {
+            let copy = decal::Placed { at: placed.at + offset, ..placed };
+            let Some(h) = decal::Handles::new(&copy, self.to_screen(rect)) else { continue };
+            let first = mesh.vertices.len() as u32;
+            for (c, uv) in h.corners.iter().zip(uvs) {
+                mesh.vertices.push(egui::epaint::Vertex { pos: *c, uv, color: tint });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
         }
-        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
         p.add(egui::Shape::mesh(mesh));
+        let span = placed.span(b.decal_count.clamp(1, MAX_DECAL_ROW), b.decal_gap);
+        let Some(h) = decal::Handles::new(&span, self.to_screen(rect)) else { return };
         p.add(egui::Shape::closed_line(h.corners.to_vec(), Stroke::new(1.0, light.gamma_multiply(0.5))));
     }
 
@@ -3390,6 +3459,25 @@ impl UmberApp {
                     row_slider(ui, "Depth", &mut b.decal_depth, 0.0..=2.0, w, pct).on_hover_text("How deep its bumps go: 100% as the picture has them, 0% flat");
                     ui.add_space(4.0);
                 }
+                widgets::caps_label(ui, "In a row");
+                ui.add_space(2.0);
+                let mut count = b.decal_count.clamp(1, MAX_DECAL_ROW) as f32;
+                row_slider(ui, "Copies", &mut count, 1.0..=MAX_DECAL_ROW as f32, w, |v| format!("{v:.0}"))
+                    .on_hover_text("Lay copies side by side along its width, like a row of rivets down a seam. Turn it to turn the row");
+                b.decal_count = count.round() as u32;
+                if b.decal_count > 1 {
+                    row_slider(ui, "Gap", &mut b.decal_gap, 0.0..=6.0, w, pct).on_hover_text("The space between copies, as a share of one's width");
+                }
+                ui.add_space(4.0);
+                widgets::caps_label(ui, "Laid on");
+                ui.add_space(2.0);
+                widgets::segmented_fill(ui, &mut b.decal_from_view, &[(false, "Facing out"), (true, "From the view")], 28.0);
+                hint(ui, if b.decal_from_view {
+                    "Projected the way you're looking, so it carries over edges and curves as you see it"
+                } else {
+                    "Lies flat on the surface where you click, whichever way you're looking"
+                });
+                ui.add_space(4.0);
                 widgets::caps_label(ui, "Each new one varies");
                 ui.add_space(2.0);
                 row_slider(ui, "Size", &mut b.decal_size_varies, 0.0..=0.9, w, pct).on_hover_text("How much smaller each decal you place can come out");
@@ -3506,6 +3594,8 @@ impl UmberApp {
                     ui.add_space(96.0);
                     widgets::chip(ui, "Follows the stroke", &mut d.follow)
                         .on_hover_text("Turn the tip with the stroke's direction, so a flat tip stays side-on as you curve");
+                    widgets::chip(ui, "Pen lean", &mut d.tilt)
+                        .on_hover_text("Turn the tip the way the pen leans, like a flat nib or a chisel marker");
                 });
                 ui.add_space(4.0);
                 widgets::caps_label(ui, "Each dab varies");
@@ -3517,8 +3607,8 @@ impl UmberApp {
 
                 widgets::caps_label(ui, "Grain");
                 ui.add_space(2.0);
-                let options: Vec<(Grain, &str)> = Grain::ALL.iter().map(|g| (*g, g.name())).collect();
-                widgets::segmented_fill(ui, &mut d.grain, &options, 28.0);
+                self.grain_tiles(ui, w);
+                let d = &mut self.brush.dynamics;
                 if d.grain != Grain::None {
                     ui.add_space(4.0);
                     row_slider(ui, "Depth", &mut d.grain_depth, 0.0..=1.0, w, pct)
@@ -3534,6 +3624,54 @@ impl UmberApp {
         if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
             self.tip_open = false;
         }
+    }
+
+    /// A tile for each grain, showing it, and None.
+    fn grain_tiles(&mut self, ui: &mut egui::Ui, w: f32) {
+        let gap = 6.0;
+        let side = ((w - gap * (Grain::ALL.len() as f32 - 1.0)) / Grain::ALL.len() as f32).floor();
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for g in Grain::ALL {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                let p = ui.painter_at(rect.expand(2.0));
+                p.rect_filled(rect, CornerRadius::same(8), if g == Grain::None && !resp.hovered() { SEG_BG } else { RAISED });
+                match self.grain_thumb(g) {
+                    Some(t) => {
+                        egui::Image::new((t.id(), rect.size())).corner_radius(8).paint_at(ui, rect.shrink(2.0));
+                    }
+                    None => {
+                        p.text(rect.center(), Align2::CENTER_CENTER, "None", egui::FontId::proportional(12.0), TEXT_2);
+                    }
+                }
+                if self.brush.dynamics.grain == g {
+                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                } else if resp.hovered() {
+                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                }
+                if widgets::tapped(&resp.on_hover_text(g.name())) {
+                    chosen = Some(g);
+                }
+            }
+        });
+        if let Some(g) = chosen {
+            self.brush.dynamics.grain = g;
+        }
+        if self.brush.dynamics.grain != Grain::None {
+            ui.label(egui::RichText::new(self.brush.dynamics.grain.name()).color(TEXT_2));
+        }
+    }
+
+    /// The picker's picture of a grain, made the first time it's asked for. None for no grain.
+    fn grain_thumb(&mut self, g: Grain) -> Option<egui::TextureHandle> {
+        if let Some((_, t)) = self.grain_thumbs.iter().find(|(q, _)| *q == g) {
+            return Some(t.clone());
+        }
+        let img = brush_tip::grain(g)?;
+        let t = self.ctx.load_texture("grain thumb", brush_tip::thumbnail(&img, 96), egui::TextureOptions::LINEAR);
+        self.grain_thumbs.push((g, t.clone()));
+        Some(t)
     }
 
     /// Built-in tips, recent tip images, and a tile that opens another.

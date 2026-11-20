@@ -27,10 +27,30 @@ pub enum Stamp {
     Splatter,
     Bristles,
     Spray,
+    Leaf,
+    Grass,
+    Hatching,
+    Scratches,
+    Grunge,
+    Cloud,
 }
 
 impl Stamp {
-    pub const ALL: [Stamp; 7] = [Stamp::Square, Stamp::Chalk, Stamp::Charcoal, Stamp::Sponge, Stamp::Splatter, Stamp::Bristles, Stamp::Spray];
+    pub const ALL: [Stamp; 13] = [
+        Stamp::Square,
+        Stamp::Chalk,
+        Stamp::Charcoal,
+        Stamp::Sponge,
+        Stamp::Splatter,
+        Stamp::Bristles,
+        Stamp::Spray,
+        Stamp::Leaf,
+        Stamp::Grass,
+        Stamp::Hatching,
+        Stamp::Scratches,
+        Stamp::Grunge,
+        Stamp::Cloud,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -41,6 +61,12 @@ impl Stamp {
             Stamp::Splatter => "Splatter",
             Stamp::Bristles => "Dry brush",
             Stamp::Spray => "Spray",
+            Stamp::Leaf => "Leaf",
+            Stamp::Grass => "Grass",
+            Stamp::Hatching => "Hatching",
+            Stamp::Scratches => "Scratches",
+            Stamp::Grunge => "Grunge",
+            Stamp::Cloud => "Cloud",
         }
     }
 }
@@ -102,6 +128,19 @@ impl Tip {
                 Dynamics { spacing: 0.03, follow: true, size_jitter: 0.04, grain: Grain::Canvas, grain_depth: 0.35, ..d }
             }
             Tip::Stamp(Stamp::Spray) => Dynamics { spacing: 0.25, scatter: 0.15, size_jitter: 0.2, angle_jitter: 1.0, ..d },
+            Tip::Stamp(Stamp::Leaf) => {
+                Dynamics { spacing: 0.45, scatter: 0.45, size_jitter: 0.4, angle_jitter: 1.0, opacity_jitter: 0.25, ..d }
+            }
+            // Blades stay upright on screen, so a row of them reads as a tuft.
+            Tip::Stamp(Stamp::Grass) => Dynamics { spacing: 0.22, scatter: 0.12, size_jitter: 0.35, angle_jitter: 0.06, opacity_jitter: 0.2, ..d },
+            Tip::Stamp(Stamp::Hatching) => Dynamics { spacing: 0.55, scatter: 0.06, size_jitter: 0.1, angle_jitter: 0.02, grain: Grain::Paper, grain_depth: 0.3, ..d },
+            Tip::Stamp(Stamp::Scratches) => {
+                Dynamics { spacing: 0.5, scatter: 0.35, size_jitter: 0.3, follow: true, angle_jitter: 0.08, opacity_jitter: 0.4, ..d }
+            }
+            Tip::Stamp(Stamp::Grunge) => {
+                Dynamics { spacing: 0.35, scatter: 0.2, size_jitter: 0.3, angle_jitter: 1.0, opacity_jitter: 0.35, grain: Grain::Rough, grain_depth: 0.4, ..d }
+            }
+            Tip::Stamp(Stamp::Cloud) => Dynamics { spacing: 0.3, scatter: 0.15, size_jitter: 0.3, angle_jitter: 1.0, opacity_jitter: 0.3, ..d },
             Tip::File(_) => Dynamics { spacing: 0.2, ..d },
         }
     }
@@ -115,10 +154,12 @@ pub enum Grain {
     Paper,
     Canvas,
     Rough,
+    Wood,
+    Cracks,
 }
 
 impl Grain {
-    pub const ALL: [Grain; 4] = [Grain::None, Grain::Paper, Grain::Canvas, Grain::Rough];
+    pub const ALL: [Grain; 6] = [Grain::None, Grain::Paper, Grain::Canvas, Grain::Rough, Grain::Wood, Grain::Cracks];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -126,6 +167,8 @@ impl Grain {
             Grain::Paper => "Paper",
             Grain::Canvas => "Canvas",
             Grain::Rough => "Rough",
+            Grain::Wood => "Wood",
+            Grain::Cracks => "Cracks",
         }
     }
 }
@@ -146,6 +189,8 @@ pub struct Dynamics {
     pub angle_jitter: f32,
     /// The angle is measured from the stroke's direction rather than the screen.
     pub follow: bool,
+    /// The angle turns with the way the pen leans.
+    pub tilt: bool,
     /// How much fainter a dab can come out, 0..1.
     pub opacity_jitter: f32,
     pub grain: Grain,
@@ -164,6 +209,7 @@ impl Default for Dynamics {
             angle: 0.0,
             angle_jitter: 0.0,
             follow: false,
+            tilt: false,
             opacity_jitter: 0.0,
             grain: Grain::None,
             grain_depth: 0.5,
@@ -223,6 +269,12 @@ fn built_in(s: Stamp) -> Image {
             Stamp::Splatter => splatter(x, y),
             Stamp::Bristles => bristles(x, y),
             Stamp::Spray => spray(x, y),
+            Stamp::Leaf => leaf(x, y),
+            Stamp::Grass => grass(x, y),
+            Stamp::Hatching => hatching(x, y),
+            Stamp::Scratches => scratches(x, y),
+            Stamp::Grunge => grunge(x, y),
+            Stamp::Cloud => cloud(x, y),
         };
         // Nothing reaches the border, so dabs never show a square edge.
         v * (1.0 - smoothstep(0.94, 0.985, x.abs().max(y.abs())))
@@ -335,6 +387,109 @@ fn spray(x: f32, y: f32) -> f32 {
     v
 }
 
+/// Distance from `p` to the segment `a`..`b`, and how far along it the nearest point is, 0..1.
+fn to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / (abx * abx + aby * aby).max(1e-9)).clamp(0.0, 1.0);
+    let (dx, dy) = (p.0 - a.0 - abx * t, p.1 - a.1 - aby * t);
+    ((dx * dx + dy * dy).sqrt(), t)
+}
+
+/// A leaf lying along x, stalk to the left, with a paler midrib and veins.
+fn leaf(x: f32, y: f32) -> f32 {
+    let (start, end) = (-0.78, 0.86);
+    let t = (x - start) / (end - start);
+    let stalk = (1.0 - smoothstep(0.012, 0.03, y.abs())) * (1.0 - smoothstep(-0.92, -0.9, -x)) * (1.0 - smoothstep(start, start + 0.02, x));
+    if !(0.0..=1.0).contains(&t) {
+        return stalk;
+    }
+    // Widest a third of the way along, coming to a point at the tip.
+    let half = 0.4 * t.powf(0.6) * (1.0 - t) / 0.347;
+    let body = 1.0 - smoothstep(half - 0.03, half, y.abs());
+    let midrib = 1.0 - smoothstep(0.008, 0.025, y.abs());
+    // Veins run out and forward from the midrib.
+    let vein = (x - y.abs() * 1.1) * 7.0;
+    let veins = (1.0 - smoothstep(0.03, 0.09, (vein - vein.round()).abs())) * smoothstep(0.03, 0.06, y.abs()) * (1.0 - smoothstep(half * 0.6, half * 0.95, y.abs()));
+    let ink = 0.85 + 0.15 * wobble(x, y, 8.0, 2, 1101);
+    (body * ink * (1.0 - 0.45 * midrib) * (1.0 - 0.3 * veins)).max(stalk)
+}
+
+/// A tuft of blades fanning up from the bottom.
+fn grass(x: f32, y: f32) -> f32 {
+    let base_y = 0.88;
+    let mut v: f32 = 0.0;
+    for k in 0..9 {
+        let base = 0.5 * (k as f32 / 8.0 * 2.0 - 1.0) * (0.7 + 0.3 * hash(k, 0, 1201));
+        let tip_y = -0.88 + 0.5 * hash(k, 1, 1203);
+        // Outer blades lean further out, and every blade bends a little more near its tip.
+        let lean = base * 0.9 + 0.35 * (hash(k, 2, 1205) - 0.5);
+        let s = (base_y - y) / (base_y - tip_y);
+        if !(0.0..=1.0).contains(&s) {
+            continue;
+        }
+        let cx = base + lean * s * s;
+        let width = 0.065 * (1.0 - s).powf(0.8) + 0.004;
+        // Fading in from the root, so tufts laid in a row don't leave a hard line along their feet.
+        let ink = (0.6 + 0.4 * hash(k, 3, 1207)) * smoothstep(0.0, 0.3, s);
+        v = v.max(ink * (1.0 - smoothstep(width * 0.6, width, (x - cx).abs())));
+    }
+    v
+}
+
+/// Short parallel lines on a slant, tapered at the ends like pen strokes.
+fn hatching(x: f32, y: f32) -> f32 {
+    let r = std::f32::consts::FRAC_1_SQRT_2;
+    let (u, w) = ((x + y) * r, (x - y) * r);
+    let mut v: f32 = 0.0;
+    for k in 0..6 {
+        let at = (k as f32 - 2.5) * 0.19 + 0.02 * (hash(k, 0, 1301) - 0.5);
+        let len = 0.5 + 0.25 * hash(k, 1, 1303);
+        let shift = 0.12 * (hash(k, 2, 1305) - 0.5);
+        let (d, t) = to_segment((w, u), (shift - len, at), (shift + len, at));
+        let thick = 0.026 * (1.0 - smoothstep(0.75, 1.0, (t * 2.0 - 1.0).abs()) * 0.7);
+        v = v.max((0.75 + 0.25 * hash(k, 3, 1307)) * (1.0 - smoothstep(thick * 0.5, thick, d)));
+    }
+    v
+}
+
+/// Thin scratches running roughly one way, for wear on edges and metal.
+fn scratches(x: f32, y: f32) -> f32 {
+    let mut v: f32 = 0.0;
+    for k in 0..12 {
+        let (cx, cy) = (0.5 * (hash(k, 0, 1401) - 0.5), 1.3 * (hash(k, 1, 1403) - 0.5));
+        let dir = 0.4 * (hash(k, 2, 1405) - 0.5);
+        let len = 0.25 + 0.4 * hash(k, 3, 1407);
+        let (dx, dy) = (dir.cos() * len, dir.sin() * len);
+        let (d, t) = to_segment((x, y), (cx - dx, cy - dy), (cx + dx, cy + dy));
+        let thick = (0.012 + 0.018 * hash(k, 4, 1409)) * (1.0 - (t * 2.0 - 1.0).powi(4)).max(0.0);
+        let ink = 0.55 + 0.45 * hash(k, 5, 1411);
+        v = v.max(ink * (1.0 - smoothstep(thick * 0.4, thick, d)));
+    }
+    v
+}
+
+/// A blotchy patch of dirt, patchy inside and ragged at the edge.
+fn grunge(x: f32, y: f32) -> f32 {
+    let r = (x * x + y * y).sqrt();
+    let edge = 0.72 + 0.4 * (wobble(x, y, 5.0, 3, 1501) - 0.5);
+    let body = 1.0 - smoothstep(edge - 0.3, edge, r);
+    let blotch = smoothstep(0.3, 0.58, wobble(x, y, 7.0, 4, 1503));
+    let speck = 0.65 + 0.35 * wobble(x, y, 40.0, 2, 1505);
+    body * blotch * speck
+}
+
+/// Soft puffs run together, for clouds, smoke and soft variation.
+fn cloud(x: f32, y: f32) -> f32 {
+    // Each puff adds to the others, so they run together rather than sit side by side.
+    let mut v: f32 = 0.0;
+    for k in 0..10 {
+        let (a, d) = (hash(k, 0, 1601) * std::f32::consts::TAU, 0.5 * hash(k, 1, 1603).sqrt());
+        let r = 0.22 + 0.18 * hash(k, 2, 1605);
+        v = 1.0 - (1.0 - v) * (1.0 - 0.7 * disc(x, y, a.cos() * d, a.sin() * d, r, r * 0.8));
+    }
+    v * smoothstep(0.2, 0.7, wobble(x, y, 5.0, 4, 1607))
+}
+
 /// An image as a stamp. Where it has see-through parts, they're what it leaves alone;
 /// otherwise its background is worked out from the border, so dark-on-light and light-on-dark
 /// both paint the mark, not the background.
@@ -419,6 +574,8 @@ pub fn grain(g: Grain) -> Option<Image> {
                 Grain::Paper => paper(u, v),
                 Grain::Canvas => canvas(u, v),
                 Grain::Rough => rough(u, v),
+                Grain::Wood => wood(u, v),
+                Grain::Cracks => cracks(u, v),
             });
         }
     }
@@ -462,6 +619,43 @@ fn rough(u: f32, v: f32) -> f32 {
     lumps - pits * 0.35
 }
 
+/// Growth rings running across, wavering, with fine fibres along them.
+fn wood(u: f32, v: f32) -> f32 {
+    let rings = 9.0;
+    let t = v * rings + 0.9 * (fbm(u, v, 3, 3, 1001) - 0.5) + 0.25 * (fbm(u, v, 8, 2, 1003) - 0.5);
+    // Pale early wood between thin dark bands of late wood.
+    let ring = (0.5 + 0.5 * (t * std::f32::consts::TAU).cos()).powi(6);
+    // A streak per row of texels, long along the rings.
+    let row = (v * 128.0).floor() as i32 % 128;
+    let fibre = noise(u * 8.0 + 8.0 * hash(row, 0, 1005), 8.0 * hash(row, 1, 1007), 8, 1009);
+    1.0 - (ring * 0.7 + fibre * 0.3)
+}
+
+/// Flat cells divided by cracks, like dried mud or flagstones.
+fn cracks(u: f32, v: f32) -> f32 {
+    let cells = 7;
+    let (px, py) = (u * cells as f32, v * cells as f32);
+    let (ci, cj) = (px.floor() as i32, py.floor() as i32);
+    let (mut d1, mut d2) = (f32::MAX, f32::MAX);
+    for j in -1..=1 {
+        for i in -1..=1 {
+            let (a, b) = (ci + i, cj + j);
+            let (wa, wb) = (a.rem_euclid(cells), b.rem_euclid(cells));
+            let fx = a as f32 + 0.15 + 0.7 * hash(wa, wb, 1101);
+            let fy = b as f32 + 0.15 + 0.7 * hash(wa, wb, 1103);
+            let d = ((px - fx).powi(2) + (py - fy).powi(2)).sqrt();
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+    }
+    let crack = smoothstep(0.0, 0.12, d2 - d1);
+    crack * (0.75 + 0.25 * fbm(u, v, 16, 3, 1105))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +679,7 @@ mod tests {
 
     #[test]
     fn grain_values_are_spread_evenly() {
-        for g in [Grain::Paper, Grain::Canvas, Grain::Rough] {
+        for g in Grain::ALL.into_iter().skip(1) {
             let img = grain(g).unwrap();
             let mean = img.rgba.chunks_exact(4).map(|p| p[0] as f32).sum::<f32>() / (img.rgba.len() / 4) as f32;
             assert!((mean - 127.5).abs() < 2.0, "{g:?} mean {mean}");
@@ -524,7 +718,7 @@ mod tests {
         for s in Stamp::ALL {
             save(&format!("tip-{s:?}"), &built_in(s));
         }
-        for g in [Grain::Paper, Grain::Canvas, Grain::Rough] {
+        for g in Grain::ALL.into_iter().skip(1) {
             save(&format!("grain-{g:?}"), &grain(g).unwrap());
         }
     }

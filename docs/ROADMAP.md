@@ -127,6 +127,14 @@ with the pen, see it lit, export to Godot.
   as one undo step, Escape or Ctrl+Z takes it away. It paints straight down the surface's normal
   rather than from the camera, so it lands the same from any angle and stops at whatever is in
   front of it. Each new one can vary in size and turn, for scattered rivets or bullet holes.
+  Added 2026-11-21: a slotted screw, vent, grille, access panel, weld, rust and hazard stripes;
+  **In a row** lays copies side by side along its width (a row of rivets down a seam, turned with
+  the knob); **Laid on: From the view** projects it the way you're looking, so it carries over
+  edges and curves.
+- **Brush tips.** Done 2026-11-20, more 2026-11-21. Round, square, chalk, charcoal, sponge,
+  splatter, dry brush, spray, leaf, grass, hatching, scratches, grunge and cloud, or any image as a
+  stamp, with spacing, scatter and per-dab size, angle and opacity. The tip can follow the stroke
+  or turn the way the pen leans. Paper, canvas, rough, wood or cracks grain fixed to the surface.
 
 ## Later milestones
 

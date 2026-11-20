@@ -31,10 +31,29 @@ pub enum Kind {
     Bolt,
     Screw,
     BulletHole,
+    FlatScrew,
+    Vent,
+    Grille,
+    Panel,
+    Weld,
+    Rust,
+    Hazard,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Rivet, Kind::Bolt, Kind::Screw, Kind::BulletHole];
+    pub const ALL: [Kind; 11] = [
+        Kind::Rivet,
+        Kind::Bolt,
+        Kind::Screw,
+        Kind::FlatScrew,
+        Kind::BulletHole,
+        Kind::Vent,
+        Kind::Grille,
+        Kind::Panel,
+        Kind::Weld,
+        Kind::Rust,
+        Kind::Hazard,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -42,6 +61,23 @@ impl Kind {
             Kind::Bolt => "Bolt",
             Kind::Screw => "Screw",
             Kind::BulletHole => "Bullet hole",
+            Kind::FlatScrew => "Slotted screw",
+            Kind::Vent => "Vent",
+            Kind::Grille => "Grille",
+            Kind::Panel => "Access panel",
+            Kind::Weld => "Weld",
+            Kind::Rust => "Rust",
+            Kind::Hazard => "Hazard stripes",
+        }
+    }
+
+    /// Width over height.
+    pub fn aspect(self) -> f32 {
+        match self {
+            Kind::Vent => 2.0,
+            Kind::Weld => 4.0,
+            Kind::Hazard => 3.0,
+            _ => 1.0,
         }
     }
 }
@@ -119,8 +155,22 @@ fn hexagon(p: Vec2, apothem: f32) -> f32 {
     d - apothem
 }
 
+/// Distance outside a rectangle centred on the origin, `half` across, its corners rounded by `round`.
+fn rounded_rect(p: Vec2, half: Vec2, round: f32) -> f32 {
+    let q = p.abs() - half + Vec2::splat(round);
+    q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0) - round
+}
+
+/// Noise over the picture, `cells` across its height.
+fn grime(p: Vec2, cells: i32, octaves: u32, seed: u32) -> f32 {
+    crate::brush_texture::fbm(p.x * 0.125 + 0.5, p.y * 0.125 + 0.5, cells * 4, octaves, seed)
+}
+
+/// One texel at `p`, which runs -1..1 down the picture and -aspect..aspect across it.
 fn texel(kind: Kind, p: Vec2) -> Texel {
     let r = p.length();
+    let a = kind.aspect();
+    let steel = |shade: f32| [shade, shade, shade + 0.02];
     match kind {
         Kind::Rivet => {
             let rad = 0.9;
@@ -160,7 +210,115 @@ fn texel(kind: Kind, p: Vec2) -> Texel {
                 Texel { alpha: fade * fade * 0.85, colour: [0.1, 0.09, 0.08], height: 0.5, rough: 0.85, metal: 0.0 }
             }
         }
+        Kind::FlatScrew => {
+            // A steel dome with one slot across it.
+            let rad = 0.9;
+            let dome = (1.0 - (r / rad).powi(2)).max(0.0).sqrt();
+            let cut = p.y.abs() < 0.09 && p.x.abs() < 0.64;
+            let height = if cut { 0.5 } else { 0.5 + 0.3 * dome };
+            let colour = if cut { steel(0.2) } else { steel(0.6) };
+            Texel { alpha: edge(r - rad), colour, height, rough: 0.35, metal: 1.0 }
+        }
+        Kind::Vent => {
+            // A plate with louvred slots and a screw in each corner.
+            let plate = rounded_rect(p, Vec2::new(a - 0.06, 0.92), 0.16);
+            let mut t = Texel { alpha: edge(plate), colour: steel(0.4), height: 0.57, rough: 0.5, metal: 1.0 };
+            let slots = rounded_rect(Vec2::new(p.x, 0.0), Vec2::new(a - 0.42, 1.0), 0.0) < 0.0;
+            let row = (p.y + 0.6) / 0.3;
+            let (k, f) = (row.round(), (row - row.round()) * 0.3);
+            if slots && (0.0..=4.0).contains(&k) {
+                if f.abs() < 0.07 {
+                    t.colour = steel(0.05);
+                    t.height = 0.15;
+                    t.rough = 0.9;
+                } else if (-0.13..-0.07).contains(&f) {
+                    // The louvre's lip, angled out over the slot below it.
+                    t.height = 0.6 + 0.12 * (-0.07 - f) / 0.06;
+                    t.colour = steel(0.48);
+                }
+            }
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let d = (p - Vec2::new(sx * (a - 0.22), sy * 0.72)).length();
+                if d < 0.08 {
+                    t.colour = steel(0.6);
+                    t.height = 0.62 + 0.06 * (1.0 - d / 0.08);
+                }
+            }
+            t
+        }
+        Kind::Grille => {
+            // A round plate punched with rows of holes, inside a raised rim.
+            let rad = 0.92;
+            let mut t = Texel { alpha: edge(r - rad), colour: steel(0.38), height: 0.55, rough: 0.5, metal: 1.0 };
+            if r > 0.8 {
+                t.height = 0.6;
+                t.colour = steel(0.45);
+            } else {
+                let pitch = 0.17;
+                let row = (p.y / (pitch * 0.866)).round();
+                let shift = if row as i32 % 2 == 0 { 0.0 } else { pitch * 0.5 };
+                let col = ((p.x - shift) / pitch).round();
+                let c = Vec2::new(col * pitch + shift, row * pitch * 0.866);
+                if (p - c).length() < 0.06 && c.length() < 0.72 {
+                    t.colour = steel(0.04);
+                    t.height = 0.1;
+                    t.rough = 0.9;
+                }
+            }
+            t
+        }
+        Kind::Panel => {
+            // Only the seam round a hatch, its screws and a finger notch: the panel itself is
+            // whatever the surface already is.
+            let seam = rounded_rect(p, Vec2::splat(0.82), 0.1).abs() - 0.025;
+            let notch = rounded_rect(p - Vec2::new(0.0, 0.66), Vec2::new(0.16, 0.045), 0.045);
+            let mut t = Texel { alpha: edge(seam).max(edge(notch)), colour: steel(0.06), height: 0.3, rough: 0.9, metal: 0.0 };
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let d = (p - Vec2::new(sx, sy) * 0.66).length();
+                if d < 0.08 {
+                    let dome = (1.0 - (d / 0.08).powi(2)).sqrt();
+                    t = Texel { alpha: edge(d - 0.07).max(t.alpha), colour: steel(0.55), height: 0.5 + 0.12 * dome, rough: 0.35, metal: 1.0 };
+                }
+            }
+            t
+        }
+        Kind::Weld => {
+            // A bead of overlapping ripples, with heat colour fading out either side.
+            let ends = 1.0 - smoothstep(a - 0.5, a - 0.08, p.x.abs());
+            let w = 0.5 * ends.sqrt();
+            let across = p.y / w.max(1e-3);
+            if across.abs() < 1.0 && w > 0.02 {
+                let crown = (1.0 - across * across).sqrt();
+                let ripple = ((p.x - 0.55 * across * across) / 0.22).rem_euclid(1.0);
+                let height = 0.5 + 0.34 * crown * (0.82 + 0.18 * ripple);
+                Texel { alpha: edge((across.abs() - 1.0) * w), colour: steel(0.32 + 0.14 * ripple), height, rough: 0.55, metal: 1.0 }
+            } else {
+                let heat = (1.0 - (p.y.abs() - w) / 0.45).clamp(0.0, 1.0) * ends;
+                Texel { alpha: heat * heat * 0.7, colour: [0.28, 0.22, 0.26], height: 0.5, rough: 0.45, metal: 1.0 }
+            }
+        }
+        Kind::Rust => {
+            // A ragged patch, orange where it's fresh and dark where it's deep, slightly pitted.
+            let edge_at = 0.7 + 0.45 * (grime(p, 3, 3, 21) - 0.5);
+            let patch = 1.0 - smoothstep(edge_at - 0.25, edge_at, r);
+            let flake = smoothstep(0.3, 0.55, grime(p, 6, 4, 23));
+            let tone = grime(p, 12, 3, 25);
+            let colour = [0.3 + 0.32 * tone, 0.13 + 0.14 * tone, 0.06 + 0.04 * tone];
+            Texel { alpha: patch * flake, colour, height: 0.47 - 0.05 * grime(p, 24, 2, 27), rough: 0.92, metal: 0.0 }
+        }
+        Kind::Hazard => {
+            // Yellow and black stripes on the slant, worn a little.
+            let band = rounded_rect(p, Vec2::new(a - 0.06, 0.88), 0.08);
+            let stripe = ((p.x + p.y) / 0.9).rem_euclid(1.0) < 0.5;
+            let colour = if stripe { [0.93, 0.72, 0.08] } else { [0.06, 0.06, 0.06] };
+            let wear = smoothstep(0.22, 0.32, grime(p, 8, 4, 31));
+            Texel { alpha: edge(band) * wear, colour, height: 0.51, rough: 0.6, metal: 0.0 }
+        }
     }
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    crate::brush_texture::smoothstep(e0, e1, x)
 }
 
 /// A built-in decal. Each is drawn once and kept, so the picker and the decal share it.
@@ -170,13 +328,13 @@ fn built_in(kind: Kind) -> Pixels {
     if let Some((_, px)) = drawn.iter().find(|(k, _)| *k == kind) {
         return px.clone();
     }
-    let n = BUILT_IN;
+    let (w, n) = ((BUILT_IN as f32 * kind.aspect()).round() as u32, BUILT_IN);
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut colour = Vec::with_capacity((n * n * 4) as usize);
-    let mut surface = Vec::with_capacity((n * n * 4) as usize);
+    let mut colour = Vec::with_capacity((w * n * 4) as usize);
+    let mut surface = Vec::with_capacity((w * n * 4) as usize);
     for y in 0..n {
-        for x in 0..n {
-            let p = Vec2::new((x as f32 + 0.5) / n as f32 * 2.0 - 1.0, (y as f32 + 0.5) / n as f32 * 2.0 - 1.0);
+        for x in 0..w {
+            let p = Vec2::new(((x as f32 + 0.5) / w as f32 * 2.0 - 1.0) * kind.aspect(), (y as f32 + 0.5) / n as f32 * 2.0 - 1.0);
             let t = texel(kind, p);
             let c = t.colour.map(byte);
             colour.extend_from_slice(&[c[0], c[1], c[2], byte(t.alpha)]);
@@ -184,8 +342,8 @@ fn built_in(kind: Kind) -> Pixels {
         }
     }
     let px = Pixels {
-        colour: Image { width: n, height: n, rgba: colour },
-        height: Image { width: n, height: n, rgba: surface },
+        colour: Image { width: w, height: n, rgba: colour },
+        height: Image { width: w, height: n, rgba: surface },
         rough_map: true,
         metal_map: true,
         found: vec!["colour", "height", "roughness", "metal"],
@@ -246,6 +404,23 @@ impl Placed {
     pub fn half(&self) -> Vec2 {
         let s = self.size * 0.5;
         if self.aspect >= 1.0 { Vec2::new(s, s / self.aspect) } else { Vec2::new(s * self.aspect, s) }
+    }
+
+    /// Where copies in a row along its width sit, from its centre: `count` of them, `gap` (a
+    /// share of its width) apart, centred on it. One copy sits at the centre.
+    pub fn row(&self, count: u32, gap: f32) -> Vec<Vec3> {
+        let (right, _) = self.axes();
+        let n = count.max(1);
+        let step = 2.0 * self.half().x * (1.0 + gap.max(0.0));
+        (0..n).map(|i| right * (i as f32 - (n - 1) as f32 * 0.5) * step).collect()
+    }
+
+    /// The outline round a whole row of copies of it.
+    pub fn span(&self, count: u32, gap: f32) -> Placed {
+        let h = self.half();
+        let n = count.max(1) as f32;
+        let hx = h.x * (n + (n - 1.0) * gap.max(0.0));
+        Placed { size: 2.0 * hx.max(h.y), aspect: hx / h.y.max(1e-6), ..*self }
     }
 
     /// Top left, top right, bottom right, bottom left.
@@ -377,6 +552,28 @@ mod tests {
     }
 
     #[test]
+    fn a_row_is_centred_and_its_outline_holds_every_copy() {
+        let p = Placed { aspect: 1.0, ..flat() };
+        let row = p.row(3, 1.0);
+        assert_eq!(row.len(), 3);
+        assert!(row[1].length() < 1e-6, "the middle copy sits on the decal");
+        // Two units wide, with a width's gap: four apart.
+        assert!((row[2] - row[0]).length() - 8.0 < 1e-5);
+        let span = p.span(3, 1.0);
+        assert!((span.half().x - 5.0).abs() < 1e-5 && (span.half().y - 1.0).abs() < 1e-5, "{:?}", span.half());
+        assert_eq!(p.span(1, 3.0), p);
+    }
+
+    #[test]
+    fn wide_built_ins_keep_their_shape() {
+        for k in Kind::ALL {
+            let px = built_in(k);
+            let aspect = px.colour.width as f32 / px.colour.height as f32;
+            assert!((aspect - k.aspect()).abs() < 0.01, "{} is {aspect} wide", k.name());
+        }
+    }
+
+    #[test]
     fn presses_find_the_right_handle() {
         let h = Handles::new(&flat(), |v| Some(Pos2::new(100.0 + v.x * 50.0, 100.0 + v.z * 50.0))).unwrap();
         assert_eq!(h.grip_at(h.corners[2] + EVec2::new(3.0, 3.0)), Some(Grip::Corner(2)));
@@ -390,8 +587,8 @@ mod tests {
         for k in Kind::ALL {
             let px = built_in(k);
             assert_eq!(px.colour.rgba[3], 0, "{} has a see-through corner", k.name());
-            let mid = ((BUILT_IN / 2 * BUILT_IN + BUILT_IN / 2) * 4) as usize;
-            assert!(px.colour.rgba[mid + 3] > 200, "{} is solid in the middle", k.name());
+            let solid = px.colour.rgba.chunks_exact(4).filter(|c| c[3] > 200).count();
+            assert!(solid * 50 > px.colour.rgba.len() / 4, "{} paints something", k.name());
         }
     }
 }
