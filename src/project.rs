@@ -130,6 +130,8 @@ pub struct Settings {
     pub env_blur: Option<f32>,
     pub env_background: Option<bool>,
     pub shadow: Option<f32>,
+    /// It had mesh bakes: they're baked again on opening (in about a second) rather than saved.
+    pub baked: Option<bool>,
     pub exposure: Option<f32>,
     /// The file the model was first opened from.
     pub model_path: Option<PathBuf>,

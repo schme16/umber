@@ -599,6 +599,8 @@ pub struct UmberApp {
     light_open: bool,
     /// Thumbnails of the active material's bakes, and which bake they show.
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
+    /// A project that had bakes was opened: bake again once its mesh is drawn.
+    bake_pending: bool,
     /// The floor under the model: centre, radius, and the mesh it was worked out for.
     floor: (Vec3, f32, u64),
     exposure: f32,
@@ -738,6 +740,7 @@ impl UmberApp {
             turntable: false,
             light_open: false,
             bake_thumbs: None,
+            bake_pending: false,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
             model_path: None,
@@ -1379,6 +1382,7 @@ impl UmberApp {
         self.env_blur = s.env_blur.unwrap_or(self.env_blur);
         self.env_background = s.env_background.unwrap_or(self.env_background);
         self.shadow = s.shadow.unwrap_or(self.shadow);
+        self.bake_pending = s.baked.unwrap_or(false);
         if let Some(path) = s.env_path.filter(|p| p.is_file()) {
             self.load_environment(&path);
             self.env_on = s.env_on.unwrap_or(true);
@@ -1420,6 +1424,7 @@ impl UmberApp {
             env_blur: Some(self.env_blur),
             env_background: Some(self.env_background),
             shadow: Some(self.shadow),
+            baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
             exposure: Some(self.exposure),
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
@@ -5739,6 +5744,10 @@ impl eframe::App for UmberApp {
         self.sync_brush_tip();
         self.settle_mask_mode();
         self.settle_decal();
+        if self.bake_pending && self.mesh.as_ref().is_some_and(|m| m.has_uvs) && self.renderer.mesh_draw(0).is_some() {
+            self.bake_pending = false;
+            self.bake_maps();
+        }
         if self.tool == Tool::Decal {
             self.sync_decal_picture();
         }
