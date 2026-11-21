@@ -472,6 +472,18 @@ enum Pending {
     Close,
 }
 
+/// Something done to the picked UV islands.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum IslandOp {
+    /// By this much, in UV units.
+    Move(glam::Vec2),
+    Turn,
+    Flip,
+    Straighten,
+    /// Pin them, or unpin them if they all are.
+    Pin,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SeamWay {
     Edges,
@@ -710,6 +722,16 @@ pub struct UmberApp {
     seam_trace: Option<(Vec<Vec3>, bool)>,
     /// The model's edges as a graph, for loops and traces, built when first wanted.
     edge_graph: Option<(u64, Rc<unwrap::EdgeGraph>)>,
+    /// Arranging UV islands in the texture view: which are picked (by island number), the
+    /// islands of every triangle (made once per layout), and a drag moving the picked ones.
+    arranging: bool,
+    picked_islands: std::collections::HashSet<u32>,
+    island_of: Option<(u64, Rc<Vec<u32>>)>,
+    island_drag: Option<(Pos2, Vec2)>,
+    /// The active material's island outlines (corner, corner, triangle), once per layout.
+    island_outline: Option<(u64, usize, Rc<Vec<(u32, u32, usize)>>)>,
+    /// Triangles whose islands are pinned: Unwrap and Repack leave them where they are.
+    pinned: std::collections::HashSet<usize>,
     /// The UV stretch map shown by the Stretch view, and the mesh and material it's for.
     stretch_map: Option<((u64, usize), Rc<Mask>)>,
     /// The pattern generator's panel, with the settings being tried and a preview of them.
@@ -899,6 +921,12 @@ impl UmberApp {
             seam_way: SeamWay::Edges,
             seam_trace: None,
             edge_graph: None,
+            arranging: false,
+            picked_islands: Default::default(),
+            island_of: None,
+            island_drag: None,
+            island_outline: None,
+            pinned: Default::default(),
             flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -1022,6 +1050,8 @@ impl UmberApp {
 
     fn install(&mut self, mesh: Mesh, sets: Vec<TextureSet>) {
         self.seams.clear();
+        self.pinned.clear();
+        self.picked_islands.clear();
         self.marking_seams = false;
         if self.stroke.take().is_some() {
             self.brush_engine.end(&self.rs.device, &self.rs.queue);
@@ -1081,8 +1111,9 @@ impl UmberApp {
         let (send, result) = mpsc::channel();
         let worker = progress.clone();
         let seams = self.seams.clone();
+        let pinned = self.pinned.clone();
         std::thread::spawn(move || {
-            let _ = send.send(unwrap::run(&mesh, mode, &worker, &seams));
+            let _ = send.send(unwrap::run_pinned(&mesh, mode, &worker, &seams, &pinned));
         });
         self.unwrap_job = Some(UnwrapJob { mode, progress, result, generation: self.mesh_generation });
     }
@@ -1136,6 +1167,12 @@ impl UmberApp {
     /// Swap in the new layout, carry every layer's paint over to it, and make the whole
     /// thing one undo step.
     fn apply_unwrap(&mut self, done: unwrap::Unwrapped, mode: unwrap::Mode) {
+        let what = format!("{} {}.", mode.done(), self.mesh.as_ref().map_or("", |m| m.name.as_str()));
+        self.apply_layout(done, what);
+    }
+
+    /// Put in new UVs, carrying the paint along to them, as one undo step, and say `what`.
+    fn apply_layout(&mut self, done: unwrap::Unwrapped, what: String) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(old) = self.mesh.replace(done.mesh) else { return };
@@ -1166,9 +1203,8 @@ impl UmberApp {
         }
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks });
         self.mesh_to_gpu();
-        let what = mode.done();
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
-        self.toast = Some((format!("{what} {}.{moved}", self.mesh.as_ref().map_or("", |m| m.name.as_str())), self.now));
+        self.toast = Some((format!("{what}{moved}"), self.now));
     }
 
     // ---------------------------------------------------------------- export
@@ -1691,6 +1727,7 @@ impl UmberApp {
         self.shadow = s.shadow.unwrap_or(self.shadow);
         self.bake_pending = s.baked.unwrap_or(false);
         self.seams = s.seams.iter().map(|[a, b]| unwrap::edge_key(*a, *b)).collect();
+        self.pinned = s.pinned.iter().copied().collect();
         if let Some(g) = s.graph.filter(|g| g.output().is_some()) {
             self.graph = g;
         }
@@ -1737,6 +1774,11 @@ impl UmberApp {
             shadow: Some(self.shadow),
             baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
             seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
+            pinned: {
+                let mut p: Vec<usize> = self.pinned.iter().copied().collect();
+                p.sort();
+                p
+            },
             graph: Some(self.graph.clone()),
             exposure: Some(self.exposure),
             model_path: self.model_path.clone(),
@@ -2158,6 +2200,7 @@ impl UmberApp {
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::LayerUp if set.is_some_and(|s| s.selected + 1 >= s.layers.len()) => Some("It's the top layer already".into()),
             Cmd::LayerDown if set.is_some_and(|s| s.selected == 0) => Some("It's the bottom layer already".into()),
+            Cmd::StraightenIslands | Cmd::PinIslands if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one in the texture view".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
             Cmd::Unwrap(_) | Cmd::Repack if self.unwrap_job.is_some() => Some("Already working on it".into()),
             Cmd::Repack if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to repack. Unwrap makes them".into()),
@@ -2180,6 +2223,7 @@ impl UmberApp {
             Cmd::FlatView => self.flat.is_some(),
             Cmd::MarkSeams => self.marking_seams && self.seam_way == SeamWay::Edges,
             Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
+            Cmd::ArrangeIslands => self.arranging,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => texset::size() == texset::SIZES[i as usize % texset::SIZES.len()],
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
@@ -2265,14 +2309,28 @@ impl UmberApp {
                 self.save_name = Some(name);
                 self.focus_save_name = true;
             }
+            Cmd::ArrangeIslands => {
+                self.arranging = !self.arranging;
+                if self.arranging {
+                    self.workspace = Workspace::Uv;
+                    self.marking_seams = false;
+                    if self.flat.is_none() {
+                        self.toggle_flat();
+                    }
+                }
+            }
+            Cmd::StraightenIslands => self.island_op(IslandOp::Straighten),
+            Cmd::PinIslands => self.island_op(IslandOp::Pin),
             Cmd::SeamLoops | Cmd::SeamTrace => {
                 self.seam_way = if cmd == Cmd::SeamLoops { SeamWay::Loops } else { SeamWay::Trace };
                 self.marking_seams = true;
+                self.arranging = false;
                 self.workspace = Workspace::Uv;
             }
             Cmd::MarkSeams => {
                 self.seam_way = SeamWay::Edges;
                 self.marking_seams = !self.marking_seams;
+                self.arranging &= !self.marking_seams;
                 if self.marking_seams {
                     self.workspace = Workspace::Uv;
                 }
@@ -2804,6 +2862,41 @@ impl UmberApp {
         if self.decal.is_some() {
             self.decal_frame(hover, primary_down, shift, rect);
         }
+        // Arranging islands in the texture view: a tap picks the island under it (Shift adds
+        // or takes away), and dragging a picked one moves them all.
+        let arrange_mode = self.workspace == Workspace::Uv && self.arranging && self.flat.is_some() && self.mesh.is_some();
+        if arrange_mode && pressed && !hand && response.hovered()
+            && let Some(o) = origin
+        {
+            match self.island_at(o, rect) {
+                Some(i) if shift => {
+                    if !self.picked_islands.remove(&i) {
+                        self.picked_islands.insert(i);
+                    }
+                }
+                Some(i) => {
+                    if !self.picked_islands.contains(&i) {
+                        self.picked_islands = [i].into_iter().collect();
+                    }
+                    self.island_drag = Some((o, Vec2::ZERO));
+                }
+                None => self.picked_islands.clear(),
+            }
+        }
+        if let Some((start, _)) = self.island_drag {
+            let now = hover.unwrap_or(start);
+            if primary_down && arrange_mode {
+                self.island_drag = Some((start, now - start));
+            } else {
+                self.island_drag = None;
+                let d = now - start;
+                if let Some((_, across)) = self.flat
+                    && d.length() > 3.0
+                {
+                    self.island_op(IslandOp::Move(glam::Vec2::new(d.x, d.y) / across));
+                }
+            }
+        }
         // Marking seams in the UV workspace: a tap toggles the edge nearest the pointer; a drag
         // marks the edges running along it (with Ctrl, clears them).
         let seam_mode = self.workspace == Workspace::Uv && self.marking_seams && self.mesh.is_some();
@@ -2958,6 +3051,29 @@ impl UmberApp {
                 && let (Some(a), Some(b)) = line(a, b)
             {
                 p.line_segment([a, b], Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 220, 120, 200)));
+            }
+            // Every island outlined faintly, picked ones in brass (moved along with a drag),
+            // pinned ones dashed blue.
+            if let (Some((offset, across)), true) = (self.flat, self.arranging) {
+                let drag = self.island_drag.map_or(Vec2::ZERO, |(_, d)| d);
+                let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
+                let outline = self.island_outline();
+                if let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) {
+                    let at = |v: u32, shift: Vec2| rect.min + offset + Vec2::from(mesh.vertices[v as usize].uv) * across + shift;
+                    let mut lit = Vec::new();
+                    for &(a, b, t) in outline.iter() {
+                        if picked.contains(&t) {
+                            lit.push((a, b));
+                        } else if self.pinned.contains(&t) {
+                            p.extend(egui::Shape::dashed_line(&[at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(2.0, Color32::from_rgb(0x70, 0xb0, 0xe8)), 6.0, 4.0));
+                        } else {
+                            p.line_segment([at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(40, 36, 30, 170)));
+                        }
+                    }
+                    for (a, b) in lit {
+                        p.line_segment([at(a, drag), at(b, drag)], Stroke::new(2.5, ACCENT));
+                    }
+                }
             }
             // A trace being drawn, as a dashed guide until it's let go and snaps to the edges.
             if let Some((pts, clearing)) = &self.seam_trace {
@@ -3283,6 +3399,149 @@ impl UmberApp {
         let (rect, _) = self.view;
         let across = (rect.width().min(rect.height()) - 120.0).max(100.0);
         self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
+    }
+
+    /// Every triangle's UV island, made once per layout.
+    fn islands(&mut self) -> Option<Rc<Vec<u32>>> {
+        if let Some((generation, i)) = &self.island_of
+            && *generation == self.mesh_generation
+        {
+            return Some(i.clone());
+        }
+        let i = Rc::new(self.mesh.as_ref()?.uv_islands());
+        self.island_of = Some((self.mesh_generation, i.clone()));
+        Some(i)
+    }
+
+    /// Every island's outline in the active material: the edges only one triangle uses.
+    fn island_outline(&mut self) -> Option<Rc<Vec<(u32, u32, usize)>>> {
+        if let Some((generation, set, o)) = &self.island_outline
+            && *generation == self.mesh_generation
+            && *set == self.active_set
+        {
+            return Some(o.clone());
+        }
+        let mesh = self.mesh.as_ref()?;
+        let draw = self.renderer.mesh_draw(self.active_set)?;
+        let mut count: std::collections::HashMap<(u32, u32), (u32, usize)> = std::collections::HashMap::new();
+        for r in &draw.ranges {
+            for t in (r.start / 3) as usize..(r.end / 3) as usize {
+                for c in 0..3 {
+                    let (a, b) = (mesh.indices[t * 3 + c], mesh.indices[t * 3 + (c + 1) % 3]);
+                    count.entry((a.min(b), a.max(b))).or_insert((0, t)).0 += 1;
+                }
+            }
+        }
+        let o: Rc<Vec<(u32, u32, usize)>> = Rc::new(count.into_iter().filter(|(_, (n, _))| *n == 1).map(|((a, b), (_, t))| (a, b, t)).collect());
+        self.island_outline = Some((self.mesh_generation, self.active_set, o.clone()));
+        Some(o)
+    }
+
+    /// The island under `pos` in the texture view.
+    fn island_at(&mut self, pos: Pos2, rect: Rect) -> Option<u32> {
+        let hit = self.pick(pos, rect)?;
+        self.islands()?.get(hit.triangle).copied()
+    }
+
+    /// Triangles of the picked islands, in the active material.
+    fn picked_triangles(&mut self) -> Vec<usize> {
+        let Some(islands) = self.islands() else { return Vec::new() };
+        let Some(draw) = self.renderer.mesh_draw(self.active_set) else { return Vec::new() };
+        let mut out = Vec::new();
+        for r in &draw.ranges {
+            for t in (r.start / 3) as usize..(r.end / 3) as usize {
+                if islands.get(t).is_some_and(|i| self.picked_islands.contains(i)) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    /// Move the picked islands' UVs through `f` (given each island's triangles, so it can work
+    /// per island) and carry the paint with them.
+    fn reshape_islands(&mut self, what: &str, f: impl Fn(&[usize], &Mesh, &mut [glam::Vec2])) {
+        let tris = self.picked_triangles();
+        let (Some(mesh), Some(islands)) = (self.mesh.clone(), self.islands()) else { return };
+        if tris.is_empty() {
+            return;
+        }
+        let mut uvs: Vec<glam::Vec2> = mesh.vertices.iter().map(|v| glam::Vec2::from(v.uv)).collect();
+        let mut by_island: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        for &t in &tris {
+            by_island.entry(islands[t]).or_default().push(t);
+        }
+        for group in by_island.values() {
+            f(group, &mesh, &mut uvs);
+        }
+        let old_uv: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.uv).collect();
+        let mut out = mesh.clone();
+        for (v, uv) in out.vertices.iter_mut().zip(&uvs) {
+            v.uv = uv.to_array();
+        }
+        mesh::compute_tangents(&mut out.vertices, &out.indices);
+        let n = by_island.len();
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {n} island{}.", if n == 1 { "" } else { "s" }));
+    }
+
+    fn island_op(&mut self, op: IslandOp) {
+        // Each island's corners, and the middle of their box.
+        fn corners(group: &[usize], mesh: &Mesh) -> Vec<usize> {
+            let mut v: Vec<usize> = group.iter().flat_map(|t| (0..3).map(move |c| mesh.indices[t * 3 + c] as usize)).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+        fn middle(vs: &[usize], uvs: &[glam::Vec2]) -> glam::Vec2 {
+            let (lo, hi) = vs.iter().fold((glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN)), |(lo, hi), &v| (lo.min(uvs[v]), hi.max(uvs[v])));
+            (lo + hi) * 0.5
+        }
+        match op {
+            IslandOp::Move(d) => self.reshape_islands("Moved", |group, mesh, uvs| {
+                for v in corners(group, mesh) {
+                    uvs[v] += d;
+                }
+            }),
+            IslandOp::Turn => self.reshape_islands("Turned", |group, mesh, uvs| {
+                let vs = corners(group, mesh);
+                let c = middle(&vs, uvs);
+                for v in vs {
+                    let q = uvs[v] - c;
+                    uvs[v] = c + glam::Vec2::new(-q.y, q.x);
+                }
+            }),
+            IslandOp::Flip => self.reshape_islands("Flipped", |group, mesh, uvs| {
+                let vs = corners(group, mesh);
+                let c = middle(&vs, uvs);
+                for v in vs {
+                    uvs[v].x = 2.0 * c.x - uvs[v].x;
+                }
+            }),
+            IslandOp::Straighten => self.reshape_islands("Straightened", |group, mesh, uvs| {
+                let vs = corners(group, mesh);
+                let pts: Vec<glam::Vec2> = vs.iter().map(|&v| uvs[v]).collect();
+                let turn = glam::Vec2::from_angle(-unwrap::straighten_angle(&pts));
+                let c = middle(&vs, uvs);
+                for v in vs {
+                    uvs[v] = c + turn.rotate(uvs[v] - c);
+                }
+            }),
+            IslandOp::Pin => {
+                let tris = self.picked_triangles();
+                let all = tris.iter().all(|t| self.pinned.contains(t));
+                for t in tris {
+                    if all {
+                        self.pinned.remove(&t);
+                    } else {
+                        self.pinned.insert(t);
+                    }
+                }
+                self.toast = Some((
+                    if all { "Unpinned: Unwrap and Repack can move them again.".into() } else { "Pinned: Unwrap and Repack leave them where they are and fit the rest round them.".into() },
+                    self.now,
+                ));
+            }
+        }
     }
 
     /// The model's edges as a graph, made once per model.
@@ -6536,8 +6795,13 @@ impl UmberApp {
                     hint(ui, "Paint moves to the new layout, and Ctrl+Z undoes it.");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        widgets::chip(ui, "Mark seams", &mut self.marking_seams)
-                            .on_hover_text("Click edges on the model to mark where Auto unwrap must cut; click again to clear one");
+                        if widgets::chip(ui, "Mark seams", &mut self.marking_seams)
+                            .on_hover_text("Click edges on the model to mark where Auto unwrap must cut; click again to clear one")
+                            .clicked()
+                            && self.marking_seams
+                        {
+                            self.arranging = false;
+                        }
                         if !self.seams.is_empty() {
                             ui.label(egui::RichText::new(format!("{} marked", self.seams.len())).color(TEXT_3));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6547,6 +6811,41 @@ impl UmberApp {
                             });
                         }
                     });
+                    ui.horizontal(|ui| {
+                        let mut on = self.arranging;
+                        if widgets::chip(ui, "Arrange islands", &mut on).on_hover_text(commands::get(Cmd::ArrangeIslands).about).clicked() {
+                            self.run(Cmd::ArrangeIslands);
+                        }
+                        if !self.picked_islands.is_empty() {
+                            let n = self.picked_islands.len();
+                            ui.label(egui::RichText::new(format!("{n} picked")).color(TEXT_3));
+                        }
+                    });
+                    if self.arranging {
+                        let mut op = None;
+                        ui.add_enabled_ui(!self.picked_islands.is_empty(), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                if widgets::button(ui, "Straighten", false, 30.0).on_hover_text(commands::get(Cmd::StraightenIslands).about).clicked() {
+                                    op = Some(IslandOp::Straighten);
+                                }
+                                if widgets::button(ui, "Turn 90°", false, 30.0).on_hover_text("Turn each picked island a quarter turn").clicked() {
+                                    op = Some(IslandOp::Turn);
+                                }
+                                if widgets::button(ui, "Flip", false, 30.0).on_hover_text("Mirror each picked island left to right").clicked() {
+                                    op = Some(IslandOp::Flip);
+                                }
+                                let all_pinned = !self.picked_islands.is_empty() && { let t = self.picked_triangles(); !t.is_empty() && t.iter().all(|t| self.pinned.contains(t)) };
+                                if widgets::button(ui, if all_pinned { "Unpin" } else { "Pin" }, false, 30.0).on_hover_text(commands::get(Cmd::PinIslands).about).clicked() {
+                                    op = Some(IslandOp::Pin);
+                                }
+                            });
+                        });
+                        hint(ui, "Tap an island in the texture view to pick it (Shift picks more), drag to move it. Pinned islands, dashed blue, stay put when you Unwrap or Repack.");
+                        if let Some(op) = op {
+                            self.island_op(op);
+                        }
+                    }
                     if self.marking_seams {
                         widgets::segmented(ui, &mut self.seam_way, &[(SeamWay::Edges, "Edges"), (SeamWay::Loops, "Loops"), (SeamWay::Trace, "Trace")], 30.0);
                         hint(

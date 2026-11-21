@@ -142,7 +142,14 @@ fn seam_regions(mesh: &Mesh, tris: &[usize], seams: &HashSet<Edge>) -> Vec<u32> 
         .collect()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>) -> Result<Unwrapped> {
+    run_pinned(mesh, mode, progress, seams, &HashSet::new())
+}
+
+/// [`run`], leaving the triangles in `pinned` exactly where they are in the UV square: the
+/// rest are laid out, then fitted into the biggest clear space the pinned ones leave.
+pub fn run_pinned(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>, pinned: &HashSet<usize>) -> Result<Unwrapped> {
     // Triangles of each material, in mesh order.
     let mut by_material: Vec<Vec<usize>> = vec![Vec::new(); mesh.materials.len().max(1)];
     let last = by_material.len() - 1;
@@ -157,7 +164,11 @@ pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>) 
     let mut indices = vec![0u32; mesh.indices.len()];
     for (g, tris) in groups.iter().enumerate() {
         let span = (g as f32 / groups.len() as f32, (g + 1) as f32 / groups.len() as f32);
-        let charts = unwrap_group(mesh, tris, mode, progress, span, seams)?;
+        let charts = if tris.iter().any(|t| pinned.contains(t)) {
+            around_pinned(mesh, tris, mode, progress, span, seams, pinned)?
+        } else {
+            unwrap_group(mesh, tris, mode, progress, span, seams)?
+        };
         let base = vertices.len() as u32;
         for (src, uv) in charts.vertices {
             let mut v = mesh.vertices[src as usize];
@@ -178,6 +189,100 @@ pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>) 
     out.has_uvs = true;
     progress.permille.store(1000, Ordering::Relaxed);
     Ok(Unwrapped { mesh: out, old_uv })
+}
+
+/// One material's triangles laid out with some of them pinned: the free ones laid out as
+/// usual, then fitted into the clear space; the pinned ones keep their UVs.
+fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>, pinned: &HashSet<usize>) -> Result<Charts> {
+    let free: Vec<usize> = tris.iter().copied().filter(|t| !pinned.contains(t)).collect();
+    let mut laid = if free.is_empty() { Charts { vertices: Vec::new(), indices: Vec::new() } } else { unwrap_group(mesh, &free, mode, progress, span, seams)? };
+    // Where the pinned triangles sit, on a grid, to find the space they leave.
+    const GRID: usize = 128;
+    let mut taken = vec![false; GRID * GRID];
+    let uv_of = |t: usize, c: usize| Vec2::from(mesh.vertices[mesh.indices[t * 3 + c] as usize].uv);
+    for &t in tris.iter().filter(|t| pinned.contains(t)) {
+        let q = [0, 1, 2].map(|c| uv_of(t, c) * GRID as f32);
+        let (lo, hi) = (q[0].min(q[1]).min(q[2]), q[0].max(q[1]).max(q[2]));
+        // Padded by a cell, so nothing is laid right up against a pinned island.
+        for y in (lo.y.floor() as i32 - 1).max(0)..=(hi.y.ceil() as i32).min(GRID as i32 - 1) {
+            for x in (lo.x.floor() as i32 - 1).max(0)..=(hi.x.ceil() as i32).min(GRID as i32 - 1) {
+                taken[y as usize * GRID + x as usize] = true;
+            }
+        }
+    }
+    if !laid.vertices.is_empty() {
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for (_, uv) in &laid.vertices {
+            lo = lo.min(Vec2::from(*uv));
+            hi = hi.max(Vec2::from(*uv));
+        }
+        let size = (hi - lo).max(Vec2::splat(1e-6));
+        let (at, room) = clear_space(&taken, GRID, size);
+        let k = (room.x / size.x).min(room.y / size.y);
+        for (_, uv) in &mut laid.vertices {
+            *uv = (at + (Vec2::from(*uv) - lo) * k).to_array();
+        }
+    }
+    // The pinned triangles keep their own corners and UVs.
+    let mut vertices = Vec::new();
+    let mut indices = Vec::with_capacity(tris.len() * 3);
+    let mut seen: HashMap<u32, u32> = HashMap::new();
+    let mut free_at = 0usize;
+    for &t in tris {
+        if pinned.contains(&t) {
+            for c in 0..3 {
+                let src = mesh.indices[t * 3 + c];
+                let i = *seen.entry(src).or_insert_with(|| {
+                    vertices.push((src, mesh.vertices[src as usize].uv));
+                    vertices.len() as u32 - 1
+                });
+                indices.push(i);
+            }
+        } else {
+            for c in 0..3 {
+                indices.push(u32::MAX - laid.indices[free_at * 3 + c]);
+            }
+            free_at += 1;
+        }
+    }
+    // The laid-out corners go after the pinned ones.
+    let base = vertices.len() as u32;
+    vertices.extend(laid.vertices);
+    for i in &mut indices {
+        if *i > u32::MAX / 2 {
+            *i = base + (u32::MAX - *i);
+        }
+    }
+    Ok(Charts { vertices, indices })
+}
+
+/// The biggest rectangle of clear cells (row by row from the top-left) to fit something of
+/// shape `size` into: where it starts and its size, in UV units.
+fn clear_space(taken: &[bool], grid: usize, size: Vec2) -> (Vec2, Vec2) {
+    let cell = 1.0 / grid as f32;
+    let mut heights = vec![0usize; grid];
+    let mut best = (Vec2::ZERO, Vec2::ZERO, 0.0f32);
+    for y in 0..grid {
+        for x in 0..grid {
+            heights[x] = if taken[y * grid + x] { 0 } else { heights[x] + 1 };
+        }
+        // Every run of columns at least as tall as the shortest in it.
+        for x0 in 0..grid {
+            let mut h = usize::MAX;
+            for x1 in x0..grid {
+                h = h.min(heights[x1]);
+                if h == 0 {
+                    break;
+                }
+                let room = Vec2::new((x1 - x0 + 1) as f32, h as f32) * cell;
+                let fits = (room.x / size.x).min(room.y / size.y);
+                if fits > best.2 {
+                    best = (Vec2::new(x0 as f32 * cell, (y + 1 - h) as f32 * cell), room, fits);
+                }
+            }
+        }
+    }
+    if best.2 <= 0.0 { (Vec2::ZERO, Vec2::splat(cell)) } else { (best.0, best.1) }
 }
 
 /// One material's triangles laid out in their own UV square.
@@ -1032,6 +1137,26 @@ impl EdgeGraph {
 }
 
 #[cfg(test)]
+mod pinned_tests {
+    use super::*;
+
+    /// Repacking the cube with one face pinned leaves that face's UVs exactly as they were,
+    /// and lays the other five where they don't overlap it.
+    #[test]
+    fn pinned_faces_stay_put() {
+        let mesh = crate::mesh::cube();
+        let pinned: HashSet<usize> = [0, 1].into_iter().collect();
+        let before: Vec<[f32; 2]> = (0..6).map(|c| mesh.vertices[mesh.indices[c] as usize].uv).collect();
+        let out = run_pinned(&mesh, Mode::Repack, &Progress::default(), &HashSet::new(), &pinned).unwrap();
+        let after: Vec<[f32; 2]> = (0..6).map(|c| out.mesh.vertices[out.mesh.indices[c] as usize].uv).collect();
+        assert_eq!(before, after);
+        let h = health(&out.mesh, 0);
+        assert!(h.overlap < 0.002, "overlap {}", h.overlap);
+        assert_eq!(h.islands, 6);
+    }
+}
+
+#[cfg(test)]
 mod edge_graph_tests {
     use super::*;
 
@@ -1064,3 +1189,77 @@ mod edge_graph_tests {
         assert_eq!(path.len(), 2, "{path:?}");
     }
 }
+
+/// The turn (radians) that sets a set of UV points square to the texture: the angle of their
+/// tightest bounding rectangle, within a quarter turn either way, so it turns as little as it can.
+pub fn straighten_angle(points: &[Vec2]) -> f32 {
+    let hull = convex_hull(points);
+    if hull.len() < 3 {
+        return 0.0;
+    }
+    let mut best = (f32::MAX, 0.0f32);
+    for i in 0..hull.len() {
+        let e = hull[(i + 1) % hull.len()] - hull[i];
+        if e.length_squared() < 1e-12 {
+            continue;
+        }
+        let a = e.y.atan2(e.x);
+        let (c, s) = (a.cos(), a.sin());
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for p in &hull {
+            let q = Vec2::new(p.x * c + p.y * s, -p.x * s + p.y * c);
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        let area = (hi - lo).x * (hi - lo).y;
+        if area < best.0 - 1e-9 {
+            best = (area, a);
+        }
+    }
+    // The same rectangle can be had a quarter turn round: take the smallest turn.
+    let q = std::f32::consts::FRAC_PI_2;
+    let mut a = best.1.rem_euclid(q);
+    if a > q * 0.5 {
+        a -= q;
+    }
+    a
+}
+
+fn convex_hull(points: &[Vec2]) -> Vec<Vec2> {
+    let mut p: Vec<Vec2> = points.to_vec();
+    p.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    p.dedup();
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
+    let mut hull: Vec<Vec2> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &Vec2>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        for &q in iter {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], q) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(q);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+#[cfg(test)]
+mod straighten_tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_turn() {
+        // A 2 x 1 rectangle turned 20 degrees comes back by 20 degrees.
+        let a = 20f32.to_radians();
+        let pts: Vec<Vec2> = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)].iter().map(|&(x, y)| Vec2::from_angle(a).rotate(Vec2::new(x, y))).collect();
+        assert!((straighten_angle(&pts) - a).abs() < 1e-3, "{}", straighten_angle(&pts).to_degrees());
+        let square: Vec<Vec2> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+        assert!(straighten_angle(&square).abs() < 1e-4);
+    }
+}
+

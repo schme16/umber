@@ -224,6 +224,9 @@ pub struct Settings {
     pub baked: Option<bool>,
     /// Edges marked as seams, by their ends.
     pub seams: Vec<[[f32; 3]; 2]>,
+    /// Triangles whose UV islands are pinned, so repacking leaves them be.
+    #[serde(default)]
+    pub pinned: Vec<usize>,
     /// The material graph being built.
     pub graph: Option<crate::graph::Graph>,
     pub exposure: Option<f32>,
