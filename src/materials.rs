@@ -1331,6 +1331,31 @@ fn texel_at(m: Material, x: u32, y: u32, n: u32) -> Texel {
     texel(m, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32))
 }
 
+fn maps(colour: Vec<u8>, surface: Vec<u8>, n: u32) -> Pixels {
+    Pixels {
+        colour: Image { width: n, height: n, rgba: colour },
+        height: Image { width: n, height: n, rgba: surface },
+        rough_map: true,
+        metal_map: true,
+        found: vec!["colour", "height", "roughness", "metal"],
+    }
+}
+
+/// Remember drawn maps for the session: every material as it comes, and the last few aged or
+/// worn ones.
+fn keep(s: Starter, px: &Pixels) {
+    let mut all = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.iter().any(|(k, _)| *k == s.key()) {
+        all.push((s.key(), px.clone()));
+        let weathered = all.iter().filter(|(k, _)| k.1 != 0 || k.2 != 0).count();
+        if weathered > KEEP_WEATHERED
+            && let Some(oldest) = all.iter().position(|(k, _)| k.1 != 0 || k.2 != 0)
+        {
+            all.remove(oldest);
+        }
+    }
+}
+
 /// A material's maps, aged and worn as asked. Each is drawn once and kept (the aged and worn
 /// ones only for a while).
 pub fn pixels(s: impl Into<Starter>) -> Pixels {
@@ -1340,6 +1365,17 @@ pub fn pixels(s: impl Into<Starter>) -> Pixels {
     }
     let n = SIZE;
     let m = s.material;
+    // As it comes, it was very likely drawn in an earlier session and kept on disk.
+    let keys = [format!("starter colour {} {n}", m.name()), format!("starter surface {} {n}", m.name())];
+    if s.fresh()
+        && let (Some(c), Some(h)) = (crate::disk_cache::load(&keys[0]), crate::disk_cache::load(&keys[1]))
+        && c.dimensions() == (n, n)
+        && h.dimensions() == (n, n)
+    {
+        let px = maps(c.into_raw(), h.into_raw(), n);
+        keep(s, &px);
+        return px;
+    }
     let mut texels: Vec<Texel> = base(m, n).as_ref().clone();
     if !s.fresh() {
         let soft = soften(&texels, n);
@@ -1358,23 +1394,15 @@ pub fn pixels(s: impl Into<Starter>) -> Pixels {
         colour.extend_from_slice(&[to8(t.colour[0]), to8(t.colour[1]), to8(t.colour[2]), 255]);
         surface.extend_from_slice(&[to8(t.height), to8(t.rough), to8(t.metal), 255]);
     }
-    let px = Pixels {
-        colour: Image { width: n, height: n, rgba: colour },
-        height: Image { width: n, height: n, rgba: surface },
-        rough_map: true,
-        metal_map: true,
-        found: vec!["colour", "height", "roughness", "metal"],
-    };
-    let mut all = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-    if !all.iter().any(|(k, _)| *k == s.key()) {
-        all.push((s.key(), px.clone()));
-        let weathered = all.iter().filter(|(k, _)| k.1 != 0 || k.2 != 0).count();
-        if weathered > KEEP_WEATHERED
-            && let Some(oldest) = all.iter().position(|(k, _)| k.1 != 0 || k.2 != 0)
-        {
-            all.remove(oldest);
+    let px = maps(colour, surface, n);
+    if s.fresh() {
+        for (key, rgba) in keys.iter().zip([&px.colour.rgba, &px.height.rgba]) {
+            if let Some(img) = image::RgbaImage::from_raw(n, n, rgba.clone()) {
+                crate::disk_cache::store(key, &img);
+            }
         }
     }
+    keep(s, &px);
     px
 }
 

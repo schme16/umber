@@ -218,6 +218,8 @@ pub fn texture_bytes(t: &wgpu::Texture) -> u64 {
 /// Everything the overlay shows, collected as frames go by.
 pub struct Stats {
     pub open: bool,
+    /// Keep timing but draw nothing: the benchmark's numbers shouldn't include the overlay.
+    pub hidden: bool,
     last_frame: Option<Instant>,
     frame_start: Instant,
     /// Milliseconds between frames.
@@ -257,6 +259,7 @@ impl Stats {
         set_gpu_timing(open);
         Self {
             open,
+            hidden: false,
             last_frame: None,
             frame_start: Instant::now(),
             frames: VecDeque::new(),
@@ -279,6 +282,48 @@ impl Stats {
         self.cpu.clear();
         self.whole_cpu.clear();
         self.gpu.clear();
+    }
+
+    /// Time frames without the overlay, for the benchmark.
+    pub fn time_hidden(&mut self) {
+        self.open = true;
+        self.hidden = true;
+        set_gpu_timing(true);
+        self.clear();
+    }
+
+    /// Forget the frames so far, so the next numbers cover only what comes after.
+    pub fn clear(&mut self) {
+        self.last_frame = None;
+        self.frames.clear();
+        self.cpu.clear();
+        self.whole_cpu.clear();
+        self.gpu.clear();
+    }
+
+    /// The frames since [`Stats::clear`] (up to the last few hundred) as numbers: wall time
+    /// between frames (mean, 95th percentile, worst), CPU, and each named CPU and GPU part.
+    pub fn summary(&self) -> serde_json::Value {
+        let mut sorted: Vec<f32> = self.frames.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let pick = |q: f32| sorted.get(((sorted.len() as f32 - 1.0) * q).round().max(0.0) as usize).copied().unwrap_or(0.0);
+        let mean = |q: &VecDeque<f32>| if q.is_empty() { 0.0 } else { q.iter().sum::<f32>() / q.len() as f32 };
+        let parts = |v: &Vec<(&'static str, VecDeque<f32>)>| {
+            let mut m = serde_json::Map::new();
+            for (name, q) in v {
+                m.insert((*name).into(), round2(mean(q)).into());
+            }
+            serde_json::Value::Object(m)
+        };
+        let gpu_total: f32 = self.gpu.iter().map(|(_, q)| mean(q)).sum();
+        serde_json::json!({
+            "frames": sorted.len(),
+            "frame_ms": { "mean": round2(mean(&self.frames)), "p95": round2(pick(0.95)), "max": round2(pick(1.0)) },
+            "cpu_ms": round2(mean(&self.whole_cpu)),
+            "cpu_parts_ms": parts(&self.cpu),
+            "gpu_ms": round2(gpu_total),
+            "gpu_parts_ms": parts(&self.gpu),
+        })
     }
 
     /// Call first thing in a frame. `whole_cpu` is eframe's CPU time for the previous frame.
@@ -327,7 +372,7 @@ impl Stats {
     /// The overlay, at the bottom left of the viewport beside the tool rail and above the view
     /// bar, clear of the brush bar and the panels.
     pub fn show(&self, ctx: &egui::Context, vp: Rect) {
-        if !self.open {
+        if !self.open || self.hidden {
             return;
         }
         // Numbers that only change while something happens would read as frozen.
@@ -413,6 +458,10 @@ impl Stats {
             p.rect_filled(Rect::from_min_max(egui::pos2(x, y(ms)), egui::pos2(x + bar.max(1.0), rect.bottom())), CornerRadius::ZERO, colour);
         }
     }
+}
+
+fn round2(v: f32) -> f64 {
+    (v as f64 * 100.0).round() / 100.0
 }
 
 fn push(q: &mut VecDeque<f32>, v: f32) {

@@ -301,10 +301,13 @@ enum Encoding {
     Raw,
 }
 
-/// A texture copied into a buffer the worker can map.
+/// A texture copied into a buffer the worker can map. Taken all at once, so the file is the
+/// work as it was when saved even if painting carries on; each is let go once it's written.
 struct Readback {
     file: String,
     encoding: Encoding,
+    /// Left out of the file when it holds nothing but zeros, which is how it loads when absent.
+    optional: bool,
     buffer: wgpu::Buffer,
     size: u32,
     bpp: u32,
@@ -329,11 +332,12 @@ impl Readback {
             },
             tex.size(),
         );
-        Self { file, encoding, buffer, size, bpp, padded_row }
+        let optional = file.ends_with("/alpha.png") || file.ends_with("/effects.png") || file.ends_with("/anisotropy.png");
+        Self { file, encoding, optional, buffer, size, bpp, padded_row }
     }
 
-    /// Wait for the copy and return tightly packed rows.
-    fn read(self, device: &wgpu::Device) -> Result<(String, Encoding, u32, Vec<u8>)> {
+    /// Wait for the copy and return tightly packed rows, then let the buffer go.
+    fn read(&self, device: &wgpu::Device) -> Result<Vec<u8>> {
         let slice = self.buffer.slice(..);
         let (send, recv) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -351,7 +355,46 @@ impl Readback {
             }
         }
         self.buffer.unmap();
-        Ok((self.file, self.encoding, self.size, out))
+        self.buffer.destroy();
+        Ok(out)
+    }
+}
+
+/// A map ready for the zip.
+enum Encoded {
+    /// Left out: an optional map with nothing in it.
+    Nothing,
+    /// Compressed already (a PNG), stored as it is.
+    Stored(Vec<u8>),
+    /// A zip of one entry, deflated on the worker, copied across without compressing again.
+    Zipped(Vec<u8>),
+}
+
+impl Readback {
+    fn encode(&self, device: &wgpu::Device) -> Result<Encoded> {
+        let data = self.read(device)?;
+        if self.optional && data.iter().all(|&b| b == 0) {
+            return Ok(Encoded::Nothing);
+        }
+        let mut out = Vec::new();
+        match self.encoding {
+            Encoding::Rgba8Png => png(&mut out, &data, self.size, image::ExtendedColorType::Rgba8)?,
+            Encoding::RedPng => {
+                let red: Vec<u8> = data.chunks_exact(4).map(|p| p[0]).collect();
+                png(&mut out, &red, self.size, image::ExtendedColorType::L8)?;
+            }
+            Encoding::Raw => {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .compression_level(Some(1))
+                    .large_file(data.len() as u64 >= u32::MAX as u64);
+                let mut one = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                one.start_file(self.file.as_str(), options)?;
+                one.write_all(&data)?;
+                return Ok(Encoded::Zipped(one.finish()?.into_inner()));
+            }
+        }
+        Ok(Encoded::Stored(out))
     }
 }
 
@@ -456,24 +499,31 @@ impl Snapshot {
         zip.write_all(&self.mesh)?;
         done.fetch_add(1, Ordering::Relaxed);
 
-        for readback in self.textures {
-            let (name, encoding, size, data) = readback.read(&self.device)?;
-            match encoding {
-                Encoding::Rgba8Png => {
-                    zip.start_file(name, stored)?;
-                    png(&mut zip, &data, size, image::ExtendedColorType::Rgba8)?;
+        // Several maps at once, each read back and encoded on a core of its own, then written
+        // in order. A window at a time keeps how much is held in memory bounded.
+        let window = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+        let mut textures = self.textures;
+        while !textures.is_empty() {
+            let batch: Vec<Readback> = textures.drain(..window.min(textures.len())).collect();
+            let device = &self.device;
+            let encoded: Vec<Result<Encoded>> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = batch.iter().map(|t| scope.spawn(move || t.encode(device))).collect();
+                jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("encoding a map failed")))).collect()
+            });
+            for (t, e) in batch.iter().zip(encoded) {
+                match e? {
+                    Encoded::Nothing => {}
+                    Encoded::Stored(bytes) => {
+                        zip.start_file(t.file.as_str(), stored)?;
+                        zip.write_all(&bytes)?;
+                    }
+                    Encoded::Zipped(bytes) => {
+                        let mut one = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+                        zip.raw_copy_file(one.by_index_raw(0)?)?;
+                    }
                 }
-                Encoding::RedPng => {
-                    let red: Vec<u8> = data.chunks_exact(4).map(|p| p[0]).collect();
-                    zip.start_file(name, stored)?;
-                    png(&mut zip, &red, size, image::ExtendedColorType::L8)?;
-                }
-                Encoding::Raw => {
-                    zip.start_file(name, deflated)?;
-                    zip.write_all(&data)?;
-                }
+                done.fetch_add(1, Ordering::Relaxed);
             }
-            done.fetch_add(1, Ordering::Relaxed);
         }
         zip.finish()?.flush()?;
         Ok(())

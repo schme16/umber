@@ -573,8 +573,12 @@ pub struct TextureSet {
     /// Bottom layer first.
     pub layers: Vec<Layer>,
     pub selected: usize,
-    /// Pixels changed under an unchanged stack (an undo of a stroke, say).
-    pub dirty: bool,
+    /// Pixels changed under an unchanged stack (an undo of a stroke, say). Set with
+    /// [`TextureSet::touch`] or [`TextureSet::paint_touch`].
+    dirty: bool,
+    /// The one layer whose pixels (or mask) are all that changed since the last composite, while
+    /// a stroke paints it: the compositor can then blend just that layer over what it kept.
+    painted: Option<usize>,
     /// The stack as the undo history last saw it.
     pub committed: Vec<Layer>,
     /// What painting can reach; everywhere when `None`.
@@ -689,6 +693,22 @@ impl TextureSet {
         [&self.outputs.color, &self.outputs.mat, &self.outputs.normal]
     }
 
+    /// Something changed that the maps must be composited again for.
+    pub fn touch(&mut self) {
+        self.dirty = true;
+        self.painted = None;
+    }
+
+    /// Layer `layer`'s pixels or mask changed, and only that (a brush stroke).
+    pub fn paint_touch(&mut self, layer: usize) {
+        if !self.dirty {
+            self.painted = Some(layer);
+        } else if self.painted != Some(layer) {
+            self.painted = None;
+        }
+        self.dirty = true;
+    }
+
     fn needs_composite(&self) -> bool {
         self.dirty || !self.composited.as_ref().is_some_and(|c| same_stack(c, &self.layers))
     }
@@ -720,6 +740,14 @@ struct LayerParams {
 const PARAM_STRIDE: u64 = 256;
 
 /// Shared GPU state for flattening layer stacks. One per app; works on any texture set.
+/// Whose stack a size's accumulators hold: the set (by address), how many steps it took, and
+/// the layer the top step blended. The one before the top step is in the other accumulator.
+struct Kept {
+    set: usize,
+    steps: usize,
+    layer: Option<usize>,
+}
+
 pub struct Compositor {
     blend: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
@@ -727,6 +755,10 @@ pub struct Compositor {
     mips: [wgpu::ComputePipeline; 4],
     /// Ping-pong targets for flattening, one pair for each set size in use.
     accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
+    /// For each size, what the accumulators hold from the last composite (see `only_top`).
+    kept: std::collections::HashMap<u32, Kept>,
+    /// Whether the last composite blended only the top layer.
+    pub only_top: bool,
     /// For folders that blend as one: colour, material and coverage, a pair per set size.
     group_accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
     /// Stand-ins for the coverage a folder being built reads and writes.
@@ -874,6 +906,8 @@ impl Compositor {
             resolve,
             mips,
             accum: Default::default(),
+            kept: Default::default(),
+            only_top: false,
             group_accum: Default::default(),
             no_cov_read: layer_texture(device, "no folder coverage", ACCUM_FORMAT, 1).create_view(&Default::default()),
             no_cov_write: layer_texture(device, "no folder coverage out", ACCUM_FORMAT, 1).create_view(&Default::default()),
@@ -934,6 +968,7 @@ impl Compositor {
             layers,
             selected,
             dirty: true,
+            painted: None,
             selection: None,
             bakes: None,
             baked_ao: true,
@@ -1108,7 +1143,7 @@ impl Compositor {
         set.padding = Some(if cur == 0 { a } else { b });
         set.padding_texture = Some(if cur == 0 { ta } else { tb });
         set.padding_cpu = Default::default();
-        set.dirty = true;
+        set.touch();
     }
 
     /// The set's stack with every paint layer's pixels and every mask moved to a new UV
@@ -1221,6 +1256,20 @@ impl Compositor {
             }
         }
 
+        // Which layer the top step blends, when it goes straight onto the stack (on its own or
+        // through a pass-through folder, whose opacity and mask are part of the stack).
+        let top_layer = match steps.last() {
+            Some(Step::Layer(l, _, false)) => set.layers.iter().position(|x| std::ptr::eq(x, *l)),
+            _ => None,
+        };
+        // While a stroke paints that layer and nothing else changed, the stack under it is
+        // still whole in the other accumulator from last time, so only the top is blended again.
+        let only_top = set.dirty
+            && set.painted.is_some()
+            && set.painted == top_layer
+            && set.composited.as_ref().is_some_and(|c| same_stack(c, &set.layers))
+            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.layer == top_layer);
+        self.only_top = only_top;
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool| {
             let mut p = LayerParams {
                 mode: layer.blend as u32,
@@ -1405,7 +1454,9 @@ impl Compositor {
                 timestamp_writes: timer.as_ref().map(crate::stats::Slot::compute),
             });
             pass.set_pipeline(&self.blend);
-            for g in &groups {
+            // Painting the top of the stack: everything under it is as it was.
+            let from = if only_top { groups.len() - 1 } else { 0 };
+            for g in &groups[from..] {
                 pass.set_bind_group(0, g, &[]);
                 pass.dispatch_workgroups(groups_of(size), groups_of(size), 1);
             }
@@ -1420,8 +1471,13 @@ impl Compositor {
         }
         queue.submit([enc.finish()]);
 
+        // The stack under the top step is still whole in the other accumulator: note whose.
+        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer };
+        drop(steps);
+        self.kept.insert(size, kept);
         set.composited = Some(set.layers.clone());
         set.dirty = false;
+        set.painted = None;
         true
     }
 }
@@ -1832,8 +1888,8 @@ pub(crate) mod tests {
         small.layers = vec![Layer::fill("a", fill(Color32::from_rgb(10, 20, 30)))];
         big.layers = vec![Layer::fill("b", fill(Color32::from_rgb(200, 100, 50)))];
         for _ in 0..2 {
-            small.dirty = true;
-            big.dirty = true;
+            small.touch();
+            big.touch();
             assert!(comp.update(&device, &queue, &mut small));
             assert!(comp.update(&device, &queue, &mut big));
         }
@@ -1866,6 +1922,39 @@ pub(crate) mod tests {
         let m = read_texel(&device, &queue, mat_out, 5, 5, 8);
         let f = |i: usize| half::f16::from_le_bytes([m[i * 2], m[i * 2 + 1]]).to_f32();
         assert_eq!((f(0), f(1), f(2)), (1.0, 1.0, 0.5), "roughness painted, metal and height untouched");
+    }
+
+    /// Painting the top layer blends only that layer over what the stack below left, and gets
+    /// what compositing everything again would.
+    #[test]
+    fn painting_the_top_layer_matches_a_full_composite() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        let mut middle = Layer::fill("middle", fill(Color32::from_rgb(40, 160, 90)));
+        middle.blend = BlendMode::Multiply;
+        middle.opacity = 0.7;
+        let paint = Layer::paint(&device, "p", size());
+        let px = paint.pixels.clone().unwrap();
+        set.layers = vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), middle, paint];
+        assert!(comp.update(&device, &queue, &mut set));
+        let color = set.output_textures()[0].clone();
+        let n = (size() * size()) as usize;
+        for (k, value) in [(0u8, 120u8), (1, 30)] {
+            // Half covered in a colour, as a stroke would leave it.
+            let half: Vec<u8> = (0..n).flat_map(|i| if i % 2 == k as usize { [value, 0, 255 - value, 200] } else { [0; 4] }).collect();
+            write_full(&queue, &px.color, &half, 4);
+            set.paint_touch(2);
+            assert!(comp.update(&device, &queue, &mut set));
+            assert!(comp.only_top, "stroke {k} blended only the top layer");
+            let quick: Vec<Vec<u8>> = (0..4).map(|x| read_texel(&device, &queue, &color, x, 3, 4)).collect();
+            set.touch();
+            comp.update(&device, &queue, &mut set);
+            assert!(!comp.only_top);
+            let full: Vec<Vec<u8>> = (0..4).map(|x| read_texel(&device, &queue, &color, x, 3, 4)).collect();
+            assert_eq!(quick, full, "stroke {k}");
+            assert_ne!(quick[0], quick[1], "the paint shows");
+        }
     }
 
     #[test]

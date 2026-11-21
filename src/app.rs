@@ -1,5 +1,8 @@
 //! Application state and the Graphite shell: top bar, full-bleed viewport, floating panels.
 
+mod bench;
+pub use bench::STARTED;
+
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -921,6 +924,10 @@ pub struct UmberApp {
     brush_change: Option<((serde_json::Value, PressureCurve), f64)>,
     /// The F3 overlay and the numbers behind it.
     stats: Stats,
+    /// The benchmark, while one runs (`UMBER_BENCH`).
+    bench: Option<bench::Bench>,
+    /// What the view drew last, for the benchmark to draw again.
+    bench_frame: Option<(FrameParams, [u32; 2])>,
 }
 
 /// A high-poly model and its triangles on the GPU, for the bakes' views.
@@ -938,6 +945,17 @@ impl UmberApp {
         let info = rs.adapter.get_info();
         log::info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
         stats::install_gpu_timer(&rs.device, &rs.queue);
+        // Running out of video memory shouldn't take the work with it: say so and carry on,
+        // so it can still be saved. (wgpu's own handler ends the program.)
+        rs.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| match e {
+            wgpu::Error::OutOfMemory { .. } => {
+                log::error!("the GPU is out of memory: {e}");
+                if std::env::var_os("UMBER_OOM_TRACE").is_some() { log::error!("{}", std::backtrace::Backtrace::force_capture()); }
+                *GPU_TROUBLE.lock().unwrap_or_else(|p| p.into_inner()) = Some(());
+            }
+            other if cfg!(debug_assertions) => panic!("wgpu error: {other}"),
+            other => log::error!("wgpu error: {other}"),
+        }));
         let stats = Stats::new(tips.stats_open(), &info);
         cc.egui_ctx.set_zoom_factor(tips.ui_scale());
         commands::load_bindings(tips.bindings());
@@ -1121,8 +1139,11 @@ impl UmberApp {
             tips,
             brush_change: None,
             stats,
+            bench: None,
+            bench_frame: None,
         };
         project::sweep_recovery_dir();
+        crate::disk_cache::sweep();
         // The last session's brush may paint with a texture; load it, or fall back to colour.
         app.sync_brush_texture();
         // Lit by the Studio HDRI that comes with Umber to start with, and shown behind the
@@ -1130,7 +1151,9 @@ impl UmberApp {
         if let Some(studio) = bundled_environments().map(|d| d.join("studio.hdr")).filter(|p| p.is_file()) {
             app.load_environment(&studio);
         }
-        if let Some(path) = initial_file {
+        // UMBER_BENCH: a timed, scripted session that opens the model itself.
+        app.bench = bench::Bench::from_env(initial_file.clone());
+        if let Some(path) = initial_file.filter(|_| app.bench.is_none()) {
             // A shared material opened with Umber is offered to your materials over the cube.
             if library::is_material_file(&path) || material_maker::is_ptex(&path) {
                 app.offer_material(&path);
@@ -1374,7 +1397,7 @@ impl UmberApp {
             };
             stacks.push((std::mem::replace(&mut set.layers, moved), set.selected));
             set.committed = set.layers.clone();
-            set.dirty = true;
+            set.touch();
             set.selection = None;
             set.bakes = None;
         }
@@ -2185,6 +2208,10 @@ impl UmberApp {
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
+        // The benchmark times its own save; an autosave alongside would muddle it.
+        if self.bench.is_some() {
+            return;
+        }
         let state = self.history.state();
         if state != self.last_change.0 {
             self.last_change = (state, self.now);
@@ -3600,6 +3627,9 @@ impl UmberApp {
         self.renderer.sync(&self.rs.device, &self.sets, shown);
         let drawing = std::time::Instant::now();
         let tex = self.renderer.render(&self.rs, size, &params);
+        if self.bench.is_some() {
+            self.bench_frame = Some((params.clone(), size));
+        }
         self.stats.cpu("Drawing the model", drawing.elapsed());
         self.stats.draws = self.renderer.draw_counts();
         ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
@@ -4567,13 +4597,40 @@ impl UmberApp {
             self.ctx.request_repaint();
             return None;
         }
+        let light = self.lighting();
+        // A starter's ball was very likely rendered in an earlier session, under this light.
+        let key = self.preview_key(source, &light);
+        if let Some(img) = key.as_deref().and_then(crate::disk_cache::load) {
+            let img = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let t = self.ctx.load_texture("material preview", img, egui::TextureOptions::LINEAR);
+            self.previews.push((source.clone(), t.clone()));
+            return Some(t);
+        }
         let px = self.ready_pixels(source)?;
         self.previews_this_frame += 1;
-        let light = self.lighting();
         let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
+        if let Some(key) = &key
+            && let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect())
+        {
+            crate::disk_cache::store(key, &rgba);
+        }
         let t = self.ctx.load_texture("material preview", img, egui::TextureOptions::LINEAR);
         self.previews.push((source.clone(), t.clone()));
         Some(t)
+    }
+
+    /// What a starter material's ball on the shelf depends on, as a key for the disk cache;
+    /// `None` for anything else, which is drawn each session.
+    fn preview_key(&self, source: &Source, light: &Lighting) -> Option<String> {
+        let Source::Material(st) = source else { return None };
+        if !st.fresh() {
+            return None;
+        }
+        let env = match (&self.env_path, light.env) {
+            (Some(p), true) => crate::disk_cache::file_key(p),
+            _ => "rig".into(),
+        };
+        Some(format!("ball {} 192 {:?} {} {} {env}", st.name(), light.preset, light.yaw, light.exposure))
     }
 
     fn texture_thumb(&mut self, source: &Source) -> Option<egui::TextureHandle> {
@@ -4584,8 +4641,24 @@ impl UmberApp {
         if let Some((_, t)) = self.texture_thumbs.iter().find(|(s, _)| s == source) {
             return Some(t.clone());
         }
-        let px = self.ready_pixels(source)?;
-        let t = self.ctx.load_texture("texture thumb", brush_texture::thumbnail(&px.colour, 96), egui::TextureOptions::LINEAR);
+        let key = match source {
+            Source::Material(st) if st.fresh() => Some(format!("thumb {} 96", st.name())),
+            _ => None,
+        };
+        let img = match key.as_deref().and_then(crate::disk_cache::load) {
+            Some(img) => egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()),
+            None => {
+                let px = self.ready_pixels(source)?;
+                let img = brush_texture::thumbnail(&px.colour, 96);
+                if let Some(key) = &key
+                    && let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect())
+                {
+                    crate::disk_cache::store(key, &rgba);
+                }
+                img
+            }
+        };
+        let t = self.ctx.load_texture("texture thumb", img, egui::TextureOptions::LINEAR);
         self.texture_thumbs.push((source.clone(), t.clone()));
         Some(t)
     }
@@ -4880,7 +4953,8 @@ impl UmberApp {
         if let Some(mut draw) = self.renderer.mesh_draw(set) {
             draw.only = only;
             self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &dabs);
-            self.sets[set].dirty = true;
+            let layer = self.sets[set].selected;
+            self.sets[set].paint_touch(layer);
         }
     }
 
@@ -4963,7 +5037,7 @@ impl UmberApp {
             let label = self.step_label("Fill", set, self.mask_mode);
             self.history.push_as(label, Change::Pixels { set, tiles });
         }
-        self.sets[set].dirty = true;
+        self.sets[set].touch();
         if !mask && paint.channels[0] {
             let s = &mut self.sets[set];
             if let Some(layer) = s.layers.get_mut(s.selected) {
@@ -5254,7 +5328,7 @@ impl UmberApp {
             let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()), self.sets[i].size, high);
             let set = &mut self.sets[i];
             set.bakes = Some(Rc::new(bakes));
-            set.dirty = true;
+            set.touch();
         }
         log::info!("baked mesh maps in {:.2}s", started.elapsed().as_secs_f32());
         let missed = self.sets.iter().filter_map(|s| s.bakes.as_ref()?.high.as_ref().map(|h| h.missed)).fold(0.0f32, f32::max);
@@ -5353,7 +5427,7 @@ impl UmberApp {
         let rgba: Vec<u8> = from.mask(&bakes).iter().flat_map(|&v| [v, v, v, 255]).collect();
         layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
         layer.mask_invert = false;
-        set.dirty = true;
+        set.touch();
     }
 
     /// The colour ID under `pos` on the model, in the selected material's bakes.
@@ -5420,7 +5494,7 @@ impl UmberApp {
         let rgba: Vec<u8> = bakes.ids.iter().flat_map(|&v| if v == id { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
         layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
         layer.mask_invert = false;
-        set.dirty = true;
+        set.touch();
         let [r, g, b] = highpoly::id_colour(id);
         let share = bakes.ids.iter().filter(|&&v| v == id).count() as f32 / bakes.ids.iter().filter(|&&v| v != highpoly::NO_ID).count().max(1) as f32;
         log::info!("mask from colour ID {id} (#{r:02x}{g:02x}{b:02x}), {:.0}% of the material", share * 100.0);
@@ -5496,7 +5570,7 @@ impl UmberApp {
         let n = layers.len();
         s.layers.splice(at..at, layers);
         s.selected = at + n - 1;
-        s.dirty = true;
+        s.touch();
         self.history.record_stack_changes(&mut self.sets);
         self.history.merge_since(from, format!("Smart material {}", recipe.name));
         self.toast = Some((format!("Added {} as a folder of {} layers. Each can be changed, masks and all.", recipe.name, recipe.parts.len()), self.now));
@@ -5534,7 +5608,7 @@ impl UmberApp {
         let rgba: Vec<u8> = sel.bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
         layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
         layer.mask_invert = false;
-        set.dirty = true;
+        set.touch();
     }
 
     // ---------------------------------------------------------------- copy and paste
@@ -5669,7 +5743,7 @@ impl UmberApp {
             let label = self.step_label("Deleted the selection", set, false);
             self.history.push_as(label, Change::Pixels { set, tiles });
         }
-        self.sets[set].dirty = true;
+        self.sets[set].touch();
     }
 
     /// Put down what was copied, over the spot it came from, as a decal laid on from the view:
@@ -6067,7 +6141,7 @@ impl UmberApp {
                 let view = copy.view(self.model_size() * 2.0);
                 self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]);
             }
-            self.sets[set].dirty = true;
+            self.sets[set].touch();
         }
         if let Some(st) = self.decal.as_mut() {
             st.painted = now;
@@ -6126,7 +6200,7 @@ impl UmberApp {
         }
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
         if let Some(set) = self.sets.get_mut(st.set) {
-            set.dirty = true;
+            set.touch();
         }
     }
 
@@ -7331,7 +7405,7 @@ impl UmberApp {
             let label = self.step_label("Fill", set, false);
             self.history.push_as(label, Change::Pixels { set, tiles });
         }
-        self.sets[set].dirty = true;
+        self.sets[set].touch();
         // Laid over everything (not inside a selection), it can be moved, sized and turned again.
         if self.sets[set].selection.is_none()
             && let Some(t) = paint.texture
@@ -7476,7 +7550,7 @@ impl UmberApp {
         }
         self.brush_engine.set_texture(&brush_texture);
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
-        self.sets[set].dirty = true;
+        self.sets[set].touch();
     }
 
     fn add_layer(&mut self, fill: bool) {
@@ -8185,7 +8259,7 @@ impl UmberApp {
                     let before = s.baked_ao;
                     widgets::chip(ui, "Occlusion in the material", &mut s.baked_ao).on_hover_text("Darken creases and corners in the material and its exported maps");
                     if before != s.baked_ao {
-                        s.dirty = true;
+                        s.touch();
                     }
                 }
             }
@@ -10177,6 +10251,12 @@ impl eframe::App for UmberApp {
         pal().ground.to_normalized_gamma_f32()
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(bench) = &mut self.bench {
+            raw.events.append(&mut bench.events);
+        }
+    }
+
     fn on_exit(&mut self) {
         // A change made just before closing, still inside its settling time.
         if let Ok(brush) = serde_json::to_value(&self.brush) {
@@ -10214,6 +10294,19 @@ impl eframe::App for UmberApp {
         self.poll_high_poly(&ctx);
         self.poll_weathering();
         self.previews_this_frame = 0;
+        if GPU_TROUBLE.lock().unwrap_or_else(|p| p.into_inner()).take().is_some() {
+            self.toast = Some((
+                "Video memory is full, so that last change may not have gone through. Save your work, then a smaller texture size (or fewer layers) will give it room.".into(),
+                now,
+            ));
+        }
+        if let Some(mut bench) = self.bench.take() {
+            if bench.tick(self, &ctx) {
+                self.bench = Some(bench);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         // UMBER_PREVIEW_SHEET=out.png: every starter material as a ball, in one picture, then
         // close. For looking materials over at a useful size.
         if let Ok(out) = std::env::var("UMBER_PREVIEW_SHEET") {
@@ -10303,6 +10396,9 @@ impl eframe::App for UmberApp {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Set when the GPU ran out of memory, for the next frame to say so.
+static GPU_TROUBLE: std::sync::Mutex<Option<()>> = std::sync::Mutex::new(None);
 
 /// Umber's window, handed to file pickers so the desktop keeps them above it.
 #[derive(Clone, Copy)]

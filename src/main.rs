@@ -9,6 +9,7 @@ mod camera;
 mod commands;
 mod decal;
 mod decal_library;
+mod disk_cache;
 mod export;
 mod fbx;
 mod formats;
@@ -44,6 +45,11 @@ mod widgets;
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
     let mut options = WgpuConfiguration::default();
+    // The benchmark runs flat out, so frame times are throughput and the GPU isn't idling at
+    // its lowest clocks between frames.
+    if std::env::var_os("UMBER_BENCH").is_some() {
+        options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+    }
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
@@ -69,6 +75,7 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    let _ = app::STARTED.set(std::time::Instant::now());
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("umber=info,wgpu=warn"))
         .init();
 

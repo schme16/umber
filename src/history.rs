@@ -283,7 +283,7 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
                     let back = (std::mem::replace(&mut s.layers, layers), s.selected);
                     s.selected = selected.min(s.layers.len().saturating_sub(1));
                     s.committed = s.layers.clone();
-                    s.dirty = true;
+                    s.touch();
                     // A selection is drawn in a UV layout, so it can't follow a new one.
                     s.selection = None;
                     s.bakes = None;
@@ -307,7 +307,7 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
         }
         Change::Pixels { set, tiles } => {
             let back = tiles.restore(device, queue);
-            sets[set].dirty = true;
+            sets[set].touch();
             (set, Change::Pixels { set, tiles: back })
         }
         Change::Selection { set, before } => {

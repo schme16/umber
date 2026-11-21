@@ -126,6 +126,7 @@ pub struct Lighting {
     pub floor: (Vec3, f32),
 }
 
+#[derive(Clone)]
 pub struct FrameParams {
     pub view: Mat4,
     pub proj: Mat4,
