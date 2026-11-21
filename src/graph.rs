@@ -30,6 +30,76 @@ pub enum Node {
     /// Stretch a value so `low` becomes 0 and `high` becomes 1.
     Levels { low: f32, high: f32 },
     Invert,
+    /// Cells round scattered points: distance to the nearest, the edges between, a number
+    /// for each cell. After Material Maker's Voronoi.
+    Voronoi { scale: u32, seed: u32 },
+    /// A and B combined the way a paint program's layer modes do.
+    Blend(BlendMode),
+    /// In, pushed about by the slope of By.
+    Warp { amount: f32 },
+    /// In, softened.
+    Blur { radius: f32 },
+    /// A value turned into colour between two (a gradient map).
+    Colourise { dark: [u8; 3], light: [u8; 3] },
+    /// Copies of In dotted over the square, `count` across, each moved, turned and sized a little.
+    Scatter { count: u32, size: f32, jitter: f32, seed: u32 },
+}
+
+/// How Blend combines A and B.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum BlendMode {
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    Subtract,
+    Difference,
+    Darken,
+    Lighten,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 8] = [BlendMode::Multiply, BlendMode::Screen, BlendMode::Overlay, BlendMode::Add, BlendMode::Subtract, BlendMode::Difference, BlendMode::Darken, BlendMode::Lighten];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BlendMode::Multiply => "Multiply",
+            BlendMode::Screen => "Screen",
+            BlendMode::Overlay => "Overlay",
+            BlendMode::Add => "Add",
+            BlendMode::Subtract => "Subtract",
+            BlendMode::Difference => "Difference",
+            BlendMode::Darken => "Darken",
+            BlendMode::Lighten => "Lighten",
+        }
+    }
+
+    fn apply(self, a: f32, b: f32) -> f32 {
+        match self {
+            BlendMode::Multiply => a * b,
+            BlendMode::Screen => 1.0 - (1.0 - a) * (1.0 - b),
+            BlendMode::Overlay => if a < 0.5 { 2.0 * a * b } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - b) },
+            BlendMode::Add => (a + b).min(1.0),
+            BlendMode::Subtract => (a - b).max(0.0),
+            BlendMode::Difference => (a - b).abs(),
+            BlendMode::Darken => a.min(b),
+            BlendMode::Lighten => a.max(b),
+        }
+    }
+
+    /// The same in GLSL, of vec3s `a` and `b`.
+    fn glsl(self, a: &str, b: &str) -> String {
+        match self {
+            BlendMode::Multiply => format!("{a} * {b}"),
+            BlendMode::Screen => format!("1.0 - (1.0 - {a}) * (1.0 - {b})"),
+            BlendMode::Overlay => format!("mix(2.0 * {a} * {b}, 1.0 - 2.0 * (1.0 - {a}) * (1.0 - {b}), step(0.5, {a}))"),
+            BlendMode::Add => format!("min({a} + {b}, vec3(1.0))"),
+            BlendMode::Subtract => format!("max({a} - {b}, vec3(0.0))"),
+            BlendMode::Difference => format!("abs({a} - {b})"),
+            BlendMode::Darken => format!("min({a}, {b})"),
+            BlendMode::Lighten => format!("max({a}, {b})"),
+        }
+    }
 }
 
 impl Node {
@@ -44,7 +114,23 @@ impl Node {
             Node::Mix,
             Node::Levels { low: 0.3, high: 0.7 },
             Node::Invert,
+            Node::Voronoi { scale: 8, seed: 1 },
+            Node::Blend(BlendMode::Multiply),
+            Node::Warp { amount: 0.1 },
+            Node::Blur { radius: 0.01 },
+            Node::Colourise { dark: [40, 30, 24], light: [220, 190, 140] },
+            Node::Scatter { count: 6, size: 0.6, jitter: 0.5, seed: 1 },
         ]
+    }
+
+    /// Which part of the Add node menu it's under.
+    pub fn group(&self) -> &'static str {
+        match self {
+            Node::Colour(_) | Node::Value(_) | Node::Output => "Inputs",
+            Node::Noise { .. } | Node::Voronoi { .. } | Node::Pattern(_) | Node::Material(_) => "Generators",
+            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Blur { .. } | Node::Warp { .. } => "Adjust",
+            Node::Mix | Node::Blend(_) | Node::Scatter { .. } => "Combine",
+        }
     }
 
     pub fn name(&self) -> String {
@@ -58,6 +144,12 @@ impl Node {
             Node::Mix => "Mix".into(),
             Node::Levels { .. } => "Levels".into(),
             Node::Invert => "Invert".into(),
+            Node::Voronoi { .. } => "Voronoi".into(),
+            Node::Blend(m) => format!("Blend: {}", m.name()),
+            Node::Warp { .. } => "Warp".into(),
+            Node::Blur { .. } => "Blur".into(),
+            Node::Colourise { .. } => "Colourise".into(),
+            Node::Scatter { .. } => "Scatter".into(),
         }
     }
 
@@ -65,7 +157,10 @@ impl Node {
         match self {
             Node::Output => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
             Node::Mix => &[("A", Kind::Colour), ("B", Kind::Colour), ("Factor", Kind::Value)],
-            Node::Levels { .. } | Node::Invert => &[("In", Kind::Value)],
+            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } => &[("In", Kind::Value)],
+            Node::Blend(_) => &[("A", Kind::Colour), ("B", Kind::Colour), ("Amount", Kind::Value)],
+            Node::Warp { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
+            Node::Blur { .. } | Node::Scatter { .. } => &[("In", Kind::Colour)],
             _ => &[],
         }
     }
@@ -73,7 +168,8 @@ impl Node {
     pub fn outputs(&self) -> &'static [(&'static str, Kind)] {
         match self {
             Node::Output => &[],
-            Node::Colour(_) | Node::Mix => &[("Colour", Kind::Colour)],
+            Node::Colour(_) | Node::Mix | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::Colourise { .. } | Node::Scatter { .. } => &[("Colour", Kind::Colour)],
+            Node::Voronoi { .. } => &[("Distance", Kind::Value), ("Edges", Kind::Value), ("Cells", Kind::Value)],
             Node::Value(_) | Node::Noise { .. } | Node::Levels { .. } | Node::Invert => &[("Value", Kind::Value)],
             Node::Pattern(_) => &[("Colour", Kind::Colour), ("Height", Kind::Value), ("Roughness", Kind::Value)],
             Node::Material(_) => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
@@ -89,6 +185,8 @@ impl Node {
             (Node::Output, 3) => Val::V(0.5),
             (Node::Mix, 0) => Val::C([0.0; 3]),
             (Node::Mix, 1) => Val::C([1.0; 3]),
+            (Node::Blend(_), 2) => Val::V(1.0),
+            (Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. }, 0) => Val::C([0.5; 3]),
             _ => Val::V(0.5),
         }
     }
@@ -260,6 +358,8 @@ impl Graph {
 
     fn eval(&self, node: usize, out: usize, p: Vec2, sources: &[Option<Pixels>], depth: u32) -> Val {
         let input = |i: usize| self.input(node, i, p, sources, depth);
+        // An input read somewhere else, for nodes that move or soften what comes in.
+        let input_at = |i: usize, q: Vec2| self.input(node, i, Vec2::new(q.x.rem_euclid(1.0), q.y.rem_euclid(1.0)), sources, depth);
         match &self.nodes[node].node {
             Node::Output => Val::V(0.0),
             Node::Colour(c) => Val::C(c.map(|v| v as f32 / 255.0)),
@@ -287,6 +387,73 @@ impl Graph {
             }
             Node::Levels { low, high } => Val::V(((input(0).value() - low) / (high - low).max(1e-4)).clamp(0.0, 1.0)),
             Node::Invert => Val::V(1.0 - input(0).value()),
+            Node::Voronoi { scale, seed } => {
+                let (f1, f2, id) = cells(p, (*scale).max(1) as i32, *seed);
+                Val::V(match out {
+                    0 => (f1 * 1.4).min(1.0),
+                    1 => ((f2 - f1) * 3.0).min(1.0),
+                    _ => id,
+                })
+            }
+            Node::Blend(mode) => {
+                let (a, b, f) = (input(0).colour(), input(1).colour(), input(2).value().clamp(0.0, 1.0));
+                Val::C([0, 1, 2].map(|k| a[k] + (mode.apply(a[k], b[k]) - a[k]) * f))
+            }
+            Node::Warp { amount } => {
+                // The slope of By, from a step either side.
+                // Measured over a wide step, so it follows By's shape rather than its grain.
+                let e = 1.0 / 48.0;
+                let by = |q: Vec2| input_at(1, q).value();
+                let slope = Vec2::new(by(p + Vec2::X * e) - by(p - Vec2::X * e), by(p + Vec2::Y * e) - by(p - Vec2::Y * e)) / (2.0 * e);
+                input_at(0, p - slope * *amount * 0.01)
+            }
+            Node::Blur { radius } => {
+                // Twelve samples round two rings and the middle.
+                let mut sum = input(0).colour();
+                let mut n = 1.0;
+                for ring in [0.5f32, 1.0] {
+                    for k in 0..6 {
+                        let a = (k as f32 + ring) / 6.0 * std::f32::consts::TAU;
+                        let c = input_at(0, p + Vec2::from_angle(a) * *radius * ring).colour();
+                        sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+                        n += 1.0;
+                    }
+                }
+                Val::C(sum.map(|v| v / n))
+            }
+            Node::Colourise { dark, light } => {
+                let t = input(0).value().clamp(0.0, 1.0);
+                Val::C([0, 1, 2].map(|k| (dark[k] as f32 + (light[k] as f32 - dark[k] as f32) * t) / 255.0))
+            }
+            Node::Scatter { count, size, jitter, seed } => {
+                // The cell this point is in and its neighbours: each holds one copy, the last
+                // drawn (the brightest) wins where they overlap.
+                let n = (*count).max(1) as i32;
+                let q = p * n as f32;
+                let (ix, iy) = (q.x.floor() as i32, q.y.floor() as i32);
+                let mut best: Option<[f32; 3]> = None;
+                let mut best_v = -1.0f32;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (cx, cy) = (ix + dx, iy + dy);
+                        let (wx, wy) = (cx.rem_euclid(n), cy.rem_euclid(n));
+                        let h = |k: u32| crate::brush_texture::hash(wx, wy, seed.wrapping_add(k));
+                        let centre = Vec2::new(cx as f32 + 0.5 + (h(0) - 0.5) * *jitter, cy as f32 + 0.5 + (h(1) - 0.5) * *jitter);
+                        let scale = (*size * (1.0 - 0.5 * *jitter * h(2))).max(0.02);
+                        let turn = Vec2::from_angle(-h(3) * std::f32::consts::TAU * *jitter);
+                        let local = turn.rotate(q - centre) / scale;
+                        if local.x.abs() > 0.5 || local.y.abs() > 0.5 {
+                            continue;
+                        }
+                        let c = input_at(0, local + Vec2::splat(0.5)).colour();
+                        let v = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                        if v > best_v {
+                            (best, best_v) = (Some(c), v);
+                        }
+                    }
+                }
+                Val::C(best.unwrap_or([0.0; 3]))
+            }
         }
     }
 }
@@ -446,6 +613,45 @@ impl Graph {
                 Node::Invert => {
                     let _ = writeln!(body, "\tfloat n{n}_0 = 1.0 - {};", input(n, 0, Kind::Value));
                 }
+                Node::Blend(mode) => {
+                    let (a, b) = (format!("({})", input(n, 0, Kind::Colour)), format!("({})", input(n, 1, Kind::Colour)));
+                    let _ = writeln!(body, "\tvec3 n{n}_0 = mix({a}, {}, clamp({}, 0.0, 1.0));", mode.glsl(&a, &b), input(n, 2, Kind::Value));
+                }
+                Node::Colourise { dark, light } => {
+                    let f = |c: &[u8; 3]| format!("vec3({:.3}, {:.3}, {:.3})", c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+                    let _ = writeln!(uniforms, "uniform vec3 dark_{n} : source_color = {};\nuniform vec3 light_{n} : source_color = {};", f(dark), f(light));
+                    let _ = writeln!(body, "\tvec3 n{n}_0 = mix(dark_{n}, light_{n}, clamp({}, 0.0, 1.0));", input(n, 0, Kind::Value));
+                }
+                Node::Voronoi { .. } | Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. } => {
+                    // Everything feeding it drawn into a small tiling image with it, sampled in place.
+                    let size = 512;
+                    let mut sub = self.clone();
+                    sub.links.retain(|l| l.to.0 != out);
+                    let outputs = node.outputs();
+                    for (k, (_, kind)) in outputs.iter().enumerate() {
+                        let to = if *kind == Kind::Colour { 0 } else { [0, 1, 2][k.min(2)] };
+                        sub.links.push(Link { from: (n, k), to: (out, to) });
+                    }
+                    let px = sub.render(size);
+                    let file = format!("{base}_{n}.png");
+                    let surface_file = format!("{base}_{n}_surface.png");
+                    image::RgbaImage::from_raw(size, size, px.colour.rgba.clone()).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&file))?;
+                    image::RgbaImage::from_raw(size, size, px.height.rgba.clone()).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&surface_file))?;
+                    files.push(dir.join(&file));
+                    files.push(dir.join(&surface_file));
+                    let _ = writeln!(uniforms, "uniform sampler2D baked_{n} : source_color, repeat_enable, filter_linear_mipmap;\nuniform sampler2D baked_surface_{n} : repeat_enable, filter_linear_mipmap;");
+                    if outputs.len() == 1 {
+                        let _ = writeln!(body, "\tvec3 n{n}_0 = texture(baked_{n}, uv).rgb;");
+                    } else {
+                        // Distance in colour, edges in roughness, cells in metal.
+                        let _ = writeln!(body, "\tfloat n{n}_0 = texture(baked_{n}, uv).r;\n\tfloat n{n}_1 = texture(baked_surface_{n}, uv).g;\n\tfloat n{n}_2 = texture(baked_surface_{n}, uv).b;");
+                    }
+                    for (param, f) in [(format!("baked_{n}"), &file), (format!("baked_surface_{n}"), &surface_file)] {
+                        let _ = writeln!(tres_ext, "[ext_resource type=\"Texture2D\" path=\"{f}\" id=\"{ext_id}\"]");
+                        let _ = writeln!(tres_params, "shader_parameter/{param} = ExtResource(\"{ext_id}\")");
+                        ext_id += 1;
+                    }
+                }
             }
         }
         let shader = format!(
@@ -495,5 +701,97 @@ mod shader_tests {
         // Brass (colour, surface) and noise (colour, surface), then the shader and material.
         assert_eq!(files.len(), 6);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Scattered cells that tile, `n` across: distance to the nearest centre and to the next (as
+/// fractions of a cell), and a number 0..1 for the nearest.
+fn cells(p: Vec2, n: i32, seed: u32) -> (f32, f32, f32) {
+    let q = p * n as f32;
+    let (ix, iy) = (q.x.floor() as i32, q.y.floor() as i32);
+    let (mut f1, mut f2, mut id) = (f32::MAX, f32::MAX, 0.0);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (cx, cy) = (ix + dx, iy + dy);
+            let (wx, wy) = (cx.rem_euclid(n), cy.rem_euclid(n));
+            let h = |k: u32| crate::brush_texture::hash(wx, wy, seed.wrapping_add(k));
+            let c = Vec2::new(cx as f32 + 0.1 + 0.8 * h(0), cy as f32 + 0.1 + 0.8 * h(1));
+            let d = (q - c).length();
+            if d < f1 {
+                (f2, f1, id) = (f1, d, h(2));
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+    }
+    (f1, f2, id)
+}
+
+#[cfg(test)]
+mod new_node_tests {
+    use super::*;
+
+    fn chain(nodes: Vec<Node>, links: Vec<((usize, usize), (usize, usize))>) -> Graph {
+        let mut g = Graph { nodes: nodes.into_iter().map(|node| Placed { node, at: [0.0; 2] }).collect(), links: Vec::new() };
+        g.nodes.push(Placed { node: Node::Output, at: [0.0; 2] });
+        for (from, to) in links {
+            g.links.push(Link { from, to });
+        }
+        g
+    }
+
+    /// Small demo graphs for the new nodes: `UMBER_NODE_SHEET=out.png` draws them side by side,
+    /// and `UMBER_SHADER_DIR=dir` writes one using every new node as a Godot shader.
+    pub fn demos() -> Vec<(&'static str, Graph)> {
+        let out = |n: usize| n; // the output is the last node
+        vec![
+            ("Voronoi edges, colourised", chain(vec![Node::Voronoi { scale: 8, seed: 3 }, Node::Colourise { dark: [30, 26, 22], light: [200, 170, 120] }], vec![((0, 1), (1, 0)), ((1, 0), (out(2), 0)), ((0, 1), (out(2), 3))])),
+            ("Bricks warped by noise", chain(vec![Node::Pattern(crate::generators::Kind::Bricks.starter()), Node::Noise { scale: 3, detail: 3, seed: 5 }, Node::Warp { amount: 0.6 }], vec![((0, 0), (2, 0)), ((1, 0), (2, 1)), ((2, 0), (out(3), 0))])),
+            ("Hexagons blurred", chain(vec![Node::Pattern(crate::generators::Kind::Hexagons.starter()), Node::Blur { radius: 0.02 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("A dot scattered", chain(vec![Node::Pattern(crate::generators::Generator { count: 1, gap: 0.3, ..crate::generators::Kind::Dots.starter() }), Node::Scatter { count: 5, size: 0.7, jitter: 0.8, seed: 2 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("Rust multiplied by Voronoi", chain(vec![Node::Material(crate::materials::Material::Rust), Node::Voronoi { scale: 6, seed: 9 }, Node::Blend(BlendMode::Multiply)], vec![((0, 0), (2, 0)), ((1, 0), (2, 1)), ((2, 0), (out(3), 0)), ((0, 1), (out(3), 1))])),
+        ]
+    }
+
+    #[test]
+    fn new_nodes_render() {
+        for (name, g) in demos() {
+            let px = g.render(64);
+            let c: Vec<u8> = px.colour.rgba.chunks_exact(4).map(|c| c[0]).collect();
+            let (lo, hi) = (*c.iter().min().unwrap(), *c.iter().max().unwrap());
+            assert!(hi - lo > 20, "{name} draws something with some contrast ({lo}..{hi})");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn node_sheet() {
+        if let Ok(out) = std::env::var("UMBER_NODE_SHEET") {
+            let gs = demos();
+            let mut sheet = image::RgbImage::new(260 * gs.len() as u32, 256);
+            for (k, (_, g)) in gs.iter().enumerate() {
+                let px = g.render(256);
+                for (i, c) in px.colour.rgba.chunks_exact(4).enumerate() {
+                    sheet.put_pixel(260 * k as u32 + (i % 256) as u32, (i / 256) as u32, image::Rgb([c[0], c[1], c[2]]));
+                }
+            }
+            sheet.save(out).unwrap();
+        }
+        if let Ok(dir) = std::env::var("UMBER_SHADER_DIR") {
+            // Every new node in one graph.
+            let g = chain(
+                vec![
+                    Node::Voronoi { scale: 8, seed: 3 },
+                    Node::Colourise { dark: [30, 26, 22], light: [200, 170, 120] },
+                    Node::Pattern(crate::generators::Kind::Bricks.starter()),
+                    Node::Warp { amount: 0.5 },
+                    Node::Blur { radius: 0.01 },
+                    Node::Scatter { count: 4, size: 0.6, jitter: 0.5, seed: 1 },
+                    Node::Blend(BlendMode::Overlay),
+                ],
+                vec![((0, 1), (1, 0)), ((2, 0), (3, 0)), ((0, 0), (3, 1)), ((3, 0), (4, 0)), ((4, 0), (5, 0)), ((1, 0), (6, 0)), ((5, 0), (6, 1)), ((6, 0), (7, 0)), ((0, 2), (7, 1))],
+            );
+            g.write_godot_shader(std::path::Path::new(&dir), "new nodes").unwrap();
+        }
     }
 }

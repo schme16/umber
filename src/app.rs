@@ -7931,18 +7931,25 @@ impl UmberApp {
         let (mut save_open, mut save_now, mut save_cancel) = (false, false, false);
         let mut connect = None;
         let mut unplug = None;
-        egui::Area::new(egui::Id::unique("graph editor")).order(Order::Foreground).fixed_pos(area.min).show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("graph editor")).order(Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(area.width() - 24.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Material graph").font(theme::semibold(15.0)));
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Add").color(TEXT_3));
-                    for (k, n) in graph::Node::palette().into_iter().enumerate() {
-                        if widgets::button(ui, &n.name(), false, 26.0).clicked() {
-                            add = Some(k);
+                    // Every kind of node, by what it does, in one menu that has room to grow.
+                    ui.menu_button(egui::RichText::new("Add node").font(theme::medium(13.0)), |ui| {
+                        let palette = graph::Node::palette();
+                        for group in ["Inputs", "Generators", "Adjust", "Combine"] {
+                            ui.label(egui::RichText::new(group).color(TEXT_3).size(12.0));
+                            for (k, n) in palette.iter().enumerate().filter(|(_, n)| n.group() == group) {
+                                if ui.button(n.name()).clicked() {
+                                    add = Some(k);
+                                    ui.close();
+                                }
+                            }
                         }
-                    }
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         back = widgets::button(ui, "Library", false, 26.0).on_hover_text("Back to the starter materials").clicked();
                     });
@@ -8037,6 +8044,43 @@ impl UmberApp {
                                     }
                                 }
                                 graph::Node::Mix | graph::Node::Invert => {}
+                                graph::Node::Voronoi { scale, seed } => {
+                                    ui.add(egui::Slider::new(scale, 1..=32).text("cells"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Blend(mode) => {
+                                    egui::ComboBox::from_id_salt(("graph_blend", i)).selected_text(mode.name()).width(w - 24.0).show_ui(ui, |ui| {
+                                        for k in graph::BlendMode::ALL {
+                                            ui.selectable_value(mode, k, k.name());
+                                        }
+                                    });
+                                }
+                                graph::Node::Warp { amount } => {
+                                    ui.add(egui::Slider::new(amount, 0.0..=1.0).text("amount"));
+                                }
+                                graph::Node::Blur { radius } => {
+                                    ui.add(egui::Slider::new(radius, 0.0..=0.05).text("radius"));
+                                }
+                                graph::Node::Colourise { dark, light } => {
+                                    ui.horizontal(|ui| {
+                                        for c in [dark, light] {
+                                            let mut col = Color32::from_rgb(c[0], c[1], c[2]);
+                                            if widgets::colour_button(ui, &mut col) {
+                                                *c = [col.r(), col.g(), col.b()];
+                                            }
+                                        }
+                                    });
+                                }
+                                graph::Node::Scatter { count, size, jitter, seed } => {
+                                    ui.add(egui::Slider::new(count, 1..=24).text("across"));
+                                    ui.add(egui::Slider::new(size, 0.1..=1.0).text("size"));
+                                    ui.add(egui::Slider::new(jitter, 0.0..=1.0).text("jitter"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
                             }
                         });
                     });
