@@ -60,6 +60,8 @@ const TILE: u32 = 256u;
 @group(0) @binding(4) var base_color: texture_2d<f32>;
 @group(0) @binding(5) var base_mat: texture_2d<f32>;
 @group(0) @binding(6) var base_cov: texture_2d<f32>;
+// Alpha (red) and its coverage (green) as they were when the stroke began.
+@group(0) @binding(16) var base_extra: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> tiles: array<atomic<u32>>;
 @group(0) @binding(8) var brush_colour: texture_2d<f32>;
 @group(0) @binding(9) var brush_height: texture_2d<f32>;
@@ -425,6 +427,7 @@ struct LayerOut {
     @location(0) color: vec4<f32>,
     @location(1) mat: vec4<f32>,
     @location(2) cov: vec4<f32>,
+    @location(3) extra: vec4<f32>,
 };
 
 /// Paint layers: colour with its coverage in alpha, material values, material coverage.
@@ -447,12 +450,16 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let bv = textureLoad(base_cov, texel, 0);
     var o: LayerOut;
     // Glow: its amount in the material's fourth channel, its coverage in the coverage's.
+    // Alpha: its value and coverage in the extra texture's red and green.
     let glow_on = s.shift.z;
+    let alpha_on = s.shift.w;
+    let bx = textureLoad(base_extra, texel, 0);
     if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
         o.mat = bm;
         o.cov = vec4<f32>(bv.xyz * (vec3<f32>(1.0) - a.yzw), bv.w * (1.0 - clamp(m * glow_on, 0.0, 1.0)));
+        o.extra = vec4<f32>(bx.r, bx.g * (1.0 - clamp(m * alpha_on, 0.0, 1.0)), bx.ba);
         return o;
     }
     // Where the texture is see-through, the brush lays nothing down.
@@ -473,6 +480,11 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let gv = (s.material.w * ga + bm.w * bv.w * (1.0 - ga)) / max(gc, 1e-5);
     o.mat = vec4<f32>(select(bm.xyz, mv, cv > vec3<f32>(0.0)), select(bm.w, gv, gc > 0.0));
     o.cov = vec4<f32>(cv, gc);
+    // The texture's own see-through parts don't paint alpha either.
+    let xa = clamp(m * k.colour.a * alpha_on, 0.0, 1.0);
+    let xc = xa + bx.g * (1.0 - xa);
+    let xv = (s.colour.a * xa + bx.r * bx.g * (1.0 - xa)) / max(xc, 1e-5);
+    o.extra = vec4<f32>(select(bx.r, xv, xc > 0.0), xc, bx.ba);
     return o;
 }
 

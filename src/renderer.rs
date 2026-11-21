@@ -298,6 +298,7 @@ impl ViewportRenderer {
                 texture_entry(3),
                 texture_entry(4),
                 texture_entry(5),
+                texture_entry(6),
             ],
         });
 
@@ -594,6 +595,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(set.normal_view()) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(overlay.unwrap_or(&self.no_overlay)) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(selection.unwrap_or(&self.no_overlay)) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(set.extra_view()) },
             ],
         })
     }

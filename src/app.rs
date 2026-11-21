@@ -208,6 +208,9 @@ struct BrushSettings {
     /// The brush paints glow: light of the paint's own colour, `glow` strong (0 to 1).
     paint_glow: bool,
     glow: f32,
+    /// The brush paints alpha: how solid the surface is, `alpha` (0 see-through, 1 solid).
+    paint_alpha: bool,
+    alpha: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -294,6 +297,8 @@ impl Default for BrushSettings {
             paint_metal: false,
             paint_glow: false,
             glow: 1.0,
+            paint_alpha: false,
+            alpha: 0.0,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -2437,6 +2442,7 @@ impl UmberApp {
             Cmd::PaintMetal => b.paint_metal,
             Cmd::PaintHeight => b.paint_height,
             Cmd::PaintGlow => b.paint_glow,
+            Cmd::PaintAlpha => b.paint_alpha,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -2466,6 +2472,7 @@ impl UmberApp {
                 | Cmd::PaintMetal
                 | Cmd::PaintHeight
                 | Cmd::PaintGlow
+                | Cmd::PaintAlpha
                 | Cmd::DecalPicture
                 | Cmd::Frame
                 | Cmd::CameraSettings
@@ -2675,6 +2682,7 @@ impl UmberApp {
             Cmd::PaintMetal => self.brush.paint_metal = !self.brush.paint_metal,
             Cmd::PaintHeight => self.brush.paint_height = !self.brush.paint_height,
             Cmd::PaintGlow => self.brush.paint_glow = !self.brush.paint_glow,
+            Cmd::PaintAlpha => self.brush.paint_alpha = !self.brush.paint_alpha,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
@@ -3852,6 +3860,7 @@ impl UmberApp {
             material: [b.rough, b.metal, b.height],
             channels: [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height],
             glow: b.paint_glow.then_some(b.glow),
+            alpha: b.paint_alpha.then_some(b.alpha),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -4890,6 +4899,7 @@ impl UmberApp {
             material: [0.5; 3],
             channels: [true; 4],
             glow: None,
+            alpha: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -6139,12 +6149,21 @@ impl UmberApp {
                         });
                     }
                     // Glow: light of the paint's own colour, for lamps, screens, lava and runes.
+                    // Alpha: how solid the surface stays, for cutting out leaves, fences, holes.
                     if !decal {
                         let b = &mut self.brush;
                         ui.add_enabled_ui(b.paint_glow, |ui| {
                             labelled_slider(ui, "Glow", &mut b.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("How brightly the paint gives off light of its own colour")
                                 .on_disabled_hover_text("Turn on Glow in the brush bar to paint it");
+                        });
+                        ui.add_enabled_ui(b.paint_alpha, |ui| {
+                            labelled_slider(ui, "Alpha", &mut b.alpha, 0.0..=1.0, w, |v| match v {
+                                v if v < 0.5 => format!("{v:.2} cut away"),
+                                v => format!("{v:.2} solid"),
+                            })
+                            .on_hover_text("How solid the paint leaves the surface: below a half it's cut away, for leaves, fences, grilles and holes")
+                            .on_disabled_hover_text("Turn on Alpha in the brush bar to paint it");
                         });
                     }
                 });
@@ -6862,6 +6881,7 @@ impl UmberApp {
         widgets::chip(ui, "Metal", &mut self.brush.paint_metal).on_hover_text("This brush paints metalness");
         widgets::chip(ui, "Height", &mut self.brush.paint_height).on_hover_text("This brush paints height (bumps)");
         widgets::chip(ui, "Glow", &mut self.brush.paint_glow).on_hover_text(self.tip(Cmd::PaintGlow));
+        widgets::chip(ui, "Alpha", &mut self.brush.paint_alpha).on_hover_text(self.tip(Cmd::PaintAlpha));
     }
 
     /// Pressure curve settings, opened from the curve thumbnail in the brush bar.

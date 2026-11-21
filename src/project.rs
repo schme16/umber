@@ -8,7 +8,8 @@
 //!   source file. Vertices then indices, little-endian, counts in `project.json`.
 //! - per paint layer `sets/<set>/<layer>/`: `colour.png` (8-bit, sRGB, coverage in alpha),
 //!   `material.rgba16f` (raw half floats: roughness, metalness, height; kept exact) and
-//!   `coverage.png`; per mask, `mask.png` (greyscale).
+//!   `coverage.png`, and `alpha.png` (alpha in red, its coverage in green); per mask,
+//!   `mask.png` (greyscale).
 //!
 //! Saving copies every texture into staging buffers on the GPU in one go, which is instant and
 //! keeps the snapshot consistent however the brush carries on, then a worker reads them back,
@@ -179,6 +180,7 @@ impl PlacedInfo {
                 material: self.material,
                 channels: self.channels,
                 glow: None,
+                alpha: None,
                 hardness: self.hardness,
                 fill_opacity: self.fill_opacity,
                 texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2] }),
@@ -367,10 +369,11 @@ impl Snapshot {
             for (l, layer) in set.layers.iter().enumerate() {
                 let dir = format!("sets/{s}/{l}");
                 if let Some(px) = &layer.pixels {
-                    let [(colour, cb), (mat, mb), (cov, vb)] = px.textures();
+                    let [(colour, cb), (mat, mb), (cov, vb), (extra, xb)] = px.textures();
                     textures.push(Readback::start(device, &mut enc, colour, cb, format!("{dir}/colour.png"), Encoding::Rgba8Png));
                     textures.push(Readback::start(device, &mut enc, mat, mb, format!("{dir}/material.rgba16f"), Encoding::Raw));
                     textures.push(Readback::start(device, &mut enc, cov, vb, format!("{dir}/coverage.png"), Encoding::Rgba8Png));
+                    textures.push(Readback::start(device, &mut enc, extra, xb, format!("{dir}/alpha.png"), Encoding::Rgba8Png));
                 }
                 if let Some(mask) = &layer.mask {
                     textures.push(Readback::start(device, &mut enc, &mask.texture, 4, format!("{dir}/mask.png"), Encoding::RedPng));
@@ -542,8 +545,8 @@ struct LoadedSet {
 
 struct LoadedLayer {
     info: LayerInfo,
-    /// Colour, material, coverage.
-    pixels: Option<[Vec<u8>; 3]>,
+    /// Colour, material, coverage, alpha.
+    pixels: Option<[Vec<u8>; 4]>,
     /// RGBA8, the mask in red.
     mask: Option<Vec<u8>>,
 }
@@ -605,7 +608,13 @@ pub fn read(path: &Path) -> Result<Loaded> {
                 let material = entry_bytes(&mut zip, &format!("{dir}/material.rgba16f"))?;
                 let coverage = png_entry(&mut zip, &format!("{dir}/coverage.png"), false, set_size)?;
                 ensure!(material.len() == texels * 8, "layer {} in {} is damaged", info.name, display_name(path));
-                Some([colour, material, coverage])
+                // Alpha came later: a project from before it has none painted.
+                let alpha = if zip.by_name(&format!("{dir}/alpha.png")).is_ok() {
+                    png_entry(&mut zip, &format!("{dir}/alpha.png"), false, set_size)?
+                } else {
+                    vec![0u8; texels * 4]
+                };
+                Some([colour, material, coverage, alpha])
             } else {
                 None
             };
@@ -657,8 +666,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, siz
         ),
         (None, pixels) => {
             let mut layer = Layer::paint(device, info.name, size);
-            if let Some([c, m, v]) = pixels {
-                layer.pixels = Some(std::rc::Rc::new(PaintPixels::upload(device, queue, size, [&c, &m, &v])));
+            if let Some([c, m, v, x]) = pixels {
+                layer.pixels = Some(std::rc::Rc::new(PaintPixels::upload(device, queue, size, [&c, &m, &v, &x])));
             }
             layer
         }
@@ -799,9 +808,10 @@ mod tests {
             [h[0], h[1], h[0], h[1], 0, 0x3c, 0, 0x3c]
         }).collect();
         let coverage: Vec<u8> = (0..texels * 4).map(|i| (i * 13 % 256) as u8).collect();
+        let alpha: Vec<u8> = (0..texels * 4).map(|i| (i * 11 % 253) as u8).collect();
         let mask: Vec<u8> = (0..texels).flat_map(|i| [(i % 256) as u8, 255, 255, 255]).collect();
         let mut paint = Layer::paint(&device, "Rust", n);
-        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage])));
+        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &alpha])));
         paint.mask = Some(std::rc::Rc::new(Mask::upload(&device, &queue, n, &mask)));
         paint.mask_invert = true;
         paint.blend = BlendMode::Overlay;
@@ -858,6 +868,7 @@ mod tests {
         assert!(mat_back == material, "material changed");
         assert_eq!(f16_to_f32(mat_back[8 * 500], mat_back[8 * 500 + 1]), half::f16::from_f32(500.0 / 999.0).to_f32());
         assert!(read_level(&device, &queue, &px.cov, 0, 4).1 == coverage, "coverage changed");
+        assert!(read_level(&device, &queue, &px.extra, 0, 4).1 == alpha, "alpha changed");
         let mask_back = read_level(&device, &queue, &l.mask.as_ref().unwrap().texture, 0, 4).1;
         assert!(mask_back.chunks_exact(4).zip(mask.chunks_exact(4)).all(|(a, b)| a[0] == b[0]), "mask changed");
     }

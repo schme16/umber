@@ -76,6 +76,8 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(4) var overlay_tex: texture_2d<f32>;
 // The selection: white is selected, alpha 0 when there's none.
 @group(1) @binding(5) var selection_tex: texture_2d<f32>;
+// Alpha in red: below a half, the surface is cut away.
+@group(1) @binding(6) var extra_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -280,6 +282,10 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         / max(sqrt(dot(duv_dx, duv_dx) + dot(duv_dy, duv_dy)), 1e-8);
     let uv = parallax_uv(i.uv, v, t, b_up, ng, world_per_uv, duv_dx, duv_dy);
 
+    // Cut out where it was painted see-through.
+    if (textureSampleGrad(extra_tex, samp, uv, duv_dx, duv_dy).r < 0.5) {
+        discard;
+    }
     let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
     var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
     let col_glow = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy);

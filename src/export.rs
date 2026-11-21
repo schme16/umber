@@ -27,8 +27,11 @@ pub fn sizes_up_to(max: u32) -> Vec<u32> {
 /// One texture set's maps, read back from the GPU.
 pub struct SetMaps {
     pub size: u32,
-    /// RGB, sRGB-encoded.
+    /// RGB, sRGB-encoded; RGBA with alpha when `cutout`.
     pub albedo: Vec<u8>,
+    /// Parts are painted see-through: the albedo carries alpha, and engines cut away below a
+    /// half.
+    pub cutout: bool,
     /// R occlusion, G roughness, B metalness: the order glTF and Godot's ORM textures use.
     pub orm: Vec<u8>,
     /// RGB tangent-space normal, +Y up (the OpenGL convention glTF and Godot both use).
@@ -53,6 +56,8 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
+    let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
+    let cutout = extra.chunks_exact(4).any(|p| p[0] < 250);
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut uses_ao = false;
     let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
@@ -84,7 +89,12 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
         .collect();
     SetMaps {
         size,
-        albedo: color.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        albedo: if cutout {
+            color.chunks_exact(4).zip(extra.chunks_exact(4)).flat_map(|(p, x)| [p[0], p[1], p[2], x[0]]).collect()
+        } else {
+            color.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+        },
+        cutout,
         orm,
         normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
         uses_ao,
@@ -303,7 +313,11 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
             }
         };
         write_file(&plan.dir.join(&files.emission), &encode_png(emission, maps[i].size)?)?;
-        let tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some());
+        let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some());
+        if maps[i].cutout {
+            // Cut away below a half, both sides drawn so holes show what's behind.
+            tres += "transparency = 2\nalpha_scissor_threshold = 0.5\ncull_mode = 2\n";
+        }
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
     }
     let glb = glb(plan, mesh, maps, &pngs)?;
@@ -355,10 +369,12 @@ fn godot_scene(plan: &Plan, surfaces: usize) -> String {
     out
 }
 
+/// RGB, or RGBA when there are four bytes a texel.
 fn encode_png(rgb: &[u8], size: u32) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out).write_image(rgb, size, size, image::ExtendedColorType::Rgb8)?;
+    let kind = if rgb.len() == (size * size * 4) as usize { image::ExtendedColorType::Rgba8 } else { image::ExtendedColorType::Rgb8 };
+    image::codecs::png::PngEncoder::new(&mut out).write_image(rgb, size, size, kind)?;
     Ok(out)
 }
 
@@ -531,6 +547,11 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             if maps[i].uses_ao {
                 m["occlusionTexture"] = json!({ "index": t + 1 });
             }
+            if maps[i].cutout {
+                m["alphaMode"] = json!("MASK");
+                m["alphaCutoff"] = json!(0.5);
+                m["doubleSided"] = json!(true);
+            }
             if let Some(e) = emission_index[i] {
                 m["emissiveTexture"] = json!({ "index": e });
                 m["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
@@ -596,6 +617,7 @@ mod tests {
             uses_ao: false,
             height: None,
             emission: None,
+            cutout: false,
         }
     }
 

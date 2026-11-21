@@ -30,7 +30,7 @@ struct Sized {
     stroke_view: wgpu::TextureView,
     /// The painted textures as they were when the stroke started: colour (or mask), material,
     /// coverage.
-    base: [(wgpu::Texture, wgpu::TextureView); 3],
+    base: [(wgpu::Texture, wgpu::TextureView); 4],
 }
 
 impl Sized {
@@ -53,8 +53,8 @@ impl Sized {
             })
         };
         let stroke = texture("stroke", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let [cf, mf, vf] = texset::PAINT_FORMATS;
-        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf)].map(|(label, format)| {
+        let [cf, mf, vf, xf] = texset::PAINT_FORMATS;
+        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf), ("stroke base alpha", xf)].map(|(label, format)| {
             let t = texture(label, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
             let v = t.create_view(&Default::default());
             (t, v)
@@ -107,6 +107,9 @@ pub struct Paint {
     /// Glow: how strongly the paint lays down light of its own colour, 0 to 1, when the brush
     /// paints glow (`None` leaves glow as it is).
     pub glow: Option<f32>,
+    /// Alpha: how solid the paint leaves the surface, 0 (see-through) to 1, when the brush
+    /// paints alpha (`None` leaves it as it is).
+    pub alpha: Option<f32>,
     pub hardness: f32,
     /// Fill mode only: the coverage the fill lays down.
     pub fill_opacity: f32,
@@ -196,7 +199,7 @@ struct Uniforms {
     tex: [f32; 4],
     tip: [f32; 4],
     along: [f32; 4],
-    /// The texture's shift, in repeats; 1 when the brush paints glow; unused.
+    /// The texture's shift, in repeats; then 1 when the brush paints glow, and alpha.
     shift: [f32; 4],
     /// The mirror's centre, then its axes as a mask (0 for none).
     mirror: [f32; 4],
@@ -326,6 +329,7 @@ impl BrushEngine {
                 },
                 filterable(14),
                 filterable(15),
+                tex(16),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -375,8 +379,8 @@ impl BrushEngine {
             })
         };
         let out = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let [cf, mf, vf] = texset::PAINT_FORMATS;
-        let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf)], false);
+        let [cf, mf, vf, xf] = texset::PAINT_FORMATS;
+        let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf)], false);
         let mask_pipeline = pipeline("brush mask", &layout, "vs_uv", "fs_mask", &[out(texset::MASK_FORMAT)], false);
         let dist_pipeline = pipeline("brush distance", &dist_layout, "vs_dist", "fs_dist", &[out(DIST_FORMAT)], true);
 
@@ -574,7 +578,7 @@ impl BrushEngine {
             view_proj: view.view_proj.to_cols_array_2d(),
             eye: view.eye.extend(0.0).to_array(),
             target: [size[0] as f32, size[1] as f32, 0.0, paint.mode as u32 as f32],
-            colour: [paint.colour[0], paint.colour[1], paint.colour[2], 1.0],
+            colour: [paint.colour[0], paint.colour[1], paint.colour[2], paint.alpha.unwrap_or(1.0)],
             material: [paint.material[0], paint.material[1], paint.material[2], paint.glow.unwrap_or(0.0)],
             channels: paint.channels.map(|c| if c { 1.0 } else { 0.0 }),
             shape: {
@@ -604,7 +608,7 @@ impl BrushEngine {
             // The texture's shift, then whether the brush paints glow.
             shift: {
                 let [x, y] = paint.texture.map_or([0.0; 2], |t| t.offset);
-                [x, y, paint.glow.is_some() as u32 as f32, 0.0]
+                [x, y, paint.glow.is_some() as u32 as f32, paint.alpha.is_some() as u32 as f32]
             },
             mirror: paint.mirror.map_or([0.0; 4], |(mask, c)| [c[0], c[1], c[2], mask as f32]),
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
@@ -630,6 +634,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.sized.base[0].1) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.sized.base[1].1) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.sized.base[2].1) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.sized.base[3].1) },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
@@ -807,7 +812,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
     }
 
     #[test]

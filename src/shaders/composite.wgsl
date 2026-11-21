@@ -58,6 +58,11 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 // and written. 1x1 stand-ins otherwise.
 @group(0) @binding(17) var src_cov: texture_2d<f32>;
 @group(0) @binding(18) var dst_cov: texture_storage_2d<rgba16float, write>;
+// Alpha: the layer's (value in red, coverage in green), and the stack's so far (value in red;
+// a folder being built keeps its coverage in green).
+@group(0) @binding(20) var layer_extra: texture_2d<f32>;
+@group(0) @binding(21) var src_extra: texture_2d<f32>;
+@group(0) @binding(22) var dst_extra: texture_storage_2d<rgba16float, write>;
 
 fn blend(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     switch mode {
@@ -91,8 +96,11 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(dst_color, c, vec4<f32>(0.0));
             textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 0.0));
             textureStore(dst_cov, c, vec4<f32>(0.0));
+            textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
             return;
         }
+        // Solid to start with.
+        textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
         // Alpha is the glow so far: none to start with.
         textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 0.0));
         textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 1.0));
@@ -107,7 +115,13 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Glow: how strong, and how much of the texel the layer's glow covers.
     var sg = 0.0;
     var gcov = 0.0;
+    // Alpha: value and coverage (fill layers paint none).
+    var sx = 1.0;
+    var xcov = 0.0;
     if (p.kind == 1u) {
+        let lx = textureLoad(layer_extra, c, 0);
+        sx = lx.r;
+        xcov = lx.g;
         let lc = textureLoad(layer_color, c, 0);
         let lm = textureLoad(layer_mat, c, 0);
         let lv = textureLoad(layer_cov, c, 0);
@@ -139,6 +153,8 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     sc = adjusted(sc);
     let a = clamp(cov * p.opacity * m, vec4<f32>(0.0), vec4<f32>(1.0));
     let ga = clamp(gcov * p.opacity * m, 0.0, 1.0);
+    let xa = clamp(xcov * p.opacity * m, 0.0, 1.0);
+    let bx = textureLoad(src_extra, c, 0);
 
     if (p.group != 0u) {
         // Into an empty folder: where nothing's under the layer yet it lays down as it is;
@@ -155,9 +171,12 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         let under_g = textureLoad(src_cov, c, 0).w;
         let over_g = ga + under_g * (1.0 - ga);
         let glow = (sg * ga + bm.w * under_g * (1.0 - ga)) / max(over_g, 1e-5);
+        let over_x = xa + bx.g * (1.0 - xa);
+        let alpha = (sx * xa + bx.r * bx.g * (1.0 - xa)) / max(over_x, 1e-5);
         textureStore(dst_color, c, vec4<f32>(rgb, over.x));
         textureStore(dst_mat, c, vec4<f32>(mat, glow));
         textureStore(dst_cov, c, vec4<f32>(over.yzw, over_g));
+        textureStore(dst_extra, c, vec4<f32>(select(1.0, alpha, over_x > 0.0), over_x, 0.0, 0.0));
         return;
     }
 
@@ -165,6 +184,7 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mat = mix(bm.xyz, blend(p.mode, bm.xyz, sm), a.yzw);
     textureStore(dst_color, c, vec4<f32>(rgb, mix(bc.a, sg, ga)));
     textureStore(dst_mat, c, vec4<f32>(mat, bm.w));
+    textureStore(dst_extra, c, vec4<f32>(mix(bx.r, sx, xa), 0.0, 0.0, 0.0));
 }
 
 struct ResolveParams {
@@ -190,6 +210,9 @@ struct ResolveParams {
 // The high-poly model's height over this one (0.5 level), added to the material's height;
 // one level texel when there's none.
 @group(0) @binding(19) var baked_height: texture_2d<f32>;
+// The stack's alpha, and the alpha map written from it (red, 1 solid).
+@group(0) @binding(23) var final_extra: texture_2d<f32>;
+@group(0) @binding(24) var out_extra: texture_storage_2d<rgba8unorm, write>;
 
 fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
     let cc = clamp(c, vec2<i32>(0), dims - vec2<i32>(1));
@@ -229,6 +252,7 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Alpha carries the glow: the viewport and exports read it as emission of this colour.
     textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(col.a, 0.0, 1.0)));
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
+    textureStore(out_extra, c, vec4<f32>(clamp(textureLoad(final_extra, src_px, 0).r, 0.0, 1.0), 0.0, 0.0, 1.0));
 
     // Tangent-space normal, OpenGL convention (+Y points to the top of the image, as Godot
     // and Blender expect). Image rows run down, so the Y gradient flips sign.

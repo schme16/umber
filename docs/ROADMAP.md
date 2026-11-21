@@ -224,6 +224,13 @@ with the pen, see it lit, export to Godot.
   (full glow is twice the colour's brightness); exports write an emission map: Godot's material
   gets emission switched on at the same strength, the GLB an emissive texture with
   KHR_materials_emissive_strength, and every texture-map preset an emission map.
+- **Painting alpha (cutouts).** Done 2026-11-21. **Alpha** beside Glow in the brush bar, with
+  an Alpha value in the paint popover: below a half the surface is cut away, for leaves,
+  fences, grilles, torn cloth and holes. Paint layers have a fourth texture for it (alpha and its
+  coverage, two channels spare for what's next); it builds through layers and folders and
+  saves in projects (older projects open solid). The view cuts it out; exports put it in the
+  colour map's alpha: the GLB as alpha mode MASK, double-sided; Godot's material as alpha
+  scissor at a half with both sides drawn; the Separate preset as an Opacity map.
 
 ## Later milestones
 

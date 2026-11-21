@@ -48,7 +48,8 @@ impl Preset {
 
     pub fn maps(self) -> &'static [MapSpec] {
         use Ch::*;
-        const COLOUR: &[Ch] = &[R, G, B];
+        // Alpha rides in the colour map's alpha, the way engines read cutouts.
+        const COLOUR: &[Ch] = &[R, G, B, Alpha];
         const NORMAL: &[Ch] = &[Nx, Ny, Nz];
         const GLOW: &[Ch] = &[GlowR, GlowG, GlowB];
         match self {
@@ -82,7 +83,8 @@ impl Preset {
                 MapSpec { name: "Emissive", channels: GLOW, srgb: true },
             ],
             Preset::Separate => &[
-                MapSpec { name: "BaseColor", channels: COLOUR, srgb: true },
+                MapSpec { name: "BaseColor", channels: &[R, G, B], srgb: true },
+                MapSpec { name: "Opacity", channels: &[Alpha], srgb: false },
                 MapSpec { name: "Roughness", channels: &[Rough], srgb: false },
                 MapSpec { name: "Metallic", channels: &[Metal], srgb: false },
                 MapSpec { name: "AO", channels: &[Ao], srgb: false },
@@ -141,6 +143,8 @@ pub enum Ch {
     NyFlipped,
     Nz,
     Zero,
+    /// How solid: 1, or less where alpha was painted.
+    Alpha,
     /// Emission: the colour times its glow, in linear light, sRGB-encoded again.
     GlowR,
     GlowG,
@@ -167,6 +171,8 @@ pub struct Raw {
     mat: Vec<u8>,
     /// RGBA8 OpenGL normal.
     normal: Vec<u8>,
+    /// RGBA8, alpha in red.
+    extra: Vec<u8>,
 }
 
 /// Read `set`'s maps back at `size` (one of [`crate::export::SIZES`]).
@@ -176,7 +182,8 @@ pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: 
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
-    Raw { size, color, mat, normal }
+    let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
+    Raw { size, color, mat, normal, extra }
 }
 
 impl Raw {
@@ -198,6 +205,7 @@ impl Raw {
             Ch::NyFlipped => 1.0 - byte(&self.normal, 1),
             Ch::Nz => byte(&self.normal, 2),
             Ch::Zero => 0.0,
+            Ch::Alpha => byte(&self.extra, 0),
             Ch::GlowR | Ch::GlowG | Ch::GlowB => {
                 let k = match c {
                     Ch::GlowR => 0,
@@ -347,7 +355,7 @@ mod tests {
         // One texel: colour (200, 100, 50), roughness 0.25, metal 1, height 0.5, AO 0.75, normal up.
         let f = |v: f32| half_bytes(v);
         let mat: Vec<u8> = [f(0.25), f(1.0), f(0.5), f(0.75)].concat();
-        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255] };
+        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255] };
         assert!((raw.get(Ch::Smooth, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::Ao, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::NyFlipped, 0) - (1.0 - 200.0 / 255.0)).abs() < 1e-3);
@@ -359,7 +367,7 @@ mod tests {
     fn every_format_writes_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("umber-maps-{}", std::process::id()));
         let mat: Vec<u8> = [half_bytes(0.25), half_bytes(1.0), half_bytes(0.5), half_bytes(0.75)].concat().repeat(4);
-        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4) };
+        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4) };
         for format in Format::ALL {
             for preset in Preset::ALL {
                 let plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], preset, format);
