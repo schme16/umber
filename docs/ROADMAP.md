@@ -287,6 +287,14 @@ with the pen, see it lit, export to Godot.
   (varied stones, chipped edges, moss and damp dirt in the joints), Sand (darker grains in the
   ripple troughs, shell fragments), Ice (bubble streams, frost, skate scratches), Plastic (mould
   stipple, scuffs, scratches) and Carbon fibre (filaments along each tow) redrawn.
+- **Contact shading in the view.** Done 2026-11-21. Screen-space ambient occlusion and contact
+  shadows: each frame the model is drawn once more into a depth and normal buffer, a
+  half-resolution pass works out how much of the sky each pixel sees past nearby shapes and
+  whether a short ray towards the main light (the rig's key, or the brightest direction of the
+  environment) is blocked, and a blur that keeps to surfaces smooths it. The lit shader reads it
+  with a depth-aware upsample, so creases darken without bleeding over silhouettes. On by default;
+  **Contact shading** in the lighting popover or the palette turns it off. It only changes the
+  view, never the painted maps.
 
 ## Later milestones
 

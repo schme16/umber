@@ -798,6 +798,9 @@ pub struct UmberApp {
     picking_mirror_centre: bool,
     /// Height shown as depth in the view (parallax), not only through the normal map.
     parallax: bool,
+    /// Creases and where things touch shaded from the view (ambient occlusion and contact
+    /// shadows), not only from baked occlusion.
+    occlusion: bool,
     /// Waiting for a click on the model to make a mask from the colour ID there.
     picking_id: bool,
     /// While picking: the ID under the pointer and a mask of it, shown tinted on the model.
@@ -1048,6 +1051,7 @@ impl UmberApp {
             picking_mirror_centre: false,
             picking_id: false,
             parallax: true,
+            occlusion: true,
             id_preview: None,
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
@@ -2455,6 +2459,7 @@ impl UmberApp {
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
             Cmd::Parallax => self.parallax,
+            Cmd::Occlusion => self.occlusion,
             Cmd::LightTheme(light) => theme::is_light() == light,
             Cmd::Generator => self.generator.is_some(),
             Cmd::Mirror(axis) => self.mirror_mask() & axis.bit() != 0,
@@ -2736,6 +2741,7 @@ impl UmberApp {
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
             Cmd::MaskFrom(from) => self.mask_from_bake(from),
             Cmd::Parallax => self.parallax = !self.parallax,
+            Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
             Cmd::Wetness => self.add_wet_layer(),
             Cmd::MaskFromId => {
@@ -3545,6 +3551,7 @@ impl UmberApp {
                 (true, true) => Overlay::Alone,
             },
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
+            occlusion: self.occlusion,
         };
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
         let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
@@ -4253,6 +4260,7 @@ impl UmberApp {
             flat: self.flat_params(rect),
             overlay: Overlay::Off,
             relief: 0.0,
+            occlusion: false,
         };
         for set in &mut self.sets {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
@@ -5514,6 +5522,7 @@ impl UmberApp {
             flat: None,
             overlay: Overlay::Off,
             relief: 0.0,
+            occlusion: false,
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -8354,7 +8363,10 @@ impl UmberApp {
                     labelled_slider(ui, "Floor shadow", &mut self.shadow, 0.0..=1.0, w, pct);
                     ui.add_space(4.0);
                     let key = commands::key_label(Cmd::Turntable).unwrap_or_default();
-                    widgets::chip(ui, &format!("Turntable  {key}"), &mut self.turntable).on_hover_text("Turn the model slowly round, to look it over");
+                    ui.horizontal(|ui| {
+                        widgets::chip(ui, &format!("Turntable  {key}"), &mut self.turntable).on_hover_text("Turn the model slowly round, to look it over");
+                        widgets::chip(ui, "Contact shading", &mut self.occlusion).on_hover_text(commands::get(Cmd::Occlusion).about);
+                    });
                 });
             });
         if load {

@@ -140,6 +140,9 @@ pub struct FrameParams {
     /// How deep the height channel's whole range runs, in model units, for parallax: 0 shows
     /// height only through the normal map.
     pub relief: f32,
+    /// Shade creases and where things touch from the view (ambient occlusion and contact
+    /// shadows), as well as from any baked occlusion.
+    pub occlusion: bool,
 }
 
 /// How a layer's mask shows on the model while it's being painted.
@@ -175,6 +178,8 @@ struct Targets {
 }
 
 pub struct ViewportRenderer {
+    /// Occlusion and contact shadows worked out from the view, read by the lit shader.
+    ssao: crate::ssao::Ssao,
     pipeline: wgpu::RenderPipeline,
     /// The texture laid flat, for painting in UV space.
     flat_pipeline: wgpu::RenderPipeline,
@@ -339,9 +344,15 @@ impl ViewportRenderer {
         let lut = crate::ibl::lut_texture(device, &rs.queue).create_view(&Default::default());
         let globals_bg = Self::globals_group(device, &globals_layout, &globals, &no_env, &env_sampler, &no_env, &lut);
 
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+        };
+        let ssao = crate::ssao::Ssao::new(device, &rs.queue, &shader, &globals_layout, vertex_layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout), Some(ssao.frame_layout())],
             ..Default::default()
         });
 
@@ -498,7 +509,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { ssao, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -668,9 +679,8 @@ impl ViewportRenderer {
     /// The frame's camera, lights and environment, for the shaders.
     fn write_globals(&self, rs: &egui_wgpu::RenderState, p: &FrameParams) {
         let l = &p.light;
-        let (key_col, fill_col, rim_col, up, sky, ground) = l.preset.rig();
-        let yaw = l.yaw + l.preset.key_turn();
-        let key = Vec3::new(yaw.sin() * 0.75, up, yaw.cos() * 0.75).normalize();
+        let (key_col, fill_col, rim_col, _, sky, ground) = l.preset.rig();
+        let key = key_dir(l);
         let fill = Vec3::new(-key.x, 0.25, -key.z).normalize();
         let env = l.env && self.env_levels > 0;
         let vp = p.proj * p.view;
@@ -701,13 +711,34 @@ impl ViewportRenderer {
     pub fn render(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams) -> egui::TextureId {
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         self.ensure_targets(rs, size);
-        let targets = self.targets.as_ref().expect("targets just created");
 
         self.write_globals(rs, p);
         let l = &p.light;
         let env = l.env && self.env_levels > 0;
 
         let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
+        // Occlusion and contact shadows, from a quick pass over the model first.
+        let occlusion = p.occlusion && p.flat.is_none() && matches!(p.view_mode, ViewMode::Lit | ViewMode::Stretch) && !self.source_pass;
+        if let (true, Some(mesh)) = (occlusion, self.mesh.as_ref()) {
+            let (light, contact) = if env {
+                let (d, s) = crate::ssao::main_light(&self.env_sh, l.yaw);
+                (d, s * 0.8)
+            } else {
+                (key_dir(l), if l.preset == LightPreset::Soft { 0.3 } else { 0.75 })
+            };
+            let frame = crate::ssao::Frame { view_proj: p.proj * p.view, eye: p.eye, light, contact, radius: l.floor.1 * 0.15 };
+            let timer = crate::stats::timestamps("Occlusion");
+            let _ = &timer;
+            self.ssao.run(&rs.device, &rs.queue, &mut encoder, size, &self.globals_bg, &frame, |pass| {
+                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                for (range, _) in &mesh.submeshes {
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            });
+        }
+        let targets = self.targets.as_ref().expect("targets just created");
+        let frame_group = if occlusion { self.ssao.group() } else { self.ssao.none() };
         let timer = crate::stats::timestamps("Drawing the model");
         {
             let bg = srgb_to_linear(crate::theme::pal().viewport);
@@ -734,6 +765,7 @@ impl ViewportRenderer {
                 if let Some(bg) = mesh.materials.get(set) {
                     pass.set_pipeline(&self.flat_pipeline);
                     pass.set_bind_group(0, &self.globals_bg, &[]);
+                    pass.set_bind_group(2, frame_group, &[]);
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw(0..6, 0..1);
                 }
@@ -745,6 +777,7 @@ impl ViewportRenderer {
             if let (Some(mesh), None) = (&self.mesh, p.flat) {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, frame_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 for (range, material) in &mesh.submeshes {
@@ -862,6 +895,7 @@ impl ViewportRenderer {
             flat: None,
             overlay: Overlay::Off,
             relief: 2.0 * 3f32.sqrt() * 0.04,
+            occlusion: false,
         };
         self.write_globals(rs, &p);
 
@@ -901,6 +935,7 @@ impl ViewportRenderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &material, &[]);
+            pass.set_bind_group(2, self.ssao.none(), &[]);
             pass.set_vertex_buffer(0, vertex.slice(..));
             pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
@@ -923,6 +958,7 @@ impl ViewportRenderer {
             overlay: Overlay::Off,
             // What's painted where it lies on the texture, so clone and smudge line up.
             relief: 0.0,
+            occlusion: false,
         };
         std::mem::swap(&mut self.targets, &mut self.source_targets);
         self.source_pass = true;
@@ -1049,6 +1085,13 @@ impl ViewportRenderer {
         };
         self.targets = Some(Targets { size, msaa, resolve, display, depth, egui_id });
     }
+}
+
+/// Towards the rig's key light.
+fn key_dir(l: &Lighting) -> Vec3 {
+    let up = l.preset.rig().3;
+    let yaw = l.yaw + l.preset.key_turn();
+    Vec3::new(yaw.sin() * 0.75, up, yaw.cos() * 0.75).normalize()
 }
 
 /// A pipeline layout with just the frame's globals, for the passes that draw no material.

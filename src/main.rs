@@ -30,6 +30,7 @@ mod project;
 mod renderer;
 mod selection;
 mod smart;
+mod ssao;
 mod stats;
 mod texset;
 mod texture_set;

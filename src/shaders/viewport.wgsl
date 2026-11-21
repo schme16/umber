@@ -83,6 +83,10 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 // Anisotropy in red, its grain's direction across the texture as a doubled angle in green and
 // blue (cosine and sine, 0.5 for zero).
 @group(1) @binding(8) var aniso_tex: texture_2d<f32>;
+// Occlusion from the view, at half resolution: ambient occlusion in red, the main light's
+// contact shadow in green (both 1 for none).
+@group(2) @binding(0) var ao_tex: texture_2d<f32>;
+@group(2) @binding(1) var ao_samp: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -343,7 +347,9 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     }
     let rough = select(clamp(mat.r, 0.04, 1.0), 0.55, mode == 2u);
     let metal = select(mat.g, 0.0, mode == 2u);
-    let ao = select(mat.a, 1.0, mode == 2u);
+    let occ = occlusion_at(i.clip.xy, length(i.world - g.cam_pos.xyz));
+    let ao = select(mat.a * occ.r, 1.0, mode == 2u);
+    let contact = select(occ.g, 1.0, mode == 2u);
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
 
     let key = g.key_dir.xyz;
@@ -385,7 +391,7 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         let through = irradiance(-n) * albedo * vec3<f32>(1.0, 0.55, 0.4) * subsurface * 0.35;
         let diffuse = kd * albedo * e_soft / 3.14159265 + through / 3.14159265;
         let spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
-        color = diffuse * ao + spec * spec_ao;
+        color = (diffuse * ao + spec * spec_ao) * contact;
         // Sheen: the soft light along cloth's edges, strongest at grazing angles.
         if (sheen > 0.0) {
             let rim = pow(1.0 - nv, 2.5);
@@ -393,11 +399,11 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         }
     } else {
         if (aniso > 0.0) {
-            color = shade_aniso(n, v, key, g.key_col.rgb, albedo, f0, rough, metal, gr, aniso);
+            color = shade_aniso(n, v, key, g.key_col.rgb, albedo, f0, rough, metal, gr, aniso) * contact;
             color += shade_aniso(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal, gr, aniso);
             color += shade_aniso(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal, gr, aniso);
         } else {
-            color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal);
+            color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal) * contact;
             color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
             color += shade(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal);
         }
@@ -432,6 +438,40 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         }
     }
     return with_selection(with_mask(aces(color * g.misc.x), uv), uv, i.clip.xy);
+}
+
+/// The view's occlusion here (ambient, contact), from the half-resolution buffer: of the four
+/// texels around, those on this same surface (about as far from the camera), so a crease's
+/// shading doesn't bleed over the edge of what's in front of it.
+fn occlusion_at(clip: vec2<f32>, dist: f32) -> vec2<f32> {
+    let dims = vec2<i32>(textureDimensions(ao_tex));
+    if (dims.x <= 1) {
+        return vec2<f32>(1.0);
+    }
+    let h = clip * 0.5 - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(h));
+    let f = fract(h);
+    var sum = vec2<f32>(0.0);
+    var total = 0.0;
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let q = clamp(base + vec2<i32>(x, y), vec2<i32>(0), dims - vec2<i32>(1));
+            let v = textureLoad(ao_tex, q, 0);
+            let bw = select(1.0 - f.x, f.x, x == 1) * select(1.0 - f.y, f.y, y == 1);
+            let w = bw * (exp(-abs(v.b - dist) / (dist * 0.015 + 1e-4)) + 1e-4);
+            sum += v.rg * w;
+            total += w;
+        }
+    }
+    return sum / max(total, 1e-8);
+}
+
+/// For occlusion: the surface's normal, turned to face the camera.
+@fragment
+fn fs_gbuf(i: VsOut) -> @location(0) vec4<f32> {
+    let n = normalize(i.normal);
+    let towards = g.cam_pos.xyz - i.world;
+    return vec4<f32>(select(-n, n, dot(n, towards) >= 0.0), 1.0);
 }
 
 // ---------------------------------------------------------------- where each pixel lands
