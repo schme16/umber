@@ -31,8 +31,14 @@ pub fn find(remembered: Option<&Path>) -> Option<PathBuf> {
 /// It's watched rather than waited on: once it has written the material file it writes last
 /// and the maps have stopped growing, it's done (and is closed, should it linger).
 pub fn export(program: &Path, ptex: &Path, out: &Path, size: u32) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(out)?;
     let stem = ptex.file_stem().context("the file has no name")?.to_string_lossy().into_owned();
+    export_named(program, &ptex.to_string_lossy(), &stem, out, size)
+}
+
+/// [`export`] of `what` (a file, or `website:<id>`), whose maps are named after `stem`.
+fn export_named(program: &Path, what: &str, stem: &str, out: &Path, size: u32) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(out)?;
+    let stem = stem.to_owned();
     let tres = out.join(format!("{stem}.tres"));
     let _ = std::fs::remove_file(&tres);
     let mut cmd = Command::new(program);
@@ -41,7 +47,7 @@ pub fn export(program: &Path, ptex: &Path, out: &Path, size: u32) -> Result<Vec<
     if let Ok(extra) = std::env::var("UMBER_MATERIAL_MAKER_ARGS") {
         cmd.args(extra.split_whitespace());
     }
-    cmd.arg("--export").args(["-t", "Godot/Godot 4 ORM", "-o"]).arg(out).args(["--size", &size.to_string()]).arg(ptex);
+    cmd.arg("--export").args(["-t", "Godot/Godot 4 ORM", "-o"]).arg(out).args(["--size", &size.to_string()]).arg(what);
     if let Some(dir) = program.parent() {
         cmd.current_dir(dir);
     }
@@ -120,4 +126,108 @@ mod tests {
         assert_eq!(tidy_name(Path::new("/x/rusted_metal.ptex")), "Rusted metal");
         assert!(is_ptex(Path::new("a.PTEX")));
     }
+}
+
+// ---------------------------------------------------------------- the online library
+
+/// Material Maker's website, where people share materials.
+pub const WEBSITE: &str = "https://www.materialmaker.org";
+
+/// A material shared on Material Maker's website.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Online {
+    pub id: u32,
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: u32,
+    #[serde(default)]
+    pub author: String,
+    /// "CC0", "CC-BY" or "CC-BY-SA".
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: String,
+}
+
+impl Online {
+    /// What the licence asks of you, in a few words.
+    pub fn licence_note(&self) -> &'static str {
+        match self.license.as_str() {
+            "CC0" => "free to use for anything, no credit needed",
+            "CC-BY" => "free to use; credit the author where you ship it",
+            "CC-BY-SA" => "credit the author, and share what you make from it the same way",
+            _ => "see its page on materialmaker.org",
+        }
+    }
+}
+
+/// Where downloads are kept between sessions.
+pub fn cache_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("UMBER_CACHE_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    if cfg!(windows) {
+        return std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Umber").join("cache"));
+    }
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches/Umber"));
+    }
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).map(|d| d.join("umber"))
+}
+
+/// Fetch `url` to `to` with curl (on Linux and macOS, and Windows 10 onwards).
+fn fetch(url: &str, to: &Path) -> Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = to.with_extension("part");
+    let ok = Command::new("curl")
+        .args(["-sfL", "--max-time", "30", "-A", "Umber", "-o"])
+        .arg(&tmp)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("couldn't run curl to fetch it")?
+        .success();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("couldn't reach materialmaker.org");
+    }
+    std::fs::rename(&tmp, to)?;
+    Ok(())
+}
+
+/// The shared materials, newest first; fetched again once a day.
+pub fn library() -> Result<Vec<Online>> {
+    let cache = cache_dir().context("no cache folder")?.join("material-maker").join("materials.json");
+    let fresh = std::fs::metadata(&cache).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(24 * 3600)));
+    if !fresh {
+        // Offline with an old list beats no list.
+        if let Err(e) = fetch(&format!("{WEBSITE}/api/getMaterials"), &cache)
+            && !cache.exists()
+        {
+            return Err(e);
+        }
+    }
+    let mut all: Vec<Online> = serde_json::from_slice(&std::fs::read(&cache)?).context("the list from materialmaker.org didn't make sense")?;
+    all.retain(|m| m.kind == 0);
+    all.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(all)
+}
+
+/// A shared material's thumbnail, fetched once and kept.
+pub fn thumbnail(id: u32) -> Result<PathBuf> {
+    let path = cache_dir().context("no cache folder")?.join("material-maker").join(format!("material_{id}.webp"));
+    if !path.exists() {
+        fetch(&format!("{WEBSITE}/data/materials/material_{id}.webp"), &path)?;
+    }
+    Ok(path)
+}
+
+/// Have Material Maker draw shared material `id` to maps in `out` (it fetches it itself).
+pub fn export_online(program: &Path, id: u32, out: &Path, size: u32) -> Result<Vec<PathBuf>> {
+    export_named(program, &format!("website:{id}"), &format!("website_{id}"), out, size)
 }

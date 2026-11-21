@@ -694,7 +694,18 @@ pub struct UmberApp {
     /// Material Maker materials dropped or opened, waiting on "Add to your materials?", and
     /// one being drawn by Material Maker (its name and the worker).
     offered_ptex: Vec<PathBuf>,
-    mm_job: Option<(String, std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>)>,
+    mm_job: Option<(String, Vec<String>, Option<String>, std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>)>,
+    /// Material Maker's online library, browsed in the Materials workspace.
+    mm_open: bool,
+    mm_list: Option<Result<Rc<Vec<material_maker::Online>>, String>>,
+    mm_list_job: Option<std::thread::JoinHandle<anyhow::Result<Vec<material_maker::Online>>>>,
+    mm_search: String,
+    mm_licence: String,
+    mm_shown: usize,
+    mm_picked: Option<u32>,
+    mm_thumbs: std::collections::HashMap<u32, Option<egui::TextureHandle>>,
+    mm_fetch: Option<mpsc::Sender<u32>>,
+    mm_asked: std::collections::HashSet<u32>,
     thumb_for_offer: Option<(graph::Graph, egui::TextureHandle)>,
     /// The Materials shelf: what's typed in its search, the filter chosen ("★" for
     /// favourites, else a tag), and the favourites.
@@ -914,6 +925,16 @@ impl UmberApp {
             offered_materials: Vec::new(),
             offered_ptex: Vec::new(),
             mm_job: None,
+            mm_open: false,
+            mm_list: None,
+            mm_list_job: None,
+            mm_search: String::new(),
+            mm_licence: String::new(),
+            mm_shown: 48,
+            mm_picked: None,
+            mm_thumbs: Default::default(),
+            mm_fetch: None,
+            mm_asked: Default::default(),
             thumb_for_offer: None,
             shelf_search: String::new(),
             shelf_filter: String::new(),
@@ -2317,6 +2338,11 @@ impl UmberApp {
             Cmd::Bake => self.bake_maps(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
             Cmd::ImportMaterial => self.import_material(),
+            Cmd::MaterialMakerLibrary => {
+                self.workspace = Workspace::Materials;
+                self.graph_open = false;
+                self.mm_open = true;
+            }
             Cmd::ExportMaterial => {
                 let name = self.my_materials.iter().find(|m| m.graph == self.graph).map_or_else(|| "My material".to_owned(), |m| m.name.clone());
                 self.export_material(library::Saved { name, graph: self.graph.clone(), ..Default::default() });
@@ -7332,6 +7358,8 @@ impl UmberApp {
         if self.workspace == Workspace::Materials {
             if self.graph_open {
                 self.graph_editor(ctx, vp);
+            } else if self.mm_open {
+                self.mm_browser(ctx, vp);
             } else {
                 self.material_library(ctx, vp);
             }
@@ -7356,7 +7384,7 @@ impl UmberApp {
     /// Add a shared material to your materials, under a name that isn't taken.
     fn add_material(&mut self, m: library::Saved) -> String {
         let name = library::free_name(&m.name, &self.my_materials);
-        let saved = library::Saved { name: name.clone(), graph: m.graph, tags: m.tags, folder: String::new(), maps: None };
+        let saved = library::Saved { name: name.clone(), graph: m.graph, tags: m.tags, folder: String::new(), maps: None, credit: None };
         let msg = match library::save(&saved) {
             Ok(()) => format!("Added {name} to your materials (Materials workspace, under Yours)."),
             Err(e) => format!("Couldn't add {name}: {e:#}"),
@@ -7450,22 +7478,230 @@ impl UmberApp {
             r
         });
         self.toast = Some((format!("Material Maker is drawing {name}…"), self.now));
-        self.mm_job = Some((name, job));
+        self.mm_job = Some((name, vec!["material maker".into()], None, job));
+    }
+
+    /// Have Material Maker draw shared material `m` from its website, then keep it, credited.
+    fn draw_online(&mut self, m: &material_maker::Online) {
+        if self.mm_job.is_some() {
+            self.toast = Some(("Material Maker is still drawing the last one.".into(), self.now));
+            return;
+        }
+        let program = material_maker::find(library::material_maker().as_deref()).or_else(|| {
+            let picked = self.dialog().set_title("Where is Material Maker? (Umber asks it to draw materials)").pick_file()?;
+            let _ = library::set_material_maker(&picked);
+            Some(picked)
+        });
+        let Some(program) = program else {
+            self.toast = Some(("Umber needs Material Maker to draw these (free, from github.com/RodZill4/material-maker).".into(), self.now));
+            return;
+        };
+        let (id, ctx) = (m.id, self.ctx.clone());
+        let out = std::env::temp_dir().join(format!("umber-material-maker-{}-{id}", std::process::id()));
+        let size = texset::size().min(2048);
+        let job = std::thread::spawn(move || {
+            let r = material_maker::export_online(&program, id, &out, size);
+            ctx.request_repaint();
+            r
+        });
+        let mut tags = vec!["material maker".to_owned(), m.license.to_lowercase()];
+        tags.extend(m.tags.split(',').map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty() && t.len() < 20).take(4));
+        let credit = Some(format!("{}, {}", m.author, m.license));
+        self.toast = Some((format!("Material Maker is drawing {}…", m.name), self.now));
+        self.mm_job = Some((m.name.clone(), tags, credit, job));
+    }
+
+    /// Material Maker's online library: search it, filter by licence, and add one to your
+    /// materials.
+    fn mm_browser(&mut self, ctx: &egui::Context, vp: Rect) {
+        // The list, fetched on a worker the first time.
+        if self.mm_list.is_none() && self.mm_list_job.is_none() {
+            let ctx = self.ctx.clone();
+            self.mm_list_job = Some(std::thread::spawn(move || {
+                let r = material_maker::library();
+                ctx.request_repaint();
+                r
+            }));
+        }
+        if self.mm_list_job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(job) = self.mm_list_job.take()
+        {
+            self.mm_list = Some(match job.join() {
+                Ok(Ok(list)) => Ok(Rc::new(list)),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(_) => Err("fetching the list stopped unexpectedly".into()),
+            });
+        }
+        // Thumbnails are fetched one after another on a worker of their own.
+        if self.mm_fetch.is_none() {
+            let (send, recv) = mpsc::channel::<u32>();
+            let recv = std::sync::Arc::new(std::sync::Mutex::new(recv));
+            // Four at a time: quick to fill a screen, gentle on the site.
+            for _ in 0..4 {
+                let (recv, ctx) = (recv.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    loop {
+                        let next = recv.lock().ok().and_then(|r| r.recv().ok());
+                        let Some(id) = next else { break };
+                        let _ = material_maker::thumbnail(id);
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            self.mm_fetch = Some(send);
+        }
+        let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
+        let (mut back, mut more, mut add) = (false, false, None);
+        let list = self.mm_list.clone();
+        let query = self.mm_search.trim().to_lowercase();
+        egui::Area::new(egui::Id::unique("material maker")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Material Maker library").font(theme::semibold(15.0)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        back = widgets::button(ui, "Your shelf", false, 28.0).on_hover_text("Back to the Materials shelf").clicked();
+                    });
+                });
+                ui.label(egui::RichText::new("Materials people have shared at materialmaker.org. Pick one and Material Maker draws it (it needs to be installed); it goes on your shelf, credited.").color(TEXT_2));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.add(egui::TextEdit::singleline(&mut self.mm_search).hint_text("Search by name, tag or author").desired_width(220.0).min_size(egui::vec2(0.0, 26.0))).changed() {
+                        self.mm_shown = 48;
+                    }
+                    for (key, label, about) in [("", "Any licence", "Everything shared"), ("CC0", "CC0", "Free for anything, no credit needed"), ("CC-BY", "CC-BY", "Free to use; credit the author where you ship it")] {
+                        let mut on = self.mm_licence == key;
+                        if widgets::chip(ui, label, &mut on).on_hover_text(about).clicked() {
+                            self.mm_licence = key.to_owned();
+                            self.mm_shown = 48;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let all = match &list {
+                    None => {
+                        ui.label(egui::RichText::new("Fetching the list from materialmaker.org…").color(TEXT_3));
+                        return;
+                    }
+                    Some(Err(e)) => {
+                        ui.label(egui::RichText::new(format!("Couldn't get the list: {e}.")).color(TEXT_2));
+                        return;
+                    }
+                    Some(Ok(all)) => all.clone(),
+                };
+                let found: Vec<&material_maker::Online> = all
+                    .iter()
+                    .filter(|m| self.mm_licence.is_empty() || m.license == self.mm_licence)
+                    .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query) || m.tags.to_lowercase().contains(&query) || m.author.to_lowercase().contains(&query))
+                    .collect();
+                let cols = ((width + 10.0) / 98.0).floor().max(3.0) as usize;
+                let side = ((width - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
+                let mut budget = 8;
+                egui::ScrollArea::vertical().max_height((vp.height() - 300.0).max(240.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("{} found", found.len())).color(TEXT_3));
+                    for row in found.iter().take(self.mm_shown).collect::<Vec<_>>().chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for m in row {
+                                ui.vertical(|ui| {
+                                    ui.set_width(side);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                                    ui.painter().rect_filled(rect, CornerRadius::same(10), RAISED);
+                                    // Its thumbnail: from the cache when there, otherwise asked for once.
+                                    if !self.mm_thumbs.contains_key(&m.id) {
+                                        let cached = material_maker::cache_dir().map(|d| d.join("material-maker").join(format!("material_{}.webp", m.id)));
+                                        if let Some(path) = cached.filter(|p| p.exists()) {
+                                            if budget > 0 {
+                                                budget -= 1;
+                                                let t = image::open(&path).ok().map(|img| {
+                                                    let img = img.to_rgba8();
+                                                    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                                                    self.ctx.load_texture("mm thumb", ci, egui::TextureOptions::LINEAR)
+                                                });
+                                                self.mm_thumbs.insert(m.id, t);
+                                            }
+                                        } else if self.mm_asked.insert(m.id)
+                                            && let Some(f) = &self.mm_fetch
+                                        {
+                                            let _ = f.send(m.id);
+                                        }
+                                    }
+                                    if let Some(Some(t)) = self.mm_thumbs.get(&m.id) {
+                                        egui::Image::new((t.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
+                                    }
+                                    let on = self.mm_picked == Some(m.id);
+                                    if on {
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                    }
+                                    ui.add(egui::Label::new(egui::RichText::new(&m.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate());
+                                    if widgets::tapped(&resp.on_hover_text(format!("{}\nby {} · {}", m.name, m.author, m.license))) {
+                                        self.mm_picked = Some(m.id);
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    if found.len() > self.mm_shown && widgets::button(ui, "Show more", false, 30.0).clicked() {
+                        more = true;
+                    }
+                });
+                if budget == 0 {
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(6.0);
+                // The one picked: who made it, what its licence asks, and the way to add it.
+                let picked = self.mm_picked.and_then(|id| all.iter().find(|m| m.id == id).cloned());
+                ui.horizontal(|ui| match &picked {
+                    Some(m) => {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(format!("{} by {}", m.name, m.author)).color(TEXT));
+                            ui.label(egui::RichText::new(format!("{}: {}", m.license, m.licence_note())).color(TEXT_3).size(12.0));
+                            if !m.description.trim().is_empty() {
+                                ui.add(egui::Label::new(egui::RichText::new(m.description.trim()).color(TEXT_3).size(12.0)).truncate());
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let busy = self.mm_job.is_some();
+                            if ui.add_enabled_ui(!busy, |ui| widgets::button(ui, if busy { "Drawing…" } else { "Add to my materials" }, true, 34.0)).inner.clicked() {
+                                add = Some(m.clone());
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("Tap one to see who made it and what its licence asks.").color(TEXT_3));
+                    }
+                });
+            });
+        });
+        if more {
+            self.mm_shown += 48;
+        }
+        if back {
+            self.mm_open = false;
+        }
+        if let Some(m) = add {
+            self.draw_online(&m);
+        }
     }
 
     fn poll_material_maker(&mut self) {
-        let Some((name, job)) = &self.mm_job else { return };
+        let Some((name, _, _, job)) = &self.mm_job else { return };
         if !job.is_finished() {
             self.toast = Some((format!("Material Maker is drawing {name}…"), self.now));
             self.ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
-        let Some((name, job)) = self.mm_job.take() else { return };
+        let Some((name, tags, credit, job)) = self.mm_job.take() else { return };
         match job.join() {
             Ok(Ok(maps)) => {
                 let colour = material_maker::colour_map(&maps).unwrap_or_else(|| maps[0].clone());
                 self.toast = Some((
-                    match library::add_maps(&name, &maps, &colour, &self.my_materials) {
+                    match library::add_maps_with(&name, &maps, &colour, &self.my_materials, tags, credit) {
                         Ok(m) => format!("Added {} from Material Maker to your materials, under Yours in the Materials workspace.", m.name),
                         Err(e) => format!("Couldn't keep {name}: {e:#}"),
                     },
@@ -7932,7 +8168,7 @@ impl UmberApp {
         }
         if save_now && let Some(name) = self.save_name.take() {
             let old = self.my_materials.iter().find(|m| m.name.trim() == name.trim()).cloned().unwrap_or_default();
-            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone(), tags: old.tags, folder: old.folder, maps: None };
+            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone(), tags: old.tags, folder: old.folder, maps: None, credit: None };
             let msg = match library::save(&saved) {
                 Ok(()) => format!("Saved {} to your materials.", saved.name),
                 Err(e) => format!("Couldn't save the material: {e:#}"),
@@ -8081,7 +8317,10 @@ impl UmberApp {
                                             ui.painter().text(rect.right_top() + egui::vec2(-8.0, 8.0), Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), ACCENT);
                                         }
                                         ui.add(egui::Label::new(egui::RichText::new(&t.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate());
-                                        let hover = if t.tags.is_empty() { t.name.clone() } else { format!("{}\n{}", t.name, t.tags.join(", ")) };
+                                        let mut hover = if t.tags.is_empty() { t.name.clone() } else { format!("{}\n{}", t.name, t.tags.join(", ")) };
+                                        if let Some(c) = t.mine.as_ref().and_then(|m| m.credit.as_ref()) {
+                                            hover.push_str(&format!("\nby {c}"));
+                                        }
                                         let resp = resp.on_hover_text(format!("{hover}\nRight-click (or hold) for favourite, share and more"));
                                         if widgets::tapped(&resp) {
                                             chosen = Some(t.src.clone());
@@ -8158,6 +8397,9 @@ impl UmberApp {
                         generator = widgets::button(ui, "Pattern generator…", false, 34.0).on_hover_text(commands::get(Cmd::Generator).about).clicked();
                         if widgets::button(ui, "Build your own…", false, 34.0).on_hover_text("Wire noise, patterns and materials together in the material graph").clicked() {
                             self.graph_open = true;
+                        }
+                        if widgets::button(ui, "Material Maker…", false, 34.0).on_hover_text(commands::get(Cmd::MaterialMakerLibrary).about).clicked() {
+                            self.mm_open = true;
                         }
                     });
                 });

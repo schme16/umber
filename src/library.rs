@@ -19,6 +19,9 @@ pub struct Saved {
     /// its colour map, in a folder of its own beside the saved materials.
     #[serde(default)]
     pub maps: Option<String>,
+    /// Who made it and its licence, for one from Material Maker's library ("RodZilla, CC-BY").
+    #[serde(default)]
+    pub credit: Option<String>,
 }
 
 impl Saved {
@@ -96,7 +99,7 @@ pub fn read_file(path: &std::path::Path) -> anyhow::Result<Saved> {
     let bytes = std::fs::read(path)?;
     let file: Shared = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("it isn't an Umber material"))?;
     anyhow::ensure!(file.graph.output().is_some(), "it has no material output");
-    Ok(Saved { name: file.name, graph: file.graph, tags: file.tags, folder: String::new(), maps: None })
+    Ok(Saved { name: file.name, graph: file.graph, tags: file.tags, folder: String::new(), maps: None, credit: None })
 }
 
 /// `name`, or "name 2", "name 3"... whichever isn't taken by one of `mine`.
@@ -171,6 +174,11 @@ pub fn parse_tags(text: &str) -> Vec<String> {
 /// Keep a texture set's maps as one of your materials: they're copied into a folder of their
 /// own, so the material lasts even when the files it came from go.
 pub fn add_maps(name: &str, maps: &[PathBuf], colour: &std::path::Path, mine: &[Saved]) -> anyhow::Result<Saved> {
+    add_maps_with(name, maps, colour, mine, Vec::new(), None)
+}
+
+/// [`add_maps`], tagged and credited.
+pub fn add_maps_with(name: &str, maps: &[PathBuf], colour: &std::path::Path, mine: &[Saved], tags: Vec<String>, credit: Option<String>) -> anyhow::Result<Saved> {
     let dir = dir().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
     let name = free_name(name, mine);
     let folder = file_name(&name).trim_end_matches(".json").to_owned() + "-maps";
@@ -182,7 +190,7 @@ pub fn add_maps(name: &str, maps: &[PathBuf], colour: &std::path::Path, mine: &[
         }
     }
     let colour_name = colour.file_name().ok_or_else(|| anyhow::anyhow!("no colour map"))?.to_string_lossy().into_owned();
-    let saved = Saved { name, maps: Some(format!("{folder}/{colour_name}")), ..Default::default() };
+    let saved = Saved { name, maps: Some(format!("{folder}/{colour_name}")), tags, credit, ..Default::default() };
     save(&saved)?;
     Ok(saved)
 }

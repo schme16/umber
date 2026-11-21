@@ -85,6 +85,7 @@ pub enum Cmd {
     MirrorMiddle,
     SaveMaterial,
     ImportMaterial,
+    MaterialMakerLibrary,
     ExportMaterial,
     UiScale(u8),
     TogglePanels,
@@ -233,6 +234,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::ExportGraphShader, "Export material graph as Godot shader…", G::File, &[], "gdshader shader godot material graph nodes uniforms", "Write the material graph as a Godot shader and material, its colours and levels as settings to change in Godot"),
     c(Cmd::SaveMaterial, "Save material to library…", G::File, &[], "my own custom keep reuse preset shelf graph material library", "Keep the material graph on the Materials shelf under a name, in every project"),
     c(Cmd::ImportMaterial, "Import material…", G::File, &[], "umbermat share shared friend download add load material library material maker ptex texture set maps substance", "Add a material to your materials, for every project: a shared .umbermat, a Material Maker .ptex (Material Maker draws it), or any texture set's maps. Dropping one on Umber does the same"),
+    c(Cmd::MaterialMakerLibrary, "Material Maker library", G::File, &[], "material maker online website browse download shared community library cc0 free materials", "Browse materials people have shared at materialmaker.org and add one to yours; Material Maker draws it"),
     c(Cmd::ExportMaterial, "Export material…", G::File, &[], "umbermat share send give friend save file material graph library", "Write the material graph to a .umbermat file to share; right-click any material on the shelf to export that one"),
     c(Cmd::Quit, "Quit", G::File, &[ctrl(Key::Q)], "exit close leave", "Close Umber, asking first about unsaved work"),
     // Edit
@@ -691,6 +693,7 @@ mod tests {
         ("share a material", Cmd::ExportMaterial),
         ("import umbermat", Cmd::ImportMaterial),
         ("material maker", Cmd::ImportMaterial),
+        ("download free materials", Cmd::MaterialMakerLibrary),
         ("ptex", Cmd::ImportMaterial),
         ("quit", Cmd::Quit),
         ("exit", Cmd::Quit),
