@@ -245,7 +245,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Open, "Open…", G::File, &[ctrl(Key::O)], "load import model project file fbx gltf glb obj stl ply scan mesh", "Open a model (glTF, OBJ, FBX, STL, PLY) or an .umber project"),
     c(Cmd::Save, "Save", G::File, &[ctrl(Key::S)], "keep store write project umber", "Save the model, every layer and your settings to one .umber file"),
     c(Cmd::SaveAs, "Save as…", G::File, &[ctrl_shift(Key::S)], "copy rename new project umber", "Save to a new .umber file, and keep working on that one"),
-    c(Cmd::Export, "Export to Godot", G::File, &[ctrl(Key::E)], "glb gltf textures maps output engine game send write", "Write a .glb, a Godot material and its texture maps"),
+    c(Cmd::Export, "Export to Godot", G::File, &[ctrl(Key::E)], "glb gltf textures maps output engine game send write", "Write a scene to drop into a Godot level, with the model, its materials and their maps"),
     c(Cmd::ExportFolder, "Choose export folder…", G::File, &[], "destination location directory where godot export", "Pick where Export to Godot writes its files"),
     c(Cmd::ExportMaps, "Export texture maps…", G::File, &[], "unity unreal urp hdrp png tga exr textures maps channel pack orm mask smoothness directx separate fbx model mesh", "Write just the maps, packed and named for Godot, Unity, Unreal or as separate maps"),
     c(Cmd::ExportGraphShader, "Export material graph as Godot shader…", G::File, &[], "gdshader shader godot material graph nodes uniforms", "Write the material graph as a Godot shader and material, its colours and levels as settings to change in Godot"),

@@ -158,6 +158,7 @@ impl Plan {
         for m in &self.materials {
             out.push(&m.tres);
             out.extend(m.maps.iter().map(String::as_str));
+            out.push(&m.height);
         }
         out
     }
@@ -252,13 +253,18 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
         for (k, name) in files.maps.iter().enumerate() {
             write_file(&plan.dir.join(name), &pngs[i * 3 + k])?;
         }
-        let height = match &maps[i].height {
-            Some(h) => {
-                write_file(&plan.dir.join(&files.height), &encode_grey_png(h, maps[i].size)?)?;
-                true
+        // Always written, so the files are always the same set; parallax is only switched on
+        // where the material has some relief.
+        let flat;
+        let grey = match &maps[i].height {
+            Some(h) => h,
+            None => {
+                flat = vec![128u8; (maps[i].size * maps[i].size) as usize];
+                &flat
             }
-            None => false,
         };
+        write_file(&plan.dir.join(&files.height), &encode_grey_png(grey, maps[i].size)?)?;
+        let height = maps[i].height.is_some();
         let tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief));
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
     }
@@ -543,7 +549,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png"]);
     }
 
     #[test]

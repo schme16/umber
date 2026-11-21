@@ -1521,10 +1521,10 @@ impl UmberApp {
         match outcome {
             Ok(()) => {
                 let plan = &job.plan;
-                let maps = plan.materials.len() * 3;
+                let maps = plan.materials.len() * 4;
                 let what = match plan.materials.len() {
-                    1 => format!("{}, its material and {maps} maps", plan.glb),
-                    n => format!("{}, {n} materials and {maps} maps", plan.glb),
+                    1 => format!("{} (drag it into a level) with its model, material and {maps} maps", plan.scene),
+                    n => format!("{} (drag it into a level) with its model, {n} materials and {maps} maps", plan.scene),
                 };
                 let msg = match (&plan.godot, plan.res_dir()) {
                     (Some(g), Some(res)) => format!("Exported {what} to {res} in {}. Godot picks them up when you switch to it.", g.name),
@@ -1557,7 +1557,7 @@ impl UmberApp {
                     };
                     let has_uvs = mesh.has_uvs;
                     ui.label(
-                        egui::RichText::new("A .glb with the maps inside, and a Godot material for each texture set that uses the same maps.")
+                        egui::RichText::new("A scene to drag into a level, wearing a Godot material for each texture set (height and all), and the .glb it shows, with the maps inside.")
                             .color(pal().text_2),
                     );
                     panel_divider(ui);
@@ -2904,9 +2904,9 @@ impl UmberApp {
             };
             let key = commands::key_label(Cmd::Export).unwrap_or_default();
             let tip = match (self.unavailable(Cmd::Export), &self.export_dir) {
-                (Some(why), _) if exporting.is_none() => format!("{why}.\nThen this writes a .glb, a Godot material and its maps ({key})"),
+                (Some(why), _) if exporting.is_none() => format!("{why}.\nThen this writes a scene ready for a Godot level, with the model, its materials and maps ({key})"),
                 (_, Some(dir)) => format!("Export again to {} ({key})", home_relative(dir)),
-                (_, None) => format!("Write a .glb, a Godot material and its maps ({key})"),
+                (_, None) => format!("Write a scene ready for a Godot level, with the model, its materials and maps ({key})"),
             };
             if widgets::button(ui, &label, exporting.is_none(), 34.0).on_hover_text(tip).clicked() && exporting.is_none() {
                 self.export_to_godot();

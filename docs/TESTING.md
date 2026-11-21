@@ -67,6 +67,18 @@ UMBER_IMPORT_FILES=$PWD/target/env/swatches.png scripts/capture.sh scripts/captu
 `scripts/godot-check.gd` loads everything in that project's `res://models` with a headless Godot
 and prints which texture fills each material slot.
 
+Umber's drop-in scenes (`<model>.tscn`) are checked the same way from `res://drop`, and can be
+rendered in Godot itself on a hidden display, dropped into a plain level with sky, sun and SSAO:
+
+```bash
+UMBER_EXPORT_DIR=$PWD/target/godot-test/drop UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj \
+  scripts/capture.sh scripts/captures/godot-drop.sh
+godot --headless --path target/godot-test --import
+godot --headless --path target/godot-test --script ../../scripts/godot-scene-check.gd
+SHOT_SCENE=cube SHOT_OUT=$PWD/target/cube.png xvfb-run -a -s "-screen 0 1280x960x24" \
+  godot --path target/godot-test --resolution 1280x960 --script ../../scripts/godot-scene-shot.gd
+```
+
 Add decals… takes its folder from `UMBER_DECALS_DIR`, and `UMBER_DECAL_LIBRARY` points Your
 decals at a scratch folder so a run never adds to (or removes from) the real one. The same
 import runs without a window as `umber --import-decals <folder>`:

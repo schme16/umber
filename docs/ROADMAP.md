@@ -210,6 +210,12 @@ with the pen, see it lit, export to Godot.
   and a binary search where the ray meets the surface; it eases off at grazing angles and near
   UV island edges (the normal map's alpha now marks island coverage), and the ray never reads
   padding. **Show height as depth** in the palette turns it off.
+- **Drop-in Godot scenes.** Done 2026-11-21. Export to Godot also writes `<model>.tscn`: the
+  model with every surface wearing its `ORMMaterial3D`, so dragging it into a level shows it as
+  painted, and a height map per material (glTF can't carry one) with parallax switched on
+  where there's relief, its depth set from the model's own texel scale to match Umber's view.
+  Checked in Godot 4.7: the scene loads, each surface's albedo, ORM, normal, AO and height are
+  set, and it renders as painted.
 
 ## Later milestones
 
