@@ -234,6 +234,9 @@ pub struct Settings {
     pub model_path: Option<PathBuf>,
     pub export_dir: Option<PathBuf>,
     pub export_size: Option<u32>,
+    /// Materials with an export size of their own, by name.
+    #[serde(default)]
+    pub export_sizes: Vec<(String, u32)>,
     /// Texture maps on their own: where they went, how they're packed and named.
     pub maps_dir: Option<PathBuf>,
     pub maps_preset: Option<crate::maps::Preset>,

@@ -769,6 +769,8 @@ pub struct UmberApp {
     export_dir: Option<PathBuf>,
     /// One of [`export::SIZES`].
     export_size: u32,
+    /// Materials exported at a size of their own, by name: a crate's maps smaller than a hero's.
+    export_sizes: std::collections::HashMap<String, u32>,
     maps_dir: Option<PathBuf>,
     maps_preset: maps::Preset,
     maps_format: maps::Format,
@@ -967,6 +969,7 @@ impl UmberApp {
             // Scripted captures set this, since a folder picker would open on the real desktop.
             export_dir: std::env::var_os("UMBER_EXPORT_DIR").map(PathBuf::from),
             export_size: 2048,
+            export_sizes: Default::default(),
             maps_dir: None,
             maps_preset: maps::Preset::Godot,
             maps_format: maps::Format::Png,
@@ -1248,6 +1251,11 @@ impl UmberApp {
         Some(export::Plan::new(dir, &mesh.name, &names))
     }
 
+    /// The size a material's maps are exported at: its own, or the one for everything.
+    fn size_for(&self, material: &str) -> u32 {
+        self.export_sizes.get(material).copied().unwrap_or(self.export_size).min(texset::size())
+    }
+
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
@@ -1278,11 +1286,11 @@ impl UmberApp {
         for set in &mut self.sets {
             self.compositor.update(device, queue, set);
         }
-        let raws: Vec<maps::Raw> = self.sets.iter().map(|s| maps::read(device, queue, s, self.export_size)).collect();
+        let raws: Vec<maps::Raw> = self.sets.iter().map(|s| maps::read(device, queue, s, self.size_for(&s.name))).collect();
         // The model too, as a .glb with the maps inside, for engines that take glTF.
         let model = match (self.maps_with_model, &self.mesh) {
             (true, Some(mesh)) => {
-                let set_maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.export_size)).collect();
+                let set_maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.size_for(&s.name))).collect();
                 Some((mesh.clone(), set_maps))
             }
             _ => None,
@@ -1401,7 +1409,7 @@ impl UmberApp {
         for set in &mut self.sets {
             self.compositor.update(device, queue, set);
         }
-        let maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.export_size)).collect();
+        let maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.size_for(&s.name))).collect();
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
         let (job_plan, job_done) = (plan.clone(), done.clone());
@@ -1503,6 +1511,31 @@ impl UmberApp {
                     widgets::segmented_fill(ui, &mut self.export_size, &sizes, 34.0);
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Pixels along each side of every map. Smaller suits phones and distant props.").color(TEXT_3));
+                    // With several materials, any of them can have a size of its own.
+                    if self.sets.len() > 1 {
+                        ui.add_space(4.0);
+                        let names: Vec<String> = self.sets.iter().map(|s| s.name.clone()).collect();
+                        for name in names {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&name).color(TEXT_2)).truncate());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut pick = self.export_sizes.get(&name).copied().unwrap_or(0);
+                                    let shown = if pick == 0 { format!("Same ({})", self.export_size) } else { pick.to_string() };
+                                    egui::ComboBox::from_id_salt(("export size", &name)).selected_text(shown).width(110.0).show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut pick, 0, "Same as the rest");
+                                        for (s, l) in &sizes {
+                                            ui.selectable_value(&mut pick, *s, *l);
+                                        }
+                                    });
+                                    if pick == 0 {
+                                        self.export_sizes.remove(&name);
+                                    } else {
+                                        self.export_sizes.insert(name.clone(), pick);
+                                    }
+                                });
+                            });
+                        }
+                    }
 
                     if let Some(plan) = &plan {
                         panel_divider(ui);
@@ -1780,6 +1813,7 @@ impl UmberApp {
         if s.export_dir.is_some() {
             self.export_dir = s.export_dir;
         }
+        self.export_sizes = s.export_sizes.iter().filter(|(_, v)| export::SIZES.contains(v)).cloned().collect();
         if let Some(size) = s.export_size.filter(|s| export::SIZES.contains(s)) {
             self.export_size = size;
         }
@@ -1824,6 +1858,11 @@ impl UmberApp {
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
             export_size: Some(self.export_size),
+            export_sizes: {
+                let mut v: Vec<(String, u32)> = self.export_sizes.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                v.sort();
+                v
+            },
             maps_dir: self.maps_dir.clone(),
             maps_preset: Some(self.maps_preset),
             maps_format: Some(self.maps_format),
