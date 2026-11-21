@@ -6757,7 +6757,36 @@ impl UmberApp {
         let cols = 4;
         let gap = 6.0;
         let side = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-        let mut choices: Vec<Option<Source>> = self.texture_choices().into_iter().map(Some).collect();
+        // A filter by name, and by what kind of thing it is ("metal", "wood"), forgiving typos.
+        let filter_id = egui::Id::unique("texture filter");
+        let mut filter = ui.data(|d| d.get_temp::<String>(filter_id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let edit = egui::TextEdit::singleline(&mut filter).hint_text("Filter: rust, wood, bricks…").desired_width(w - 34.0).min_size(egui::vec2(0.0, 26.0));
+            ui.add(edit);
+            if !filter.is_empty() && widgets::icon_button(ui, icons::X, false, 26.0, "Clear the filter").clicked() {
+                filter.clear();
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+        ui.add_space(4.0);
+        let mut choices: Vec<Option<Source>> = self
+            .texture_choices()
+            .into_iter()
+            .filter(|src| {
+                let name = src.name(&materials);
+                let mut text: Vec<&str> = vec![name.as_str()];
+                match src {
+                    Source::Material(m) => text.extend_from_slice(m.material.tags()),
+                    Source::Pattern(_) => text.push("pattern"),
+                    Source::Model(_) => text.push("model"),
+                    Source::File(_) => text.extend_from_slice(&["image", "file"]),
+                    _ => {}
+                }
+                commands::loosely_matches(&filter, &text)
+            })
+            .map(Some)
+            .collect();
         // The last tile opens an image file.
         choices.push(None);
         let mut chosen = None;
@@ -6766,7 +6795,13 @@ impl UmberApp {
         let split = choices.iter().take_while(|c| matches!(c, Some(Source::Material(_)))).count();
         let (mats, rest) = choices.split_at(split);
         egui::ScrollArea::vertical().id_salt("texture grid").max_height(side * 3.6 + 60.0).auto_shrink([false, true]).show(ui, |ui| {
+        if mats.is_empty() && rest.len() == 1 {
+            ui.label(egui::RichText::new("Nothing matches. The tile below opens an image instead.").color(pal().text_3).size(12.0));
+        }
         for (heading, group) in [("Materials", mats), ("Patterns and images", rest)] {
+        if group.is_empty() {
+            continue;
+        }
         widgets::caps_label(ui, heading);
         ui.add_space(2.0);
         for row in group.chunks(cols) {
@@ -10026,12 +10061,11 @@ impl UmberApp {
                 let filter = self.shelf_filter.clone();
                 let favourites = self.favourites.clone();
                 let shown = |t: &Tile| {
-                    // From the start of a word, so "rus" finds rust but not brushed steel.
-                    let name = t.name.to_lowercase();
-                    let words_match = query.is_empty()
-                        || name.starts_with(&query)
-                        || name.split([' ', '-']).any(|w| w.starts_with(&query))
-                        || t.tags.iter().any(|g| g.starts_with(&query));
+                    // From the start of a word, so "rus" finds rust but not brushed steel, and
+                    // forgiving a typo in a longer word.
+                    let mut text: Vec<&str> = vec![t.name.as_str()];
+                    text.extend(t.tags.iter().map(|g| g.as_str()));
+                    let words_match = query.is_empty() || commands::loosely_matches(&query, &text);
                     let filter_match = filter.is_empty() || (filter == "★" && favourites.contains(&t.key)) || t.tags.contains(&filter);
                     words_match && filter_match
                 };

@@ -571,6 +571,28 @@ fn fit(q: &str, w: &str) -> u32 {
     0
 }
 
+/// Whether every word of `query` starts one of `text`'s words, or nearly does (one slip in
+/// four letters or more, two in seven): for the filters over materials and textures, so
+/// "rus" finds Rust but not Brushed steel, and "copepr" still finds Copper.
+pub fn loosely_matches(query: &str, text: &[&str]) -> bool {
+    let have: Vec<String> = text.iter().flat_map(|t| words(t)).map(|w| normalise(&w)).collect();
+    words(query).iter().map(|w| normalise(w)).all(|q| {
+        let n = q.chars().count();
+        let allowed = match n {
+            0..=3 => 0,
+            4..=6 => 1,
+            _ => 2,
+        };
+        have.iter().any(|w| {
+            if w.starts_with(&q) {
+                return true;
+            }
+            let head: String = w.chars().take(n).collect();
+            allowed > 0 && (distance(&q, w) <= allowed || distance(&q, &head) <= allowed)
+        })
+    })
+}
+
 /// How well `query` fits a command: 0 is not at all. Words in the name count most, then
 /// the other words, then the group.
 pub fn score(command: &Command, query: &str) -> u32 {
@@ -847,6 +869,18 @@ mod tests {
     }
 
     /// Saved keys read back as they were written.
+    #[test]
+    fn loose_matching_forgives_typos_but_not_middles() {
+        assert!(loosely_matches("", &["Rust"]));
+        assert!(loosely_matches("rus", &["Rust"]));
+        assert!(!loosely_matches("rus", &["Brushed steel", "metal"]));
+        assert!(loosely_matches("copepr", &["Copper", "metal"]));
+        assert!(loosely_matches("metl", &["Gold", "metal"]));
+        assert!(loosely_matches("brushed stel", &["Brushed steel"]));
+        assert!(loosely_matches("color", &["Colour"]));
+        assert!(!loosely_matches("wood", &["Concrete", "stone"]));
+    }
+
     #[test]
     fn shortcut_labels_read_back() {
         for c in COMMANDS {
