@@ -13,7 +13,6 @@ use glam::{Vec2, Vec3};
 use xatlas_rs_v2 as xatlas;
 
 use crate::mesh::{self, Mesh};
-use crate::texset;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -601,7 +600,8 @@ pub struct Health {
     pub stretch: f32,
     /// Share of the surface stretched more than 1.5 to 1.
     pub badly_stretched: f32,
-    /// Texels per model unit (metres for glTF) at the texture size.
+    /// Texels per model unit (metres for glTF) for each texel along the texture's side: times
+    /// the material's texture size, it's the density it paints at.
     pub density: f32,
     /// How much the density varies: the 90th percentile over the 10th, by area.
     pub density_spread: f32,
@@ -662,8 +662,7 @@ pub fn health(mesh: &Mesh, material: usize) -> Health {
     // Capped, so a few faces seen edge-on (stretched near infinitely) don't swamp the rest.
     let stretch = weighted(&|r| r.2.min(10.0) as f64) as f32;
     let badly_stretched = weighted(&|r| if r.2 > 1.5 { 1.0 } else { 0.0 }) as f32;
-    let size = texset::size() as f64;
-    let density = if area_sum > 0.0 { ((uv_sum / area_sum).sqrt() * size) as f32 } else { 0.0 };
+    let density = if area_sum > 0.0 { (uv_sum / area_sum).sqrt() as f32 } else { 0.0 };
 
     // Spread of per-triangle density, by area.
     let mut dens: Vec<(f32, f32)> = rows.iter().map(|r| ((r.1 / r.0).sqrt(), r.0)).collect();

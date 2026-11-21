@@ -20,9 +20,9 @@ use egui::Color32;
 
 use crate::mesh;
 
-/// Texture set resolution. One size for every set until the resolution picker lands.
-/// Texels along each side of every texture set's maps, layers and masks: 1024 to 8192, set
-/// for the whole work (see [`set_size`]).
+/// Texels along each side of a new texture set's maps, layers and masks: 512 to 8192, set for
+/// the whole work (see [`set_size`]). Each set keeps its own size after that
+/// ([`TextureSet::size`]), so a crate can paint at 512 beside a hero at 4K.
 static TEXTURE_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2048);
 
 /// The texture size now.
@@ -33,11 +33,11 @@ pub fn size() -> u32 {
 /// Change the texture size for everything made from now on. Existing textures keep theirs:
 /// see [`Compositor::resample_set`].
 pub fn set_size(n: u32) {
-    TEXTURE_SIZE.store(n.clamp(256, 8192).next_power_of_two(), std::sync::atomic::Ordering::Relaxed);
+    TEXTURE_SIZE.store(n.clamp(512, 8192).next_power_of_two(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The sizes on offer.
-pub const SIZES: [u32; 4] = [1024, 2048, 4096, 8192];
+pub const SIZES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
 /// Undo snapshots copy whole tiles of this many texels square.
 pub const TILE: u32 = 256;
 
@@ -53,8 +53,8 @@ const NO_SEED: u32 = u32::MAX;
 /// A full 0 to 1 height step across one texel, scaled so a ramp over ~1 % of a 2048 map
 /// reads as about 45 degrees.
 /// How steep the normal map makes height: the same bumps whatever the texture size.
-fn normal_strength() -> f32 {
-    20.0 * size() as f32 / 2048.0
+fn normal_strength(size: u32) -> f32 {
+    20.0 * size as f32 / 2048.0
 }
 
 // ---------------------------------------------------------------- layer model
@@ -134,7 +134,7 @@ pub enum LayerKind {
     Fill(Fill),
 }
 
-/// The textures a paint layer owns, all at [`size()`].
+/// The textures a paint layer owns, all at its set's size.
 pub struct PaintPixels {
     pub color: wgpu::Texture,
     pub mat: wgpu::Texture,
@@ -151,8 +151,8 @@ impl PaintPixels {
     }
 
     /// A fully transparent layer.
-    pub fn new(device: &wgpu::Device) -> Self {
-        let make = |label, format| layer_texture(device, label, format, size());
+    pub fn new(device: &wgpu::Device, size: u32) -> Self {
+        let make = |label, format| layer_texture(device, label, format, size);
         let color = make("layer colour", COLOR_FORMAT);
         let mat = make("layer material", MAT_FORMAT);
         let cov = make("layer coverage", COV_FORMAT);
@@ -166,9 +166,14 @@ impl PaintPixels {
         }
     }
 
-    /// A layer with these pixels: colour, material and coverage, tightly packed at [`size()`].
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, data: [&[u8]; 3]) -> Self {
-        let pixels = Self::new(device);
+    /// Texels along each side.
+    pub fn size(&self) -> u32 {
+        self.color.width()
+    }
+
+    /// A layer with these pixels: colour, material and coverage, tightly packed at `size`.
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 3]) -> Self {
+        let pixels = Self::new(device, size);
         for ((tex, bpp), bytes) in pixels.textures().into_iter().zip(data) {
             write_full(queue, tex, bytes, bpp);
         }
@@ -197,22 +202,27 @@ impl Mask {
         &self.view
     }
 
-    pub fn white(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let texture = layer_texture(device, "layer mask", MASK_FORMAT, size());
-        write_full(queue, &texture, &vec![255u8; (size() * size() * 4) as usize], 4);
+    pub fn white(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> Self {
+        let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
+        write_full(queue, &texture, &vec![255u8; (size * size * 4) as usize], 4);
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
     /// All black: for a selection being drawn, which starts with nothing.
-    pub fn black(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let texture = layer_texture(device, "selection shape", MASK_FORMAT, size());
-        write_full(queue, &texture, &[0, 0, 0, 255].repeat((size() * size()) as usize), 4);
+    pub fn black(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> Self {
+        let texture = layer_texture(device, "selection shape", MASK_FORMAT, size);
+        write_full(queue, &texture, &[0, 0, 0, 255].repeat((size * size) as usize), 4);
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
-    /// A mask from RGBA8 texels at [`size()`] (only red counts).
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8]) -> Self {
-        let texture = layer_texture(device, "layer mask", MASK_FORMAT, size());
+    /// Texels along each side.
+    pub fn size(&self) -> u32 {
+        self.texture.width()
+    }
+
+    /// A mask from RGBA8 texels, `size` square (only red counts).
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, rgba: &[u8]) -> Self {
+        let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
         write_full(queue, &texture, rgba, 4);
         Self { view: texture.create_view(&Default::default()), texture }
     }
@@ -291,7 +301,7 @@ impl Adjust {
 }
 
 impl Layer {
-    pub fn paint(device: &wgpu::Device, name: impl Into<String>) -> Self {
+    pub fn paint(device: &wgpu::Device, name: impl Into<String>, size: u32) -> Self {
         Self {
             name: name.into(),
             kind: LayerKind::Paint,
@@ -299,7 +309,7 @@ impl Layer {
             opacity: 1.0,
             visible: true,
             swatch: None,
-            pixels: Some(Rc::new(PaintPixels::new(device))),
+            pixels: Some(Rc::new(PaintPixels::new(device, size))),
             mask: None,
             mask_invert: false,
             adjust: Adjust::default(),
@@ -365,7 +375,7 @@ impl Layer {
         let mut copy = self.clone();
         copy.name = format!("{} copy", self.name);
         if let Some(src) = &self.pixels {
-            let dst = PaintPixels::new(device);
+            let dst = PaintPixels::new(device, src.size());
             let mut enc = device.create_command_encoder(&Default::default());
             for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                 enc.copy_texture_to_texture(s.as_image_copy(), d.as_image_copy(), s.size());
@@ -385,6 +395,8 @@ pub fn same_stack(a: &[Layer], b: &[Layer]) -> bool {
 
 pub struct TextureSet {
     pub name: String,
+    /// Texels along each side of every map, layer and mask in the set.
+    pub size: u32,
     /// Bottom layer first.
     pub layers: Vec<Layer>,
     pub selected: usize,
@@ -495,7 +507,8 @@ pub struct Compositor {
     resolve: wgpu::ComputePipeline,
     /// sRGB colour, linear float, normal.
     mips: [wgpu::ComputePipeline; 3],
-    accum: [(wgpu::TextureView, wgpu::TextureView); 2],
+    /// Ping-pong targets for flattening, one pair for each set size in use.
+    accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView); 2]>,
     params: wgpu::Buffer,
     params_capacity: u64,
     resolve_params: wgpu::Buffer,
@@ -536,10 +549,6 @@ impl Compositor {
             pipeline(&module, "main")
         });
 
-        let accum_tex = |label| {
-            layer_texture(device, label, ACCUM_FORMAT, size()).create_view(&Default::default())
-        };
-        let accum = [(accum_tex("accum colour a"), accum_tex("accum mat a")), (accum_tex("accum colour b"), accum_tex("accum mat b"))];
 
         let tiny = |label, format, bytes: &[u8]| {
             let t = layer_texture(device, label, format, 1);
@@ -629,7 +638,6 @@ impl Compositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&resolve_params, 0, bytemuck::cast_slice(&[normal_strength(), 0.0, 0.0, 0.0]));
 
         let params_capacity = 16;
         Self {
@@ -638,7 +646,7 @@ impl Compositor {
             blend,
             resolve,
             mips,
-            accum,
+            accum: Default::default(),
             resolve_params,
             white,
             empty_color,
@@ -662,7 +670,7 @@ impl Compositor {
 
     /// A texture set seeded from what the model file said: a fill layer with the material's
     /// colour, roughness and metalness, and the base colour texture as a paint layer above it.
-    pub fn new_set(&self, device: &wgpu::Device, queue: &wgpu::Queue, material: &mesh::Material) -> TextureSet {
+    pub fn new_set(&self, device: &wgpu::Device, queue: &wgpu::Queue, material: &mesh::Material, size: u32) -> TextureSet {
         let c = material.base_color;
         let base = Fill {
             colour: Color32::from_rgb(linear_to_srgb8(c[0]), linear_to_srgb8(c[1]), linear_to_srgb8(c[2])),
@@ -673,22 +681,23 @@ impl Compositor {
         };
         let mut layers = vec![Layer::fill("Base material", base)];
         if let Some(image) = &material.base_color_texture {
-            let mut layer = Layer::paint(device, "Imported texture");
-            let (rgba, swatch) = prepare_import(image, material.base_color);
+            let mut layer = Layer::paint(device, "Imported texture", size);
+            let (rgba, swatch) = prepare_import(image, material.base_color, size);
             let pixels = layer.pixels.as_ref().expect("paint layer has pixels");
             write_full(queue, &pixels.color, &rgba, 4);
             layer.swatch = Some(swatch);
             layers.push(layer);
         }
         let selected = layers.len() - 1;
-        self.set_with(device, material.name.clone(), layers, selected)
+        self.set_with(device, material.name.clone(), layers, selected, size)
     }
 
     /// A texture set with these layers (bottom first), as a project file reopens it.
-    pub fn set_with(&self, device: &wgpu::Device, name: String, layers: Vec<Layer>, selected: usize) -> TextureSet {
+    pub fn set_with(&self, device: &wgpu::Device, name: String, layers: Vec<Layer>, selected: usize, size: u32) -> TextureSet {
         let selected = selected.min(layers.len().saturating_sub(1));
         TextureSet {
             name,
+            size,
             committed: layers.clone(),
             layers,
             selected,
@@ -697,19 +706,19 @@ impl Compositor {
             bakes: None,
             baked_ao: true,
             composited: None,
-            outputs: self.outputs(device),
+            outputs: self.outputs(device, size),
             padding: None,
             padding_texture: None,
             padding_cpu: Default::default(),
         }
     }
 
-    fn outputs(&self, device: &wgpu::Device) -> Outputs {
-        let levels = 32 - size().leading_zeros();
+    fn outputs(&self, device: &wgpu::Device, size: u32) -> Outputs {
+        let levels = 32 - size.leading_zeros();
         let make = |label, format, view_formats: &'static [wgpu::TextureFormat]| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
                 mip_level_count: levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -738,7 +747,7 @@ impl Compositor {
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&level(tex, l)) },
                     ],
                 });
-                mip_passes.push((kind, bg, (size() >> l).max(1)));
+                mip_passes.push((kind, bg, (size >> l).max(1)));
             }
         }
 
@@ -774,10 +783,11 @@ impl Compositor {
         indices: &wgpu::Buffer,
         ranges: &[std::ops::Range<u32>],
     ) {
+        let size = set.size;
         let make = |label| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -813,9 +823,9 @@ impl Compositor {
                 pass.draw_indexed(r.clone(), 0, 0..1);
             }
         }
-        // Steps size()/2, size()/4 .. 1, then 1 again to mop up the flood's rare misses.
+        // Steps size/2, size/4 .. 1, then 1 again to mop up the flood's rare misses.
         let mut steps = Vec::new();
-        let mut k = size() / 2;
+        let mut k = size / 2;
         while k >= 1 {
             steps.push(k);
             k /= 2;
@@ -844,7 +854,7 @@ impl Compositor {
                     ],
                 });
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(size().div_ceil(8), size().div_ceil(8), 1);
+                pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
                 cur = 1 - cur;
             }
         }
@@ -908,14 +918,14 @@ impl Compositor {
             .map(|layer| {
                 let mut out = layer.clone();
                 if let Some(src) = &layer.pixels {
-                    let dst = PaintPixels::new(device);
+                    let dst = PaintPixels::new(device, set.size);
                     for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                         copy(s, d);
                     }
                     out.pixels = Some(Rc::new(dst));
                 }
                 if let Some(src) = &layer.mask {
-                    let texture = layer_texture(device, "layer mask", MASK_FORMAT, size());
+                    let texture = layer_texture(device, "layer mask", MASK_FORMAT, set.size);
                     copy(&src.texture, &texture);
                     out.mask = Some(Rc::new(Mask { view: texture.create_view(&Default::default()), texture }));
                 }
@@ -963,11 +973,18 @@ impl Compositor {
             bytes[at..at + size_of::<LayerParams>()].copy_from_slice(bytemuck::bytes_of(p));
         }
         queue.write_buffer(&self.params, 0, &bytes);
+        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), 0.0, 0.0, 0.0]));
+        let size = set.size;
+        let accum = self.accum.entry(size).or_insert_with(|| {
+            let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
+            [(make("accum colour a"), make("accum mat a")), (make("accum colour b"), make("accum mat b"))]
+        });
+        let accum = &*accum;
 
         let layout = self.blend.get_bind_group_layout(0);
         let groups: Vec<wgpu::BindGroup> = (0..params.len())
             .map(|i| {
-                let (src, dst) = (&self.accum[(i + 1) % 2], &self.accum[i % 2]);
+                let (src, dst) = (&accum[(i + 1) % 2], &accum[i % 2]);
                 let layer = i.checked_sub(1).map(|j| visible[j]);
                 let pixels = layer.and_then(|l| l.pixels.as_deref());
                 let mask = layer.and_then(|l| l.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white);
@@ -996,7 +1013,7 @@ impl Compositor {
             })
             .collect();
 
-        let last = &self.accum[(params.len() - 1) % 2];
+        let last = &accum[(params.len() - 1) % 2];
         let out = &set.outputs;
         let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("resolve"),
@@ -1027,11 +1044,11 @@ impl Compositor {
             pass.set_pipeline(&self.blend);
             for g in &groups {
                 pass.set_bind_group(0, g, &[]);
-                pass.dispatch_workgroups(groups_of(size()), groups_of(size()), 1);
+                pass.dispatch_workgroups(groups_of(size), groups_of(size), 1);
             }
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &resolve_group, &[]);
-            pass.dispatch_workgroups(groups_of(size()), groups_of(size()), 1);
+            pass.dispatch_workgroups(groups_of(size), groups_of(size), 1);
             for (kind, bg, size) in &out.mip_passes {
                 pass.set_pipeline(&self.mips[*kind]);
                 pass.set_bind_group(0, bg, &[]);
@@ -1228,12 +1245,12 @@ fn write_full(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bpp: u3
 
 /// The imported base colour texture, resized to the set and tinted by the material's colour
 /// factor, with full coverage. Also returns its average colour for the layer thumbnail.
-fn prepare_import(image: &mesh::Image, factor: [f32; 4]) -> (Vec<u8>, Color32) {
+fn prepare_import(image: &mesh::Image, factor: [f32; 4], size: u32) -> (Vec<u8>, Color32) {
     let src = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone()).expect("image size matches its pixels");
-    let mut rgba = if image.width == size() && image.height == size() {
+    let mut rgba = if image.width == size && image.height == size {
         src.into_raw()
     } else {
-        image::imageops::resize(&src, size(), size(), image::imageops::FilterType::Triangle).into_raw()
+        image::imageops::resize(&src, size, size, image::imageops::FilterType::Triangle).into_raw()
     };
     let tinted = factor[..3].iter().any(|&f| (f - 1.0).abs() > 1e-4);
     let to_linear: Vec<f32> = (0..256).map(|v| srgb8_to_linear(v as u8)).collect();
@@ -1344,7 +1361,7 @@ pub(crate) mod tests {
         let (device, queue) = gpu();
         let comp = Compositor::new(&device, &queue);
         // Red on the left half, nothing on the right.
-        let layer = Layer::paint(&device, "p");
+        let layer = Layer::paint(&device, "p", size());
         let half: Vec<u8> = (0..size() * size()).flat_map(|i| if i % size() < size() / 2 { [255, 0, 0, 255] } else { [0; 4] }).collect();
         write_full(&queue, &layer.pixels.as_ref().unwrap().color, &half, 4);
         // A quad that used to sit on the left half and now sits on the right half.
@@ -1361,7 +1378,7 @@ pub(crate) mod tests {
             usage: wgpu::BufferUsages::INDEX,
         });
         let fill = Layer::fill("f", fill(Color32::WHITE));
-        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"));
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), size());
         set.layers = vec![fill.clone(), layer.clone()];
         let moved = comp.transfer(&device, &queue, &set, &uvs, &indices, &[0..6]);
         assert!(moved[0].same(&fill), "fill layers carry over as they are");
@@ -1377,7 +1394,7 @@ pub(crate) mod tests {
     fn fill_layers_blend() {
         let (device, queue) = gpu();
         let mut comp = Compositor::new(&device, &queue);
-        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"));
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
         set.layers = vec![Layer::fill("a", fill(Color32::from_rgb(200, 100, 50)))];
         assert!(comp.update(&device, &queue, &mut set));
         assert!(!comp.update(&device, &queue, &mut set), "unchanged stack recomposites");
@@ -1399,12 +1416,35 @@ pub(crate) mod tests {
         assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4)[0], 200);
     }
 
+    /// Sets of different sizes flatten side by side, each into maps at its own size.
+    #[test]
+    fn sets_keep_their_own_sizes() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut small = comp.new_set(&device, &queue, &mesh::Material::named("Crate"), 512);
+        let mut big = comp.new_set(&device, &queue, &mesh::Material::named("Hero"), 1024);
+        small.layers = vec![Layer::fill("a", fill(Color32::from_rgb(10, 20, 30)))];
+        big.layers = vec![Layer::fill("b", fill(Color32::from_rgb(200, 100, 50)))];
+        for _ in 0..2 {
+            small.dirty = true;
+            big.dirty = true;
+            assert!(comp.update(&device, &queue, &mut small));
+            assert!(comp.update(&device, &queue, &mut big));
+        }
+        assert_eq!(small.output_textures()[0].width(), 512);
+        assert_eq!(big.output_textures()[0].width(), 1024);
+        assert_eq!(read_texel(&device, &queue, small.output_textures()[0], 511, 511, 4), vec![10, 20, 30, 255]);
+        assert_eq!(read_texel(&device, &queue, big.output_textures()[0], 1023, 1023, 4), vec![200, 100, 50, 255]);
+        let layer = Layer::paint(&device, "p", small.size);
+        assert_eq!(layer.pixels.as_ref().unwrap().size(), 512);
+    }
+
     #[test]
     fn paint_layer_coverage_per_channel() {
         let (device, queue) = gpu();
         let mut comp = Compositor::new(&device, &queue);
-        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"));
-        let paint = Layer::paint(&device, "p");
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        let paint = Layer::paint(&device, "p", size());
         let px = paint.pixels.clone().unwrap();
         // Colour fully covered red; material covered only for roughness (value 1.0).
         let red: Vec<u8> = [255u8, 0, 0, 255].repeat((size() * size()) as usize);
@@ -1425,7 +1465,7 @@ pub(crate) mod tests {
     #[test]
     fn tile_snapshots_undo_and_redo() {
         let (device, queue) = gpu();
-        let pixels = Rc::new(PaintPixels::new(&device));
+        let pixels = Rc::new(PaintPixels::new(&device, size()));
         let tile = [1u32, 2u32];
         let tiles = tiles_in_rect([TILE + 10, 2 * TILE + 10], [TILE + 20, 2 * TILE + 20]);
         assert_eq!(tiles, vec![tile]);

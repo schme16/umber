@@ -12,13 +12,55 @@ use std::ops::Range;
 use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-use crate::texset::{self, TileSnapshot, size, TILE};
+use crate::texset::{self, TileSnapshot, TILE};
 
 /// Dabs per draw. A frame with more (a fast stroke with a tiny brush) draws several times.
 const DABS_PER_PASS: usize = 512;
-/// Tiles in a texture at the current size.
-fn tile_count() -> usize {
-    ((size() / TILE) * (size() / TILE)) as usize
+/// Tiles in a texture `size` square.
+fn tile_count(size: u32) -> usize {
+    ((size / TILE).max(1) * (size / TILE).max(1)) as usize
+}
+
+/// What a stroke needs at the size of the texture it paints: each set has its own, so these
+/// are made again whenever a stroke starts on a set of another size.
+struct Sized {
+    size: u32,
+    tiles: wgpu::Buffer,
+    tiles_read: wgpu::Buffer,
+    stroke_view: wgpu::TextureView,
+    /// The painted textures as they were when the stroke started: colour (or mask), material,
+    /// coverage.
+    base: [(wgpu::Texture, wgpu::TextureView); 3],
+}
+
+impl Sized {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
+        let buffer = |label, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (tile_count(size) * 4) as u64, usage, mapped_at_creation: false })
+        };
+        let tiles = buffer("stroke tiles", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        let tiles_read = buffer("stroke tiles readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let texture = |label, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let stroke = texture("stroke", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let [cf, mf, vf] = texset::PAINT_FORMATS;
+        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf)].map(|(label, format)| {
+            let t = texture(label, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
+            let v = t.create_view(&Default::default());
+            (t, v)
+        });
+        Self { size, tiles, tiles_read, stroke_view: stroke.create_view(&Default::default()), base }
+    }
 }
 const DIST_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -179,12 +221,7 @@ pub struct BrushEngine {
     dist_bg: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
     dabs: wgpu::Buffer,
-    tiles: wgpu::Buffer,
-    tiles_read: wgpu::Buffer,
-    stroke_view: wgpu::TextureView,
-    /// The painted textures as they were when the stroke started: colour (or mask), material,
-    /// coverage.
-    base: [(wgpu::Texture, wgpu::TextureView); 3],
+    sized: Sized,
     dist: Option<DistTarget>,
     no_dist: wgpu::TextureView,
     /// The brush texture's colour and surface (height, roughness, metalness).
@@ -357,22 +394,10 @@ impl BrushEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let tiles = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stroke tiles"),
-            size: (tile_count() * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let tiles_read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stroke tiles readback"),
-            size: (tile_count() * 4) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let texture = |label, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -381,16 +406,6 @@ impl BrushEngine {
                 view_formats: &[],
             })
         };
-        let stroke = texture(
-            "stroke",
-            wgpu::TextureFormat::R32Float,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        );
-        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf)].map(|(label, format)| {
-            let t = texture(label, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
-            let v = t.create_view(&Default::default());
-            (t, v)
-        });
 
         let white = crate::mesh::Image { width: 1, height: 1, rgba: vec![255; 4] };
         let white_view = crate::brush_texture::upload(device, queue, "white", &white);
@@ -422,10 +437,7 @@ impl BrushEngine {
             dist_bg,
             uniforms,
             dabs,
-            tiles,
-            tiles_read,
-            stroke_view: stroke.create_view(&Default::default()),
-            base,
+            sized: Sized::new(device, texset::size()),
             dist: None,
             no_dist: texture("no distance", DIST_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
             decal: (plain.colour.clone(), plain.height.clone()),
@@ -497,21 +509,25 @@ impl BrushEngine {
             Target::Layer(p) => (false, p.targets()),
             Target::Mask(m) => (true, vec![(m.texture.clone(), 4)]),
         };
+        let size = targets[0].0.width();
+        if self.sized.size != size {
+            self.sized = Sized::new(device, size);
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke begin") });
-        for ((tex, _), (base, _)) in targets.iter().zip(&self.base) {
+        for ((tex, _), (base, _)) in targets.iter().zip(&self.sized.base) {
             enc.copy_texture_to_texture(tex.as_image_copy(), base.as_image_copy(), tex.size());
         }
         enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clear stroke"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.stroke_view,
+                view: &self.sized.stroke_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
             })],
             ..Default::default()
         });
-        queue.write_buffer(&self.tiles, 0, &vec![0u8; tile_count() * 4]);
+        queue.write_buffer(&self.sized.tiles, 0, &vec![0u8; tile_count(size) * 4]);
         queue.submit([enc.finish()]);
         let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
         self.active = Some(Active { mask, targets, views });
@@ -523,13 +539,13 @@ impl BrushEngine {
     pub fn restart(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let Some(active) = &self.active else { return };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke restart") });
-        for ((tex, _), (base, _)) in active.targets.iter().zip(&self.base) {
+        for ((tex, _), (base, _)) in active.targets.iter().zip(&self.sized.base) {
             enc.copy_texture_to_texture(base.as_image_copy(), tex.as_image_copy(), tex.size());
         }
         enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clear stroke"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.stroke_view,
+                view: &self.sized.stroke_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -603,11 +619,11 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 0, resource: self.uniforms.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.dabs.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(dist) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.stroke_view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.base[0].1) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.base[1].1) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.base[2].1) },
-                wgpu::BindGroupEntry { binding: 7, resource: self.tiles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sized.stroke_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.sized.base[0].1) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.sized.base[1].1) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.sized.base[2].1) },
+                wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.sampler) },
@@ -671,9 +687,10 @@ impl BrushEngine {
     pub fn end(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<TileSnapshot> {
         let active = self.active.take()?;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke tiles") });
-        enc.copy_buffer_to_buffer(&self.tiles, 0, &self.tiles_read, 0, (tile_count() * 4) as u64);
+        let sized = &self.sized;
+        enc.copy_buffer_to_buffer(&sized.tiles, 0, &sized.tiles_read, 0, (tile_count(sized.size) * 4) as u64);
         queue.submit([enc.finish()]);
-        self.tiles_read.slice(..).map_async(wgpu::MapMode::Read, |r| {
+        sized.tiles_read.slice(..).map_async(wgpu::MapMode::Read, |r| {
             if let Err(e) = r {
                 log::error!("reading stroke tiles failed: {e}");
             }
@@ -683,17 +700,17 @@ impl BrushEngine {
             return None;
         }
         let flags: Vec<u32> = {
-            let Ok(mapped) = self.tiles_read.slice(..).get_mapped_range() else { return None };
+            let Ok(mapped) = sized.tiles_read.slice(..).get_mapped_range() else { return None };
             bytemuck::cast_slice(&mapped).to_vec()
         };
-        self.tiles_read.unmap();
-        let n = size() / TILE;
+        sized.tiles_read.unmap();
+        let n = (sized.size / TILE).max(1);
         let touched: Vec<[u32; 2]> =
             flags.iter().enumerate().filter(|(_, f)| **f != 0).map(|(i, _)| [i as u32 % n, i as u32 / n]).collect();
         if touched.is_empty() {
             return None;
         }
-        let sources: Vec<&wgpu::Texture> = self.base.iter().take(active.targets.len()).map(|(t, _)| t).collect();
+        let sources: Vec<&wgpu::Texture> = sized.base.iter().take(active.targets.len()).map(|(t, _)| t).collect();
         Some(TileSnapshot::capture_from(device, queue, &sources, active.targets, touched))
     }
 
@@ -767,6 +784,7 @@ mod tests {
     use super::*;
     use crate::mesh::Vertex;
     use crate::texset::tests::{gpu, read_texel};
+    use crate::texset::size;
     use eframe::egui_wgpu::wgpu::util::DeviceExt;
 
     /// A 2 x 2 square facing +Z with UVs over the whole texture, seen from +Z.
@@ -790,7 +808,7 @@ mod tests {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -808,12 +826,33 @@ mod tests {
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "undo clears the dab");
     }
 
+    /// One engine paints layers of different sizes in turn (materials with sizes of their
+    /// own), the dab landing in the same place on each and undo covering it.
+    #[test]
+    fn paints_layers_of_any_size() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let mut brush = BrushEngine::new(&device, &queue);
+        for n in [512, 2048, 512] {
+            let pixels = texset::PaintPixels::new(&device, n);
+            brush.begin(&device, &queue, Target::Layer(&pixels));
+            let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+            brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
+            assert_eq!(read_texel(&device, &queue, &pixels.color, n / 2, n / 2, 4), vec![255, 0, 0, 255], "centre painted at {n}");
+            assert_eq!(read_texel(&device, &queue, &pixels.color, n / 20, n / 20, 4)[3], 0, "corner untouched at {n}");
+            let undo = brush.end(&device, &queue).expect("the stroke changed something");
+            undo.restore(&device, &queue);
+            assert_eq!(read_texel(&device, &queue, &pixels.color, n / 2, n / 2, 4)[3], 0, "undo clears the dab at {n}");
+        }
+    }
+
     #[test]
     fn stamped_dabs_paint_the_stamp_turned_to_their_angle() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // White on the left half, black on the right.
         let n = 64u32;
@@ -838,7 +877,7 @@ mod tests {
         let (device, queue) = gpu();
         let (vb, ib, _) = quad(&device);
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // 8 x 8: the left half opaque red, the right half see-through.
         let rgba = (0..64).flat_map(|i| if i % 8 < 4 { [255, 0, 0, 255] } else { [0, 0, 255, 0] }).collect();
@@ -882,7 +921,7 @@ mod tests {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // All low point.
         brush.set_grain(&device, &queue, Some(&crate::mesh::Image { width: 4, height: 4, rgba: [0, 0, 0, 255].repeat(16) }));
@@ -904,7 +943,7 @@ mod tests {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let mid = size() / 2;
         let half = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 0.5, flow: 1.0, ..Default::default() };
@@ -939,7 +978,7 @@ mod tests {
         }
         let img = crate::mesh::Image { width: 8, height: 8, rgba };
         let tex = crate::brush_texture::GpuTexture::upload(&device, &queue, &crate::brush_texture::Pixels::from_image(img));
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.set_texture(&tex);
         let textured = Paint {
@@ -968,7 +1007,7 @@ mod tests {
             usage: wgpu::BufferUsages::INDEX,
         });
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: Some((&first, 3)) };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -990,7 +1029,7 @@ mod tests {
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
         // Covers the whole view.
@@ -1012,7 +1051,7 @@ mod tests {
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
         let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
-        let pixels = texset::PaintPixels::new(&device);
+        let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
         let at = crate::decal::Placed::new(Vec3::ZERO, Vec3::Z, Vec3::Y, 1.6, 0.0, 1.0);
@@ -1034,9 +1073,9 @@ mod tests {
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
         let mut comp = texset::Compositor::new(&device, &queue);
-        let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("Test"));
+        let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("Test"), size());
         // Green inside the island, blue outside it: the blue must never show.
-        let layer = texset::Layer::paint(&device, "p");
+        let layer = texset::Layer::paint(&device, "p", size());
         let mut rgba = Vec::with_capacity((size() * size() * 4) as usize);
         for _ in 0..size() {
             for x in 0..size() {

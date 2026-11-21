@@ -524,6 +524,17 @@ struct Nav {
 /// What stops paint landing right on the UVs a model came with, in a sentence, if anything
 /// does: triangles with no room in the layout (paint can't land on them), or parts sharing the
 /// same place (painting one paints the other). A few of either is normal and let be.
+/// How a texture size reads on a button: 512, 1K, 2K, 4K, 8K.
+fn size_label(n: u32) -> &'static str {
+    match n {
+        512 => "512",
+        1024 => "1K",
+        2048 => "2K",
+        4096 => "4K",
+        _ => "8K",
+    }
+}
+
 fn uv_trouble(mesh: &Mesh) -> Option<String> {
     if !mesh.has_uvs {
         return None;
@@ -1018,70 +1029,83 @@ impl UmberApp {
 
     fn set_mesh(&mut self, mesh: Mesh) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let sets = mesh.materials.iter().map(|m| self.compositor.new_set(device, queue, m)).collect();
+        let sets = mesh.materials.iter().map(|m| self.compositor.new_set(device, queue, m, texset::size())).collect();
         self.install(mesh, sets);
     }
 
     /// Make this the open work: a model with its texture sets, nothing to undo, nothing unsaved.
-    /// Everything sized to the texture size made again at the size now: after opening work
-    /// made at another size, or changing it.
+    /// Anything half done at the old sizes is dropped: after opening work or changing sizes.
     fn rebuild_for_size(&mut self) {
-        let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.stroke = None;
         self.decal = None;
         self.quick = None;
-        self.compositor = Compositor::new(device, queue);
-        self.brush_engine = BrushEngine::new(device, queue);
-        // The brush's pictures go up again into the new engine.
-        self.brush_texture = None;
-        self.brush_stamp = None;
-        self.brush_grain = Grain::None;
-        self.decal_picture = None;
         self.stretch_map = None;
     }
 
-    /// Change the texture size of the work: every layer and mask is resampled to it. Undo,
-    /// selections and bakes start afresh, since they belong to the old size.
-    fn change_texture_size(&mut self, n: u32) {
-        if n == texset::size() || self.mesh.is_none() {
-            return;
-        }
-        self.set_down_decal();
-        self.end_stroke();
-        let old = std::mem::take(&mut self.sets);
-        texset::set_size(n);
-        self.rebuild_for_size();
+    /// `set` with every layer and mask resampled to `n` texels a side. Its selection and bakes
+    /// go, since they belong to the old size.
+    fn resized_set(&self, set: TextureSet, n: u32) -> TextureSet {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        self.sets = old
-            .into_iter()
-            .map(|set| {
-                let layers: Vec<Layer> = set
-                    .layers
-                    .iter()
-                    .map(|l| {
-                        let mut nl = l.clone();
-                        if let Some(px) = &l.pixels {
-                            let fresh = texset::PaintPixels::new(device);
-                            for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
-                                texset::resample(device, queue, from, to);
-                            }
-                            nl.pixels = Some(Rc::new(fresh));
-                        }
-                        if let Some(m) = &l.mask {
-                            let fresh = Mask::white(device, queue);
-                            texset::resample(device, queue, &m.texture, &fresh.texture);
-                            nl.mask = Some(Rc::new(fresh));
-                        }
-                        nl
-                    })
-                    .collect();
-                self.compositor.set_with(device, set.name.clone(), layers, set.selected)
+        let layers: Vec<Layer> = set
+            .layers
+            .iter()
+            .map(|l| {
+                let mut nl = l.clone();
+                if let Some(px) = &l.pixels {
+                    let fresh = texset::PaintPixels::new(device, n);
+                    for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
+                        texset::resample(device, queue, from, to);
+                    }
+                    nl.pixels = Some(Rc::new(fresh));
+                }
+                if let Some(m) = &l.mask {
+                    let fresh = Mask::white(device, queue, n);
+                    texset::resample(device, queue, &m.texture, &fresh.texture);
+                    nl.mask = Some(Rc::new(fresh));
+                }
+                nl
             })
             .collect();
-        self.history.clear();
-        self.mesh_to_gpu();
+        self.compositor.set_with(device, set.name.clone(), layers, set.selected, n)
+    }
+
+    /// Change the texture size of the whole work: every material's layers and masks are
+    /// resampled to it. Undo, selections and bakes start afresh, since they belong to the old
+    /// sizes.
+    fn change_texture_size(&mut self, n: u32) {
+        if self.mesh.is_none() || (n == texset::size() && self.sets.iter().all(|s| s.size == n)) {
+            texset::set_size(n);
+            return;
+        }
+        texset::set_size(n);
+        let all: Vec<usize> = (0..self.sets.len()).collect();
+        self.resize_sets(&all, n);
         let heavy = if n >= 8192 { " At 8K each paint layer takes about 1 GB of video memory." } else { "" };
         self.toast = Some((format!("Textures are now {n} px.{heavy}"), self.now));
+    }
+
+    /// Change one material's texture size, so a small prop can paint at 512 beside a hero at
+    /// 4K. Undo starts afresh.
+    fn change_material_size(&mut self, set: usize, n: u32) {
+        let Some(name) = self.sets.get(set).filter(|s| s.size != n).map(|s| s.name.clone()) else { return };
+        self.resize_sets(&[set], n);
+        self.toast = Some((format!("{name} is now {n} px."), self.now));
+    }
+
+    fn resize_sets(&mut self, which: &[usize], n: u32) {
+        self.set_down_decal();
+        self.end_stroke();
+        self.rebuild_for_size();
+        let mut sets = std::mem::take(&mut self.sets);
+        for &i in which {
+            if let Some(slot) = sets.get_mut(i) {
+                let old = std::mem::replace(slot, self.compositor.set_with(&self.rs.device, String::new(), Vec::new(), 0, n));
+                *slot = self.resized_set(old, n);
+            }
+        }
+        self.sets = sets;
+        self.history.clear();
+        self.mesh_to_gpu();
     }
 
     fn install(&mut self, mesh: Mesh, sets: Vec<TextureSet>) {
@@ -1251,9 +1275,11 @@ impl UmberApp {
         Some(export::Plan::new(dir, &mesh.name, &names))
     }
 
-    /// The size a material's maps are exported at: its own, or the one for everything.
+    /// The size a material's maps are exported at: its own, or the one for everything, and
+    /// never more than it's painted at.
     fn size_for(&self, material: &str) -> u32 {
-        self.export_sizes.get(material).copied().unwrap_or(self.export_size).min(texset::size())
+        let painted = self.sets.iter().find(|s| s.name == material).map_or_else(texset::size, |s| s.size);
+        self.export_sizes.get(material).copied().unwrap_or(self.export_size).min(painted)
     }
 
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
@@ -1503,7 +1529,7 @@ impl UmberApp {
 
                     widgets::caps_label(ui, "Texture size");
                     ui.add_space(6.0);
-                    let labels: Vec<(u32, String)> = export::sizes_now().into_iter().map(|s| (s, s.to_string())).collect();
+                    let labels: Vec<(u32, String)> = export::sizes_up_to(self.sets.iter().map(|s| s.size).max().unwrap_or_else(texset::size)).into_iter().map(|s| (s, s.to_string())).collect();
                     let sizes: Vec<(u32, &str)> = labels.iter().map(|(s, l)| (*s, l.as_str())).collect();
                     if !sizes.iter().any(|(s, _)| *s == self.export_size) {
                         self.export_size = sizes.first().map_or(1024, |(s, _)| *s);
@@ -2273,7 +2299,7 @@ impl UmberApp {
             Cmd::Copy | Cmd::Cut | Cmd::Paste if model.is_none() => no_model(),
             Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::Tool(Tool::Decal) if self.flat.is_some() => Some("Works on the model: stand it back up first (Texture view off)".into()),
             Cmd::FlatView if model.is_none() => no_model(),
-            Cmd::TextureSize(_) if model.is_none() => no_model(),
+            Cmd::TextureSize(_) | Cmd::MaterialSize(_) if model.is_none() => no_model(),
             Cmd::FlatView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to lay the texture out. Unwrap makes them".into()),
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
@@ -2304,7 +2330,11 @@ impl UmberApp {
             Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
             Cmd::ArrangeIslands => self.arranging,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
-            Cmd::TextureSize(i) => texset::size() == texset::SIZES[i as usize % texset::SIZES.len()],
+            Cmd::TextureSize(i) => {
+                let n = texset::SIZES[i as usize % texset::SIZES.len()];
+                texset::size() == n && self.sets.iter().all(|s| s.size == n)
+            }
+            Cmd::MaterialSize(i) => self.sets.get(self.active_set).is_some_and(|s| s.size == texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
             Cmd::Generator => self.generator.is_some(),
@@ -2421,6 +2451,7 @@ impl UmberApp {
             }
             Cmd::FlatView => self.toggle_flat(),
             Cmd::TextureSize(i) => self.change_texture_size(texset::SIZES[i as usize % texset::SIZES.len()]),
+            Cmd::MaterialSize(i) => self.change_material_size(self.active_set, texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::UiScale(i) => {
                 let scale = UI_SCALES[i as usize % UI_SCALES.len()];
                 self.ctx.set_zoom_factor(scale);
@@ -2637,9 +2668,10 @@ impl UmberApp {
                 set.selected = i.saturating_sub(1).min(set.layers.len().saturating_sub(1));
             }
             LayerAction::AddMask => {
+                let size = set.size;
                 let layer = &mut set.layers[i];
                 if layer.mask.is_none() {
-                    layer.mask = Some(Rc::new(Mask::white(device, queue)));
+                    layer.mask = Some(Rc::new(Mask::white(device, queue, size)));
                 }
                 self.mask_mode = true;
                 if !self.tool.paints_masks() {
@@ -3699,8 +3731,9 @@ impl UmberApp {
         }
         let mesh = self.mesh.as_ref()?;
         let draw = self.renderer.mesh_draw(self.active_set)?;
-        let rgba = unwrap::stretch_map(mesh, &draw.ranges, texset::size());
-        let m = Rc::new(Mask::upload(&self.rs.device, &self.rs.queue, &rgba));
+        let size = self.sets.get(self.active_set)?.size;
+        let rgba = unwrap::stretch_map(mesh, &draw.ranges, size);
+        let m = Rc::new(Mask::upload(&self.rs.device, &self.rs.queue, size, &rgba));
         self.stretch_map = Some((key, m.clone()));
         Some(m)
     }
@@ -4014,9 +4047,10 @@ impl UmberApp {
         let is_paint = set.selected_layer().is_some_and(|l| l.pixels.is_some());
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let ensure_mask = |set: &mut TextureSet| {
+            let size = set.size;
             let layer = set.layers.get_mut(set.selected)?;
             if layer.mask.is_none() {
-                layer.mask = Some(Rc::new(Mask::white(device, queue)));
+                layer.mask = Some(Rc::new(Mask::white(device, queue, size)));
             }
             Some(())
         };
@@ -4355,7 +4389,7 @@ impl UmberApp {
         let Some(hit) = self.activate_set_at(pos, rect) else { return };
         let (Some(mesh), Some(set)) = (&self.mesh, self.sets.get(self.active_set)) else { return };
         let uv = mesh.uv_at(&hit);
-        let texel = |v: f32| ((v.rem_euclid(1.0) * texset::size() as f32) as u32).min(texset::size() - 1);
+        let texel = |v: f32| ((v.rem_euclid(1.0) * set.size as f32) as u32).min(set.size - 1);
         let (x, y) = (texel(uv.x), texel(uv.y));
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         // In mask mode the picker takes the mask's grey, to paint more of it.
@@ -4451,7 +4485,7 @@ impl UmberApp {
             if draw.ranges.is_empty() {
                 continue;
             }
-            let scratch = Mask::black(device, queue);
+            let scratch = Mask::black(device, queue, self.sets[i].size);
             self.brush_engine.begin(device, queue, brush::Target::Mask(&scratch));
             self.brush_engine.paint(device, queue, &draw, cam, &paint, &[dab]);
             self.brush_engine.end(device, queue);
@@ -4472,7 +4506,7 @@ impl UmberApp {
         };
         let (Some(mesh), Some(set)) = (&self.mesh, self.sets.get(self.active_set)) else { return };
         let uv = mesh.uv_at(&hit);
-        let size = texset::size() as usize;
+        let size = set.size as usize;
         let texel = |v: f32| ((v.rem_euclid(1.0) * size as f32) as usize).min(size - 1);
         let at = texel(uv.y) * size + texel(uv.x);
         let (_, colours) = texset::read_level(&self.rs.device, &self.rs.queue, set.output_textures()[0], 0, 4);
@@ -4490,7 +4524,7 @@ impl UmberApp {
         if set >= self.sets.len() {
             return false;
         }
-        let scratch = Rc::new(Mask::black(&self.rs.device, &self.rs.queue));
+        let scratch = Rc::new(Mask::black(&self.rs.device, &self.rs.queue, self.sets[set].size));
         self.brush_engine.set_selection(None);
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Mask(&scratch));
         let paint = brush::Paint { mode: brush::Mode::Paint, colour: [1.0; 3], texture: None, grain: None, stamped: false, decal: false, square: false, ..self.paint_values() };
@@ -4520,9 +4554,9 @@ impl UmberApp {
     /// with no shape count as having picked nothing. If nothing is left selected anywhere,
     /// there's no selection at all and painting reaches everywhere again.
     fn commit_selection(&mut self, shapes: Vec<(usize, Vec<u8>)>, combine: Combine) {
-        let size = texset::size() as usize;
         let mut by_set: Vec<Option<Vec<u8>>> = vec![None; self.sets.len()];
         for (i, mut s) in shapes {
+            let Some(size) = self.sets.get(i).map(|set| set.size as usize) else { continue };
             selection::feather(&mut s, size, self.brush.feather);
             if let Some(slot) = by_set.get_mut(i) {
                 *slot = Some(s);
@@ -4534,6 +4568,7 @@ impl UmberApp {
             .zip(&by_set)
             .map(|(set, shape)| {
                 let base = set.selection.as_ref().map(|s| s.bytes.as_slice());
+                let size = set.size as usize;
                 match (shape, combine, base) {
                     // Adding or taking away nothing leaves a selection as it is.
                     (None, Combine::Add | Combine::Remove, Some(_)) => None,
@@ -4553,7 +4588,7 @@ impl UmberApp {
                 _ if empty => None,
                 Some(mut b) => {
                     if let Some(padding) = self.sets[i].padding_map(device, queue) {
-                        selection::pad(&mut b, &padding, size);
+                        selection::pad(&mut b, &padding, self.sets[i].size as usize);
                     }
                     Some(Selection::upload(device, queue, b))
                 }
@@ -4583,8 +4618,7 @@ impl UmberApp {
     }
 
     fn select_all(&mut self) {
-        let size = texset::size() as usize;
-        let shapes = (0..self.sets.len()).map(|i| (i, vec![255u8; size * size])).collect();
+        let shapes = self.sets.iter().enumerate().map(|(i, s)| (i, vec![255u8; (s.size * s.size) as usize])).collect();
         let feather = std::mem::take(&mut self.brush.feather);
         self.commit_selection(shapes, Combine::New);
         self.brush.feather = feather;
@@ -4597,7 +4631,7 @@ impl UmberApp {
             let inverted = match &s.selection {
                 Some(sel) => sel.bytes.iter().map(|&v| 255 - v).collect(),
                 // Elsewhere everything was selected, so now nothing is.
-                None => vec![0u8; (texset::size() * texset::size()) as usize],
+                None => vec![0u8; (s.size * s.size) as usize],
             };
             let before = s.selection.replace(Selection::upload(device, queue, inverted));
             steps.push(Change::Selection { set: i, before });
@@ -4616,7 +4650,7 @@ impl UmberApp {
                 continue;
             }
             let padding = self.sets[i].padding_map(device, queue);
-            let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()));
+            let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()), self.sets[i].size);
             let set = &mut self.sets[i];
             set.bakes = Some(Rc::new(bakes));
             set.dirty = true;
@@ -4634,9 +4668,10 @@ impl UmberApp {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let Some(bakes) = set.bakes.clone() else { return };
+        let size = set.size;
         let Some(layer) = set.layers.get_mut(set.selected) else { return };
         let rgba: Vec<u8> = from.mask(&bakes).iter().flat_map(|&v| [v, v, v, 255]).collect();
-        layer.mask = Some(Rc::new(Mask::upload(device, queue, &rgba)));
+        layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
         layer.mask_invert = false;
         set.dirty = true;
     }
@@ -4646,9 +4681,10 @@ impl UmberApp {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let Some(sel) = set.selection.clone() else { return };
+        let size = set.size;
         let Some(layer) = set.layers.get_mut(set.selected) else { return };
         let rgba: Vec<u8> = sel.bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
-        layer.mask = Some(Rc::new(Mask::upload(device, queue, &rgba)));
+        layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
         layer.mask_invert = false;
         set.dirty = true;
     }
@@ -4678,7 +4714,7 @@ impl UmberApp {
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let n = texset::size() as usize;
+        let n = s.size as usize;
         let selected = s.selection.as_ref().map(|x| x.bytes.clone());
         let (_, colour) = texset::read_level(device, queue, &pixels.color, 0, 4);
         let (_, mat) = texset::read_level(device, queue, &pixels.mat, 0, 8);
@@ -6220,7 +6256,7 @@ impl UmberApp {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(egui::RichText::new("Layers").font(theme::semibold(14.0)));
                 let name = self.sets.get(self.active_set).map(|s| s.name.as_str()).unwrap_or("No material");
-                let sub = format!("{name} · {} px", texset::size());
+                let sub = format!("{name} · {} px", self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size));
                 if self.sets.len() > 1 {
                     // One painted widget, so the whole line (text and chevron) takes the click.
                     let galley = ui.painter().layout_no_wrap(sub, egui::FontId::proportional(12.0), TEXT_3);
@@ -6453,7 +6489,7 @@ impl UmberApp {
                 },
             )
         } else {
-            Layer::paint(&self.rs.device, format!("Paint layer {count}"))
+            Layer::paint(&self.rs.device, format!("Paint layer {count}"), set.size)
         };
         let at = (set.selected + 1).min(set.layers.len());
         set.layers.insert(at, layer);
@@ -6517,6 +6553,7 @@ impl UmberApp {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let i = set.selected;
+        let set_size = set.size;
         ui.add_space(2.0);
         let w = ui.available_width();
         let Some(layer) = set.layers.get_mut(i) else { return };
@@ -6662,7 +6699,7 @@ impl UmberApp {
                     .on_hover_text(format!("Hide parts of this layer by painting its mask in Mask mode ({mask_key})"))
                     .clicked()
                 {
-                    layer.mask = Some(Rc::new(Mask::white(device, queue)));
+                    layer.mask = Some(Rc::new(Mask::white(device, queue, set_size)));
                     mask_mode = Some(true);
                 }
                 ui.menu_button("From…", |ui| {
@@ -6781,8 +6818,8 @@ impl UmberApp {
                             }
                         });
                     } else {
-                        let name = self.sets.first().map_or("", |s| s.name.as_str());
-                        ui.label(egui::RichText::new(format!("{name} · {} px", texset::size())).color(TEXT_3).size(12.0));
+                        let (name, size) = self.sets.first().map_or(("", texset::size()), |s| (s.name.as_str(), s.size));
+                        ui.label(egui::RichText::new(format!("{name} · {size} px")).color(TEXT_3).size(12.0));
                     }
                     ui.add_space(8.0);
 
@@ -6820,7 +6857,7 @@ impl UmberApp {
                         ),
                         (
                             "Texel density",
-                            format!("{} px/m", fmt_count(health.density.round() as usize)),
+                            format!("{} px/m", fmt_count((health.density * self.sets.get(set).map_or_else(texset::size, |s| s.size) as f32).round() as usize)),
                             health.density_spread > 2.0,
                             "Texels per metre (per model unit) at the texture size",
                         ),
@@ -6967,13 +7004,44 @@ impl UmberApp {
                     panel_divider(ui);
                     widgets::caps_label(ui, "Texture size");
                     ui.add_space(4.0);
-                    let mut n = texset::size();
-                    let sizes = texset::SIZES.map(|s| (s, match s { 1024 => "1K", 2048 => "2K", 4096 => "4K", _ => "8K" }));
-                    if widgets::segmented_fill(ui, &mut n, &sizes, 32.0) {
-                        self.change_texture_size(n);
+                    let sizes = texset::SIZES.map(|s| (s, size_label(s)));
+                    if self.sets.len() > 1 {
+                        // Each material at a size of its own: a crate at 512 beside a hero at 4K.
+                        for i in 0..self.sets.len() {
+                            let (name, now) = (self.sets[i].name.clone(), self.sets[i].size);
+                            let mut pick = now;
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&name).color(if i == self.active_set { TEXT } else { TEXT_2 })).truncate());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt(("material size", i)).selected_text(size_label(now)).width(70.0).show_ui(ui, |ui| {
+                                        for (s, l) in &sizes {
+                                            ui.selectable_value(&mut pick, *s, *l);
+                                        }
+                                    });
+                                });
+                            });
+                            if pick != now {
+                                self.change_material_size(i, pick);
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("All").color(TEXT_2));
+                            let mut n = if self.sets.iter().all(|s| s.size == self.sets[0].size) { self.sets[0].size } else { 0 };
+                            if widgets::segmented_fill(ui, &mut n, &sizes, 28.0) {
+                                self.change_texture_size(n);
+                            }
+                        });
+                        ui.add_space(2.0);
+                        hint(ui, "Texels along each side of each material's layers. Give small props less and the hero more: about 16 MB a paint layer at 1K, 64 MB at 2K, 1 GB at 8K.");
+                    } else {
+                        let mut n = self.sets.first().map_or_else(texset::size, |s| s.size);
+                        if widgets::segmented_fill(ui, &mut n, &sizes, 32.0) {
+                            self.change_texture_size(n);
+                        }
+                        ui.add_space(2.0);
+                        hint(ui, "Texels along each side of every layer. Bigger shows finer detail and takes more memory: about 64 MB a paint layer at 2K, 1 GB at 8K.");
                     }
-                    ui.add_space(2.0);
-                    hint(ui, "Texels along each side of every layer. Bigger shows finer detail and takes more memory: about 64 MB a paint layer at 2K, 1 GB at 8K.");
                 });
             });
         });
@@ -6992,7 +7060,7 @@ impl UmberApp {
                 let key = Rc::as_ptr(b) as usize;
                 if self.bake_thumbs.as_ref().is_none_or(|(k, _)| *k != key) {
                     let thumb = |grey: &dyn Fn(usize) -> [u8; 3]| {
-                        let n = texset::size() as usize;
+                        let n = b.size as usize;
                         let step = n / 96;
                         let px: Vec<Color32> = (0..96 * 96).map(|i| {
                             let [r, g, bl] = grey((i / 96) * step * n + (i % 96) * step);

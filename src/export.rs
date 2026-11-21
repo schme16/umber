@@ -18,9 +18,10 @@ use eframe::wgpu;
 /// Texture sizes on offer, largest first. Smaller ones come from the maps' own mips.
 pub const SIZES: [u32; 5] = [8192, 4096, 2048, 1024, 512];
 
-/// The sizes on offer for work at the texture size now: that size and smaller, down to 512.
-pub fn sizes_now() -> Vec<u32> {
-    SIZES.into_iter().filter(|&s| s <= texset::size()).collect()
+/// The sizes on offer for work whose largest material is `max`: that size and smaller, down
+/// to 512.
+pub fn sizes_up_to(max: u32) -> Vec<u32> {
+    SIZES.into_iter().filter(|&s| s <= max).collect()
 }
 
 /// One texture set's maps, read back from the GPU.
@@ -38,7 +39,7 @@ pub struct SetMaps {
 
 /// Read a texture set's composited maps back at `size` (one of [`SIZES`]).
 pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: u32) -> SetMaps {
-    let level = (texset::size() / size.clamp(1, texset::size())).trailing_zeros();
+    let level = (set.size / size.clamp(1, set.size)).trailing_zeros();
     let [color, mat, normal] = set.output_textures();
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
@@ -495,7 +496,7 @@ mod tests {
         let mut compositor = crate::texset::Compositor::new(&device, &queue);
         let mut mesh = crate::mesh::cube();
         mesh.name = "crate.glb".into();
-        let mut set = compositor.new_set(&device, &queue, &mesh.materials[0]);
+        let mut set = compositor.new_set(&device, &queue, &mesh.materials[0], crate::texset::size());
         compositor.update(&device, &queue, &mut set);
         let maps = [read_maps(&device, &queue, &set, 512)];
         let dir = std::env::temp_dir().join(format!("umber-glb-{}", std::process::id()));
@@ -515,7 +516,7 @@ mod tests {
         material.base_color = [0.5, 0.25, 0.1, 1.0];
         material.roughness = 0.3;
         material.metallic = 1.0;
-        let mut set = compositor.new_set(&device, &queue, &material);
+        let mut set = compositor.new_set(&device, &queue, &material, crate::texset::size());
         compositor.update(&device, &queue, &mut set);
         for size in [2048, 1024] {
             let maps = read_maps(&device, &queue, &set, size);

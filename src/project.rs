@@ -80,6 +80,10 @@ struct MaterialInfo {
 #[derive(Serialize, Deserialize)]
 struct SetInfo {
     name: String,
+    /// Texels along each side; the manifest's size when missing (projects from before
+    /// materials had sizes of their own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u32>,
     selected: usize,
     /// Bottom layer first.
     layers: Vec<LayerInfo>,
@@ -355,7 +359,7 @@ impl Snapshot {
                 }
                 layers.push(layer_info(layer));
             }
-            set_infos.push(SetInfo { name: set.name.clone(), selected: set.selected, layers });
+            set_infos.push(SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, layers });
         }
         queue.submit([enc.finish()]);
 
@@ -509,6 +513,7 @@ pub struct Loaded {
 
 struct LoadedSet {
     name: String,
+    size: u32,
     selected: usize,
     layers: Vec<LoadedLayer>,
 }
@@ -565,25 +570,27 @@ pub fn read(path: &Path) -> Result<Loaded> {
     };
     ensure!(manifest.sets.len() == mesh.materials.len(), "{} has a texture set missing", display_name(path));
 
-    let texels = (size() * size()) as usize;
     let mut sets = Vec::new();
     for (s, set) in manifest.sets.into_iter().enumerate() {
+        let set_size = set.size.unwrap_or(manifest.size);
+        ensure!(crate::texset::SIZES.contains(&set_size), "{} uses {}px textures, which this Umber doesn't know", display_name(path), set_size);
+        let texels = (set_size * set_size) as usize;
         let mut layers = Vec::new();
         for (l, info) in set.layers.into_iter().enumerate() {
             let dir = format!("sets/{s}/{l}");
             let pixels = if info.fill.is_none() {
-                let colour = png_entry(&mut zip, &format!("{dir}/colour.png"), false)?;
+                let colour = png_entry(&mut zip, &format!("{dir}/colour.png"), false, set_size)?;
                 let material = entry_bytes(&mut zip, &format!("{dir}/material.rgba16f"))?;
-                let coverage = png_entry(&mut zip, &format!("{dir}/coverage.png"), false)?;
+                let coverage = png_entry(&mut zip, &format!("{dir}/coverage.png"), false, set_size)?;
                 ensure!(material.len() == texels * 8, "layer {} in {} is damaged", info.name, display_name(path));
                 Some([colour, material, coverage])
             } else {
                 None
             };
-            let mask = if info.has_mask { Some(png_entry(&mut zip, &format!("{dir}/mask.png"), true)?) } else { None };
+            let mask = if info.has_mask { Some(png_entry(&mut zip, &format!("{dir}/mask.png"), true, set_size)?) } else { None };
             layers.push(LoadedLayer { info, pixels, mask });
         }
-        sets.push(LoadedSet { name: set.name, selected: set.selected, layers });
+        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, layers });
     }
     Ok(Loaded { mesh, settings: manifest.settings, sets })
 }
@@ -604,15 +611,15 @@ impl Loaded {
                         placed.push((si, li, p.clone()));
                     }
                 }
-                let layers: Vec<Layer> = set.layers.into_iter().map(|l| restore_layer(device, queue, l)).collect();
-                compositor.set_with(device, set.name, layers, set.selected)
+                let layers: Vec<Layer> = set.layers.into_iter().map(|l| restore_layer(device, queue, l, set.size)).collect();
+                compositor.set_with(device, set.name, layers, set.selected, set.size)
             })
             .collect();
         (self.mesh, self.settings, sets, placed)
     }
 }
 
-fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer) -> Layer {
+fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, size: u32) -> Layer {
     let info = l.info;
     let mut layer = match (info.fill, l.pixels) {
         (Some(f), _) => Layer::fill(
@@ -626,9 +633,9 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer) -> 
             },
         ),
         (None, pixels) => {
-            let mut layer = Layer::paint(device, info.name);
+            let mut layer = Layer::paint(device, info.name, size);
             if let Some([c, m, v]) = pixels {
-                layer.pixels = Some(std::rc::Rc::new(PaintPixels::upload(device, queue, [&c, &m, &v])));
+                layer.pixels = Some(std::rc::Rc::new(PaintPixels::upload(device, queue, size, [&c, &m, &v])));
             }
             layer
         }
@@ -637,7 +644,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer) -> 
     layer.opacity = info.opacity.clamp(0.0, 1.0);
     layer.visible = info.visible;
     layer.swatch = info.swatch.map(|[r, g, b]| Color32::from_rgb(r, g, b));
-    layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, &rgba)));
+    layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, size, &rgba)));
     layer.mask_invert = info.mask_invert;
     layer.adjust = info.adjust;
     layer
@@ -650,11 +657,11 @@ fn entry_bytes<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str
     Ok(out)
 }
 
-/// A PNG at [`size()`] as RGBA8 texels. A greyscale one (a mask) goes into red, the rest white.
-fn png_entry<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str, grey: bool) -> Result<Vec<u8>> {
+/// A PNG `size` square as RGBA8 texels. A greyscale one (a mask) goes into red, the rest white.
+fn png_entry<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str, grey: bool, size: u32) -> Result<Vec<u8>> {
     let bytes = entry_bytes(zip, name)?;
     let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).with_context(|| format!("{name} is damaged"))?;
-    ensure!(img.width() == size() && img.height() == size(), "{name} is the wrong size");
+    ensure!(img.width() == size && img.height() == size, "{name} is the wrong size");
     Ok(if grey {
         img.into_luma8().into_raw().into_iter().flat_map(|v| [v, 255, 255, 255]).collect()
     } else {
@@ -755,9 +762,11 @@ mod tests {
         let compositor = Compositor::new(&device, &queue);
         let mut mesh = crate::mesh::cube();
         mesh.materials[0].name = "Crate".into();
-        let mut set = compositor.new_set(&device, &queue, &mesh.materials[0]);
+        // A size of its own, not the project's, which comes back as it was.
+        let n = 512;
+        let mut set = compositor.new_set(&device, &queue, &mesh.materials[0], n);
 
-        let texels = (size() * size()) as usize;
+        let texels = (n * n) as usize;
         let colour: Vec<u8> = (0..texels * 4).map(|i| (i * 7 % 251) as u8).collect();
         let material: Vec<u8> = (0..texels).flat_map(|i| {
             let h = half::f16::from_f32((i % 1000) as f32 / 999.0).to_le_bytes();
@@ -765,9 +774,9 @@ mod tests {
         }).collect();
         let coverage: Vec<u8> = (0..texels * 4).map(|i| (i * 13 % 256) as u8).collect();
         let mask: Vec<u8> = (0..texels).flat_map(|i| [(i % 256) as u8, 255, 255, 255]).collect();
-        let mut paint = Layer::paint(&device, "Rust");
-        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, [&colour, &material, &coverage])));
-        paint.mask = Some(std::rc::Rc::new(Mask::upload(&device, &queue, &mask)));
+        let mut paint = Layer::paint(&device, "Rust", n);
+        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage])));
+        paint.mask = Some(std::rc::Rc::new(Mask::upload(&device, &queue, n, &mask)));
         paint.mask_invert = true;
         paint.blend = BlendMode::Overlay;
         paint.opacity = 0.4;
@@ -798,6 +807,7 @@ mod tests {
         assert_eq!(settings2.view_mode, "Normals");
 
         let set2 = &sets2[0];
+        assert_eq!(set2.size, n);
         assert_eq!(set2.selected, 1);
         assert_eq!(set2.layers.len(), 2);
         assert!(!set2.layers[0].visible);

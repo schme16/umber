@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use eframe::egui_wgpu::wgpu;
 
-use crate::texset::{Mask, size};
+use crate::texset::Mask;
 
 /// What a new shape does to the selection already there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -43,14 +43,16 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// A selection from one grey byte a texel, square (the set's size).
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, bytes: Vec<u8>) -> Self {
+        let size = (bytes.len() as f64).sqrt() as u32;
         let rgba: Vec<u8> = bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
-        Self { mask: Rc::new(Mask::upload(device, queue, &rgba)), bytes: Rc::new(bytes) }
+        Self { mask: Rc::new(Mask::upload(device, queue, size, &rgba)), bytes: Rc::new(bytes) }
     }
 
     /// GPU and CPU memory it takes.
     pub fn bytes_used(&self) -> u64 {
-        (size() as u64 * size() as u64) * 5
+        self.bytes.len() as u64 * 5
     }
 
     /// Whether anything at all is selected.

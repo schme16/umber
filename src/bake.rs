@@ -8,7 +8,6 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::mesh::{Mesh, Vertex};
-use crate::texset::size;
 
 /// How many directions the model is seen from. More is smoother and slower.
 const VIEWS: usize = 96;
@@ -17,8 +16,10 @@ const VIEW_RES: u32 = 768;
 /// How far either side the curvature looks, in view pixels: wider gives broader edges.
 const REACH: f32 = 8.0;
 
-/// One texture set's bakes, as grey bytes one per texel (and RGB for the normal), at [`size()`].
+/// One texture set's bakes, as grey bytes one per texel (and RGB for the normal), at its set's size.
 pub struct Bakes {
+    /// Texels along each side.
+    pub size: u32,
     pub ao: Vec<u8>,
     /// 0.5 is flat; brighter is convex, darker is a crease.
     pub curvature: Vec<u8>,
@@ -105,6 +106,7 @@ pub fn bake(
     indices: &wgpu::Buffer,
     ranges: &[std::ops::Range<u32>],
     padding: Option<&[u32]>,
+    size: u32,
 ) -> Bakes {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bake.wgsl").into()) });
     let (lo, hi) = mesh.bounds();
@@ -125,17 +127,17 @@ pub fn bake(
         })
     };
     let attach = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let layout_pos = tex("bake positions", size(), wgpu::TextureFormat::Rgba32Float, attach);
-    let layout_normal = tex("bake normals", size(), wgpu::TextureFormat::Rgba16Float, attach);
+    let layout_pos = tex("bake positions", size, wgpu::TextureFormat::Rgba32Float, attach);
+    let layout_normal = tex("bake normals", size, wgpu::TextureFormat::Rgba16Float, attach);
     let view_normal = tex("view normal", VIEW_RES, wgpu::TextureFormat::Rgba16Float, attach);
     let view_near = tex("view near", VIEW_RES, wgpu::TextureFormat::Depth32Float, attach);
     let view_far = tex("view far", VIEW_RES, wgpu::TextureFormat::Depth32Float, attach);
     let view_curv = tex("view curvature", VIEW_RES, wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
     let storage_out = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC;
-    let out_maps = tex("bake maps", size(), wgpu::TextureFormat::Rgba8Unorm, storage_out);
-    let out_normal = tex("bake world normal", size(), wgpu::TextureFormat::Rgba8Unorm, storage_out);
+    let out_maps = tex("bake maps", size, wgpu::TextureFormat::Rgba8Unorm, storage_out);
+    let out_normal = tex("bake world normal", size, wgpu::TextureFormat::Rgba8Unorm, storage_out);
     let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let texels = (size() * size()) as u64;
+    let texels = (size * size) as u64;
     let tally = device.create_buffer(&wgpu::BufferDescriptor { label: Some("bake tally"), size: texels * 32, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("bake uniforms"),
@@ -271,7 +273,7 @@ pub fn bake(
                 ],
             });
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(size().div_ceil(8), size().div_ceil(8), 1);
+            pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
         }
         queue.submit([enc.finish()]);
     }
@@ -293,7 +295,7 @@ pub fn bake(
             ],
         });
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(size().div_ceil(8), size().div_ceil(8), 1);
+        pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
     }
     queue.submit([enc.finish()]);
     let (_, maps) = crate::texset::read_level(device, queue, &out_maps, 0, 4);
@@ -302,14 +304,14 @@ pub fn bake(
     let (mut ao, mut curvature, mut thickness) = (channel(0), channel(1), channel(2));
     if let Some(padding) = padding {
         for bytes in [&mut ao, &mut curvature, &mut thickness] {
-            crate::selection::pad(bytes, padding, size() as usize);
+            crate::selection::pad(bytes, padding, size as usize);
         }
     }
     let ao_texture = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
             label: Some("baked occlusion"),
-            size: wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -321,7 +323,7 @@ pub fn bake(
         &ao,
     );
     let ao_view = ao_texture.create_view(&Default::default());
-    Bakes { curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view }
+    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view }
 }
 
 fn colour_attach(v: &wgpu::TextureView, clear: wgpu::Color) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -344,9 +346,9 @@ mod tests {
         let mesh = crate::mesh::cube();
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.vertices), usage: wgpu::BufferUsages::VERTEX });
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.indices), usage: wgpu::BufferUsages::INDEX });
-        let b = bake(&device, &queue, &mesh, &vertices, &indices, &[0..mesh.indices.len() as u32], None);
+        let b = bake(&device, &queue, &mesh, &vertices, &indices, &[0..mesh.indices.len() as u32], None, crate::texset::size());
         // The middle of the first face's UVs, and a point just inside its edge.
-        let size = size() as usize;
+        let size = b.size as usize;
         let tri = &mesh.indices[0..3];
         let uv = |k: usize| glam::Vec2::from(mesh.vertices[tri[k] as usize].uv);
         let (a, bb, c) = (uv(0), uv(1), uv(2));
