@@ -180,6 +180,10 @@ struct Targets {
 pub struct ViewportRenderer {
     /// Occlusion and contact shadows worked out from the view, read by the lit shader.
     ssao: crate::ssao::Ssao,
+    /// The model's bounding sphere, for the key light's shadow map, and a count of meshes set
+    /// so the map is drawn again for a new one.
+    mesh_sphere: (Vec3, f32),
+    mesh_generation: u64,
     pipeline: wgpu::RenderPipeline,
     /// The texture laid flat, for painting in UV space.
     flat_pipeline: wgpu::RenderPipeline,
@@ -509,7 +513,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { ssao, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -657,6 +661,9 @@ impl ViewportRenderer {
             .map(|s| (s.index_start..s.index_start + s.index_count, s.material.min(sets.len().saturating_sub(1))))
             .collect();
         self.mesh = Some(GpuMesh { vertex, index, submeshes, materials });
+        let (lo, hi) = mesh.bounds();
+        self.mesh_sphere = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
+        self.mesh_generation += 1;
         self.bound = vec![(0, 0); sets.len()];
     }
 
@@ -726,7 +733,17 @@ impl ViewportRenderer {
             } else {
                 (key_dir(l), if l.preset == LightPreset::Soft { 0.3 } else { 0.75 })
             };
-            let frame = crate::ssao::Frame { view_proj: p.proj * p.view, eye: p.eye, light, contact, radius: l.floor.1 * 0.15 };
+            // Under the rig the key light shadows the model itself, softly.
+            let key = (!env).then(|| {
+                let (centre, radius) = self.mesh_sphere;
+                crate::ssao::KeyLight {
+                    view_proj: crate::ssao::light_view(centre, radius, light),
+                    strength: if l.preset == LightPreset::Soft { 0.4 } else { 0.85 },
+                    offset: radius * 0.006,
+                    mesh: self.mesh_generation,
+                }
+            });
+            let frame = crate::ssao::Frame { view_proj: p.proj * p.view, eye: p.eye, light, contact, radius: l.floor.1 * 0.15, key };
             let timer = crate::stats::timestamps("Occlusion");
             let _ = &timer;
             self.ssao.run(&rs.device, &rs.queue, &mut encoder, size, &self.globals_bg, &frame, |pass| {

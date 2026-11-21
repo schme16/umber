@@ -295,6 +295,8 @@ with the pen, see it lit, export to Godot.
   with a depth-aware upsample, so creases darken without bleeding over silhouettes. On by default;
   **Contact shading** in the lighting popover or the palette turns it off. It only changes the
   view, never the painted maps.
+  Under a light rig the key light also shadows the model itself: a 2048 shadow map drawn only
+  when the light or the model changes, read through a soft ring of taps.
 
 ## Later milestones
 

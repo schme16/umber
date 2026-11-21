@@ -87,6 +87,15 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 // contact shadow in green (both 1 for none).
 @group(2) @binding(0) var ao_tex: texture_2d<f32>;
 @group(2) @binding(1) var ao_samp: sampler;
+// The key light's shadow map, and how to read it.
+struct KeyShadow {
+    light_vp: mat4x4<f32>,
+    // Strength (0 for none), softness in shadow-map texels, normal offset, depth bias.
+    params: vec4<f32>,
+};
+@group(2) @binding(2) var shadow_map: texture_depth_2d;
+@group(2) @binding(3) var shadow_samp: sampler_comparison;
+@group(2) @binding(4) var<uniform> key_shadow: KeyShadow;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -349,7 +358,7 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let metal = select(mat.g, 0.0, mode == 2u);
     let occ = occlusion_at(i.clip.xy, length(i.world - g.cam_pos.xyz));
     let ao = select(mat.a * occ.r, 1.0, mode == 2u);
-    let contact = select(occ.g, 1.0, mode == 2u);
+    let contact = select(occ.g * key_lit(i.world, ng), 1.0, mode == 2u);
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
 
     let key = g.key_dir.xyz;
@@ -464,6 +473,30 @@ fn occlusion_at(clip: vec2<f32>, dist: f32) -> vec2<f32> {
         }
     }
     return sum / max(total, 1e-8);
+}
+
+/// How much of the key light reaches here past the model itself, softened over a few texels
+/// of its shadow map (1 lit, 0 in shadow).
+fn key_lit(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    let k = key_shadow.params;
+    if (k.x <= 0.0) {
+        return 1.0;
+    }
+    let c = key_shadow.light_vp * vec4<f32>(world + n * k.z, 1.0);
+    let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || c.z > 1.0) {
+        return 1.0;
+    }
+    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
+    // A ring of taps turned a little each pixel, for a soft edge without a pattern.
+    let turn = fract(sin(dot(world.xz, vec2<f32>(12.9898, 78.233))) * 43758.5453) * TAU;
+    var sum = 0.0;
+    for (var i = 0u; i < 12u; i++) {
+        let a = turn + f32(i) * 2.39996;
+        let r = sqrt((f32(i) + 0.5) / 12.0) * k.y * texel;
+        sum += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(cos(a), sin(a)) * r, c.z - k.w);
+    }
+    return mix(1.0, sum / 12.0, k.x);
 }
 
 /// For occlusion: the surface's normal, turned to face the camera.

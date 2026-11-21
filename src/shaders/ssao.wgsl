@@ -11,6 +11,8 @@ struct Params {
     light: vec4<f32>,
     // Radius in model units, strength, then the full-resolution frame's width and height.
     params: vec4<f32>,
+    // The key light's view of the model, for its shadow map.
+    light_vp: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -22,6 +24,12 @@ struct Params {
 const TAU: f32 = 6.2831853;
 const SAMPLES: u32 = 12u;
 const STEPS: u32 = 10u;
+
+/// The key light's shadow map: the model's depth seen from the light.
+@vertex
+fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return u.light_vp * vec4<f32>(pos, 1.0);
+}
 
 @vertex
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
