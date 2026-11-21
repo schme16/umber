@@ -17,7 +17,9 @@ struct LayerParams {
     adjust: vec4<f32>,     // hue (turns), saturation, brightness, contrast
     levels: vec4<f32>,     // shadows, highlights, midtones (gamma), unused
     folder_mask_invert: u32,
-    _pad0: u32,
+    // 1 while building a folder that blends as one: the accumulators then start empty and keep
+    // how much of each channel is covered, like a paint layer's own textures.
+    group: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -52,6 +54,10 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(8) var mask: texture_2d<f32>;
 // The mask of the folder the layer is in; 1x1 white when it has none or isn't in one.
 @group(0) @binding(16) var folder_mask: texture_2d<f32>;
+// A folder being built: what's covered so far (rough, metal, height; colour's is in alpha), read
+// and written. 1x1 stand-ins otherwise.
+@group(0) @binding(17) var src_cov: texture_2d<f32>;
+@group(0) @binding(18) var dst_cov: texture_storage_2d<rgba16float, write>;
 
 fn blend(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     switch mode {
@@ -81,6 +87,12 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let c = vec2<i32>(gid.xy);
     if (p.kind == 0u) {
+        if (p.group != 0u) {
+            textureStore(dst_color, c, vec4<f32>(0.0));
+            textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 0.0));
+            textureStore(dst_cov, c, vec4<f32>(0.0));
+            return;
+        }
         textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 1.0));
         textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 1.0));
         return;
@@ -116,6 +128,22 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     m *= fm;
     sc = adjusted(sc);
     let a = clamp(cov * p.opacity * m, vec4<f32>(0.0), vec4<f32>(1.0));
+
+    if (p.group != 0u) {
+        // Into an empty folder: where nothing's under the layer yet it lays down as it is;
+        // where something is, it blends with that. Coverage adds up as layers stack.
+        let under = vec4<f32>(bc.a, textureLoad(src_cov, c, 0).xyz);
+        let over = a + under * (vec4<f32>(1.0) - a);
+        let keep = max(over, vec4<f32>(1e-5));
+        let src_rgb = mix(sc, blend(p.mode, bc.rgb, sc), under.x);
+        let src_mat = mix(sm, blend(p.mode, bm.xyz, sm), under.yzw);
+        let rgb = (src_rgb * a.x + bc.rgb * under.x * (1.0 - a.x)) / keep.x;
+        let mat = (src_mat * a.yzw + bm.xyz * under.yzw * (vec3<f32>(1.0) - a.yzw)) / keep.yzw;
+        textureStore(dst_color, c, vec4<f32>(rgb, over.x));
+        textureStore(dst_mat, c, vec4<f32>(mat, 0.0));
+        textureStore(dst_cov, c, vec4<f32>(over.yzw, 0.0));
+        return;
+    }
 
     let rgb = mix(bc.rgb, blend(p.mode, bc.rgb, sc), a.x);
     let mat = mix(bm.xyz, blend(p.mode, bm.xyz, sm), a.yzw);

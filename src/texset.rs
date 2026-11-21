@@ -253,6 +253,10 @@ pub struct Layer {
     pub in_folder: bool,
     /// A folder shown closed in the list. Not part of the work, so not an undo step.
     pub collapsed: bool,
+    /// A folder whose layers are put together on their own first, then laid on what's under
+    /// it with the folder's blend mode, as one layer. Otherwise (pass through) they blend
+    /// with what's under the folder one by one.
+    pub blends_alone: bool,
 }
 
 /// A picture or material laid over a whole paint layer, and how.
@@ -324,6 +328,7 @@ impl Layer {
             placed: None,
             in_folder: false,
             collapsed: false,
+            blends_alone: false,
         }
     }
 
@@ -351,6 +356,7 @@ impl Layer {
             placed: None,
             in_folder: false,
             collapsed: false,
+            blends_alone: false,
         }
     }
 
@@ -371,6 +377,7 @@ impl Layer {
             && self.mask_invert == o.mask_invert
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
+            && self.blends_alone == o.blends_alone
             && same_rc(&self.pixels, &o.pixels)
             && same_rc(&self.mask, &o.mask)
     }
@@ -622,7 +629,9 @@ struct LayerParams {
     levels: [f32; 4],
     /// The folder's mask is inverted.
     folder_mask_invert: u32,
-    _pad: [u32; 3],
+    /// Building a folder that blends as one.
+    group: u32,
+    _pad: [u32; 2],
 }
 
 const PARAM_STRIDE: u64 = 256;
@@ -635,6 +644,11 @@ pub struct Compositor {
     mips: [wgpu::ComputePipeline; 3],
     /// Ping-pong targets for flattening, one pair for each set size in use.
     accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView); 2]>,
+    /// For folders that blend as one: colour, material and coverage, a pair per set size.
+    group_accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
+    /// Stand-ins for the coverage a folder being built reads and writes.
+    no_cov_read: wgpu::TextureView,
+    no_cov_write: wgpu::TextureView,
     params: wgpu::Buffer,
     params_capacity: u64,
     resolve_params: wgpu::Buffer,
@@ -775,6 +789,9 @@ impl Compositor {
             resolve,
             mips,
             accum: Default::default(),
+            group_accum: Default::default(),
+            no_cov_read: layer_texture(device, "no folder coverage", ACCUM_FORMAT, 1).create_view(&Default::default()),
+            no_cov_write: layer_texture(device, "no folder coverage out", ACCUM_FORMAT, 1).create_view(&Default::default()),
             resolve_params,
             white,
             empty_color,
@@ -1071,25 +1088,49 @@ impl Compositor {
         if !set.needs_composite() {
             return false;
         }
-        // Each layer that shows, with the folder it's in (whose visibility, opacity and mask
-        // apply to it as well).
-        let visible: Vec<(&Layer, Option<&Layer>)> = set
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.is_folder())
-            .map(|(i, l)| (l, folder_of(&set.layers, i).map(|h| &set.layers[h])))
-            .filter(|(l, f)| l.visible && l.opacity > 0.0 && f.is_none_or(|f| f.visible && f.opacity > 0.0))
-            .collect();
+        // What to draw, bottom first. A pass-through folder's layers go straight onto the stack,
+        // with the folder's visibility, opacity and mask on each. A folder that blends as one
+        // builds its layers up on their own first, then goes onto the stack like one layer.
+        enum Step<'a> {
+            /// Start the stack, or (true) start building a folder.
+            Clear(bool),
+            /// A layer, the pass-through folder it's in, and whether it goes into a folder
+            /// being built.
+            Layer(&'a Layer, Option<&'a Layer>, bool),
+            /// The folder built, onto the stack.
+            Folder(&'a Layer),
+        }
+        let shows = |l: &Layer| l.visible && l.opacity > 0.0;
+        let mut steps = vec![Step::Clear(false)];
+        for unit in stack_units(&set.layers) {
+            let top = &set.layers[unit.end - 1];
+            if !top.is_folder() {
+                if shows(top) {
+                    steps.push(Step::Layer(top, None, false));
+                }
+                continue;
+            }
+            let members: Vec<&Layer> = set.layers[unit.start..unit.end - 1].iter().filter(|l| shows(l)).collect();
+            if !shows(top) || members.is_empty() {
+                continue;
+            }
+            if top.blends_alone {
+                steps.push(Step::Clear(true));
+                steps.extend(members.into_iter().map(|l| Step::Layer(l, None, true)));
+                steps.push(Step::Folder(top));
+            } else {
+                steps.extend(members.into_iter().map(|l| Step::Layer(l, Some(top), false)));
+            }
+        }
 
-        let mut params = vec![LayerParams::default()]; // kind 0: clear
-        for (layer, folder) in &visible {
+        let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool| {
             let mut p = LayerParams {
                 mode: layer.blend as u32,
                 kind: 1,
                 opacity: (layer.opacity * folder.map_or(1.0, |f| f.opacity)).clamp(0.0, 1.0),
                 mask_invert: layer.mask_invert as u32,
                 folder_mask_invert: folder.is_some_and(|f| f.mask_invert) as u32,
+                group: group as u32,
                 adjust: [layer.adjust.hue, layer.adjust.saturation, layer.adjust.brightness, layer.adjust.contrast],
                 levels: [layer.adjust.shadows, layer.adjust.highlights.max(layer.adjust.shadows + 0.01), layer.adjust.midtones, 0.0],
                 ..Default::default()
@@ -1100,8 +1141,25 @@ impl Compositor {
                 p.fill_mat = [f.rough, f.metal, f.height, 0.0];
                 p.channels = f.channels.as_vec4();
             }
-            params.push(p);
-        }
+            p
+        };
+        let params: Vec<LayerParams> = steps
+            .iter()
+            .map(|st| match st {
+                Step::Clear(group) => LayerParams { group: *group as u32, ..Default::default() },
+                Step::Layer(l, f, group) => layer_params(l, *f, *group),
+                // The folder's own colour isn't adjusted: identity.
+                Step::Folder(f) => LayerParams {
+                    mode: f.blend as u32,
+                    kind: 1,
+                    opacity: f.opacity.clamp(0.0, 1.0),
+                    mask_invert: f.mask_invert as u32,
+                    adjust: [0.0, 1.0, 0.0, 1.0],
+                    levels: [0.0, 1.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+            })
+            .collect();
         if params.len() as u64 > self.params_capacity {
             self.params_capacity = (params.len() as u64).next_power_of_two();
             self.params = Self::params_buffer(device, self.params_capacity);
@@ -1119,42 +1177,82 @@ impl Compositor {
             [(make("accum colour a"), make("accum mat a")), (make("accum colour b"), make("accum mat b"))]
         });
         let accum = &*accum;
+        // A folder's own accumulators, only made once a folder blends as one.
+        let needs_group = steps.iter().any(|s| matches!(s, Step::Folder(_)));
+        if needs_group {
+            self.group_accum.entry(size).or_insert_with(|| {
+                let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
+                [(make("folder colour a"), make("folder mat a"), make("folder cov a")), (make("folder colour b"), make("folder mat b"), make("folder cov b"))]
+            });
+        }
+        let group_accum = self.group_accum.get(&size);
 
         let layout = self.blend.get_bind_group_layout(0);
-        let groups: Vec<wgpu::BindGroup> = (0..params.len())
-            .map(|i| {
-                let (src, dst) = (&accum[(i + 1) % 2], &accum[i % 2]);
-                let (layer, folder) = i.checked_sub(1).map_or((None, None), |j| (Some(visible[j].0), visible[j].1));
-                let pixels = layer.and_then(|l| l.pixels.as_deref());
-                let mask = layer.and_then(|l| l.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white);
-                let folder_mask = folder.and_then(|l| l.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white);
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("blend layer"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.params,
-                                offset: i as u64 * PARAM_STRIDE,
-                                size: wgpu::BufferSize::new(size_of::<LayerParams>() as u64),
-                            }),
-                        },
-                        wgpu::BindGroupEntry { binding: 1, resource: view(&src.0) },
-                        wgpu::BindGroupEntry { binding: 2, resource: view(&src.1) },
-                        wgpu::BindGroupEntry { binding: 3, resource: view(&dst.0) },
-                        wgpu::BindGroupEntry { binding: 4, resource: view(&dst.1) },
-                        wgpu::BindGroupEntry { binding: 5, resource: view(pixels.map(|p| &p.color_view).unwrap_or(&self.empty_color)) },
-                        wgpu::BindGroupEntry { binding: 6, resource: view(pixels.map(|p| &p.mat_view).unwrap_or(&self.empty_mat)) },
-                        wgpu::BindGroupEntry { binding: 7, resource: view(pixels.map(|p| &p.cov_view).unwrap_or(&self.empty_color)) },
-                        wgpu::BindGroupEntry { binding: 8, resource: view(mask) },
-                        wgpu::BindGroupEntry { binding: 16, resource: view(folder_mask) },
-                    ],
-                })
-            })
-            .collect();
+        let (mut main_i, mut group_i) = (0usize, 0usize);
+        let mut groups = Vec::with_capacity(steps.len());
+        for (i, st) in steps.iter().enumerate() {
+            let into_group = matches!(st, Step::Clear(true) | Step::Layer(_, _, true));
+            if matches!(st, Step::Clear(true)) {
+                group_i = 0;
+            }
+            // Where this step reads what's there and writes the result.
+            let (src, dst, src_cov, dst_cov) = if into_group {
+                let g = group_accum.expect("made above");
+                let (src, dst) = (&g[(group_i + 1) % 2], &g[group_i % 2]);
+                group_i += 1;
+                ((&src.0, &src.1), (&dst.0, &dst.1), &src.2, &dst.2)
+            } else {
+                let (src, dst) = (&accum[(main_i + 1) % 2], &accum[main_i % 2]);
+                main_i += 1;
+                ((&src.0, &src.1), (&dst.0, &dst.1), &self.no_cov_read, &self.no_cov_write)
+            };
+            // What's laid on: a layer's own textures, or the folder just built.
+            let (colour, mat, cov, mask, folder_mask) = match st {
+                Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.white, &self.white),
+                Step::Layer(l, f, _) => {
+                    let px = l.pixels.as_deref();
+                    (
+                        px.map(|p| &p.color_view).unwrap_or(&self.empty_color),
+                        px.map(|p| &p.mat_view).unwrap_or(&self.empty_mat),
+                        px.map(|p| &p.cov_view).unwrap_or(&self.empty_color),
+                        l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
+                        f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
+                    )
+                }
+                Step::Folder(f) => {
+                    let g = group_accum.expect("made above");
+                    let built = &g[(group_i + 1) % 2];
+                    (&built.0, &built.1, &built.2, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
+                }
+            };
+            groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blend layer"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.params,
+                            offset: i as u64 * PARAM_STRIDE,
+                            size: wgpu::BufferSize::new(size_of::<LayerParams>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 1, resource: view(src.0) },
+                    wgpu::BindGroupEntry { binding: 2, resource: view(src.1) },
+                    wgpu::BindGroupEntry { binding: 3, resource: view(dst.0) },
+                    wgpu::BindGroupEntry { binding: 4, resource: view(dst.1) },
+                    wgpu::BindGroupEntry { binding: 5, resource: view(colour) },
+                    wgpu::BindGroupEntry { binding: 6, resource: view(mat) },
+                    wgpu::BindGroupEntry { binding: 7, resource: view(cov) },
+                    wgpu::BindGroupEntry { binding: 8, resource: view(mask) },
+                    wgpu::BindGroupEntry { binding: 16, resource: view(folder_mask) },
+                    wgpu::BindGroupEntry { binding: 17, resource: view(src_cov) },
+                    wgpu::BindGroupEntry { binding: 18, resource: view(dst_cov) },
+                ],
+            }));
+        }
 
-        let last = &accum[(params.len() - 1) % 2];
+        let last = &accum[(main_i - 1) % 2];
         let out = &set.outputs;
         let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("resolve"),
@@ -1557,6 +1655,38 @@ pub(crate) mod tests {
 
         // Hidden layers drop out.
         set.layers[1].visible = false;
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4)[0], 200);
+    }
+
+    #[test]
+    fn folders_pass_through_or_blend_as_one() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        let mut grey = Layer::fill("grey", fill(Color32::from_gray(128)));
+        grey.in_folder = true;
+        let mut folder = Layer::folder("F");
+        folder.blend = BlendMode::Multiply;
+        set.layers = vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), grey, folder];
+        let color = set.output_textures()[0].clone();
+
+        // Pass through: the folder's own blend doesn't count, so the grey just covers the base.
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4)[..3], [128, 128, 128]);
+
+        // As one, with Multiply: the grey multiplies the base, 200 * 128/255 ~ 100.
+        set.layers[2].blends_alone = true;
+        comp.update(&device, &queue, &mut set);
+        let px = read_texel(&device, &queue, &color, 10, 10, 4);
+        assert!((px[0] as i32 - 100).abs() <= 1 && (px[1] as i32 - 50).abs() <= 1, "{px:?}");
+
+        // Its opacity and visibility still work on the whole folder.
+        set.layers[2].opacity = 0.0;
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4)[0], 200);
+        set.layers[2].opacity = 1.0;
+        set.layers[2].visible = false;
         comp.update(&device, &queue, &mut set);
         assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4)[0], 200);
     }

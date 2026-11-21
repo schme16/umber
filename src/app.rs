@@ -7051,11 +7051,13 @@ impl UmberApp {
                 }
                 let selected = i == set.selected;
                 let sub = if set.layers[i].is_folder() {
-                    match texset::folder_members(&set.layers, i).len() {
+                    let count = match texset::folder_members(&set.layers, i).len() {
                         0 => "Folder · empty".to_owned(),
                         1 => "Folder · 1 layer".to_owned(),
                         n => format!("Folder · {n} layers"),
-                    }
+                    };
+                    let l = &set.layers[i];
+                    if l.blends_alone { format!("{count} · {}", l.blend.name()) } else { count }
                 } else {
                     set.layers[i].kind_label()
                 };
@@ -7120,9 +7122,19 @@ impl UmberApp {
             ui.label(egui::RichText::new("Blend").color(pal().text_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if folder {
-                    ui.label(egui::RichText::new("Pass through").color(pal().text_2)).on_hover_text(
-                        "A folder's layers blend with what's under it just as they would outside it. Set the blend on each layer",
-                    );
+                    // Pass through, or put together first and laid on with a blend of its own.
+                    let label = if layer.blends_alone { layer.blend.name() } else { "Pass through" };
+                    egui::ComboBox::from_id_salt("folder_blend").selected_text(label).width(150.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(!layer.blends_alone, "Pass through").on_hover_text("Each layer in the folder blends with what's under the folder, as it would outside it").clicked() {
+                            layer.blends_alone = false;
+                        }
+                        for mode in BlendMode::ALL {
+                            if ui.selectable_label(layer.blends_alone && layer.blend == mode, mode.name()).on_hover_text("The folder's layers are put together first, then laid on what's under it like one layer").clicked() {
+                                layer.blends_alone = true;
+                                layer.blend = mode;
+                            }
+                        }
+                    });
                     return;
                 }
                 egui::ComboBox::from_id_salt("blend_mode").selected_text(layer.blend.name()).width(150.0).show_ui(ui, |ui| {

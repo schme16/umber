@@ -114,6 +114,9 @@ struct LayerInfo {
     /// One of the layers of the folder heading above it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     in_folder: bool,
+    /// A folder that blends as one, with its own blend mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blends_alone: bool,
 }
 
 /// A layer's [`crate::texset::Placement`], without its texture (drawn again on opening).
@@ -504,6 +507,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         folder: layer.is_folder(),
         collapsed: layer.collapsed,
         in_folder: layer.in_folder,
+        blends_alone: layer.blends_alone,
     }
 }
 
@@ -667,6 +671,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, siz
     layer.adjust = info.adjust;
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;
+    layer.blends_alone = info.blends_alone;
     layer
 }
 
@@ -813,6 +818,8 @@ mod tests {
         let mut folder = Layer::folder("Wear");
         folder.opacity = 0.5;
         folder.collapsed = true;
+        folder.blends_alone = true;
+        folder.blend = BlendMode::Multiply;
         set.layers.push(folder);
 
         let settings = Settings { active_set: 0, export_size: Some(1024), view_mode: "Normals".into(), ..Default::default() };
@@ -838,6 +845,7 @@ mod tests {
         assert_eq!(set2.layers.len(), 3);
         let f = &set2.layers[2];
         assert!(f.is_folder() && f.collapsed && f.opacity == 0.5 && f.pixels.is_none(), "folder came back");
+        assert!(f.blends_alone && f.blend == BlendMode::Multiply, "the folder's own blend came back");
         assert!(set2.layers[1].in_folder && !set2.layers[0].in_folder);
         assert!(!set2.layers[0].visible);
         assert_eq!(set2.layers[0].kind, set.layers[0].kind);

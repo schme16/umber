@@ -222,7 +222,7 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("{} {n}", if a.visible { "Showed" } else { "Hid" })
     } else if b.opacity != a.opacity {
         format!("Opacity of {n}")
-    } else if b.blend != a.blend {
+    } else if b.blend != a.blend || b.blends_alone != a.blends_alone {
         format!("Blend of {n}")
     } else if b.mask.is_some() != a.mask.is_some() {
         format!("{} mask on {n}", if a.mask.is_some() { "Added a" } else { "Took the" })
