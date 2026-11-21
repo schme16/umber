@@ -4431,6 +4431,46 @@ impl UmberApp {
     }
 
     /// The picker's thumbnail for `source`, made the first time it's asked for.
+    fn preview_sheet(&mut self, out: &str) {
+        let (cell, cols) = (256u32, 8u32);
+        let all = materials::Material::ALL;
+        let rows = (all.len() as u32).div_ceil(cols);
+        let mut sheet = image::RgbaImage::from_pixel(cell * cols, (cell + 20) * rows, image::Rgba([30, 27, 24, 255]));
+        let light = self.lighting();
+        for (i, m) in all.iter().enumerate() {
+            let px = materials::pixels(*m);
+            let img = self.renderer.render_preview(&self.rs, &px, &light, cell);
+            let (ox, oy) = ((i as u32 % cols) * cell, (i as u32 / cols) * (cell + 20));
+            for y in 0..cell {
+                for x in 0..cell {
+                    let c = img.pixels[(y * cell + x) as usize];
+                    let a = c.a() as u32;
+                    let bg = [30u32, 27, 24];
+                    let mix = |k: usize, v: u8| ((v as u32 * 255 + bg[k] * (255 - a)) / 255).min(255) as u8;
+                    sheet.put_pixel(ox + x, oy + y, image::Rgba([mix(0, c.r()), mix(1, c.g()), mix(2, c.b()), 255]));
+                }
+            }
+        }
+        if let Err(e) = sheet.save(out) {
+            log::warn!("couldn't save the preview sheet: {e}");
+        }
+    }
+
+    /// A source's pixels for a thumbnail: starter materials are drawn on a worker, so this is
+    /// `None` (and the UI checks back shortly) until they're ready.
+    fn ready_pixels(&self, source: &Source) -> Option<brush_texture::Pixels> {
+        match source {
+            Source::Material(m) => {
+                let px = materials::pixels_ready(*m);
+                if px.is_none() {
+                    self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                px
+            }
+            _ => self.texture_pixels(source).ok(),
+        }
+    }
+
     /// A material as it looks lit, on a sphere, for the shelf; `None` until it's rendered (a
     /// few each frame), when the flat thumbnail stands in.
     fn material_preview(&mut self, source: &Source) -> Option<egui::TextureHandle> {
@@ -4445,8 +4485,8 @@ impl UmberApp {
             self.ctx.request_repaint();
             return None;
         }
+        let px = self.ready_pixels(source)?;
         self.previews_this_frame += 1;
-        let px = self.texture_pixels(source).ok()?;
         let light = self.lighting();
         let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
         let t = self.ctx.load_texture("material preview", img, egui::TextureOptions::LINEAR);
@@ -4462,7 +4502,7 @@ impl UmberApp {
         if let Some((_, t)) = self.texture_thumbs.iter().find(|(s, _)| s == source) {
             return Some(t.clone());
         }
-        let px = self.texture_pixels(source).ok()?;
+        let px = self.ready_pixels(source)?;
         let t = self.ctx.load_texture("texture thumb", brush_texture::thumbnail(&px.colour, 96), egui::TextureOptions::LINEAR);
         self.texture_thumbs.push((source.clone(), t.clone()));
         Some(t)
@@ -9391,6 +9431,9 @@ impl UmberApp {
                                             egui::Image::new((tex.id(), rect.size())).paint_at(ui, rect);
                                         } else if let Some(tex) = self.texture_thumb(&t.src) {
                                             egui::Image::new((tex.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
+                                        } else {
+                                            // Still being drawn.
+                                            ui.painter().rect_filled(rect, CornerRadius::same(10), pal().seg_bg);
                                         }
                                         let on = self.brush.texture.as_ref() == Some(&t.src);
                                         if on {
@@ -9818,6 +9861,12 @@ impl eframe::App for UmberApp {
         self.settle_decal();
         self.poll_high_poly(&ctx);
         self.previews_this_frame = 0;
+        // UMBER_PREVIEW_SHEET=out.png: every starter material as a ball, in one picture, then
+        // close. For looking materials over at a useful size.
+        if let Ok(out) = std::env::var("UMBER_PREVIEW_SHEET") {
+            self.preview_sheet(&out);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.bake_pending && self.high_loading.is_none() && self.mesh.as_ref().is_some_and(|m| m.has_uvs) && self.renderer.mesh_draw(0).is_some() {
             self.bake_pending = false;
             self.bake_maps();

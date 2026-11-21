@@ -8,7 +8,7 @@ use crate::brush_texture::{Pixels, smoothstep, to8};
 use crate::mesh::Image;
 
 /// Drawn at this size, and tile.
-const SIZE: u32 = 512;
+const SIZE: u32 = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Material {
@@ -292,18 +292,31 @@ fn texel(m: Material, p: Vec2) -> Texel {
             Texel { colour, height: 0.47 + 0.08 * flakes - 0.04 * deep, rough: 0.85 + 0.1 * flakes, metal: 0.0 }
         }
         Material::Wood => {
-            // Rings that wander, running along the picture, with darker grain lines.
-            let warp = noise(p, 3, 3, 59) * 4.0;
-            let ring = ((p.y * 10.0 + warp).fract() - 0.5).abs() * 2.0;
-            let grain = lines(p, 64, 61) * 0.6 + noise(p, 16, 2, 63) * 0.4;
-            let colour = mix3([0.56, 0.36, 0.2], [0.36, 0.2, 0.1], smoothstep(0.2, 0.9, ring) * 0.8 + 0.2 * grain);
-            Texel { colour, height: 0.5 + 0.02 * (ring - 0.5) - 0.02 * smoothstep(0.75, 0.9, grain), rough: 0.65 + 0.1 * grain, metal: 0.0 }
+            // Flat-sawn: growth rings warped into long arcs, pores running with the grain,
+            // the dark latewood a little lower and rougher, and colour drifting board to board.
+            let warp = noise(p, 2, 4, 59) * 0.7 + noise(p, 6, 3, 60) * 0.12;
+            let ring = (p.x * 20.0 + warp * 6.0).rem_euclid(1.0);
+            let late = smoothstep(0.6, 0.82, ring) * (1.0 - smoothstep(0.9, 1.0, ring));
+            let pores = lines(Vec2::new(p.y, p.x), 180, 61);
+            let pore = smoothstep(0.7, 0.85, pores);
+            let streak = noise(p, 12, 2, 63);
+            let early = mix3([0.66, 0.46, 0.27], [0.58, 0.38, 0.21], streak);
+            let colour = mix3(early, [0.43, 0.27, 0.14], late * 0.6).map(|c| c * (1.0 - 0.2 * pore));
+            Texel { colour, height: 0.5 - 0.025 * late - 0.03 * pore + 0.01 * (streak - 0.5), rough: 0.5 + 0.12 * late + 0.15 * pore, metal: 0.0 }
         }
         Material::Concrete => {
-            let base = noise(p, 6, 5, 67);
-            let pits = smoothstep(0.78, 0.85, noise(p, 48, 2, 71));
-            let tone = 0.5 + 0.12 * (base - 0.5);
-            Texel { colour: [tone, tone * 0.98, tone * 0.95].map(|c| c * (1.0 - 0.4 * pits)), height: 0.5 + 0.03 * (base - 0.5) - 0.08 * pits, rough: 0.9, metal: 0.0 }
+            // Cast concrete: broad stains and run-off, fine aggregate, sand grain and air pores.
+            let stain = noise(p, 3, 4, 67);
+            let runoff = wavy_lines(Vec2::new(p.y, p.x), 24, 0.05, 68) * noise(p, 2, 2, 69);
+            let (inside, id) = stones(p, 40, 70);
+            let aggregate = smoothstep(0.2, 0.5, inside) * (id > 0.55) as u8 as f32;
+            let sand = noise(p, 192, 2, 72);
+            let pores = smoothstep(0.82, 0.88, noise(p, 64, 2, 71));
+            let tone = 0.52 + 0.1 * (stain - 0.5) - 0.06 * smoothstep(0.5, 0.8, runoff) + 0.06 * (sand - 0.5);
+            let base = [tone * 1.0, tone * 0.98, tone * 0.94];
+            let stone = [tone * 1.08, tone * 1.04, tone * 0.98];
+            let colour = mix3(base, stone, aggregate * 0.6).map(|c| c * (1.0 - 0.45 * pores));
+            Texel { colour, height: 0.5 + 0.03 * (stain - 0.5) + 0.015 * aggregate + 0.01 * (sand - 0.5) - 0.07 * pores, rough: 0.86 + 0.08 * sand - 0.1 * aggregate, metal: 0.0 }
         }
         Material::Leather => {
             // Pebbled: little cells with creases between them.
@@ -314,10 +327,18 @@ fn texel(m: Material, p: Vec2) -> Texel {
             Texel { colour, height: 0.5 + 0.05 * (cells - 0.5) - 0.03 * crease, rough: 0.55 + 0.15 * crease, metal: 0.0 }
         }
         Material::Slate => {
-            // Layers of split stone across the picture.
-            let layer = lines(p, 12, 83) * 0.7 + noise(p, 6, 3, 85) * 0.3;
-            let tone = 0.28 + 0.1 * layer + 0.04 * noise(p, 16, 2, 89);
-            Texel { colour: [tone * 0.92, tone * 0.96, tone], height: 0.5 + 0.12 * (layer - 0.5), rough: 0.7 - 0.2 * smoothstep(0.6, 0.8, layer), metal: 0.0 }
+            // Cleft slate: stepped terraces where it split, dark blue-grey with ochre staining
+            // along the steps.
+            let layer = lines(p, 10, 83) * 0.65 + noise(p, 5, 3, 85) * 0.35;
+            let step = (layer * 7.0).floor() / 7.0;
+            let edge = smoothstep(0.85, 1.0, (layer * 7.0).fract());
+            let grain = noise(p, 96, 2, 89);
+            let stain = smoothstep(0.55, 0.8, noise(p, 6, 3, 87)) * edge;
+            // Each terrace its own shade; the broken edges lighter where fresh stone shows.
+            let shade = crate::brush_texture::hash((step * 7.0) as i32, 0, 88);
+            let tone = 0.22 + 0.1 * shade + 0.05 * (grain - 0.5) + 0.08 * edge;
+            let colour = mix3([tone * 0.9, tone * 0.95, tone * 1.05], [0.45, 0.33, 0.18], stain * 0.6);
+            Texel { colour, height: 0.5 + 0.3 * (step - 0.5) + 0.02 * (grain - 0.5), rough: 0.62 + 0.1 * grain - 0.15 * edge, metal: 0.0 }
         }
         Material::Moss => {
             let clump = noise(p, 8, 4, 97);
@@ -326,17 +347,33 @@ fn texel(m: Material, p: Vec2) -> Texel {
             Texel { colour, height: 0.5 + 0.15 * (clump - 0.5) + 0.03 * fuzz, rough: 0.95, metal: 0.0 }
         }
         Material::Rubber => {
-            let wear = noise(p, 6, 4, 103);
-            Texel { colour: [0.07 + 0.03 * wear; 3], height: 0.5 + 0.01 * (wear - 0.5), rough: 0.7 + 0.15 * wear, metal: 0.0 }
+            // Moulded rubber: a fine stipple, dusty where it's rough and rubbed smooth where
+            // it wears.
+            let stipple = noise(p, 160, 1, 103);
+            let wear = noise(p, 5, 4, 104);
+            let dust = smoothstep(0.55, 0.8, noise(p, 12, 3, 105)) * (1.0 - wear);
+            let rubbed = smoothstep(0.6, 0.8, wear);
+            let tone = 0.075 + 0.02 * stipple + 0.08 * dust;
+            Texel { colour: [tone, tone, tone * 1.02], height: 0.5 + 0.02 * (stipple - 0.5) * (1.0 - rubbed), rough: 0.72 + 0.15 * dust - 0.25 * rubbed, metal: 0.0 }
         }
         Material::Fabric => {
-            // A plain weave: threads over and under.
-            let (u, v) = (p.x * 48.0, p.y * 48.0);
-            let warp = (u * std::f32::consts::TAU).sin().abs();
-            let weft = (v * std::f32::consts::TAU).sin().abs();
-            let over = if ((u.floor() + v.floor()) as i32).rem_euclid(2) == 0 { warp } else { weft };
-            let tone = 0.85 + 0.15 * noise(p, 8, 3, 107);
-            Texel { colour: [0.42 * tone, 0.36 * tone, 0.3 * tone], height: 0.5 + 0.06 * (over - 0.5), rough: 0.9, metal: 0.0 }
+            // Denim: a 2/1 twill of indigo warp over pale weft, each thread its own shade,
+            // fibres along the threads and a little fuzz.
+            let n = 128.0;
+            let (u, v) = (p.x * n, p.y * n);
+            let (ui, vi) = (u.floor(), v.floor());
+            let warp_up = ((ui as i32 - vi as i32).rem_euclid(3)) < 2;
+            let thread = crate::brush_texture::hash(ui as i32, if warp_up { 0 } else { vi as i32 }, 107);
+            let across = if warp_up { u.fract() } else { v.fract() };
+            let round = (across * std::f32::consts::PI).sin();
+            let fibre = noise(p, 256, 1, 109);
+            let fuzz = noise(p, 128, 2, 111);
+            // Faded where it's worn, as denim goes.
+            let fade = smoothstep(0.45, 0.85, noise(p, 4, 4, 113));
+            let indigo = mix3(mix3([0.13, 0.19, 0.34], [0.2, 0.27, 0.43], thread * 0.6 + fibre * 0.4), [0.42, 0.5, 0.62], fade * 0.6);
+            let weft = mix3([0.66, 0.66, 0.62], [0.56, 0.56, 0.54], thread);
+            let colour = (if warp_up { indigo } else { mix3(weft, indigo, 0.25) }).map(|c| c * (0.8 + 0.2 * round) * (0.93 + 0.07 * fuzz));
+            Texel { colour, height: 0.5 + 0.07 * (round - 0.5) + 0.015 * (fibre - 0.5), rough: 0.85 + 0.1 * fuzz, metal: 0.0 }
         }
         Material::Iron => {
             // Dark, sand-cast: a fine pitted skin, rougher than steel.
@@ -381,14 +418,17 @@ fn texel(m: Material, p: Vec2) -> Texel {
             }
         }
         Material::Marble => {
-            // White stone with grey veins that wander and branch.
-            let warp = noise(p, 3, 5, 241) * 3.0;
-            let vein = ((p.x + p.y * 0.6) * 6.0 + warp).sin().abs();
-            let fine = ((p.x * 0.4 - p.y) * 14.0 + noise(p, 6, 4, 243) * 5.0).sin().abs();
-            let dark = smoothstep(0.08, 0.0, vein) * 0.6 + smoothstep(0.05, 0.0, fine) * 0.3;
+            // Carrara: a network of warped grey veins with finer branches, faint warm clouds,
+            // polished.
+            let warp = noise(p, 3, 5, 241) * 2.5 + noise(p, 8, 3, 242) * 0.6;
+            let main = ((p.x * 2.0 + p.y) * std::f32::consts::TAU + warp * 3.0).sin().abs();
+            let branch = ((p.x - p.y * 2.0) * 2.0 * std::f32::consts::TAU + noise(p, 5, 4, 243) * 6.0).sin().abs();
+            let hair = ((p.x * 3.0 + p.y * 2.0) * std::f32::consts::TAU + noise(p, 12, 3, 244) * 9.0).sin().abs();
+            let vein = (1.0 - main).powf(14.0) * 0.75 + (1.0 - branch).powf(22.0) * 0.45 + (1.0 - hair).powf(40.0) * 0.3;
             let cloud = noise(p, 4, 4, 245);
-            let colour = mix3([0.92, 0.91, 0.89].map(|c| c - 0.06 * cloud), [0.45, 0.46, 0.5], dark);
-            Texel { colour, height: 0.5, rough: 0.12 + 0.08 * cloud, metal: 0.0 }
+            let white = [0.93, 0.92, 0.9].map(|c| c - 0.05 * cloud);
+            let colour = mix3(mix3(white, [0.9, 0.86, 0.8], cloud * 0.3), [0.42, 0.43, 0.47], vein.min(1.0));
+            Texel { colour, height: 0.5 - 0.004 * vein, rough: 0.1 + 0.05 * cloud + 0.06 * vein, metal: 0.0 }
         }
         Material::Granite => {
             // Speckled: grey ground, black mica, pink feldspar, glints of quartz.
@@ -414,11 +454,18 @@ fn texel(m: Material, p: Vec2) -> Texel {
             Texel { colour: mix3(binder, rock, stone * (0.4 + 0.6 * wear)), height: 0.47 + 0.06 * stone, rough: 0.9, metal: 0.0 }
         }
         Material::Plaster => {
-            // Off-white with the soft bumps of a trowelled finish.
-            let trowel = noise(p, 6, 5, 261);
-            let fine = noise(p, 64, 2, 263);
-            let tone = 0.84 + 0.05 * (trowel - 0.5) + 0.03 * fine;
-            Texel { colour: [tone, tone * 0.98, tone * 0.94], height: 0.5 + 0.05 * (trowel - 0.5) + 0.01 * fine, rough: 0.85, metal: 0.0 }
+            // Hand-trowelled: arcs of ridges from the trowel, a few hairline cracks, and grime
+            // settled low.
+            let swirl = noise(p, 3, 4, 261) * 2.0;
+            let trowel = (((p.x * std::f32::consts::TAU * 2.0 + swirl).sin() * 0.5 + p.y * 7.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let ridge = smoothstep(0.8, 1.0, trowel) * noise(p, 8, 3, 262);
+            let (f1, f2, _) = cells(p, 4, 264);
+            let crack = smoothstep(0.015, 0.0, f2 - f1 + 0.02 * noise(p, 32, 2, 266)) * smoothstep(0.6, 0.7, noise(p, 3, 2, 267));
+            let fine = noise(p, 96, 2, 263);
+            let grime = smoothstep(0.5, 0.9, noise(p, 4, 4, 268)) * 0.5;
+            let tone = 0.86 - 0.06 * grime + 0.03 * (fine - 0.5);
+            let colour = [tone, tone * 0.98, tone * 0.94].map(|c| c * (1.0 - 0.45 * crack));
+            Texel { colour, height: 0.5 + 0.06 * ridge + 0.01 * (fine - 0.5) - 0.05 * crack, rough: 0.82 - 0.12 * ridge + 0.05 * fine, metal: 0.0 }
         }
         Material::Cobblestone => {
             // Rounded stones set in dark mortar.
@@ -429,11 +476,19 @@ fn texel(m: Material, p: Vec2) -> Texel {
             Texel { colour: mix3([0.16, 0.14, 0.12], stone.map(|c| c * (0.8 + 0.2 * dome)), smoothstep(0.03, 0.12, inside)), height: 0.3 + 0.45 * dome, rough: 0.8 - 0.15 * dome, metal: 0.0 }
         }
         Material::Dirt => {
-            let clod = noise(p, 8, 5, 269);
-            let (inside, id) = stones(p, 30, 271);
-            let pebble = smoothstep(0.2, 0.4, inside) * (id > 0.8) as u8 as f32;
-            let colour = mix3([0.36, 0.26, 0.17], [0.22, 0.15, 0.09], clod);
-            Texel { colour: mix3(colour, [0.5, 0.45, 0.38], pebble), height: 0.5 + 0.12 * (clod - 0.5) + 0.05 * pebble, rough: 0.95, metal: 0.0 }
+            // Earth: damp clods and dry crumbs, small stones in earth tones, and roots.
+            let clod = noise(p, 10, 5, 269);
+            let damp = smoothstep(0.45, 0.75, noise(p, 3, 4, 270));
+            let crumb = noise(p, 128, 2, 272);
+            let (inside, id) = stones(p, 34, 271);
+            let pebble = smoothstep(0.1, 0.6, inside) * (id > 0.88) as u8 as f32;
+            let root = smoothstep(0.035, 0.0, (wavy_lines(p, 9, 0.35, 274) - 0.5).abs()) * smoothstep(0.55, 0.7, noise(p, 4, 2, 276));
+            let dry = mix3([0.4, 0.31, 0.21], [0.3, 0.22, 0.14], clod);
+            let soil = mix3(dry, [0.2, 0.14, 0.09], damp * 0.7).map(|c| c * (0.9 + 0.12 * crumb));
+            // Stones dusted with the same earth, so they sit in it rather than on it.
+            let stone = mix3(mix3([0.3, 0.26, 0.21], [0.24, 0.22, 0.19], (id - 0.88) * 8.0), dry, 0.3);
+            let colour = mix3(mix3(soil, stone, pebble), [0.3, 0.22, 0.14], root * 0.8);
+            Texel { colour, height: 0.5 + 0.2 * (clod - 0.5) + 0.08 * pebble + 0.03 * root + 0.04 * (crumb - 0.5), rough: 0.95 - 0.25 * damp, metal: 0.0 }
         }
         Material::Sand => {
             // Fine grain over low wind ripples.
@@ -533,22 +588,130 @@ fn texel(m: Material, p: Vec2) -> Texel {
     }
 }
 
-/// A material's maps. Each is drawn once and kept.
-pub fn pixels(m: Material) -> Pixels {
-    static DRAWN: std::sync::Mutex<Vec<(Material, Pixels)>> = std::sync::Mutex::new(Vec::new());
-    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, px)) = drawn.iter().find(|(k, _)| *k == m) {
-        return px.clone();
-    }
-    let n = SIZE;
-    let mut colour = Vec::with_capacity((n * n * 4) as usize);
-    let mut surface = Vec::with_capacity((n * n * 4) as usize);
+/// What every material gets after it's drawn, the way scanned and Designer-made materials read
+/// as real: broad drift in colour and roughness so no large area is one flat value, fine
+/// roughness grain at a scale of its own, a tint of micro-occlusion in the cracks (from the
+/// height against its own blur), and albedo kept in the range real surfaces have.
+fn finish(m: Material, t: &mut [Texel], n: u32) {
+    let seed = m as u32 * 7919 + 17;
+    let at = |x: u32, y: u32| Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
+    // Height blurred across about 1% of the picture (box, twice, wrapping): what's below it is
+    // a crack or a gap, and light reaches it less.
+    let r = (n / 96).max(2) as i64;
+    let heights: Vec<f32> = t.iter().map(|t| t.height).collect();
+    let blur = |src: &[f32], horizontal: bool| -> Vec<f32> {
+        let mut out = vec![0.0; src.len()];
+        let w = (2 * r + 1) as f32;
+        for y in 0..n as i64 {
+            for x in 0..n as i64 {
+                let mut sum = 0.0;
+                for k in -r..=r {
+                    let (sx, sy) = if horizontal { ((x + k).rem_euclid(n as i64), y) } else { (x, (y + k).rem_euclid(n as i64)) };
+                    sum += src[(sy * n as i64 + sx) as usize];
+                }
+                out[(y * n as i64 + x) as usize] = sum / w;
+            }
+        }
+        out
+    };
+    let soft = blur(&blur(&blur(&blur(&heights, true), false), true), false);
     for y in 0..n {
         for x in 0..n {
-            let t = texel(m, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32));
-            colour.extend_from_slice(&[to8(t.colour[0]), to8(t.colour[1]), to8(t.colour[2]), 255]);
-            surface.extend_from_slice(&[to8(t.height), to8(t.rough), to8(t.metal), 255]);
+            let i = (y * n + x) as usize;
+            let p = at(x, y);
+            let texel = &mut t[i];
+            let metal = texel.metal > 0.5;
+            // Broad drift: a few blotches across the picture.
+            let drift = noise(p, 3, 3, seed) - 0.5;
+            let drift_rough = noise(p, 4, 3, seed + 3) - 0.5;
+            let tone = 1.0 + drift * if metal { 0.08 } else { 0.14 };
+            // Fine grain in roughness only, apart from the colour.
+            let grain = noise(p, 96, 2, seed + 5) - 0.5;
+            texel.rough = (texel.rough + drift_rough * 0.1 + grain * 0.06).clamp(0.02, 1.0);
+            // Micro-occlusion: a tint, not a stain.
+            let cavity = ((soft[i] - texel.height) * 12.0).clamp(0.0, 1.0);
+            let occlusion = 1.0 - cavity * if metal { 0.18 } else { 0.32 };
+            texel.colour = texel.colour.map(|c| c * tone * occlusion);
+            if !metal {
+                // Real dielectrics don't go darker than about 30 sRGB or lighter than 240.
+                texel.colour = texel.colour.map(|c| c.clamp(0.12, 0.94));
+            }
         }
+    }
+}
+
+static DRAWN: std::sync::Mutex<Vec<(Material, Pixels)>> = std::sync::Mutex::new(Vec::new());
+
+fn drawn(m: Material) -> Option<Pixels> {
+    DRAWN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == m).map(|(_, px)| px.clone())
+}
+
+/// The material's maps if they're drawn; otherwise they're queued to be drawn on a worker, and
+/// `None` until they are. For the shelf, which mustn't wait for forty materials at once.
+pub fn pixels_ready(m: Material) -> Option<Pixels> {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex};
+    static QUEUE: Mutex<(VecDeque<Material>, Vec<Material>, bool)> = Mutex::new((VecDeque::new(), Vec::new(), false));
+    static WAKE: Condvar = Condvar::new();
+    if let Some(px) = drawn(m) {
+        return Some(px);
+    }
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !q.1.contains(&m) {
+        q.1.push(m);
+        q.0.push_back(m);
+        WAKE.notify_one();
+    }
+    if !q.2 {
+        q.2 = true;
+        std::thread::spawn(|| loop {
+            let next = {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(m) = q.0.pop_front() {
+                        break m;
+                    }
+                    q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            pixels(next);
+        });
+    }
+    None
+}
+
+/// A material's maps. Each is drawn once and kept.
+pub fn pixels(m: Material) -> Pixels {
+    if let Some(px) = drawn(m) {
+        return px;
+    }
+    let n = SIZE;
+    // Drawn a band of rows per core.
+    let mut texels: Vec<Texel> = Vec::with_capacity((n * n) as usize);
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()) as u32;
+    let band = n.div_ceil(threads);
+    let bands: Vec<Vec<Texel>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|b| {
+                scope.spawn(move || {
+                    let (y0, y1) = (b * band, ((b + 1) * band).min(n));
+                    (y0..y1)
+                        .flat_map(|y| (0..n).map(move |x| texel(m, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32))))
+                        .collect()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("drawing a material panicked")).collect()
+    });
+    for b in bands {
+        texels.extend(b);
+    }
+    finish(m, &mut texels, n);
+    let mut colour = Vec::with_capacity((n * n * 4) as usize);
+    let mut surface = Vec::with_capacity((n * n * 4) as usize);
+    for t in &texels {
+        colour.extend_from_slice(&[to8(t.colour[0]), to8(t.colour[1]), to8(t.colour[2]), 255]);
+        surface.extend_from_slice(&[to8(t.height), to8(t.rough), to8(t.metal), 255]);
     }
     let px = Pixels {
         colour: Image { width: n, height: n, rgba: colour },
@@ -557,7 +720,10 @@ pub fn pixels(m: Material) -> Pixels {
         metal_map: true,
         found: vec!["colour", "height", "roughness", "metal"],
     };
-    drawn.push((m, px.clone()));
+    let mut all = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.iter().any(|(k, _)| *k == m) {
+        all.push((m, px.clone()));
+    }
     px
 }
 

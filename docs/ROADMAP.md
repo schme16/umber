@@ -235,6 +235,13 @@ with the pen, see it lit, export to Godot.
   material on the Materials shelf is rendered on a sphere with the viewport's own shader, lit by
   the current environment, height as depth and all, instead of a flat swatch. A few render each
   frame, so opening the shelf never stalls; they render again when the lighting changes.
+- **Starter materials, first rebuild.** Done 2026-11-21 (stage 4 of the Substance plan, first
+  round). Starters are drawn at 1024 px across every core, on a worker so the shelf never waits,
+  and all get a finish pass: broad drift in colour and roughness, fine roughness grain apart from
+  the colour, a micro-occlusion tint in the cracks from the height, and dielectric albedo kept
+  within 30 to 240 sRGB. Wood, Fabric (denim twill), Concrete, Marble, Slate, Rubber, Plaster
+  and Dirt are redrawn with detail at several scales. `UMBER_PREVIEW_SHEET=out.png` renders
+  every starter as a ball into one picture, to look them over.
 
 ## Later milestones
 

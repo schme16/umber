@@ -5,7 +5,7 @@ pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3
 key ctrl+k; pause 0.4; xdotool type --delay 20 "Materials workspace"; pause 0.6; key Return
-pause 6
+pause 12
 move 1500 950
 pause 0.5
 shot previews-1-shelf
