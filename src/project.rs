@@ -308,54 +308,147 @@ struct Readback {
     encoding: Encoding,
     /// Left out of the file when it holds nothing but zeros, which is how it loads when absent.
     optional: bool,
-    buffer: wgpu::Buffer,
+    /// The texture in bands of rows, each in its own buffer, with the rows in it.
+    bands: Vec<(wgpu::Buffer, u32)>,
     size: u32,
     bpp: u32,
     padded_row: u32,
 }
 
-impl Readback {
-    fn start(device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, bpp: u32, file: String, encoding: Encoding) -> Self {
-        let size = tex.width();
-        let padded_row = (size * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("project save"),
-            size: padded_row as u64 * size as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        enc.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size) },
-            },
-            tex.size(),
-        );
-        let optional = file.ends_with("/alpha.png") || file.ends_with("/effects.png") || file.ends_with("/anisotropy.png");
-        Self { file, encoding, optional, buffer, size, bpp, padded_row }
-    }
+/// A texture's padded row length, and the rows of it a staging band holds: bands are about
+/// 8 MB, so making one never holds the GPU up for more than a moment.
+fn band_rows(size: u32, bpp: u32) -> (u32, u32) {
+    let padded_row = (size * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    (padded_row, ((8 << 20) / padded_row).clamp(1, size))
+}
 
-    /// Wait for the copy and return tightly packed rows, then let the buffer go.
-    fn read(&self, device: &wgpu::Device) -> Result<Vec<u8>> {
-        let slice = self.buffer.slice(..);
-        let (send, recv) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = send.send(r);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).context("waiting for the GPU")?;
-        recv.recv().context("GPU readback dropped")?.context("reading a texture back")?;
-        let row = (self.size * self.bpp) as usize;
-        let mut out = Vec::with_capacity(row * self.size as usize);
-        {
-            let mapped = slice.get_mapped_range().context("reading a texture back")?;
-            for y in 0..self.size as usize {
-                let start = y * self.padded_row as usize;
-                out.extend_from_slice(&mapped[start..start + row]);
+/// The sizes of a texture's bands, in bytes.
+fn band_sizes(size: u32, bpp: u32) -> impl Iterator<Item = u64> {
+    let (padded_row, rows) = band_rows(size, bpp);
+    (0..size).step_by(rows as usize).map(move |y| padded_row as u64 * rows.min(size - y) as u64)
+}
+
+/// Every texture a save reads, in order, with its bytes a texel, file and encoding.
+fn saved_textures(sets: &[TextureSet]) -> Vec<(wgpu::Texture, u32, String, Encoding)> {
+    let mut out = Vec::new();
+    for (s, set) in sets.iter().enumerate() {
+        for (l, layer) in set.layers.iter().enumerate() {
+            let dir = format!("sets/{s}/{l}");
+            if let Some(px) = &layer.pixels {
+                let names = ["colour.png", "material.rgba16f", "coverage.png", "alpha.png", "effects.png", "anisotropy.png"];
+                for ((tex, bpp), name) in px.textures().into_iter().zip(names) {
+                    let encoding = if bpp == 8 { Encoding::Raw } else { Encoding::Rgba8Png };
+                    out.push((tex.clone(), bpp, format!("{dir}/{name}"), encoding));
+                }
+            }
+            if let Some(mask) = &layer.mask {
+                out.push((mask.texture.clone(), 1, format!("{dir}/mask.png"), Encoding::RedPng));
             }
         }
-        self.buffer.unmap();
-        self.buffer.destroy();
+    }
+    out
+}
+
+/// Buffers a save copies its textures into. Making them takes about 0.1 ms a megabyte (a
+/// second or so for a big 4K project), so they're made on a worker with [`staging`] and passed
+/// to [`Snapshot::take`].
+pub struct Staging(Vec<wgpu::Buffer>);
+
+/// The sizes of the buffers a save of `sets` needs.
+pub fn staging_sizes(sets: &[TextureSet]) -> Vec<u64> {
+    saved_textures(sets).iter().flat_map(|(tex, bpp, ..)| band_sizes(tex.width(), *bpp)).collect()
+}
+
+/// Make them, a band at a time, with a pause between each so the frame being drawn gets the
+/// GPU's queue in between.
+pub fn staging(device: &wgpu::Device, sizes: &[u64]) -> Staging {
+    Staging(
+        sizes
+            .iter()
+            .map(|&size| {
+                let b = new_staging(device, size);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                b
+            })
+            .collect(),
+    )
+}
+
+fn new_staging(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("project save"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+impl Readback {
+    /// Buffers for `tex`, a band of rows each (from `staging` where one fits, or new), and the
+    /// copy into them, to make soon (see [`crate::texset::defer_copies`]).
+    fn start(device: &wgpu::Device, staging: &mut Vec<wgpu::Buffer>, tex: &wgpu::Texture, bpp: u32, file: String, encoding: Encoding) -> (Self, crate::texset::DeferredCopy) {
+        let size = tex.width();
+        let (padded_row, rows) = band_rows(size, bpp);
+        let bands = (0..size)
+            .step_by(rows as usize)
+            .map(|y| {
+                let n = rows.min(size - y);
+                let bytes = padded_row as u64 * n as u64;
+                let buffer = match staging.iter().position(|b| b.size() == bytes) {
+                    Some(i) => staging.swap_remove(i),
+                    None => new_staging(device, bytes),
+                };
+                (buffer, n)
+            })
+            .collect::<Vec<_>>();
+        let copy = {
+            let (texture, bands) = (tex.clone(), bands.clone());
+            crate::texset::DeferredCopy {
+                texture: tex.clone(),
+                bytes: padded_row as u64 * size as u64,
+                encode: Box::new(move |enc: &mut wgpu::CommandEncoder| {
+                    let mut y = 0;
+                    for (buffer, n) in &bands {
+                        enc.copy_texture_to_buffer(
+                            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                            wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(*n) } },
+                            wgpu::Extent3d { width: size, height: *n, depth_or_array_layers: 1 },
+                        );
+                        y += n;
+                    }
+                }),
+            }
+        };
+        let optional = file.ends_with("/alpha.png") || file.ends_with("/effects.png") || file.ends_with("/anisotropy.png");
+        (Self { file, encoding, optional, bands, size, bpp, padded_row }, copy)
+    }
+
+    /// Wait for the copy and return tightly packed rows, then let the buffers go.
+    fn read(&self, device: &wgpu::Device) -> Result<Vec<u8>> {
+        let (send, recv) = std::sync::mpsc::channel();
+        for (buffer, _) in &self.bands {
+            let send = send.clone();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = send.send(r);
+            });
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).context("waiting for the GPU")?;
+        for _ in &self.bands {
+            recv.recv().context("GPU readback dropped")?.context("reading a texture back")?;
+        }
+        let row = (self.size * self.bpp) as usize;
+        let mut out = Vec::with_capacity(row * self.size as usize);
+        for (buffer, rows) in &self.bands {
+            {
+                let mapped = buffer.slice(..).get_mapped_range().context("reading a texture back")?;
+                for y in 0..*rows as usize {
+                    let start = y * self.padded_row as usize;
+                    out.extend_from_slice(&mapped[start..start + row]);
+                }
+            }
+            buffer.unmap();
+            buffer.destroy();
+        }
         Ok(out)
     }
 }
@@ -409,29 +502,21 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Copy every layer texture into staging buffers (on the GPU, so this returns at once).
-    pub fn take(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &Mesh, sets: &[TextureSet], settings: Settings) -> Snapshot {
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("project save") });
-        let mut textures = Vec::new();
-        let mut set_infos = Vec::new();
-        for (s, set) in sets.iter().enumerate() {
-            let mut layers = Vec::new();
-            for (l, layer) in set.layers.iter().enumerate() {
-                let dir = format!("sets/{s}/{l}");
-                if let Some(px) = &layer.pixels {
-                    let names = ["colour.png", "material.rgba16f", "coverage.png", "alpha.png", "effects.png", "anisotropy.png"];
-                    for ((tex, bpp), name) in px.textures().into_iter().zip(names) {
-                        let encoding = if bpp == 8 { Encoding::Raw } else { Encoding::Rgba8Png };
-                        textures.push(Readback::start(device, &mut enc, tex, bpp, format!("{dir}/{name}"), encoding));
-                    }
-                }
-                if let Some(mask) = &layer.mask {
-                    textures.push(Readback::start(device, &mut enc, &mask.texture, 1, format!("{dir}/mask.png"), Encoding::RedPng));
-                }
-                layers.push(layer_info(layer));
-            }
-            set_infos.push(SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, layers });
-        }
-        queue.submit([enc.finish()]);
+    /// The work as it is now: everything but the textures at once, and the textures copied
+    /// into `staging` made earlier for them (see [`staging`]), or new buffers for any it
+    /// hasn't got. The copies are made a few a frame by [`crate::texset::copy_deferred`], or
+    /// before anything changes them; hand the snapshot to [`save_in_background`] once they're
+    /// all made.
+    pub fn take(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &Mesh, sets: &[TextureSet], settings: Settings, staging: Option<Staging>) -> Snapshot {
+        // Another save's copies still waiting: made now, before these.
+        crate::texset::copy_deferred(device, queue, u64::MAX);
+        let mut staging = staging.map(|s| s.0).unwrap_or_default();
+        let (textures, copies): (Vec<Readback>, Vec<_>) = saved_textures(sets).into_iter().map(|(tex, bpp, file, encoding)| Readback::start(device, &mut staging, &tex, bpp, file, encoding)).unzip();
+        crate::texset::defer_copies(copies);
+        let set_infos = sets
+            .iter()
+            .map(|set| SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, layers: set.layers.iter().map(layer_info).collect() })
+            .collect();
 
         let mut bytes = Vec::with_capacity(mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4);
         bytes.extend_from_slice(bytemuck::cast_slice(&mesh.vertices));
@@ -902,7 +987,8 @@ mod tests {
         let settings = Settings { active_set: 0, export_size: Some(1024), view_mode: "Normals".into(), ..Default::default() };
         let dir = std::env::temp_dir().join(format!("umber-test-{}", std::process::id()));
         let path = dir.join("crate.umber");
-        let snapshot = Snapshot::take(&device, &queue, &mesh, std::slice::from_ref(&set), settings);
+        let snapshot = Snapshot::take(&device, &queue, &mesh, std::slice::from_ref(&set), settings, None);
+        assert_eq!(crate::texset::copy_deferred(&device, &queue, u64::MAX), 0);
         let done = AtomicU32::new(0);
         let steps = snapshot.steps();
         snapshot.write(&path, &done).unwrap();

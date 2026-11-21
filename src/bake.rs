@@ -99,15 +99,25 @@ impl MaskFrom {
 
     /// The mask's grey, white showing the layer.
     pub fn mask(self, b: &Bakes) -> Vec<u8> {
-        let ramp = |v: u8, lo: f32, hi: f32| (crate::brush_texture::smoothstep(lo, hi, v as f32 / 255.0) * 255.0).round() as u8;
+        // Each grey depends only on the byte it comes from: a table of the 256, looked up.
+        let ramp = |lo: f32, hi: f32, flip: bool| -> [u8; 256] {
+            std::array::from_fn(|v| {
+                let v = if flip { 255 - v } else { v };
+                (crate::brush_texture::smoothstep(lo, hi, v as f32 / 255.0) * 255.0).round() as u8
+            })
+        };
+        let map = |bytes: &[u8], t: [u8; 256]| bytes.iter().map(|&v| t[v as usize]).collect();
         match self {
-            MaskFrom::Edges => b.curvature.iter().map(|&v| ramp(v, 0.53, 0.7)).collect(),
-            MaskFrom::Crevices => b.ao.iter().map(|&v| ramp(255 - v, 0.15, 0.6)).collect(),
-            MaskFrom::Thin => b.thickness.iter().map(|&v| ramp(v, 0.3, 0.9)).collect(),
+            MaskFrom::Edges => map(&b.curvature, ramp(0.53, 0.7, false)),
+            MaskFrom::Crevices => map(&b.ao, ramp(0.15, 0.6, true)),
+            MaskFrom::Thin => map(&b.thickness, ramp(0.3, 0.9, false)),
             // World normal Y, stored with 0.5 for level: fading in from about 65 degrees off
             // straight up, full by about 35.
-            MaskFrom::FacingUp => b.normal.chunks_exact(3).map(|n| ramp(n[1], 0.72, 0.9)).collect(),
-            MaskFrom::LowDown => b.up.iter().map(|&v| ramp(255 - v, 0.6, 0.92)).collect(),
+            MaskFrom::FacingUp => {
+                let t = ramp(0.72, 0.9, false);
+                b.normal.chunks_exact(3).map(|n| t[n[1] as usize]).collect()
+            }
+            MaskFrom::LowDown => map(&b.up, ramp(0.6, 0.92, true)),
         }
     }
 }
@@ -138,6 +148,9 @@ fn directions(n: usize) -> Vec<Vec3> {
 /// Bake the triangles in `ranges` (one texture set) of `mesh`, already on the GPU as
 /// `vertices` and `indices`, carried past UV island edges with `padding` (see
 /// [`crate::texset::TextureSet::padding_map`]).
+/// Bake now, waiting for the GPU and the CPU work (for tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn bake(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -145,11 +158,458 @@ pub fn bake(
     vertices: &wgpu::Buffer,
     indices: &wgpu::Buffer,
     ranges: &[std::ops::Range<u32>],
-    padding: Option<&[u32]>,
+    padding: Option<&wgpu::Texture>,
     size: u32,
     high: Option<FromHigh<'_>>,
 ) -> Bakes {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bake.wgsl").into()) });
+    let kit = std::sync::Arc::new(Kit::new(device));
+    start(&kit, device, queue, mesh, vertices, indices, ranges, padding, size, high).finish(device, queue)
+}
+
+/// The bake's pipelines. Made once, on a worker, since compiling them takes about 20 ms.
+pub struct Kit {
+    layout: wgpu::RenderPipeline,
+    near: wgpu::RenderPipeline,
+    far: wgpu::RenderPipeline,
+    curvature: wgpu::ComputePipeline,
+    gather: wgpu::ComputePipeline,
+    finish: wgpu::ComputePipeline,
+}
+
+impl Kit {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bake.wgsl").into()) });
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+        };
+        let render = |label: &str, vs: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>], depth: Option<wgpu::CompareFunction>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[Some(vertex_layout.clone())] },
+                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                depth_stencil: depth.map(|compare| wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+        let compute = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
+        };
+        Self {
+            layout: render("bake layout", "vs_layout", "fs_layout", &[target(wgpu::TextureFormat::Rgba32Float), target(wgpu::TextureFormat::Rgba32Float)], None),
+            near: render("bake view", "vs_view", "fs_view", &[target(wgpu::TextureFormat::Rgba16Float)], Some(wgpu::CompareFunction::Less)),
+            far: render("bake far", "vs_view", "fs_far", &[], Some(wgpu::CompareFunction::Greater)),
+            curvature: compute("curvature"),
+            gather: compute("gather"),
+            finish: compute("finish"),
+        }
+    }
+}
+
+/// Views drawn a frame, so a bake never holds the GPU for more than a few milliseconds at a
+/// time and the screen keeps drawing.
+const VIEWS_PER_POLL: usize = 12;
+
+/// What the views draw: the game model's triangles, or the high-poly model's.
+struct Occluder {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    ranges: Vec<std::ops::Range<u32>>,
+}
+
+/// The GPU's part, a few views a frame.
+struct Views {
+    kit: std::sync::Arc<Kit>,
+    occluder: Occluder,
+    next: usize,
+    centre: Vec3,
+    diameter: f32,
+    uniforms: wgpu::Buffer,
+    tally: wgpu::Buffer,
+    layout_pos: wgpu::Texture,
+    layout_normal: wgpu::Texture,
+    view_normal: wgpu::Texture,
+    view_near: wgpu::Texture,
+    view_far: wgpu::Texture,
+    view_curv: wgpu::Texture,
+    out_maps: wgpu::Texture,
+    out_normal: wgpu::Texture,
+    padding: Option<wgpu::Texture>,
+}
+
+/// A bake on its way: the GPU's part a few views a frame, its results read back, then the CPU's
+/// part (padding, colour IDs) on a worker. [`Pending::poll`] moves it along without waiting.
+pub struct Pending {
+    size: u32,
+    views: Option<Views>,
+    /// The GPU's maps on their way back: occlusion, curvature and thickness, the world normal,
+    /// then the padding map if there is one; each with its padded row length. How many are
+    /// readable.
+    reads: Vec<(wgpu::Buffer, u32)>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// What the worker needs, until it starts.
+    input: Option<CpuInput>,
+    worker: Option<std::sync::mpsc::Receiver<Cpu>>,
+    done: Option<Cpu>,
+}
+
+struct CpuInput {
+    mesh: Mesh,
+    ranges: Vec<std::ops::Range<u32>>,
+    traced: Option<crate::highpoly::Traced>,
+}
+
+/// The bakes worked out on the CPU, before the textures are made from them.
+struct Cpu {
+    ao: Vec<u8>,
+    curvature: Vec<u8>,
+    thickness: Vec<u8>,
+    normal: Vec<u8>,
+    ids: Vec<u16>,
+    up: Vec<u8>,
+    high: Option<crate::highpoly::Traced>,
+}
+
+impl Views {
+    /// Draw the next few views; once they're all drawn, finish the maps and ask for them back.
+    /// Returns the readbacks then.
+    fn step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> Option<Vec<(wgpu::Buffer, u32)>> {
+        let k = &self.kit;
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let dirs = directions(VIEWS);
+        let radius = self.diameter * 0.5;
+        let px_world = self.diameter / VIEW_RES as f32;
+        let end = (self.next + VIEWS_PER_POLL).min(VIEWS);
+        for &dir in &dirs[self.next..end] {
+            let eye = self.centre + dir * self.diameter;
+            let up_hint = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+            let view_m = Mat4::look_at_rh(eye, self.centre, up_hint);
+            let proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, self.diameter * 2.0);
+            let right = view_m.inverse().transform_vector3(Vec3::X);
+            let up = view_m.inverse().transform_vector3(Vec3::Y);
+            let u = Uniforms {
+                view_proj: (proj * view_m).to_cols_array_2d(),
+                dir: dir.extend(px_world).to_array(),
+                misc: [self.diameter, VIEW_RES as f32, REACH, 0.0],
+                right: right.extend(0.0).to_array(),
+                up: up.extend(0.0).to_array(),
+            };
+            // Its own submit, so each view sees its own uniforms.
+            queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake view") });
+            let (nv, nearv, farv, curvv) = (view(&self.view_normal), view(&self.view_near), view(&self.view_far), view(&self.view_curv));
+            for (pipe, colour, depth, clear) in [(&k.near, Some(&nv), &nearv, 1.0), (&k.far, None, &farv, 0.0)] {
+                let colours: Vec<_> = colour.iter().map(|c| colour_attach(c, wgpu::Color::TRANSPARENT)).collect();
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bake view"),
+                    color_attachments: &colours,
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipe);
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &[entry(0, self.uniforms.as_entire_binding())] });
+                pass.set_bind_group(0, &bg, &[]);
+                draw(&mut pass, &self.occluder);
+            }
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&k.curvature);
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &k.curvature.get_bind_group_layout(0),
+                    entries: &[
+                        entry(0, self.uniforms.as_entire_binding()),
+                        entry(1, wgpu::BindingResource::TextureView(&nv)),
+                        entry(2, wgpu::BindingResource::TextureView(&nearv)),
+                        entry(3, wgpu::BindingResource::TextureView(&curvv)),
+                    ],
+                });
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(VIEW_RES.div_ceil(8), VIEW_RES.div_ceil(8), 1);
+            }
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&k.gather);
+                let (pv, lnv) = (view(&self.layout_pos), view(&self.layout_normal));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &k.gather.get_bind_group_layout(0),
+                    entries: &[
+                        entry(0, self.uniforms.as_entire_binding()),
+                        entry(2, wgpu::BindingResource::TextureView(&nearv)),
+                        entry(4, wgpu::BindingResource::TextureView(&pv)),
+                        entry(5, wgpu::BindingResource::TextureView(&lnv)),
+                        entry(6, wgpu::BindingResource::TextureView(&farv)),
+                        entry(7, wgpu::BindingResource::TextureView(&curvv)),
+                        entry(8, self.tally.as_entire_binding()),
+                    ],
+                });
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
+            }
+            queue.submit([enc.finish()]);
+        }
+        self.next = end;
+        if self.next < VIEWS {
+            return None;
+        }
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake finish") });
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&k.finish);
+            let (pv, lnv, mv, onv) = (view(&self.layout_pos), view(&self.layout_normal), view(&self.out_maps), view(&self.out_normal));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &k.finish.get_bind_group_layout(0),
+                entries: &[
+                    entry(4, wgpu::BindingResource::TextureView(&pv)),
+                    entry(5, wgpu::BindingResource::TextureView(&lnv)),
+                    entry(8, self.tally.as_entire_binding()),
+                    entry(9, wgpu::BindingResource::TextureView(&mv)),
+                    entry(10, wgpu::BindingResource::TextureView(&onv)),
+                ],
+            });
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
+        }
+        // Read back once the GPU's done, without waiting for it here: the maps, and the
+        // padding map (every texel's nearest island texel) for the CPU's part.
+        let padded = (size * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let reads = [Some(&self.out_maps), Some(&self.out_normal), self.padding.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|tex| {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("bake readback"),
+                    size: padded as u64 * size as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                enc.copy_texture_to_buffer(
+                    tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(size) } },
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                );
+                (buffer, padded)
+            })
+            .collect();
+        queue.submit([enc.finish()]);
+        Some(reads)
+    }
+}
+
+fn draw(pass: &mut wgpu::RenderPass<'_>, o: &Occluder) {
+    pass.set_vertex_buffer(0, o.vertices.slice(..));
+    pass.set_index_buffer(o.indices.slice(..), wgpu::IndexFormat::Uint32);
+    for r in &o.ranges {
+        pass.draw_indexed(r.clone(), 0, 0..1);
+    }
+}
+
+impl Pending {
+    /// Move along; true once [`Pending::finish`] won't wait. Cheap; call it every frame.
+    pub fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.done.is_some() {
+            return true;
+        }
+        if let Some(views) = &mut self.views {
+            if let Some(reads) = views.step(device, queue, self.size) {
+                self.views = None;
+                for (buffer, _) in &reads {
+                    let ready = self.ready.clone();
+                    buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| match r {
+                        Ok(()) => {
+                            ready.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        Err(e) => log::error!("reading the bake back failed: {e}"),
+                    });
+                }
+                self.reads = reads;
+            }
+            return false;
+        }
+        if let Some(rx) = &self.worker {
+            if let Ok(cpu) = rx.try_recv() {
+                self.done = Some(cpu);
+                self.worker = None;
+                return true;
+            }
+            return false;
+        }
+        if self.ready.load(std::sync::atomic::Ordering::Acquire) < self.reads.len() {
+            return false;
+        }
+        let maps: Vec<Vec<u8>> = (0..self.reads.len()).map(|i| self.unpad(i)).collect();
+        let mut maps = maps.into_iter();
+        let (colours, normal) = (maps.next().unwrap_or_default(), maps.next().unwrap_or_default());
+        let padding: Option<Vec<u32>> = maps.next().map(|p| bytemuck::cast_slice(&p).to_vec());
+        let input = self.input.take().expect("taken once");
+        let size = self.size;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(cpu_part(input, size, colours, normal, padding));
+        });
+        self.worker = Some(rx);
+        false
+    }
+
+    /// Read back map `i`, rows packed, and let its buffer go.
+    fn unpad(&self, i: usize) -> Vec<u8> {
+        let (buffer, padded) = &self.reads[i];
+        let row = (self.size * 4) as usize;
+        let mut out = Vec::with_capacity(row * self.size as usize);
+        if let Ok(mapped) = buffer.slice(..).get_mapped_range() {
+            for y in 0..self.size as usize {
+                out.extend_from_slice(&mapped[y * *padded as usize..y * *padded as usize + row]);
+            }
+        }
+        buffer.unmap();
+        out
+    }
+
+    /// The bakes, waiting for the GPU and the worker if they're not done.
+    pub fn finish(mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Bakes {
+        while !self.poll(device, queue) {
+            if self.views.is_some() {
+                continue;
+            }
+            if let Some(rx) = self.worker.take() {
+                self.done = rx.recv().ok();
+                break;
+            }
+            if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
+                log::error!("waiting for the bake failed: {e}");
+                break;
+            }
+        }
+        let size = self.size;
+        let n = (size * size) as usize;
+        let cpu = self.done.take().unwrap_or_else(|| Cpu {
+            ao: vec![255; n],
+            curvature: vec![128; n],
+            thickness: vec![0; n],
+            normal: vec![128; n * 3],
+            ids: vec![crate::highpoly::NO_ID; n],
+            up: vec![0; n],
+            high: None,
+        });
+        let grey = |label, data: &[u8]| {
+            device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                data,
+            )
+        };
+        let ao_view = grey("baked occlusion", &cpu.ao).create_view(&Default::default());
+        let high = cpu.high.map(|t| {
+            let height_texture = grey("baked height", &t.height);
+            let texture = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("baked normal map"),
+                    size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &t.normal_map,
+            );
+            HighBake {
+                normal_view: texture.create_view(&Default::default()),
+                normal_map: t.normal_map,
+                height_view: height_texture.create_view(&Default::default()),
+                height: t.height,
+                missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
+            }
+        });
+        Bakes { size, curvature: cpu.curvature, thickness: cpu.thickness, normal: cpu.normal, ao: cpu.ao, ao_view, ids: cpu.ids, up: cpu.up, high }
+    }
+}
+
+/// The CPU's part, on a worker: the maps split and padded past island edges, and each
+/// texel's colour ID and height up the model.
+fn cpu_part(input: CpuInput, size: u32, maps: Vec<u8>, normal: Vec<u8>, padding: Option<Vec<u32>>) -> Cpu {
+    let CpuInput { mesh, ranges, mut traced } = input;
+    let padding = padding.as_deref();
+    let channel = |k: usize| maps.chunks_exact(4).map(|c| c[k]).collect::<Vec<u8>>();
+    let (mut ao, mut curvature, mut thickness) = (channel(0), channel(1), channel(2));
+    if let Some(padding) = padding {
+        for bytes in [&mut ao, &mut curvature, &mut thickness] {
+            crate::selection::pad(bytes, padding, size as usize);
+        }
+    }
+    let (own_ids, mut up) = crate::highpoly::layout_ids(&mesh, &ranges, size);
+    let mut ids = match &mut traced {
+        Some(t) => std::mem::take(&mut t.ids),
+        None => own_ids,
+    };
+    if let Some(padding) = padding {
+        for (t, &p) in padding.iter().enumerate() {
+            let from = (p >> 16) as usize * size as usize + (p & 0xffff) as usize;
+            if p != u32::MAX && from != t && from < ids.len() {
+                ids[t] = ids[from];
+                up[t] = up[from];
+            }
+        }
+    }
+    if let (Some(t), Some(padding)) = (&mut traced, padding) {
+        pad_rgba(&mut t.normal_map, padding, size as usize);
+        crate::selection::pad(&mut t.height, padding, size as usize);
+    }
+    let mut normal = normal;
+    if let Some(padding) = padding {
+        pad_rgba(&mut normal, padding, size as usize);
+    }
+    Cpu { ao, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ids, up, high: traced }
+}
+
+/// Start baking: the layout is drawn at once (a high-poly model is traced first, here), the
+/// views a few a frame from [`Pending::poll`], the rest on a worker. `padding` is the set's
+/// padding map, which comes back with the bakes.
+#[allow(clippy::too_many_arguments)]
+pub fn start(
+    kit: &std::sync::Arc<Kit>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    vertices: &wgpu::Buffer,
+    indices: &wgpu::Buffer,
+    ranges: &[std::ops::Range<u32>],
+    padding: Option<&wgpu::Texture>,
+    size: u32,
+    high: Option<FromHigh<'_>>,
+) -> Pending {
     let (mut lo, mut hi) = mesh.bounds();
     if let Some(h) = &high {
         // The views take in the high-poly model too, in case it reaches past the game one.
@@ -158,7 +618,6 @@ pub fn bake(
     }
     let centre = (lo + hi) * 0.5;
     let diameter = (hi - lo).length().max(1e-4);
-    let radius = diameter * 0.5;
 
     let tex = |label, size: u32, format, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -191,56 +650,12 @@ pub fn bake(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-
-    let vertex_layout = wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<Vertex>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
-    };
-    let render = |label: &str, vs: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>], depth: Option<wgpu::CompareFunction>| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: None,
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[Some(vertex_layout.clone())] },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-            depth_stencil: depth.map(|compare| wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(compare),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        })
-    };
-    let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-    let layout_pipe = render("bake layout", "vs_layout", "fs_layout", &[target(wgpu::TextureFormat::Rgba32Float), target(wgpu::TextureFormat::Rgba32Float)], None);
-    let near_pipe = render("bake view", "vs_view", "fs_view", &[target(wgpu::TextureFormat::Rgba16Float)], Some(wgpu::CompareFunction::Less));
-    let far_pipe = render("bake far", "vs_view", "fs_far", &[], Some(wgpu::CompareFunction::Greater));
-    let compute = |entry: &str| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
-    };
-    let (curv_pipe, gather_pipe, finish_pipe) = (compute("curvature"), compute("gather"), compute("finish"));
-
-    let draw_all = |pass: &mut wgpu::RenderPass<'_>| {
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-        for r in ranges {
-            pass.draw_indexed(r.clone(), 0, 0..1);
-        }
-    };
+    let own = Occluder { vertices: vertices.clone(), indices: indices.clone(), ranges: ranges.to_vec() };
     // What the views see: the high-poly model when there is one, so its detail shades and
     // shadows the bakes.
-    let draw_occluder = |pass: &mut wgpu::RenderPass<'_>| match &high {
-        Some(h) => {
-            pass.set_vertex_buffer(0, h.vertices.slice(..));
-            pass.set_index_buffer(h.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..h.model.mesh.indices.len() as u32, 0, 0..1);
-        }
-        None => draw_all(pass),
+    let occluder = match &high {
+        Some(h) => Occluder { vertices: h.vertices.clone(), indices: h.indices.clone(), ranges: vec![0..h.model.mesh.indices.len() as u32] },
+        None => Occluder { vertices: vertices.clone(), indices: indices.clone(), ranges: ranges.to_vec() },
     };
 
     // The UV layout's positions and normals: on the game model, or where its rays meet the
@@ -270,195 +685,40 @@ pub fn bake(
             color_attachments: &[colour_attach(&pv, wgpu::Color::TRANSPARENT), colour_attach(&nv, wgpu::Color::TRANSPARENT)],
             ..Default::default()
         });
-        pass.set_pipeline(&layout_pipe);
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout_pipe.get_bind_group_layout(0), entries: &[] });
+        pass.set_pipeline(&kit.layout);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &kit.layout.get_bind_group_layout(0), entries: &[] });
         pass.set_bind_group(0, &bg, &[]);
-        draw_all(&mut pass);
+        draw(&mut pass, &own);
     }
     enc.clear_buffer(&tally, 0, None);
     queue.submit([enc.finish()]);
 
-    let px_world = diameter / VIEW_RES as f32;
-    for dir in directions(VIEWS) {
-        let eye = centre + dir * diameter;
-        let up_hint = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
-        let view_m = Mat4::look_at_rh(eye, centre, up_hint);
-        let proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, diameter * 2.0);
-        let right = view_m.inverse().transform_vector3(Vec3::X);
-        let up = view_m.inverse().transform_vector3(Vec3::Y);
-        let u = Uniforms {
-            view_proj: (proj * view_m).to_cols_array_2d(),
-            dir: dir.extend(px_world).to_array(),
-            misc: [diameter, VIEW_RES as f32, REACH, 0.0],
-            right: right.extend(0.0).to_array(),
-            up: up.extend(0.0).to_array(),
-        };
-        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&u));
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake view") });
-        let (nv, nearv, farv, curvv) = (view(&view_normal), view(&view_near), view(&view_far), view(&view_curv));
-        for (pipe, colour, depth, clear) in [(&near_pipe, Some(&nv), &nearv, 1.0), (&far_pipe, None, &farv, 0.0)] {
-            let colours: Vec<_> = colour.iter().map(|c| colour_attach(c, wgpu::Color::TRANSPARENT)).collect();
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bake view"),
-                color_attachments: &colours,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(pipe);
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &[entry(0, uniforms.as_entire_binding())] });
-            pass.set_bind_group(0, &bg, &[]);
-            draw_occluder(&mut pass);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&curv_pipe);
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &curv_pipe.get_bind_group_layout(0),
-                entries: &[
-                    entry(0, uniforms.as_entire_binding()),
-                    entry(1, wgpu::BindingResource::TextureView(&nv)),
-                    entry(2, wgpu::BindingResource::TextureView(&nearv)),
-                    entry(3, wgpu::BindingResource::TextureView(&curvv)),
-                ],
-            });
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(VIEW_RES.div_ceil(8), VIEW_RES.div_ceil(8), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&gather_pipe);
-            let (pv, lnv) = (view(&layout_pos), view(&layout_normal));
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &gather_pipe.get_bind_group_layout(0),
-                entries: &[
-                    entry(0, uniforms.as_entire_binding()),
-                    entry(2, wgpu::BindingResource::TextureView(&nearv)),
-                    entry(4, wgpu::BindingResource::TextureView(&pv)),
-                    entry(5, wgpu::BindingResource::TextureView(&lnv)),
-                    entry(6, wgpu::BindingResource::TextureView(&farv)),
-                    entry(7, wgpu::BindingResource::TextureView(&curvv)),
-                    entry(8, tally.as_entire_binding()),
-                ],
-            });
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
-        }
-        queue.submit([enc.finish()]);
+    Pending {
+        size,
+        views: Some(Views {
+            kit: kit.clone(),
+            occluder,
+            next: 0,
+            centre,
+            diameter,
+            uniforms,
+            tally,
+            layout_pos,
+            layout_normal,
+            view_normal,
+            view_near,
+            view_far,
+            view_curv,
+            out_maps,
+            out_normal,
+            padding: padding.cloned(),
+        }),
+        reads: Vec::new(),
+        ready: Default::default(),
+        input: Some(CpuInput { mesh: mesh.clone(), ranges: ranges.to_vec(), traced }),
+        worker: None,
+        done: None,
     }
-
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake finish") });
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&finish_pipe);
-        let (pv, lnv, mv, onv) = (view(&layout_pos), view(&layout_normal), view(&out_maps), view(&out_normal));
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &finish_pipe.get_bind_group_layout(0),
-            entries: &[
-                entry(4, wgpu::BindingResource::TextureView(&pv)),
-                entry(5, wgpu::BindingResource::TextureView(&lnv)),
-                entry(8, tally.as_entire_binding()),
-                entry(9, wgpu::BindingResource::TextureView(&mv)),
-                entry(10, wgpu::BindingResource::TextureView(&onv)),
-            ],
-        });
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
-    }
-    queue.submit([enc.finish()]);
-    let (_, maps) = crate::texset::read_level(device, queue, &out_maps, 0, 4);
-    let (_, normal) = crate::texset::read_level(device, queue, &out_normal, 0, 4);
-    let channel = |k: usize| maps.chunks_exact(4).map(|c| c[k]).collect::<Vec<u8>>();
-    let (mut ao, mut curvature, mut thickness) = (channel(0), channel(1), channel(2));
-    if let Some(padding) = padding {
-        for bytes in [&mut ao, &mut curvature, &mut thickness] {
-            crate::selection::pad(bytes, padding, size as usize);
-        }
-    }
-    let ao_texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("baked occlusion"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        &ao,
-    );
-    let ao_view = ao_texture.create_view(&Default::default());
-    let (own_ids, mut up) = crate::highpoly::layout_ids(mesh, ranges, size);
-    let mut ids = match &mut traced {
-        Some(t) => std::mem::take(&mut t.ids),
-        None => own_ids,
-    };
-    if let Some(padding) = padding {
-        for (t, &p) in padding.iter().enumerate() {
-            let from = (p >> 16) as usize * size as usize + (p & 0xffff) as usize;
-            if p != u32::MAX && from != t && from < ids.len() {
-                ids[t] = ids[from];
-                up[t] = up[from];
-            }
-        }
-    }
-    let high = traced.map(|mut t| {
-        if let Some(padding) = padding {
-            pad_rgba(&mut t.normal_map, padding, size as usize);
-            crate::selection::pad(&mut t.height, padding, size as usize);
-        }
-        let height_texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("baked height"),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &t.height,
-        );
-        let texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("baked normal map"),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &t.normal_map,
-        );
-        HighBake {
-            normal_view: texture.create_view(&Default::default()),
-            normal_map: t.normal_map,
-            height_view: height_texture.create_view(&Default::default()),
-            height: t.height,
-            missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
-        }
-    });
-    let mut normal = normal;
-    if let Some(padding) = padding {
-        pad_rgba(&mut normal, padding, size as usize);
-    }
-    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view, ids, up, high }
 }
 
 /// Carry RGBA texels past UV island edges, as [`crate::selection::pad`] does for one channel.

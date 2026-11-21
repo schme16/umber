@@ -321,7 +321,7 @@ impl Bench {
                     return true;
                 }
                 // Settled once nothing is drawing on a worker and a few frames have passed.
-                let busy = app.weathering.is_some() || app.save_job.is_some() || app.export_job.is_some();
+                let busy = app.weathering.is_some() || app.save_job.is_some() || app.export_job.is_some() || app.baking.is_some() || app.smart_job.is_some() || app.resizing.is_some();
                 if !busy && self.frames > run_at + 3 {
                     let ms = self.ms();
                     if let Some(Value::Object(o)) = self.report.get_mut(name) {

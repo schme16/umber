@@ -582,6 +582,7 @@ impl BrushEngine {
             Target::Layer(p) => (false, p.targets(), Some(p.extras_cell())),
             Target::Mask(m) => (true, vec![(m.texture.clone(), 1)], None),
         };
+        texset::before_write(device, queue, &targets.iter().map(|(t, _)| t).collect::<Vec<_>>());
         let size = targets[0].0.width();
         if self.sized.size != size {
             self.sized = Sized::new(device, size);

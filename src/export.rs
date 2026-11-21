@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::mesh::Mesh;
-use crate::texset::{self, TextureSet};
+use crate::texset;
 use eframe::wgpu;
 
 /// Texture sizes on offer, largest first. Smaller ones come from the maps' own mips.
@@ -60,9 +60,10 @@ pub struct SetMaps {
 pub const GLOW_STRENGTH: f32 = 2.0;
 
 /// Read a texture set's composited maps back at `size` (one of [`SIZES`]).
-pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: u32) -> SetMaps {
+/// Read a set's maps back on a worker, from [`TextureSet::maps`].
+pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTextures, size: u32) -> SetMaps {
     let level = (set.size / size.clamp(1, set.size)).trailing_zeros();
-    let [color, mat, normal] = set.output_textures();
+    let [color, mat, normal] = &set.outputs;
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
@@ -842,7 +843,7 @@ mod tests {
         mesh.name = "crate.glb".into();
         let mut set = compositor.new_set(&device, &queue, &mesh.materials[0], crate::texset::size());
         compositor.update(&device, &queue, &mut set);
-        let maps = [read_maps(&device, &queue, &set, 512)];
+        let maps = [read_maps(&device, &queue, &set.maps(), 512)];
         let dir = std::env::temp_dir().join(format!("umber-glb-{}", std::process::id()));
         let path = write_glb(&dir, &mesh.name, &mesh, &maps).unwrap();
         assert_eq!(path.file_name().unwrap(), "crate.glb");
@@ -863,7 +864,7 @@ mod tests {
         let mut set = compositor.new_set(&device, &queue, &material, crate::texset::size());
         compositor.update(&device, &queue, &mut set);
         for size in [2048, 1024] {
-            let maps = read_maps(&device, &queue, &set, size);
+            let maps = read_maps(&device, &queue, &set.maps(), size);
             assert_eq!(maps.size, size);
             assert_eq!(maps.albedo.len(), (size * size * 3) as usize);
             let mid = ((size / 2 * size + size / 2) * 3) as usize;

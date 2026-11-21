@@ -226,10 +226,16 @@ impl PaintPixels {
 
     /// A fully transparent layer.
     pub fn new(device: &wgpu::Device, size: u32) -> Self {
-        let make = |label, format| layer_texture(device, label, format, size);
-        let color = make("layer colour", COLOR_FORMAT);
-        let mat = make("layer material", MAT_FORMAT);
-        let cov = make("layer coverage", COV_FORMAT);
+        Self::from_textures(Self::textures_for(device, size))
+    }
+
+    /// A paint layer's colour, material and coverage textures, empty: to make on a worker and
+    /// pass to [`PaintPixels::from_textures`].
+    pub fn textures_for(device: &wgpu::Device, size: u32) -> [wgpu::Texture; 3] {
+        [layer_texture(device, "layer colour", COLOR_FORMAT, size), layer_texture(device, "layer material", MAT_FORMAT, size), layer_texture(device, "layer coverage", COV_FORMAT, size)]
+    }
+
+    pub fn from_textures([color, mat, cov]: [wgpu::Texture; 3]) -> Self {
         Self {
             color_view: color.create_view(&Default::default()),
             mat_view: mat.create_view(&Default::default()),
@@ -317,6 +323,12 @@ impl Mask {
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
+    /// Not filled in: for drawing a whole mask into straight away.
+    pub fn blank(device: &wgpu::Device, size: u32) -> Self {
+        let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
+        Self { view: texture.create_view(&Default::default()), texture }
+    }
+
     /// All black: for a selection being drawn, which starts with nothing.
     pub fn black(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> Self {
         let texture = layer_texture(device, "selection shape", MASK_FORMAT, size);
@@ -334,6 +346,13 @@ impl Mask {
         let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
         let red: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
         write_full(queue, &texture, &red, 1);
+        Self { view: texture.create_view(&Default::default()), texture }
+    }
+
+    /// A mask from grey bytes, one a texel, `size` square.
+    pub fn upload_grey(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, grey: &[u8]) -> Self {
+        let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
+        write_full(queue, &texture, grey, 1);
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
@@ -697,6 +716,29 @@ struct Outputs {
     extras: bool,
 }
 
+/// A set's maps, to read back away from the set (on a worker).
+pub struct SetTextures {
+    pub size: u32,
+    /// Colour, material, normal.
+    pub outputs: [wgpu::Texture; 3],
+    extras: [wgpu::Texture; 3],
+    has_extras: bool,
+}
+
+impl SetTextures {
+    /// As [`TextureSet::read_extras`].
+    pub fn read_extras(&self, device: &wgpu::Device, queue: &wgpu::Queue, level: u32) -> [Vec<u8>; 3] {
+        self.extras.clone().map(|t| {
+            if self.has_extras {
+                read_level(device, queue, &t, level, 4).1
+            } else {
+                let n = (self.size >> level).max(1) as usize;
+                read_level(device, queue, &t, 0, 4).1.repeat(n * n)
+            }
+        })
+    }
+}
+
 /// Names each set of maps made, so what binds them knows when they've been made again.
 fn next_outputs_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -720,15 +762,13 @@ impl TextureSet {
     /// The alpha, effects and anisotropy maps' texels at mip `level`, RGBA8: read back, or
     /// filled with "solid, none, none" when nothing paints them.
     pub fn read_extras(&self, device: &wgpu::Device, queue: &wgpu::Queue, level: u32) -> [Vec<u8>; 3] {
+        self.maps().read_extras(device, queue, level)
+    }
+
+    /// Handles to the set's maps, to read back on a worker.
+    pub fn maps(&self) -> SetTextures {
         let o = &self.outputs;
-        [&o.extra, &o.effects, &o.aniso].map(|t| {
-            if o.extras {
-                read_level(device, queue, t, level, 4).1
-            } else {
-                let n = (self.size >> level).max(1) as usize;
-                read_level(device, queue, t, 0, 4).1.repeat(n * n)
-            }
-        })
+        SetTextures { size: self.size, outputs: [&o.color, &o.mat, &o.normal].map(Clone::clone), extras: [&o.extra, &o.effects, &o.aniso].map(Clone::clone), has_extras: o.extras }
     }
 
     pub fn selected_layer(&self) -> Option<&Layer> {
@@ -774,6 +814,12 @@ impl TextureSet {
                 Some(std::rc::Rc::new(bytemuck::cast_slice(&bytes).to_vec()))
             })
             .clone()
+    }
+
+    /// For every texel, the nearest texel the UVs cover (R32Uint, packed x | y << 16), once
+    /// [`Compositor::set_islands`] has run.
+    pub fn padding_texture(&self) -> Option<&wgpu::Texture> {
+        self.padding_texture.as_ref()
     }
 
     pub fn output_textures(&self) -> [&wgpu::Texture; 3] {
@@ -1890,6 +1936,7 @@ impl TileSnapshot {
 
     /// Put the saved tiles back, and return a snapshot of what they replaced (for redo).
     pub fn restore(self, device: &wgpu::Device, queue: &wgpu::Queue) -> TileSnapshot {
+        before_write(device, queue, &self.targets.iter().map(|(t, _)| t).collect::<Vec<_>>());
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tile restore") });
         let targets = self.targets.clone();
         let tiles = self.tiles.clone();
@@ -1931,6 +1978,68 @@ impl TileSnapshot {
             Saved::Packed(p) => p.iter().map(|b| b.len() as u64).sum(),
             _ => self.raw,
         }
+    }
+}
+
+/// A copy a save has yet to make of one of the work's textures (see [`before_write`]).
+pub struct DeferredCopy {
+    pub texture: wgpu::Texture,
+    pub bytes: u64,
+    pub encode: Box<dyn FnOnce(&mut wgpu::CommandEncoder)>,
+}
+
+thread_local! {
+    /// Copies a save makes a few at a time over several frames, rather than holding the GPU up
+    /// for one long one (2 GB, about 90 ms, for a 4K project with 8 layers).
+    static DEFERRED_COPIES: std::cell::RefCell<Vec<DeferredCopy>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queue copies to make later, with [`copy_deferred`] (or at once, before anything changes
+/// their textures: [`before_write`]).
+pub fn defer_copies(copies: Vec<DeferredCopy>) {
+    DEFERRED_COPIES.with(|d| d.borrow_mut().extend(copies));
+}
+
+/// Make deferred copies, up to about `budget` bytes of them. Returns how many are left.
+pub fn copy_deferred(device: &wgpu::Device, queue: &wgpu::Queue, budget: u64) -> usize {
+    let now: Vec<DeferredCopy> = DEFERRED_COPIES.with(|d| {
+        let mut d = d.borrow_mut();
+        let mut spent = 0;
+        let mut n = 0;
+        while n < d.len() && (n == 0 || spent + d[n].bytes <= budget) {
+            spent += d[n].bytes;
+            n += 1;
+        }
+        d.drain(..n).collect()
+    });
+    if !now.is_empty() {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("deferred copies") });
+        for c in now {
+            (c.encode)(&mut enc);
+        }
+        queue.submit([enc.finish()]);
+    }
+    DEFERRED_COPIES.with(|d| d.borrow().len())
+}
+
+/// About to change `textures`: make any copy still waiting for them first, so a save gets the
+/// work as it was when it started.
+pub fn before_write(device: &wgpu::Device, queue: &wgpu::Queue, textures: &[&wgpu::Texture]) {
+    let now: Vec<DeferredCopy> = DEFERRED_COPIES.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.is_empty() {
+            return Vec::new();
+        }
+        let (now, later) = std::mem::take(&mut *d).into_iter().partition(|c| textures.contains(&&c.texture));
+        *d = later;
+        now
+    });
+    if !now.is_empty() {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("copies before a change") });
+        for c in now {
+            (c.encode)(&mut enc);
+        }
+        queue.submit([enc.finish()]);
     }
 }
 
@@ -2449,6 +2558,33 @@ pub(crate) mod tests {
         assert_eq!(at(TILE + 5, 2 * TILE + 5), 200, "redo");
     }
 
+    /// A save's deferred copies are made before anything changes their textures, so it gets
+    /// the work as it was; untouched ones wait for their turn.
+    #[test]
+    fn deferred_copies_come_before_changes() {
+        let (device, queue) = gpu();
+        let n = 64;
+        let make = || layer_texture(&device, "t", COLOR_FORMAT, n);
+        let (a, b, a_copy, b_copy) = (make(), make(), make(), make());
+        write_full(&queue, &a, &vec![10; (n * n * 4) as usize], 4);
+        write_full(&queue, &b, &vec![20; (n * n * 4) as usize], 4);
+        let copy = |from: &wgpu::Texture, to: &wgpu::Texture| {
+            let (from, to) = (from.clone(), to.clone());
+            DeferredCopy {
+                texture: from.clone(),
+                bytes: (n * n * 4) as u64,
+                encode: Box::new(move |enc: &mut wgpu::CommandEncoder| enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size())),
+            }
+        };
+        defer_copies(vec![copy(&a, &a_copy), copy(&b, &b_copy)]);
+        before_write(&device, &queue, &[&a]);
+        write_full(&queue, &a, &vec![200; (n * n * 4) as usize], 4);
+        assert_eq!(read_texel(&device, &queue, &a_copy, 5, 5, 4)[0], 10, "copied before the change");
+        assert_eq!(read_texel(&device, &queue, &b_copy, 5, 5, 4)[0], 0, "the other still waits");
+        assert_eq!(copy_deferred(&device, &queue, 1), 0, "one at least, whatever the budget");
+        assert_eq!(read_texel(&device, &queue, &b_copy, 5, 5, 4)[0], 20);
+    }
+
     #[test]
     fn tile_snapshots_undo_and_redo() {
         let (device, queue) = gpu();
@@ -2481,7 +2617,7 @@ pub(crate) mod tests {
 
 /// Draw `src` scaled into `dst` (any sizes, same kind of texel), filtered: for changing the
 /// texture size of existing work.
-pub fn resample(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Texture, dst: &wgpu::Texture) {
+fn resample_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("resample"),
         source: wgpu::ShaderSource::Wgsl(
@@ -2501,7 +2637,7 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
             .into(),
         ),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("resample"),
         layout: None,
         vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -2509,13 +2645,28 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
             module: &shader,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format: dst.format(), blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
         cache: None,
+    })
+}
+
+pub fn resample(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Texture, dst: &wgpu::Texture) {
+    // Made once for each kind of texel and kept: changing a big work's texture size resamples
+    // dozens of textures, and making the pipeline each time was most of the wait.
+    thread_local! {
+        static PIPELINES: std::cell::RefCell<Vec<(wgpu::Device, wgpu::TextureFormat, wgpu::RenderPipeline)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let format = dst.format();
+    let kept = PIPELINES.with(|p| p.borrow().iter().find(|(d, f, _)| d == device && *f == format).map(|(.., p)| p.clone()));
+    let pipeline = kept.unwrap_or_else(|| {
+        let made = resample_pipeline(device, format);
+        PIPELINES.with(|p| p.borrow_mut().push((device.clone(), format, made.clone())));
+        made
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
     let src_view = src.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });

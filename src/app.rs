@@ -438,6 +438,36 @@ enum Painted {
     Mask(Rc<Mask>),
 }
 
+/// Mesh maps on their way (see [`bake::Pending`]): for the mesh as it was, each set's at its
+/// size, then whatever was waiting on them.
+/// A smart material being laid a part a frame (see [`UmberApp::step_smart`]): which, on which
+/// set, the undo steps from before it, where it goes, the brush settings to put back, and the
+/// layers made so far.
+struct SmartJob {
+    index: usize,
+    set: usize,
+    from: usize,
+    start: usize,
+    folder_unit_end: usize,
+    kept: (Option<Source>, bool, f32, [bool; 4]),
+    made: Vec<usize>,
+}
+
+struct Resizing {
+    which: Vec<usize>,
+    n: u32,
+    done: String,
+    document: u64,
+    made: mpsc::Receiver<Vec<[wgpu::Texture; 3]>>,
+}
+
+struct Baking {
+    generation: u64,
+    started: std::time::Instant,
+    jobs: Vec<(usize, u32, bake::Pending)>,
+    then: Vec<Box<dyn FnOnce(&mut UmberApp)>>,
+}
+
 impl Painted {
     fn of(layer: &Layer, mask: bool) -> Option<Self> {
         if mask { layer.mask.clone().map(Painted::Mask) } else { layer.pixels.clone().map(Painted::Layer) }
@@ -513,6 +543,11 @@ struct SaveJob {
     done: Arc<AtomicU32>,
     steps: u32,
     result: mpsc::Receiver<anyhow::Result<()>>,
+    /// Buffers for the copy, being made on a worker (it's the slow part of starting a save),
+    /// and whether it's a recovery copy. The work is copied once they're in.
+    staging: Option<(mpsc::Receiver<project::Staging>, bool)>,
+    /// Taken, while its textures are copied a few a frame; written once they all are.
+    copying: Option<project::Snapshot>,
 }
 
 /// Something that replaces the open work, held while "Save changes?" is asked.
@@ -749,6 +784,16 @@ pub struct UmberApp {
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
     /// A project that had bakes was opened: bake again once its mesh is drawn.
     bake_pending: bool,
+    /// Mesh maps being baked on the GPU and a worker, and what to do once they're in.
+    baking: Option<Baking>,
+    smart_job: Option<SmartJob>,
+    /// A texture size change waiting for its new textures (see [`UmberApp::start_resize`]).
+    resizing: Option<Resizing>,
+    /// Old work let go of a piece a frame (see [`UmberApp::take_out_trash`]).
+    trash: Vec<Box<dyn std::any::Any>>,
+    /// The bake's pipelines: made on a worker at start-up, kept once here.
+    bake_kit: Option<std::sync::Arc<bake::Kit>>,
+    bake_kit_coming: Option<mpsc::Receiver<bake::Kit>>,
     /// The detailed model bakes come from, with its triangles on the GPU.
     high_poly: Option<Rc<HighGpu>>,
     /// One being read on a worker thread, and whether to bake once it's in.
@@ -942,6 +987,15 @@ impl UmberApp {
         let tips = help::Tips::load();
         theme::install(&cc.egui_ctx, tips.light_theme());
         let rs = cc.wgpu_render_state.clone().expect("Umber needs the wgpu renderer");
+        // The bake's pipelines take a moment to compile: on a worker now, ready when first wanted.
+        let bake_kit_coming = {
+            let (tx, rx) = mpsc::channel();
+            let device = rs.device.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(bake::Kit::new(&device));
+            });
+            Some(rx)
+        };
         let info = rs.adapter.get_info();
         log::info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
         stats::install_gpu_timer(&rs.device, &rs.queue);
@@ -1040,6 +1094,12 @@ impl UmberApp {
             light_open: false,
             bake_thumbs: None,
             bake_pending: false,
+            baking: None,
+            smart_job: None,
+            resizing: None,
+            trash: Vec::new(),
+            bake_kit: None,
+            bake_kit_coming,
             high_poly: None,
             high_loading: None,
             high_reach: highpoly::DEFAULT_REACH,
@@ -1181,7 +1241,7 @@ impl UmberApp {
 
     /// `set` with every layer and mask resampled to `n` texels a side. Its selection and bakes
     /// go, since they belong to the old size.
-    fn resized_set(&self, set: TextureSet, n: u32) -> TextureSet {
+    fn resized_set(&self, set: &TextureSet, n: u32, made: &std::cell::RefCell<Vec<[wgpu::Texture; 3]>>) -> TextureSet {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let layers: Vec<Layer> = set
             .layers
@@ -1189,14 +1249,21 @@ impl UmberApp {
             .map(|l| {
                 let mut nl = l.clone();
                 if let Some(px) = &l.pixels {
-                    let fresh = px.like(device, n);
+                    // Made on a worker ahead of time if there are some, else now.
+                    let fresh = match made.borrow_mut().pop() {
+                        Some(textures) => texset::PaintPixels::from_textures(textures),
+                        None => texset::PaintPixels::new(device, n),
+                    };
+                    if px.extras().is_some() {
+                        fresh.ensure_extras(device);
+                    }
                     for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
                         texset::resample(device, queue, from, to);
                     }
                     nl.pixels = Some(Rc::new(fresh));
                 }
                 if let Some(m) = &l.mask {
-                    let fresh = Mask::white(device, queue, n);
+                    let fresh = Mask::blank(device, n);
                     texset::resample(device, queue, &m.texture, &fresh.texture);
                     nl.mask = Some(Rc::new(fresh));
                 }
@@ -1216,33 +1283,81 @@ impl UmberApp {
         }
         texset::set_size(n);
         let all: Vec<usize> = (0..self.sets.len()).collect();
-        self.resize_sets(&all, n);
         let heavy = if n >= 8192 { " At 8K each paint layer takes about 1 GB of video memory." } else { "" };
-        self.toast = Some((format!("Textures are now {n} px.{heavy}"), self.now));
+        self.start_resize(all, n, format!("Textures are now {n} px.{heavy}"));
+    }
+
+    /// Make the new layers' textures on a worker (about 3 ms a layer at 4K, which would hold
+    /// the screen up), then resize `which` sets to `n` once they're in and say `done`.
+    fn start_resize(&mut self, which: Vec<usize>, n: u32, done: String) {
+        let layers = which.iter().filter_map(|&i| self.sets.get(i)).flat_map(|s| &s.layers).filter(|l| l.pixels.is_some()).count();
+        let (tx, rx) = mpsc::channel();
+        let device = self.rs.device.clone();
+        std::thread::spawn(move || {
+            let made: Vec<[wgpu::Texture; 3]> = (0..layers)
+                .map(|_| {
+                    let t = texset::PaintPixels::textures_for(&device, n);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    t
+                })
+                .collect();
+            let _ = tx.send(made);
+        });
+        self.resizing = Some(Resizing { which, n, done, document: self.document, made: rx });
+    }
+
+    /// Finish a resize once its textures are made.
+    fn poll_resize(&mut self) {
+        let Some(r) = &self.resizing else { return };
+        if r.document != self.document {
+            self.resizing = None;
+            return;
+        }
+        self.ctx.request_repaint();
+        let made = match r.made.try_recv() {
+            Ok(made) => made,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        let Some(r) = self.resizing.take() else { return };
+        self.resize_sets_with(&r.which, r.n, made);
+        self.toast = Some((r.done, self.now));
     }
 
     /// Change one material's texture size, so a small prop can paint at 512 beside a hero at
     /// 4K. Undo starts afresh.
     fn change_material_size(&mut self, set: usize, n: u32) {
         let Some(name) = self.sets.get(set).filter(|s| s.size != n).map(|s| s.name.clone()) else { return };
-        self.resize_sets(&[set], n);
-        self.toast = Some((format!("{name} is now {n} px."), self.now));
+        self.start_resize(vec![set], n, format!("{name} is now {n} px."));
     }
 
-    fn resize_sets(&mut self, which: &[usize], n: u32) {
+    fn resize_sets_with(&mut self, which: &[usize], n: u32, made: Vec<[wgpu::Texture; 3]>) {
+        let made = std::cell::RefCell::new(made);
         self.set_down_decal();
         self.end_stroke();
         self.rebuild_for_size();
         let mut sets = std::mem::take(&mut self.sets);
         for &i in which {
             if let Some(slot) = sets.get_mut(i) {
-                let old = std::mem::replace(slot, self.compositor.set_with(&self.rs.device, String::new(), Vec::new(), 0, n));
-                *slot = self.resized_set(old, n);
+                // A stand-in for the moment, as small as a set can be.
+                let old = std::mem::replace(slot, self.compositor.set_with(&self.rs.device, String::new(), Vec::new(), 0, 1));
+                let resized = self.resized_set(&old, n, &made);
+                self.trash.push(Box::new(old));
+                *slot = resized;
             }
         }
         self.sets = sets;
-        self.history.clear();
+        let steps = self.history.clear_keeping();
+        self.trash.extend(steps.into_iter().map(|c| Box::new(c) as Box<dyn std::any::Any>));
         self.mesh_to_gpu();
+    }
+
+    /// Let go of one piece of old work (a set's layers, an undo step), so dropping a lot of it
+    /// never holds a frame up.
+    fn take_out_trash(&mut self) {
+        if self.trash.pop().is_some() && !self.trash.is_empty() {
+            self.ctx.request_repaint();
+        }
     }
 
     fn install(&mut self, mesh: Mesh, sets: Vec<TextureSet>) {
@@ -1456,7 +1571,7 @@ impl UmberApp {
         // The model too, as a .glb with the maps inside, for engines that take glTF.
         let model = match (self.maps_with_model, &self.mesh) {
             (true, Some(mesh)) => {
-                let set_maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.size_for(&s.name))).collect();
+                let set_maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, &s.maps(), self.size_for(&s.name))).collect();
                 Some((mesh.clone(), set_maps))
             }
             _ => None,
@@ -1575,11 +1690,15 @@ impl UmberApp {
         for set in &mut self.sets {
             self.compositor.update(device, queue, set);
         }
-        let maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, s, self.size_for(&s.name))).collect();
+        // Read back on the worker too: the GPU's copies queue behind what's already sent, so they
+        // get the maps as composited now.
+        let sources: Vec<(texset::SetTextures, u32)> = self.sets.iter().map(|s| (s.maps(), self.size_for(&s.name))).collect();
+        let (device, queue) = (device.clone(), queue.clone());
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
         let (job_plan, job_done) = (plan.clone(), done.clone());
         std::thread::spawn(move || {
+            let maps: Vec<export::SetMaps> = sources.iter().map(|(s, size)| export::read_maps(&device, &queue, s, *size)).collect();
             let _ = tx.send(export::write(&job_plan, &mesh, &maps, &job_done));
         });
         self.export_job = Some(ExportJob { plan, done, result: rx });
@@ -2136,14 +2255,18 @@ impl UmberApp {
     fn start_save(&mut self, path: PathBuf, recovery: bool) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
-        let Some(mesh) = &self.mesh else { return };
-        let mut settings = self.settings();
-        if recovery {
-            settings.project_path = self.project_path.clone();
+        if self.mesh.is_none() {
+            return;
         }
-        let snapshot = project::Snapshot::take(&self.rs.device, &self.rs.queue, mesh, &self.sets, settings);
-        let (done, steps, result) = project::save_in_background(snapshot, path.clone());
-        let job = SaveJob { path, state: self.history.state(), document: self.document, done, steps, result };
+        let sizes = project::staging_sizes(&self.sets);
+        let (tx, staging) = mpsc::channel();
+        let device = self.rs.device.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(project::staging(&device, &sizes));
+        });
+        // Nothing comes on `result` until the copy's taken and handed to the writer.
+        let (_, result) = mpsc::channel();
+        let job = SaveJob { path, state: self.history.state(), document: self.document, done: Default::default(), steps: 1, result, staging: Some((staging, recovery)), copying: None };
         if recovery {
             self.autosave_job = Some(job);
         } else {
@@ -2151,7 +2274,67 @@ impl UmberApp {
         }
     }
 
+    /// Once a save's buffers are made, copy the work into them as it is now (between strokes)
+    /// and hand it to a worker to write. A save for work that's since been closed is let go.
+    fn advance_saves(&mut self) {
+        // A quarter of a gigabyte of copies a frame: about 10 ms of the GPU's time.
+        let left = texset::copy_deferred(&self.rs.device, &self.rs.queue, 256 << 20);
+        for recovery_slot in [false, true] {
+            let slot = if recovery_slot { &mut self.autosave_job } else { &mut self.save_job };
+            let Some(mut job) = slot.take() else { continue };
+            if job.copying.is_some() {
+                if left == 0
+                    && let Some(snapshot) = job.copying.take()
+                {
+                    (job.done, job.steps, job.result) = project::save_in_background(snapshot, job.path.clone());
+                }
+                *slot = Some(job);
+                continue;
+            }
+            let Some((rx, recovery)) = job.staging.take() else {
+                *slot = Some(job);
+                continue;
+            };
+            if job.document != self.document {
+                continue;
+            }
+            let staging = match rx.try_recv() {
+                Ok(staging) => Some(staging),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    job.staging = Some((rx, recovery));
+                    *slot = Some(job);
+                    continue;
+                }
+            };
+            if self.stroke.is_some() {
+                // Mid-stroke: wait for it to end, so the file has whole strokes.
+                let (tx, rx) = mpsc::channel();
+                if let Some(staging) = staging {
+                    let _ = tx.send(staging);
+                }
+                job.staging = Some((rx, recovery));
+                if recovery_slot { self.autosave_job = Some(job) } else { self.save_job = Some(job) }
+                continue;
+            }
+            self.history.record_stack_changes(&mut self.sets);
+            let Some(mesh) = &self.mesh else { continue };
+            let mut settings = self.settings();
+            if recovery {
+                settings.project_path = self.project_path.clone();
+            }
+            job.copying = Some(project::Snapshot::take(&self.rs.device, &self.rs.queue, mesh, &self.sets, settings, staging));
+            job.state = self.history.state();
+            if recovery_slot {
+                self.autosave_job = Some(job);
+            } else {
+                self.save_job = Some(job);
+            }
+        }
+    }
+
     fn poll_saves(&mut self, ctx: &egui::Context) {
+        self.advance_saves();
         if let Some((job, outcome)) = finished(&mut self.save_job, ctx) {
             match outcome {
                 Ok(()) if job.document == self.document => {
@@ -5310,15 +5493,36 @@ impl UmberApp {
 
     /// Bake occlusion, curvature, thickness and normals for every material.
     fn bake_maps(&mut self) {
+        self.bake_then(None);
+    }
+
+    /// Start baking every set's mesh maps, on the GPU and then a worker, so the screen never
+    /// waits for them; `then` runs once they're in (with others waiting, if a bake's already on
+    /// its way).
+    fn bake_then(&mut self, then: Option<Box<dyn FnOnce(&mut UmberApp)>>) {
+        if let Some(b) = &mut self.baking
+            && b.generation == self.mesh_generation
+        {
+            b.then.extend(then);
+            return;
+        }
+        let kit = match (&self.bake_kit, self.bake_kit_coming.take()) {
+            (Some(kit), _) => kit.clone(),
+            (None, coming) => {
+                let kit = std::sync::Arc::new(coming.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| bake::Kit::new(&self.rs.device)));
+                self.bake_kit = Some(kit.clone());
+                kit
+            }
+        };
         let Some(mesh) = self.mesh.as_ref() else { return };
         let started = std::time::Instant::now();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let mut jobs = Vec::new();
         for i in 0..self.sets.len() {
             let Some(draw) = self.renderer.mesh_draw(i) else { continue };
             if draw.ranges.is_empty() {
                 continue;
             }
-            let padding = self.sets[i].padding_map(device, queue);
             let (lo, hi) = mesh.bounds();
             let high = self.high_poly.as_deref().map(|h| bake::FromHigh {
                 model: &h.model,
@@ -5326,12 +5530,38 @@ impl UmberApp {
                 indices: &h.indices,
                 reach: (hi - lo).length() * self.high_reach,
             });
-            let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()), self.sets[i].size, high);
-            let set = &mut self.sets[i];
-            set.bakes = Some(Rc::new(bakes));
-            set.touch();
+            let size = self.sets[i].size;
+            jobs.push((i, size, bake::start(&kit, device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, self.sets[i].padding_texture(), size, high)));
         }
-        log::info!("baked mesh maps in {:.2}s", started.elapsed().as_secs_f32());
+        self.baking = Some(Baking { generation: self.mesh_generation, started, jobs, then: then.into_iter().collect() });
+    }
+
+    /// Move a bake along, and once it's in, give each set its maps and do what waited on them.
+    /// A bake for a mesh or texture size that's since changed is let go.
+    fn poll_baking(&mut self) {
+        let Some(b) = &mut self.baking else { return };
+        if b.generation != self.mesh_generation {
+            self.baking = None;
+            return;
+        }
+        self.ctx.request_repaint();
+        let mut all = true;
+        for (_, _, job) in &mut b.jobs {
+            all &= job.poll(&self.rs.device, &self.rs.queue);
+        }
+        if !all {
+            return;
+        }
+        let Some(b) = self.baking.take() else { return };
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        for (i, size, job) in b.jobs {
+            let bakes = job.finish(device, queue);
+            if let Some(set) = self.sets.get_mut(i).filter(|s| s.size == size) {
+                set.bakes = Some(Rc::new(bakes));
+                set.touch();
+            }
+        }
+        log::info!("baked mesh maps in {:.2}s", b.started.elapsed().as_secs_f32());
         let missed = self.sets.iter().filter_map(|s| s.bakes.as_ref()?.high.as_ref().map(|h| h.missed)).fold(0.0f32, f32::max);
         let text = match &self.high_poly {
             Some(_) if missed > 0.02 => format!(
@@ -5343,6 +5573,9 @@ impl UmberApp {
             None => "Baked occlusion, curvature and thickness. A layer's mask can come from them: From… beside Mask.".into(),
         };
         self.toast = Some((text, self.now));
+        for then in b.then {
+            then(self);
+        }
     }
 
     /// Ask for a high-poly model, then read it on a worker thread and bake from it.
@@ -5418,15 +5651,21 @@ impl UmberApp {
     /// parts. Bakes first if there's nothing baked yet.
     fn mask_from_bake(&mut self, from: bake::MaskFrom) {
         if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
-            self.bake_maps();
+            // Once baked, on the layer chosen now (if it still is).
+            let (set, layer) = (self.active_set, self.sets[self.active_set].selected);
+            self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
+                if app.active_set == set && app.sets.get(set).is_some_and(|s| s.selected == layer && s.bakes.is_some()) {
+                    app.mask_from_bake(from);
+                }
+            })));
+            return;
         }
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let Some(bakes) = set.bakes.clone() else { return };
         let size = set.size;
         let Some(layer) = set.layers.get_mut(set.selected) else { return };
-        let rgba: Vec<u8> = from.mask(&bakes).iter().flat_map(|&v| [v, v, v, 255]).collect();
-        layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
+        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &from.mask(&bakes))));
         layer.mask_invert = false;
         set.touch();
     }
@@ -5505,9 +5744,21 @@ impl UmberApp {
     /// A smart material: its materials filled into new layers, each masked from the bakes,
     /// all in a folder above the selected layer (or its folder), as one undo step.
     fn apply_smart(&mut self, index: usize) {
-        let Some(recipe) = crate::smart::ALL.get(index) else { return };
+        if crate::smart::ALL.get(index).is_none() {
+            return;
+        }
         if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
-            self.bake_maps();
+            // Its masks come from the bakes: lay it once they're in.
+            let set = self.active_set;
+            self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
+                if app.active_set == set && app.sets.get(set).is_some_and(|s| s.bakes.is_some()) {
+                    app.apply_smart(index);
+                }
+            })));
+            return;
+        }
+        if self.smart_job.is_some() {
+            return;
         }
         self.set_down_decal();
         self.end_stroke();
@@ -5524,10 +5775,24 @@ impl UmberApp {
         // Each part fills at full strength, every channel, whatever the brush is set to.
         let b = &self.brush;
         let kept = (b.texture.clone(), b.use_texture, b.opacity, [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height]);
-        self.brush.opacity = 1.0;
-        (self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height) = (true, true, true, true);
-        let mut made = Vec::new();
-        for part in recipe.parts {
+        self.smart_job = Some(SmartJob { index, set, from, start, folder_unit_end, kept, made: Vec::new() });
+        self.step_smart();
+    }
+
+    /// Lay the next part of a smart material, one a frame so the screen keeps drawing, and
+    /// gather them into a folder after the last.
+    fn step_smart(&mut self) {
+        let Some(job) = self.smart_job.take() else { return };
+        let Some(recipe) = crate::smart::ALL.get(job.index) else { return };
+        let SmartJob { set, from, start, folder_unit_end, ref kept, .. } = job;
+        if set >= self.sets.len() {
+            return;
+        }
+        if let Some(part) = recipe.parts.get(job.made.len()) {
+            let mut job = job;
+            self.brush.opacity = 1.0;
+            (self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height) = (true, true, true, true);
+            self.active_set = set;
             // Loaded onto the GPU now, so the fill lays the material rather than plain colour.
             self.choose_texture(Source::Material(part.material.into()));
             self.fill_new_layer();
@@ -5545,18 +5810,26 @@ impl UmberApp {
                 }
             }
             let s = &mut self.sets[set];
-            if let Some(l) = s.layers.get_mut(s.selected) {
-                l.name = part.name.to_owned();
-                l.opacity = part.opacity;
-                l.swatch = swatch;
-                made.push(s.selected);
+            match s.layers.get_mut(s.selected) {
+                Some(l) => {
+                    l.name = part.name.to_owned();
+                    l.opacity = part.opacity;
+                    l.swatch = swatch;
+                    job.made.push(s.selected);
+                }
+                // A part that couldn't be laid: stop, leaving what was.
+                None => job.made.push(usize::MAX),
             }
+            self.smart_job = Some(job);
+            self.ctx.request_repaint();
+            return;
         }
-        (self.brush.texture, self.brush.use_texture, self.brush.opacity) = (kept.0, kept.1, kept.2);
+        (self.brush.texture, self.brush.use_texture, self.brush.opacity) = (kept.0.clone(), kept.1, kept.2);
         [self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height] = kept.3;
         // Gather them into a folder, in the order made, just above where they started.
+        let mut made = job.made;
         let s = &mut self.sets[set];
-        if made.len() != recipe.parts.len() || start == 0 && s.layers.is_empty() {
+        if made.len() != recipe.parts.len() || made.contains(&usize::MAX) || start == 0 && s.layers.is_empty() {
             self.history.record_stack_changes(&mut self.sets);
             return;
         }
@@ -7479,12 +7752,12 @@ impl UmberApp {
     }
 
     /// Fill the selected layer again from `source` (a changed pattern, graph or material),
-    /// keeping its placement. While a control is held it lays at most every 0.15 s, and the
+    /// keeping its placement. While a control is held it lays at most every 0.1 s, and the
     /// changes so far are one undo step. False when it waited for that.
     fn relay_from(&mut self, source: Source) -> bool {
         let held = self.ctx.input(|i| i.pointer.any_down());
-        if held && self.now - self.live_relaid < 0.15 {
-            self.ctx.request_repaint_after(std::time::Duration::from_millis(160));
+        if held && self.now - self.live_relaid < 0.1 {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return false;
         }
         let Ok(px) = self.texture_pixels(&source) else { return true };
@@ -10318,6 +10591,10 @@ impl eframe::App for UmberApp {
             self.bake_pending = false;
             self.bake_maps();
         }
+        self.poll_baking();
+        self.step_smart();
+        self.take_out_trash();
+        self.poll_resize();
         if self.tool == Tool::Decal {
             self.sync_decal_picture();
         }
@@ -10437,6 +10714,10 @@ impl UmberApp {
 /// Take a save job off its slot once it has finished.
 fn finished(slot: &mut Option<SaveJob>, ctx: &egui::Context) -> Option<(SaveJob, anyhow::Result<()>)> {
     let job = slot.as_ref()?;
+    if job.staging.is_some() || job.copying.is_some() {
+        ctx.request_repaint();
+        return None;
+    }
     let outcome = match job.result.try_recv() {
         Ok(outcome) => outcome,
         Err(mpsc::TryRecvError::Empty) => {

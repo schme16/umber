@@ -439,14 +439,23 @@ fn weathering(m: Material) -> Weathering {
 
 /// Fine scratches lying four ways at odd angles, in short runs; more of them, and longer,
 /// the higher `amount`.
-fn scratches(p: Vec2, amount: f32, seed: u32) -> f32 {
+/// The scratches' four sets of lines at `p` (how much of a line is there) and the noise that
+/// decides which show: the part of [`scratches`] that doesn't depend on the amount.
+fn scratch_lines(p: Vec2, seed: u32) -> ([f32; 4], [f32; 4]) {
+    let line = |q: Vec2, n: i32, s: u32| (smoothstep(0.012, 0.0, (wavy_lines(q, n, 0.04, s) - 0.5).abs()), noise(p, 14, 2, s + 1));
+    let l = [
+        line(Vec2::new(p.x, p.x + 2.0 * p.y), 17, seed),
+        line(Vec2::new(p.y, 2.0 * p.x - p.y), 13, seed + 4),
+        line(Vec2::new(p.x, 3.0 * p.x + p.y), 11, seed + 8),
+        line(Vec2::new(p.y, p.x - 3.0 * p.y), 9, seed + 12),
+    ];
+    (l.map(|(a, _)| a), l.map(|(_, b)| b))
+}
+
+/// Scratches at `amount` of wear, from [`scratch_lines`].
+fn scratches(lines: &[f32; 4], noises: &[f32; 4], amount: f32) -> f32 {
     let from = 0.72 - 0.22 * amount;
-    let scratch = |q: Vec2, n: i32, s: u32| smoothstep(0.012, 0.0, (wavy_lines(q, n, 0.04, s) - 0.5).abs()) * smoothstep(from, from + 0.12, noise(p, 14, 2, s + 1));
-    (scratch(Vec2::new(p.x, p.x + 2.0 * p.y), 17, seed)
-        + scratch(Vec2::new(p.y, 2.0 * p.x - p.y), 13, seed + 4)
-        + scratch(Vec2::new(p.x, 3.0 * p.x + p.y), 11, seed + 8)
-        + scratch(Vec2::new(p.y, p.x - 3.0 * p.y), 9, seed + 12))
-        .min(1.0)
+    (0..4).map(|k| lines[k] * smoothstep(from, from + 0.12, noises[k])).sum::<f32>().min(1.0)
 }
 
 /// Noise in streaks running down the picture: `across` of them side by side, each changing
@@ -466,31 +475,90 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// The noise [`weather`] reads at a texel. None of it depends on how old or worn, so it's
+/// worked out once a material (see [`weather_noise`]) and dragging Age or Wear is only sums.
+#[derive(Clone, Copy, Default)]
+struct WeatherNoise {
+    ragged: f32,
+    /// The chip cell's distance and id, and its raggedness.
+    chip_f1: f32,
+    chip_id: f32,
+    chip_jag: f32,
+    lines: [f32; 4],
+    line_noise: [f32; 4],
+    age: f32,
+    /// The film's patches and its ragged edge; its blotches.
+    film: f32,
+    film_fine: f32,
+    streak: f32,
+    grime: f32,
+    rust: f32,
+}
+
+fn weather_noise_at(w: &Weathering, p: Vec2, seed: u32) -> WeatherNoise {
+    let mut n = WeatherNoise { ragged: noise(p, 24, 4, seed + 20), age: noise(p, 3, 3, seed), ..Default::default() };
+    if w.chips > 0 {
+        // Cells pushed about, so chips come out ragged rather than round.
+        let k = 0.6 / w.chips as f32;
+        let q = p + k * Vec2::new(noise(p, w.chips * 3, 3, seed + 25) - 0.5, noise(p, w.chips * 3, 3, seed + 26) - 0.5);
+        let (f1, _, id) = cells(q, w.chips, seed + 21);
+        (n.chip_f1, n.chip_id, n.chip_jag) = (f1, id, noise(p, w.chips * 8, 3, seed + 22));
+    }
+    (n.lines, n.line_noise) = scratch_lines(p, seed + 23);
+    if w.film.is_some() {
+        // Ragged at its edge, and a faint stain ahead of it.
+        n.film = 0.7 * noise(p, w.patches, 5, seed + 1) + 0.3 * noise(p, w.patches * 5, 3, seed + 2) + 0.06 * (noise(p, 160, 2, seed + 7) - 0.5);
+        n.film_fine = 0.82 + 0.3 * noise(p, 64, 2, seed + 3) + 0.12 * (noise(p, w.patches * 3, 3, seed + 8) - 0.5);
+    }
+    if w.grime > 0.0 {
+        // Streaks run down the picture, broken up.
+        n.streak = smoothstep(0.62, 0.9, drips(p, 90, 5, seed + 4)) * smoothstep(0.4, 0.65, drips(p, 30, 3, seed + 5));
+        n.grime = noise(p, 6, 4, seed + 6);
+    }
+    if w.under_rusts {
+        n.rust = noise(p, 9, 3, seed + 24);
+    }
+    n
+}
+
+/// A material's weathering noise for every texel, kept for the last material asked for (72 MB
+/// at 1024), so dragging Age or Wear doesn't work it out again.
+fn weather_noise(m: Material, n: u32) -> std::sync::Arc<Vec<WeatherNoise>> {
+    use std::sync::{Arc, Mutex};
+    static KEPT: Mutex<Option<(Material, u32, Arc<Vec<WeatherNoise>>)>> = Mutex::new(None);
+    if let Some((_, _, f)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, size, _)| *k == m && *size == n) {
+        return f.clone();
+    }
+    let w = weathering(m);
+    let seed = m as u32 * 6151 + 101;
+    let mut f = vec![WeatherNoise::default(); (n * n) as usize];
+    by_rows(&mut f, n, |f, x, y| *f = weather_noise_at(&w, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32), seed));
+    let f = Arc::new(f);
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((m, n, f.clone()));
+    f
+}
+
 /// Age and wear laid over a texel, `soft` being the height around it.
-fn weather(w: &Weathering, t: &mut Texel, p: Vec2, soft: f32, age: f32, wear: f32, seed: u32) {
+fn weather(w: &Weathering, t: &mut Texel, nz: &WeatherNoise, soft: f32, age: f32, wear: f32) {
     // Below the height around it is a crack or a pit; above it, an edge or a bump.
     let cavity = ((soft - t.height) * 14.0).clamp(0.0, 1.0);
     let ridge = ((t.height - soft) * 14.0).clamp(0.0, 1.0);
     // Worn first: the masks, so polish can take off the film where it rubs.
     let (mut worn, mut chip, mut scratch) = (0.0, 0.0, 0.0);
     if wear > 0.0 {
-        let ragged = noise(p, 24, 4, seed + 20);
         let from = 1.02 - 0.5 * wear;
-        worn = smoothstep(from, from + 0.2, 0.7 * ridge + ragged);
+        worn = smoothstep(from, from + 0.2, 0.7 * ridge + nz.ragged);
         if w.chips > 0 {
-            // Cells pushed about, so chips come out ragged rather than round.
-            let k = 0.6 / w.chips as f32;
-            let q = p + k * Vec2::new(noise(p, w.chips * 3, 3, seed + 25) - 0.5, noise(p, w.chips * 3, 3, seed + 26) - 0.5);
-            let (f1, _, id) = cells(q, w.chips, seed + 21);
+            let (f1, id) = (nz.chip_f1, nz.chip_id);
             if id < wear * 0.45 {
-                let r = 0.12 + 0.3 * (id / (wear * 0.45).max(1e-3)) * wear + 0.35 * (noise(p, w.chips * 8, 3, seed + 22) - 0.5);
+                let r = 0.12 + 0.3 * (id / (wear * 0.45).max(1e-3)) * wear + 0.35 * (nz.chip_jag - 0.5);
                 chip = smoothstep(r, r - 0.03, f1);
             }
         }
-        scratch = scratches(p, wear, seed + 23) * smoothstep(0.0, 0.25, wear);
+        scratch = scratches(&nz.lines, &nz.line_noise, wear) * smoothstep(0.0, 0.25, wear);
     }
     if age > 0.0 {
-        let a = age * (0.7 + 0.6 * noise(p, 3, 3, seed));
+        let a = age * (0.7 + 0.6 * nz.age);
         for (c, k) in t.colour.iter_mut().zip(w.tone) {
             *c *= 1.0 + (k - 1.0) * a;
         }
@@ -502,16 +570,14 @@ fn weather(w: &Weathering, t: &mut Texel, p: Vec2, soft: f32, age: f32, wear: f3
             t.rough += 0.15 * w.fade * a;
         }
         if let Some(f) = w.film {
-            let field = 0.7 * noise(p, w.patches, 5, seed + 1) + 0.3 * noise(p, w.patches * 5, 3, seed + 2) + 0.3 * cavity - 0.15 * ridge;
-            // Ragged at its edge, and a faint stain ahead of it.
-            let field = field + 0.06 * (noise(p, 160, 2, seed + 7) - 0.5);
+            let field = nz.film + 0.3 * cavity - 0.15 * ridge;
             let from = 0.74 - 0.44 * age * w.reach;
             let clean = 1.0 - w.polish * worn;
             let film = smoothstep(from, from + 0.025, field) * clean;
             let stain = smoothstep(from - 0.07, from, field) * clean * 0.3;
             // Thicker and darker towards the middle of a patch, and blotchy all through.
             let depth = smoothstep(from, from + 0.18, field);
-            let fine = 0.82 + 0.3 * noise(p, 64, 2, seed + 3) + 0.12 * (noise(p, w.patches * 3, 3, seed + 8) - 0.5);
+            let fine = nz.film_fine;
             let colour = f.colour.map(|c| c * fine * (1.08 - 0.22 * depth));
             t.colour = mix3(t.colour, colour, stain.max(film));
             t.rough = lerp(t.rough, f.rough, film);
@@ -519,9 +585,7 @@ fn weather(w: &Weathering, t: &mut Texel, p: Vec2, soft: f32, age: f32, wear: f3
             t.height += 0.004 * film + 0.006 * depth * film;
         }
         if w.grime > 0.0 {
-            // Streaks run down the picture, broken up.
-            let streak = smoothstep(0.62, 0.9, drips(p, 90, 5, seed + 4)) * smoothstep(0.4, 0.65, drips(p, 30, 3, seed + 5));
-            let g = (w.grime * age * (1.2 * cavity + 0.5 * streak + 0.3 * noise(p, 6, 4, seed + 6)) * (1.0 - 0.7 * worn)).min(0.85);
+            let g = (w.grime * age * (1.2 * cavity + 0.5 * nz.streak + 0.3 * nz.grime) * (1.0 - 0.7 * worn)).min(0.85);
             t.colour = mix3(t.colour, [0.15, 0.12, 0.09], g * 0.75);
             t.rough += 0.15 * g;
             t.metal *= 1.0 - 0.6 * g;
@@ -531,7 +595,7 @@ fn weather(w: &Weathering, t: &mut Texel, p: Vec2, soft: f32, age: f32, wear: f3
         if let Some(u) = w.under {
             let mut u = u;
             if w.under_rusts {
-                let r = age * smoothstep(0.35, 0.6, noise(p, 9, 3, seed + 24));
+                let r = age * smoothstep(0.35, 0.6, nz.rust);
                 u = Look { colour: mix3(u.colour, RUST.colour, r), rough: lerp(u.rough, RUST.rough, r), metal: lerp(u.metal, RUST.metal, r) };
             }
             let bare = worn.max(chip).max(scratch);
@@ -572,15 +636,38 @@ fn soften(t: &[Texel], n: u32) -> Vec<f32> {
     let n = n as usize;
     let r = (n / 96).max(2);
     let w = (2 * r + 1) as f32;
-    // One pass along rows of `src`, written transposed, so two passes cover both ways.
+    // One pass along rows of `src`, written transposed, so two passes cover both ways. A band
+    // of rows per core, each writing its own band of columns, stitched together after.
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, n);
+    let band = n.div_ceil(threads);
     let pass = |src: &[f32]| -> Vec<f32> {
+        let parts: Vec<(usize, Vec<f32>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n)
+                .step_by(band)
+                .map(|y0| {
+                    scope.spawn(move || {
+                        let rows = band.min(n - y0);
+                        // Transposed: for each x, this band's rows in order.
+                        let mut part = vec![0.0; rows * n];
+                        for (j, y) in (y0..y0 + rows).enumerate() {
+                            let row = &src[y * n..(y + 1) * n];
+                            let mut sum: f32 = (0..=2 * r).map(|k| row[(k + n - r) % n]).sum();
+                            for x in 0..n {
+                                part[x * rows + j] = sum / w;
+                                sum += row[(x + r + 1) % n] - row[(x + n - r) % n];
+                            }
+                        }
+                        (y0, part)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("blur worker")).collect()
+        });
         let mut out = vec![0.0; src.len()];
-        for y in 0..n {
-            let row = &src[y * n..(y + 1) * n];
-            let mut sum: f32 = (0..=2 * r).map(|k| row[(k + n - r) % n]).sum();
+        for (y0, part) in parts {
+            let rows = part.len() / n;
             for x in 0..n {
-                out[x * n + y] = sum / w;
-                sum += row[(x + r + 1) % n] - row[(x + n - r) % n];
+                out[x * n + y0..x * n + y0 + rows].copy_from_slice(&part[x * rows..(x + 1) * rows]);
             }
         }
         out
@@ -1197,11 +1284,10 @@ fn finish(m: Material, t: &mut [Texel], n: u32) {
     let at = |x: u32, y: u32| Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
     // What's below the height around it is a crack or a gap, and light reaches it less.
     let soft = soften(t, n);
-    for y in 0..n {
-        for x in 0..n {
+    by_rows(t, n, |texel, x, y| {
+        {
             let i = (y * n + x) as usize;
             let p = at(x, y);
-            let texel = &mut t[i];
             let metal = texel.metal > 0.5;
             // Broad drift: a few blotches across the picture.
             let drift = noise(p, 3, 3, seed) - 0.5;
@@ -1219,7 +1305,7 @@ fn finish(m: Material, t: &mut [Texel], n: u32) {
                 texel.colour = texel.colour.map(|c| c.clamp(0.12, 0.94));
             }
         }
-    }
+    });
 }
 
 /// A material at an age and wear, each in percent.
@@ -1291,7 +1377,7 @@ pub fn pixels_ready(s: impl Into<Starter>) -> Option<Pixels> {
 }
 
 /// Runs `f` over `n` rows of `n` texels, a band of rows per core.
-fn by_rows(t: &mut [Texel], n: u32, f: impl Fn(&mut Texel, u32, u32) + Sync) {
+fn by_rows<T: Send>(t: &mut [T], n: u32, f: impl Fn(&mut T, u32, u32) + Sync) {
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get()) as u32;
     let band = n.div_ceil(threads) as usize;
     std::thread::scope(|scope| {
@@ -1380,11 +1466,11 @@ pub fn pixels(s: impl Into<Starter>) -> Pixels {
     if !s.fresh() {
         let soft = soften(&texels, n);
         let w = weathering(m);
-        let seed = m as u32 * 6151 + 101;
+        let nz = weather_noise(m, n);
         let (age, wear) = (s.age.clamp(0.0, 1.0), s.wear.clamp(0.0, 1.0));
         by_rows(&mut texels, n, |t, x, y| {
-            let p = Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
-            weather(&w, t, p, soft[(y * n + x) as usize], age, wear, seed);
+            let i = (y * n + x) as usize;
+            weather(&w, t, &nz[i], soft[i], age, wear);
         });
     }
     finish(m, &mut texels, n);
@@ -1411,6 +1497,29 @@ mod tests {
     use super::*;
 
     /// Every material tiles: its left column matches its right closely, and its top its bottom.
+    /// Blurring on every core gives what one pass after another did.
+    #[test]
+    fn soften_matches_the_plain_blur() {
+        let n = 200u32;
+        let t: Vec<Texel> = (0..n * n).map(|i| Texel { colour: [0.0; 3], height: ((i * 7919) % 101) as f32 / 100.0, rough: 0.5, metal: 0.0 }).collect();
+        let (nn, r) = (n as usize, (n as usize / 96).max(2));
+        let w = (2 * r + 1) as f32;
+        let pass = |src: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0; src.len()];
+            for y in 0..nn {
+                let row = &src[y * nn..(y + 1) * nn];
+                let mut sum: f32 = (0..=2 * r).map(|k| row[(k + nn - r) % nn]).sum();
+                for x in 0..nn {
+                    out[x * nn + y] = sum / w;
+                    sum += row[(x + r + 1) % nn] - row[(x + nn - r) % nn];
+                }
+            }
+            out
+        };
+        let heights: Vec<f32> = t.iter().map(|t| t.height).collect();
+        assert_eq!(soften(&t, n), pass(&pass(&pass(&pass(&heights)))));
+    }
+
     #[test]
     fn materials_tile() {
         for m in Material::ALL {
