@@ -7103,6 +7103,10 @@ impl UmberApp {
         };
         let mut layer = layer;
         let sel = set.selected.min(set.layers.len());
+        // A closed folder opens to show what's added to it.
+        if let Some(h) = set.layers.get(sel).filter(|l| l.is_folder()).map(|_| sel).or_else(|| texset::folder_of(&set.layers, sel)) {
+            set.layers[h].collapsed = false;
+        }
         let at = match set.layers.get(sel) {
             // On a folder: inside it, at the top.
             Some(l) if l.is_folder() => {
