@@ -103,6 +103,7 @@ pub enum Cmd {
     Repack,
     Stats,
     Palette,
+    Preferences,
     Shortcuts,
     ResetTips,
 }
@@ -365,6 +366,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Unwrap(UnwrapMethod::Cylinder), "Cylinder unwrap", G::Uv, &[], "uv tube wrap limb bottle projection", "Wrap the model around an axis and unroll it"),
     c(Cmd::Unwrap(UnwrapMethod::Sphere), "Sphere unwrap", G::Uv, &[], "uv globe ball head round projection", "Wrap the model like a globe"),
     // Help
+    c(Cmd::Preferences, "Preferences…", G::Help, &[ctrl(Key::Comma)], "settings options preferences configure config setup theme appearance interface size scale gear", "Light or dark, how big the interface is, the pen, the camera, keys and tips, in one place"),
     c(Cmd::Palette, "Search commands", G::Help, &[ctrl(Key::K)], "find command palette actions everything menu", "Find any command by typing what you want"),
     c(Cmd::Shortcuts, "Keyboard shortcuts", G::Help, &[key(Key::Questionmark), key(Key::F1)], "keys hotkeys keybindings help cheat sheet rotate orbit turn pan navigate mouse pen", "Every key Umber knows, on one sheet"),
     c(Cmd::ResetTips, "Show tips again", G::Help, &[], "hints help tutorial onboarding reset first", "Bring back the tips that show the first time you use something"),
@@ -705,6 +707,8 @@ mod tests {
         ("hotkeys", Cmd::Shortcuts),
         ("keyboard", Cmd::Shortcuts),
         ("tips", Cmd::ResetTips),
+        ("settings", Cmd::Preferences),
+        ("options", Cmd::Preferences),
         ("save my own material", Cmd::SaveMaterial),
         ("custom material preset", Cmd::SaveMaterial),
         ("share a material", Cmd::ExportMaterial),

@@ -1,0 +1,24 @@
+# The Preferences popover under the gear in the top bar, dark then light.
+# Stills: prefs-1-dark, prefs-2-light, prefs-3-palette.
+click 774 640        # Sphere on the welcome card
+pause 1.5
+key ctrl+comma
+pause 0.6
+move 700 700
+pause 0.3
+shot prefs-1-dark
+click 1258 147       # Light
+pause 0.8
+move 700 700
+pause 0.3
+shot prefs-2-light
+click 1176 335       # Camera…
+pause 0.8
+move 700 700
+pause 0.3
+shot prefs-3-camera
+key ctrl+k
+pause 0.4
+xdotool type --delay 30 "settings"
+pause 0.6
+shot prefs-4-palette

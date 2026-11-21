@@ -151,6 +151,10 @@ with the pen, see it lit, export to Godot.
   add), so the view, the Godot export and texture maps all carry it. The high-poly file and
   Reach are kept in the project and baked again on opening; Mesh maps says when too much of
   the model found nothing within reach.
+- **Preferences.** Done 2026-11-21. The gear in the top bar (or Ctrl+,) opens Preferences: light
+  or dark, interface size, folding the panels away, and the way into pen pressure, the camera,
+  keys and tips. Each is an ordinary command, so the palette and the shortcut sheet have them
+  too; Show tips again is greyed with its reason while every tip is still on.
 
 ## Later milestones
 

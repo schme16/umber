@@ -580,6 +580,9 @@ pub struct UmberApp {
     /// A turn or pan in progress, or the spin a flick left behind.
     nav: Nav,
     camera_open: bool,
+    /// The Preferences popover, under the gear in the top bar.
+    prefs_open: bool,
+    prefs_button: Option<Rect>,
     mesh: Option<Mesh>,
     toast: Option<(String, f64)>,
     /// Seconds since start, as of this frame.
@@ -876,6 +879,8 @@ impl UmberApp {
             cam_prefs: tips.camera(),
             nav: Nav::default(),
             camera_open: false,
+            prefs_open: false,
+            prefs_button: None,
             mesh: None,
             toast: None,
             now: 0.0,
@@ -2633,6 +2638,7 @@ impl UmberApp {
                 }
             }
             Cmd::CameraSettings => self.camera_open = true,
+            Cmd::Preferences => self.prefs_open = !self.prefs_open,
             Cmd::TurnAbout(p) => self.set_cam_prefs(CameraPrefs { pivot: p, ..self.cam_prefs }),
             Cmd::Turning(t) => self.set_cam_prefs(CameraPrefs { turning: t, ..self.cam_prefs }),
             Cmd::ZoomToCursor => self.set_cam_prefs(CameraPrefs { zoom_to_cursor: !self.cam_prefs.zoom_to_cursor, ..self.cam_prefs }),
@@ -2846,7 +2852,87 @@ impl UmberApp {
             if widgets::icon_button(ui, icons::SEARCH, self.palette.open, 36.0, &search).clicked() {
                 self.run(Cmd::Palette);
             }
+            let gear = widgets::icon_button(ui, icons::SETTINGS, self.prefs_open, 36.0, &self.tip(Cmd::Preferences));
+            if gear.clicked() {
+                self.run(Cmd::Preferences);
+            }
+            self.prefs_button = Some(gear.rect);
         });
+        if let (true, Some(button)) = (self.prefs_open, self.prefs_button) {
+            self.preferences_popover(ui.ctx(), button);
+        }
+    }
+
+    /// Preferences, from the gear in the top bar: every choice here is an ordinary command
+    /// (in the palette and the shortcut sheet too), gathered where people look for settings.
+    fn preferences_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let mut run: Option<Cmd> = None;
+        let popover = egui::Area::new(egui::Id::unique("preferences_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(button.center_bottom() + egui::vec2(0.0, 10.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    let w = 330.0;
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "Preferences");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.prefs_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let row = |ui: &mut egui::Ui, label: &str| {
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(label).color(pal().text_2));
+                    };
+
+                    row(ui, "Interface");
+                    let mut light = theme::is_light();
+                    if widgets::segmented_fill(ui, &mut light, &[(false, "Dark"), (true, "Light")], 30.0) {
+                        run = Some(Cmd::LightTheme(light));
+                    }
+                    ui.add_space(4.0);
+                    row(ui, "Size");
+                    let mut scale = UI_SCALES.iter().position(|s| (self.tips.ui_scale() - s).abs() < 0.01).unwrap_or(1) as u8;
+                    if widgets::segmented_fill(ui, &mut scale, &[(0, "Small"), (1, "Normal"), (2, "Large"), (3, "Extra large")], 30.0) {
+                        run = Some(Cmd::UiScale(scale));
+                    }
+                    ui.add_space(4.0);
+                    let mut hidden = self.tips.panels_hidden();
+                    if widgets::chip(ui, "Hide the panels", &mut hidden).on_hover_text(self.tip(Cmd::TogglePanels)).clicked() {
+                        run = Some(Cmd::TogglePanels);
+                    }
+                    ui.add_space(10.0);
+                    // The rest open their own panels, so Preferences steps aside for them.
+                    for (cmd, label) in [
+                        (Cmd::PenSettings, "Pen pressure…"),
+                        (Cmd::CameraSettings, "Camera…"),
+                        (Cmd::Shortcuts, "Keys…"),
+                        (Cmd::ResetTips, "Show tips again"),
+                    ] {
+                        let why = self.unavailable(cmd);
+                        let r = ui.add_enabled_ui(why.is_none(), |ui| widgets::button_full(ui, label, false, 32.0)).inner;
+                        let r = match &why {
+                            Some(why) => r.on_disabled_hover_text(format!("{}\n{why}", commands::get(cmd).about)),
+                            None => r.on_hover_text(self.tip(cmd)),
+                        };
+                        if r.clicked() {
+                            run = Some(cmd);
+                            self.prefs_open = cmd == Cmd::ResetTips;
+                        }
+                    }
+                });
+            });
+        if let Some(cmd) = run {
+            self.run(cmd);
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.prefs_open = false;
+        }
     }
 
     // ---------------------------------------------------------------- viewport
