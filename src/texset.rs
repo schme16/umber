@@ -55,7 +55,7 @@ const NO_SEED: u32 = u32::MAX;
 /// A full 0 to 1 height step across one texel, scaled so a ramp over ~1 % of a 2048 map
 /// reads as about 45 degrees.
 /// How steep the normal map makes height: the same bumps whatever the texture size.
-fn normal_strength(size: u32) -> f32 {
+pub fn normal_strength(size: u32) -> f32 {
     20.0 * size as f32 / 2048.0
 }
 

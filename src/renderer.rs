@@ -661,11 +661,8 @@ impl ViewportRenderer {
     }
 
     /// Render one frame at `size` physical pixels and return the egui texture showing it.
-    pub fn render(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams) -> egui::TextureId {
-        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
-        self.ensure_targets(rs, size);
-        let targets = self.targets.as_ref().expect("targets just created");
-
+    /// The frame's camera, lights and environment, for the shaders.
+    fn write_globals(&self, rs: &egui_wgpu::RenderState, p: &FrameParams) {
         let l = &p.light;
         let (key_col, fill_col, rim_col, up, sky, ground) = l.preset.rig();
         let yaw = l.yaw + l.preset.key_turn();
@@ -695,6 +692,16 @@ impl ViewportRenderer {
             ibl: [(crate::ibl::LEVELS - 1) as f32, 0.0, 0.0, 0.0],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+    }
+
+    pub fn render(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams) -> egui::TextureId {
+        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
+        self.ensure_targets(rs, size);
+        let targets = self.targets.as_ref().expect("targets just created");
+
+        self.write_globals(rs, p);
+        let l = &p.light;
+        let env = l.env && self.env_levels > 0;
 
         let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
         let timer = crate::stats::timestamps("Drawing the model");
@@ -751,6 +758,147 @@ impl ViewportRenderer {
         }
         rs.queue.submit([encoder.finish()]);
         targets.egui_id
+    }
+
+    /// A material's preview: a sphere wearing it, lit as the viewport is lit, `size` pixels
+    /// square, nothing behind it (alpha 0). For the shelf, so materials are judged as they'll
+    /// look rather than as flat swatches.
+    pub fn render_preview(&mut self, rs: &egui_wgpu::RenderState, px: &crate::brush_texture::Pixels, light: &Lighting, size: u32) -> egui::ColorImage {
+        let (device, queue) = (&rs.device, &rs.queue);
+        // The maps at 256, with mips, as a texture set's outputs would be.
+        let n = 256u32;
+        let small = |img: &crate::mesh::Image| {
+            let src = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).expect("sized to match");
+            image::imageops::resize(&src, n, n, image::imageops::FilterType::Triangle).into_raw()
+        };
+        let colour = small(&px.colour);
+        let surface = small(&px.height);
+        let texels = (n * n) as usize;
+        let k = crate::texset::normal_strength(n);
+        let h = |x: i64, y: i64| surface[((y.rem_euclid(n as i64) as u32 * n + x.rem_euclid(n as i64) as u32) * 4) as usize] as f32 / 255.0;
+        let mut mat = Vec::with_capacity(texels * 8);
+        let mut normal = Vec::with_capacity(texels * 4);
+        let mut extra = Vec::with_capacity(texels * 4);
+        for y in 0..n as i64 {
+            for x in 0..n as i64 {
+                let i = (y as usize * n as usize + x as usize) * 4;
+                let rough = if px.rough_map { surface[i + 1] as f32 / 255.0 } else { 0.5 };
+                let metal = if px.metal_map { surface[i + 2] as f32 / 255.0 } else { 0.0 };
+                for v in [rough, metal, h(x, y), 1.0] {
+                    mat.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                }
+                let (dx, dy) = ((h(x + 1, y) - h(x - 1, y)) * 0.5, (h(x, y + 1) - h(x, y - 1)) * 0.5);
+                let nv = Vec3::new(-dx * k, dy * k, 1.0).normalize();
+                normal.extend_from_slice(&[(nv.x * 127.5 + 127.5) as u8, (nv.y * 127.5 + 127.5) as u8, (nv.z * 127.5 + 127.5) as u8, 255]);
+                extra.extend_from_slice(&[colour[i + 3], 0, 0, 255]);
+            }
+        }
+        // No glow on a preview.
+        let colour: Vec<u8> = colour.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 0]).collect();
+        let upload = |label, format: wgpu::TextureFormat, bytes: &[u8], bpp: u32| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &bytes[..(n * n * bpp) as usize],
+                )
+                .create_view(&Default::default())
+        };
+        let colour_view = upload("preview colour", wgpu::TextureFormat::Rgba8UnormSrgb, &colour, 4);
+        let mat_view = upload("preview material", wgpu::TextureFormat::Rgba16Float, &mat, 8);
+        let normal_view = upload("preview normal", wgpu::TextureFormat::Rgba8Unorm, &normal, 4);
+        let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &extra, 4);
+        let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview material"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&colour_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mat_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&normal_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&extra_view) },
+            ],
+        });
+        // A sphere, the texture round it twice so its texels stay square at the equator.
+        let mut sphere = crate::mesh::sphere(96, 48);
+        for v in &mut sphere.vertices {
+            v.uv[0] *= 2.0;
+        }
+        crate::mesh::compute_tangents(&mut sphere.vertices, &sphere.indices);
+        let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("preview sphere"), contents: bytemuck::cast_slice(&sphere.vertices), usage: wgpu::BufferUsages::VERTEX });
+        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("preview sphere"), contents: bytemuck::cast_slice(&sphere.indices), usage: wgpu::BufferUsages::INDEX });
+
+        // Far enough back that the sphere fills about 85% of the picture.
+        let eye = Vec3::new(0.0, 1.5, 4.7);
+        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(26f32.to_radians(), 1.0, 0.1, 20.0);
+        let p = FrameParams {
+            view,
+            proj,
+            eye,
+            light: Lighting { background: false, shadow: 0.0, ..*light },
+            view_mode: ViewMode::Lit,
+            flat: None,
+            overlay: Overlay::Off,
+            relief: 2.0 * 3f32.sqrt() * 0.04,
+        };
+        self.write_globals(rs, &p);
+
+        let target = |label, format, samples, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let msaa = target("preview msaa", COLOR_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+        let resolve = target("preview", COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let resolve_view = resolve.create_view(&Default::default());
+        let depth = target("preview depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&resolve_view),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &material, &[]);
+            pass.set_vertex_buffer(0, vertex.slice(..));
+            pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        let (_, rgba) = crate::texset::read_level(device, queue, &resolve, 0, 4);
+        egui::ColorImage::from_rgba_premultiplied([size as usize, size as usize], &rgba)
     }
 
     /// The model as painted, unlit, with no selection drawn and nothing behind it (alpha 0):

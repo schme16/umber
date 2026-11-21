@@ -231,6 +231,10 @@ with the pen, see it lit, export to Godot.
   saves in projects (older projects open solid). The view cuts it out; exports put it in the
   colour map's alpha: the GLB as alpha mode MASK, double-sided; Godot's material as alpha
   scissor at a half with both sides drawn; the Separate preset as an Opacity map.
+- **Material balls on the shelf.** Done 2026-11-21 (stage 3 of the Substance plan). Every
+  material on the Materials shelf is rendered on a sphere with the viewport's own shader, lit by
+  the current environment, height as depth and all, instead of a flat swatch. A few render each
+  frame, so opening the shelf never stalls; they render again when the lighting changes.
 
 ## Later milestones
 

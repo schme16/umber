@@ -651,6 +651,11 @@ pub struct UmberApp {
     /// Thumbnails for the texture picker, made the first time it shows each one, and the mesh
     /// generation the model's own textures were taken from.
     texture_thumbs: Vec<(Source, egui::TextureHandle)>,
+    /// The shelf's materials rendered on spheres, under the light they were rendered in, and
+    /// how many were rendered this frame (a few at a time, so opening the shelf doesn't stall).
+    previews: Vec<(Source, egui::TextureHandle)>,
+    previews_light: Option<PathBuf>,
+    previews_this_frame: u32,
     thumbs_generation: u64,
     /// The tip on the GPU and its thumbnail, and the grain on the GPU.
     brush_stamp: Option<(brush_tip::Tip, egui::TextureHandle)>,
@@ -941,6 +946,9 @@ impl UmberApp {
             brush_engine,
             brush_texture: None,
             texture_thumbs: Vec::new(),
+            previews: Vec::new(),
+            previews_light: None,
+            previews_this_frame: 0,
             brush_stamp: None,
             brush_grain: Grain::None,
             tip_thumbs: Vec::new(),
@@ -4423,6 +4431,29 @@ impl UmberApp {
     }
 
     /// The picker's thumbnail for `source`, made the first time it's asked for.
+    /// A material as it looks lit, on a sphere, for the shelf; `None` until it's rendered (a
+    /// few each frame), when the flat thumbnail stands in.
+    fn material_preview(&mut self, source: &Source) -> Option<egui::TextureHandle> {
+        if self.previews_light != self.env_path {
+            self.previews.clear();
+            self.previews_light = self.env_path.clone();
+        }
+        if let Some((_, t)) = self.previews.iter().find(|(s, _)| s == source) {
+            return Some(t.clone());
+        }
+        if self.previews_this_frame >= 3 {
+            self.ctx.request_repaint();
+            return None;
+        }
+        self.previews_this_frame += 1;
+        let px = self.texture_pixels(source).ok()?;
+        let light = self.lighting();
+        let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
+        let t = self.ctx.load_texture("material preview", img, egui::TextureOptions::LINEAR);
+        self.previews.push((source.clone(), t.clone()));
+        Some(t)
+    }
+
     fn texture_thumb(&mut self, source: &Source) -> Option<egui::TextureHandle> {
         if self.thumbs_generation != self.mesh_generation {
             self.texture_thumbs.retain(|(s, _)| !matches!(s, Source::Model(_)));
@@ -9353,7 +9384,12 @@ impl UmberApp {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 3.0;
                                         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-                                        if let Some(tex) = self.texture_thumb(&t.src) {
+                                        // Rendered on a sphere, lit as the model is; the flat
+                                        // swatch until that's ready.
+                                        if let Some(tex) = self.material_preview(&t.src) {
+                                            ui.painter().rect_filled(rect, CornerRadius::same(10), pal().seg_bg);
+                                            egui::Image::new((tex.id(), rect.size())).paint_at(ui, rect);
+                                        } else if let Some(tex) = self.texture_thumb(&t.src) {
                                             egui::Image::new((tex.id(), rect.size())).corner_radius(10).paint_at(ui, rect);
                                         }
                                         let on = self.brush.texture.as_ref() == Some(&t.src);
@@ -9781,6 +9817,7 @@ impl eframe::App for UmberApp {
         self.settle_mask_mode();
         self.settle_decal();
         self.poll_high_poly(&ctx);
+        self.previews_this_frame = 0;
         if self.bake_pending && self.high_loading.is_none() && self.mesh.as_ref().is_some_and(|m| m.has_uvs) && self.renderer.mesh_draw(0).is_some() {
             self.bake_pending = false;
             self.bake_maps();
