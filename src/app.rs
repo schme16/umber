@@ -698,6 +698,8 @@ pub struct UmberApp {
     /// A wire being dragged from a node's output.
     graph_wire: Option<(usize, usize)>,
     graph_preview: Option<(graph::Graph, egui::TextureHandle)>,
+    /// Material graphs drawn on the GPU, for fills at full size.
+    graph_gpu: std::cell::RefCell<crate::graph_gpu::GraphGpu>,
     /// Your own materials (graphs saved by name), and the name being typed to save one.
     my_materials: Vec<library::Saved>,
     /// Shared materials dropped or opened, waiting on "Add to your materials?".
@@ -934,6 +936,7 @@ impl UmberApp {
             graph_open: false,
             graph_wire: None,
             graph_preview: None,
+            graph_gpu: Default::default(),
             my_materials: library::load(),
             offered_materials: Vec::new(),
             offered_ptex: Vec::new(),
@@ -3850,7 +3853,9 @@ impl UmberApp {
             Source::Pattern(p) => Ok(brush_texture::pattern(*p)),
             Source::Material(m) => Ok(materials::pixels(*m)),
             Source::Generated(g) => Ok(generators::pixels(g)),
-            Source::Graph(g) => Ok(g.render(512)),
+            // Drawn on the GPU at 2048, sharp up close; on the CPU at 512 if it can't be.
+            // UMBER_GRAPH_CPU=1 draws on the CPU, to compare.
+            Source::Graph(g) => Ok(if std::env::var_os("UMBER_GRAPH_CPU").is_some() { None } else { self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, g, 2048) }.unwrap_or_else(|| g.render(512))),
             Source::Model(i) => {
                 let img = self.mesh.as_ref().and_then(|m| m.materials.get(*i)).and_then(|m| m.base_color_texture.clone());
                 img.map(brush_texture::Pixels::from_image).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))

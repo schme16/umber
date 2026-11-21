@@ -121,7 +121,7 @@ impl BlendMode {
     }
 
     /// The same in GLSL, of vec3s `a` and `b`.
-    fn glsl(self, a: &str, b: &str) -> String {
+    pub(crate) fn glsl(self, a: &str, b: &str) -> String {
         match self {
             BlendMode::Multiply => format!("{a} * {b}"),
             BlendMode::Screen => format!("1.0 - (1.0 - {a}) * (1.0 - {b})"),
@@ -254,7 +254,7 @@ impl Node {
     }
 
     /// What an input reads with nothing plugged in.
-    fn default_input(&self, input: usize) -> Val {
+    pub(crate) fn default_input(&self, input: usize) -> Val {
         match (self, input) {
             (Node::Output, 0) => Val::C([0.6; 3]),
             (Node::Output, 1) => Val::V(0.6),
@@ -318,7 +318,7 @@ impl Default for Graph {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Val {
+pub(crate) enum Val {
     C([f32; 3]),
     V(f32),
 }
@@ -997,6 +997,9 @@ fn cells(p: Vec2, n: i32, seed: u32) -> (f32, f32, f32) {
 }
 
 #[cfg(test)]
+pub(crate) use new_node_tests::demos;
+
+#[cfg(test)]
 mod new_node_tests {
     use super::*;
 
@@ -1114,7 +1117,7 @@ mod new_node_tests {
 
 /// A direction for streaks near `degrees` that still tiles: its slope a ratio of small whole
 /// numbers (a, b), and how many times the line wraps across the square along it.
-fn streak_axis(degrees: f32) -> (Vec2, f32) {
+pub(crate) fn streak_axis(degrees: f32) -> (Vec2, f32) {
     let want = Vec2::from_angle(degrees.to_radians());
     let mut best = (Vec2::X, 1.0f32, -2.0f32);
     for a in -4i32..=4 {

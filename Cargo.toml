@@ -25,13 +25,12 @@ zip = { version = "9.8.0", default-features = false, features = ["deflate-flate2
 serde = { version = "1.0.229", features = ["derive"] }
 rustfft = "6"
 ab_glyph = "0.2"
+# Waits on wgpu's shader check, so a material graph that fails to compile falls back to the CPU.
+pollster = "1.0.3"
 
 # Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
 [target.'cfg(target_os = "linux")'.dependencies]
 octotablet = { version = "0.1.0", default-features = false, features = ["wayland-tablet-unstable-v2"] }
-
-[dev-dependencies]
-pollster = "1.0.3"
 
 # Dependencies (image decoding, wgpu, egui) run optimised even in debug builds, so opening a
 # model with big textures doesn't take seconds while working on Umber itself.

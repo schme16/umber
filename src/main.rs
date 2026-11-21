@@ -14,6 +14,7 @@ mod fbx;
 mod formats;
 mod generators;
 mod graph;
+mod graph_gpu;
 mod help;
 mod history;
 mod maps;
