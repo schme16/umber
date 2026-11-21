@@ -7086,6 +7086,7 @@ impl UmberApp {
     /// floor shadow and the turntable.
     fn light_popover(&mut self, ctx: &egui::Context, button: Rect) {
         let mut load = false;
+        let mut pick_env: Option<PathBuf> = None;
         let popover = egui::Area::new(egui::Id::unique("light_popover"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -7146,6 +7147,21 @@ impl UmberApp {
                             load = widgets::button(ui, "Load HDRI…", false, 30.0).clicked();
                         }
                     }
+                    // Ones that come with Umber, a tap away.
+                    if let Some(dir) = bundled_environments() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Or").color(TEXT_3));
+                            for (file, label, about) in [("studio.hdr", "Studio", "A photo studio: soft boxes, even light"), ("forest.hdr", "Forest", "Daylight through trees, green and dappled"), ("night.hdr", "Night", "A golf course under a moonless sky: dark, with distant lamps")] {
+                                let path = dir.join(file);
+                                let on = self.env_path.as_ref() == Some(&path);
+                                let mut lit = on;
+                                if widgets::chip(ui, label, &mut lit).on_hover_text(about).clicked() && !on {
+                                    pick_env = Some(path);
+                                }
+                            }
+                        });
+                    }
                     panel_divider(ui);
                     labelled_slider(ui, "Floor shadow", &mut self.shadow, 0.0..=1.0, w, pct);
                     ui.add_space(4.0);
@@ -7155,6 +7171,9 @@ impl UmberApp {
             });
         if load {
             self.open_environment();
+        }
+        if let Some(path) = pick_env {
+            self.load_environment(&path);
         }
         let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
         if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
@@ -8867,4 +8886,12 @@ fn fmt_count(n: usize) -> String {
         10_000..=999_999 => format!("{:.1}k", n as f32 / 1000.0),
         _ => format!("{:.2}M", n as f32 / 1_000_000.0),
     }
+}
+
+/// The HDR environments that come with Umber: beside the program, or the source tree's
+/// `assets/environments` when run from there.
+fn bundled_environments() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("environments")));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/environments");
+    beside.filter(|d| d.is_dir()).or_else(|| source.is_dir().then_some(source))
 }

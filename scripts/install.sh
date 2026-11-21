@@ -23,6 +23,8 @@ mv -f "$DEST/umber.new" "$DEST/umber"
 # The decal packs that come with Umber sit beside the program.
 rm -rf "$DEST/decals"
 cp -r assets/decals "$DEST/decals"
+rm -rf "$DEST/environments"
+cp -r assets/environments "$DEST/environments"
 
 cp assets/icon/umber.svg "$DEST/icons/umber.svg"
 mkdir -p "$THEME/scalable/apps"

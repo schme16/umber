@@ -18,6 +18,7 @@ mkdir -p "$DIR/usr/bin" "$DIR/usr/share/applications" "$DIR/usr/share/icons/hico
 cp target/release/umber "$DIR/usr/bin/umber"
 # The decal packs that come with Umber sit beside the program.
 cp -r assets/decals "$DIR/usr/bin/decals"
+cp -r assets/environments "$DIR/usr/bin/environments"
 rsvg-convert -w 256 -h 256 assets/icon/umber.svg -o "$DIR/usr/share/icons/hicolor/256x256/apps/umber.png"
 cp "$DIR/usr/share/icons/hicolor/256x256/apps/umber.png" "$DIR/umber.png"
 cp scripts/umber-mime.xml "$DIR/usr/share/mime/packages/umber.xml"
