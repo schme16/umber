@@ -32,7 +32,9 @@ enum Step {
     /// Every starter material's ball for the shelf, from cold.
     Previews,
     View { name: &'static str, orbit: bool },
-    Paint { name: &'static str, size: f32 },
+    /// A figure of eight with the brush at `size`; on the lowest paint layer with `under`
+    /// (others composited over it), else the selected one.
+    Paint { name: &'static str, size: f32, under: bool },
     /// A command, then frames until whatever it started has finished.
     Run { name: &'static str, cmd: Cmd },
     /// The view drawn again and again off screen, timed as a whole: what a frame costs the
@@ -103,18 +105,20 @@ impl Bench {
             View { name: "view_still", orbit: false },
             View { name: "view_turning", orbit: true },
             GpuView("gpu_view"),
-            Paint { name: "paint_2k", size: 64.0 },
-            Paint { name: "paint_2k_big_brush", size: 400.0 },
+            Paint { name: "paint_2k", size: 64.0, under: false },
+            Paint { name: "paint_2k_big_brush", size: 400.0, under: false },
             Run { name: "smart_material", cmd: Cmd::Smart(0) },
             View { name: "view_turning_smart", orbit: true },
             GpuComposite("gpu_composite_2k_smart"),
             Run { name: "fill_material_layer", cmd: Cmd::FillNewLayer },
             Run { name: "material_age_old", cmd: Cmd::MaterialAge(2) },
             Run { name: "material_wear_worn", cmd: Cmd::MaterialWear(2) },
-            Run { name: "texture_size_4k", cmd: Cmd::TextureSize(3) },
+            // UMBER_BENCH_8K=1: the "4K" steps at 8K instead (about 11 GB of video memory).
+            Run { name: "texture_size_4k", cmd: Cmd::TextureSize(if std::env::var_os("UMBER_BENCH_8K").is_some() { 4 } else { 3 }) },
             PaintLayers(8),
-            Paint { name: "paint_4k", size: 64.0 },
-            Paint { name: "paint_4k_big_brush", size: 400.0 },
+            Paint { name: "paint_4k", size: 64.0, under: false },
+            Paint { name: "paint_4k_big_brush", size: 400.0, under: false },
+            Paint { name: "paint_4k_under_others", size: 64.0, under: true },
             View { name: "view_turning_4k_layers", orbit: true },
             GpuComposite("gpu_composite_4k"),
             GpuView("gpu_view_4k_layers"),
@@ -261,11 +265,17 @@ impl Bench {
                     self.next(app);
                 }
             }
-            Step::Paint { name, size } => {
+            Step::Paint { name, size, under } => {
                 let (rect, _) = app.view;
                 if self.frames == 1 {
                     app.brush.size = *size;
                     app.tool = Tool::Brush;
+                    if *under
+                        && let Some(set) = app.sets.get_mut(app.active_set)
+                        && let Some(i) = set.layers.iter().position(|l| l.pixels.is_some())
+                    {
+                        set.selected = i;
+                    }
                 }
                 let c = rect.center();
                 let r = rect.width().min(rect.height()) * 0.22;

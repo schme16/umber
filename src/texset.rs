@@ -72,6 +72,8 @@ pub fn raise_limits(adapter: &wgpu::Adapter, limits: &mut wgpu::Limits) {
     }
     limits.max_color_attachment_bytes_per_sample = limits.max_color_attachment_bytes_per_sample.max(has.max_color_attachment_bytes_per_sample);
     limits.max_storage_textures_per_shader_stage = limits.max_storage_textures_per_shader_stage.max(has.max_storage_textures_per_shader_stage);
+    // Reading a whole 8K material map back takes a 512 MB buffer; WebGPU's default allows 256.
+    limits.max_buffer_size = limits.max_buffer_size.max(has.max_buffer_size);
 }
 /// Layer masks and selections: one channel, grey.
 pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -710,11 +712,96 @@ struct Outputs {
     extra_level0: wgpu::TextureView,
     effects_level0: wgpu::TextureView,
     aniso_level0: wgpu::TextureView,
-    /// Downsample passes: pipeline index, bind group, destination size.
-    mip_passes: Vec<(usize, wgpu::BindGroup, u32)>,
+    /// Downsample passes: pipeline index, bind groups for every tile and for the dirty ones,
+    /// destination level.
+    mip_passes: Vec<(usize, [wgpu::BindGroup; 2], u32)>,
     /// Alpha, effects and anisotropy are maps of their own, not the 1x1 stand-ins.
     extras: bool,
 }
+
+/// Which tiles a composite works on, for one set size: every tile, or those a stroke marked (and
+/// their neighbours, whose normals and mips they reach), listed on the GPU each frame. Each
+/// list comes with the indirect dispatch sizes for blending and resolving (a tile's 256 texels
+/// square) and for each mip level after.
+struct TileLists {
+    tiles_a_side: u32,
+    all: wgpu::Buffer,
+    all_args: wgpu::Buffer,
+    dirty: wgpu::Buffer,
+    dirty_args: wgpu::Buffer,
+    /// What the dirty list's dispatch sizes are reset to before listing: none of each.
+    dirty_reset: Vec<u32>,
+    /// Tiles a side and levels, for the listing pass.
+    info: wgpu::Buffer,
+    /// Each mip level's tile size in texels (level 1 up), as uniforms.
+    extents: Vec<wgpu::Buffer>,
+}
+
+impl TileLists {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
+        use wgpu::util::DeviceExt;
+        let n = (size / TILE).max(1);
+        let levels = 32 - size.leading_zeros();
+        let args = |count: u32| -> Vec<u32> {
+            (0..levels)
+                .flat_map(|l| {
+                    let ext = (TILE >> l).max(1);
+                    [ext.div_ceil(8), ext.div_ceil(8), count]
+                })
+                .collect()
+        };
+        let all: Vec<u32> = (0..n * n).map(|i| (i % n) | ((i / n) << 16)).collect();
+        let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let list_usage = wgpu::BufferUsages::STORAGE;
+        let args_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST;
+        Self {
+            tiles_a_side: n,
+            all: init("all tiles", bytemuck::cast_slice(&all), list_usage),
+            all_args: init("all tiles dispatch", bytemuck::cast_slice(&args(n * n)), args_usage),
+            dirty: init("dirty tiles", bytemuck::cast_slice(&vec![0u32; (n * n) as usize]), list_usage),
+            dirty_args: init("dirty tiles dispatch", bytemuck::cast_slice(&args(0)), args_usage),
+            dirty_reset: args(0),
+            info: init("tile list info", bytemuck::cast_slice(&[n, levels, 0, 0]), wgpu::BufferUsages::UNIFORM),
+            extents: (1..levels).map(|l| init("mip tile size", bytemuck::cast_slice(&[(TILE >> l).max(1), l, 0, 0]), wgpu::BufferUsages::UNIFORM)).collect(),
+        }
+    }
+}
+
+/// Lists the tiles a stroke marked, with their neighbours, and counts them into each dispatch.
+const COMPACT_SHADER: &str = r#"
+@group(0) @binding(0) var<storage, read> marks: array<u32>;
+@group(0) @binding(1) var<storage, read_write> list: array<u32>;
+@group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(3) var<uniform> info: vec4<u32>;
+
+@compute @workgroup_size(64)
+fn compact(@builtin(global_invocation_id) g: vec3<u32>) {
+    let n = info.x;
+    if (g.x >= n * n) {
+        return;
+    }
+    let x = i32(g.x % n);
+    let y = i32(g.x / n);
+    var hit = false;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let xx = x + dx;
+            let yy = y + dy;
+            if (xx >= 0 && yy >= 0 && xx < i32(n) && yy < i32(n) && marks[u32(yy) * n + u32(xx)] != 0u) {
+                hit = true;
+            }
+        }
+    }
+    if (!hit) {
+        return;
+    }
+    let k = atomicAdd(&args[2], 1u);
+    list[k] = u32(x) | (u32(y) << 16u);
+    for (var l = 1u; l < info.y; l++) {
+        atomicAdd(&args[l * 3u + 2u], 1u);
+    }
+}
+"#;
 
 /// A set's maps, to read back away from the set (on a worker).
 pub struct SetTextures {
@@ -904,6 +991,15 @@ pub struct Compositor {
     kept: std::collections::HashMap<u32, Kept>,
     /// Whether the last composite blended only the top layer.
     pub only_top: bool,
+    /// Whether it worked only on the tiles a stroke reached.
+    pub only_tiles: bool,
+    /// While a stroke paints: the size of the set it paints and the tiles it marked since the
+    /// last composite (see [`crate::brush::BrushEngine::frame_marks`]), so only those (and
+    /// their neighbours) are composited again.
+    pub painting: Option<(u32, wgpu::Buffer)>,
+    /// Lists of tiles to work on, for each set size.
+    tile_lists: std::cell::RefCell<std::collections::HashMap<u32, Rc<TileLists>>>,
+    compact: wgpu::ComputePipeline,
     /// For folders that blend as one: colour, material and coverage, a pair per set size.
     group_accum: std::collections::HashMap<u32, [(View, View, View, View, View, View); 2]>,
     /// Stand-ins for the coverage a folder being built reads and writes.
@@ -1062,6 +1158,13 @@ impl Compositor {
             neutral,
             kept: Default::default(),
             only_top: false,
+            only_tiles: false,
+            painting: None,
+            tile_lists: Default::default(),
+            compact: {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile list"), source: wgpu::ShaderSource::Wgsl(COMPACT_SHADER.into()) });
+                pipeline(&module, "compact")
+            },
             group_accum: Default::default(),
             no_cov_read: layer_texture(device, "no folder coverage", ACCUM_FORMAT, 1).create_view(&Default::default()),
             no_cov_write: layer_texture(device, "no folder coverage out", ACCUM_FORMAT, 1).create_view(&Default::default()),
@@ -1165,18 +1268,24 @@ impl Compositor {
             t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() })
         };
 
+        let tl = self.tile_lists(device, size);
         let mut mip_passes = Vec::new();
         for (kind, tex) in [(0usize, &color), (1, &mat), (2, &normal), (3, &extra), (3, &effects), (3, &aniso)] {
             for l in 1..tex.mip_level_count() {
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("mip"),
-                    layout: &self.mips[kind].get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&level(tex, l - 1)) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&level(tex, l)) },
-                    ],
-                });
-                mip_passes.push((kind, bg, (size >> l).max(1)));
+                let (from, to) = (level(tex, l - 1), level(tex, l));
+                let bg = |list: &wgpu::Buffer| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("mip"),
+                        layout: &self.mips[kind].get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&from) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&to) },
+                            wgpu::BindGroupEntry { binding: 2, resource: list.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: tl.extents[l as usize - 1].as_entire_binding() },
+                        ],
+                    })
+                };
+                mip_passes.push((kind, [bg(&tl.all), bg(&tl.dirty)], l));
             }
         }
 
@@ -1379,6 +1488,10 @@ impl Compositor {
         moved
     }
 
+    fn tile_lists(&self, device: &wgpu::Device, size: u32) -> Rc<TileLists> {
+        self.tile_lists.borrow_mut().entry(size).or_insert_with(|| Rc::new(TileLists::new(device, size))).clone()
+    }
+
     /// Let go of the accumulators for set sizes no longer in use (after changing the texture
     /// size, the old size's are 640 MB at 4K).
     pub fn keep_sizes(&mut self, sizes: impl Iterator<Item = u32>) {
@@ -1448,12 +1561,19 @@ impl Compositor {
         }
         // While a stroke paints that layer and nothing else changed, the stack under it is
         // still whole in the other accumulator from last time, so only the top is blended again.
-        let only_top = set.dirty
+        // A stroke's pixels are all that changed, and the accumulators hold this stack from the
+        // last composite.
+        let painting_kept = set.dirty
             && set.painted.is_some()
-            && set.painted == top_layer
             && set.composited.as_ref().is_some_and(|c| same_stack(c, &set.layers))
-            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.layer == top_layer && k.extras == stack_extras);
+            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.extras == stack_extras);
+        let only_top = painting_kept && set.painted == top_layer && self.kept.get(&set.size).is_some_and(|k| k.layer == top_layer);
         self.only_top = only_top;
+        // And only where the stroke reached since the last composite.
+        let marks = self.painting.as_ref().filter(|(n, _)| painting_kept && *n == set.size).map(|(_, b)| b.clone());
+        self.only_tiles = marks.is_some();
+        let tl = self.tile_lists(device, set.size);
+        let (list, args) = if marks.is_some() { (&tl.dirty, &tl.dirty_args) } else { (&tl.all, &tl.all_args) };
         let stack_bit = if stack_extras { 2 } else { 0 };
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool| {
             let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
@@ -1611,6 +1731,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 30, resource: view(aniso) },
                     wgpu::BindGroupEntry { binding: 31, resource: view(src.4) },
                     wgpu::BindGroupEntry { binding: 32, resource: view(dst.4) },
+                    wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                 ],
             }));
         }
@@ -1637,6 +1758,7 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 33, resource: view(last_extras.2) },
                 wgpu::BindGroupEntry { binding: 34, resource: view(&out.aniso_level0) },
                 wgpu::BindGroupEntry { binding: 9, resource: self.resolve_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: view(&out.color_level0) },
                 wgpu::BindGroupEntry { binding: 11, resource: view(&out.mat_level0) },
                 wgpu::BindGroupEntry { binding: 12, resource: view(&out.normal_level0) },
@@ -1656,8 +1778,28 @@ impl Compositor {
             ],
         });
 
-        let groups_of = |n: u32| n.div_ceil(8);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("composite") });
+        if let Some(marks) = &marks {
+            // List the marked tiles and their neighbours, then clear the marks for next time.
+            queue.write_buffer(&tl.dirty_args, 0, bytemuck::cast_slice(&tl.dirty_reset));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tile list"),
+                layout: &self.compact.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: marks.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: tl.dirty.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: tl.dirty_args.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: tl.info.as_entire_binding() },
+                ],
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tile list"), timestamp_writes: None });
+                pass.set_pipeline(&self.compact);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups((tl.tiles_a_side * tl.tiles_a_side).div_ceil(64), 1, 1);
+            }
+            enc.clear_buffer(marks, 0, None);
+        }
         let timer = crate::stats::timestamps("Compositing layers");
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1669,15 +1811,15 @@ impl Compositor {
             let from = if only_top { groups.len() - 1 } else { 0 };
             for g in &groups[from..] {
                 pass.set_bind_group(0, g, &[]);
-                pass.dispatch_workgroups(groups_of(size), groups_of(size), 1);
+                pass.dispatch_workgroups_indirect(args, 0);
             }
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &resolve_group, &[]);
-            pass.dispatch_workgroups(groups_of(size), groups_of(size), 1);
-            for (kind, bg, size) in &out.mip_passes {
+            pass.dispatch_workgroups_indirect(args, 0);
+            for (kind, bgs, level) in &out.mip_passes {
                 pass.set_pipeline(&self.mips[*kind]);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(groups_of(*size), groups_of(*size), 1);
+                pass.set_bind_group(0, &bgs[marks.is_some() as usize], &[]);
+                pass.dispatch_workgroups_indirect(args, *level as u64 * 12);
             }
         }
         queue.submit([enc.finish()]);
@@ -1709,6 +1851,10 @@ fn mip_shader(format: &str, mode: &str) -> String {
         r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var dst: texture_storage_2d<{format}, write>;
+// The tiles to work on (as the composite's); how many texels a tile is at this level (at least
+// one: past level 8 several tiles share a texel), and the level.
+@group(0) @binding(2) var<storage, read> work_tiles: array<u32>;
+@group(0) @binding(3) var<uniform> extent: vec4<u32>;
 
 fn load(p: vec2<u32>, sd: vec2<u32>) -> vec4<f32> {{
     let c = textureLoad(src, vec2<i32>(min(p, sd - vec2<u32>(1u))), 0);
@@ -1716,15 +1862,21 @@ fn load(p: vec2<u32>, sd: vec2<u32>) -> vec4<f32> {{
 }}
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
+    let e = extent.x;
+    if (g.x >= e || g.y >= e) {{
+        return;
+    }}
+    let t = work_tiles[g.z];
+    let at = ((vec2<u32>(t & 0xffffu, t >> 16u) * 256u) >> vec2<u32>(extent.y)) + g.xy;
     let d = textureDimensions(dst);
-    if (gid.x >= d.x || gid.y >= d.y) {{
+    if (at.x >= d.x || at.y >= d.y) {{
         return;
     }}
     let sd = textureDimensions(src);
-    let b = gid.xy * 2u;
+    let b = at * 2u;
     let s = (load(b, sd) + load(b + vec2<u32>(1u, 0u), sd) + load(b + vec2<u32>(0u, 1u), sd) + load(b + vec2<u32>(1u, 1u), sd)) * 0.25;
-    textureStore(dst, vec2<i32>(gid.xy), {encode});
+    textureStore(dst, vec2<i32>(at), {encode});
 }}
 "#
     )
@@ -1740,9 +1892,18 @@ pub struct TileSnapshot {
     /// Where the saved texels are: in video memory for a frame or two, on their way out, then
     /// in main memory.
     saved: Saved,
-    /// Bytes of texels saved, before packing (each target's tiles one after another).
+    /// Where each target's tiles start in the saved bytes, and how long they run. Each starts
+    /// on a multiple of the biggest tile, so no tile crosses the edge of a buffer.
+    sections: Vec<(u64, u64)>,
+    /// Bytes of texels saved, with the gaps between sections, before packing.
     raw: u64,
 }
+
+/// The biggest tile there is (256 square, 8 bytes a texel), which every section starts on a
+/// multiple of; the buffers saved tiles go through are multiples of it.
+const TILE_ALIGN: u64 = (TILE * TILE * 8) as u64;
+/// Video memory for saved tiles comes in buffers this big, under any GPU's biggest buffer.
+const GPU_CHUNK: u64 = 64 << 20;
 
 /// Undo keeps its tiles in main memory, packed, so a long session's history takes no video
 /// memory. A stroke's tiles are first copied into video memory (quick to make room for), then,
@@ -1751,13 +1912,18 @@ pub struct TileSnapshot {
 /// they're packed the step can still be undone, straight from whichever buffer they're in.
 enum Saved {
     /// In video memory, waiting for buffers the CPU can read (coming from a worker).
-    Gpu { buffer: wgpu::Buffer, host: Option<std::sync::mpsc::Receiver<Vec<wgpu::Buffer>>> },
+    Gpu { chunks: Vec<wgpu::Buffer>, host: Option<std::sync::mpsc::Receiver<Vec<wgpu::Buffer>>> },
     /// Copied into `chunks` (one after another), waiting for the GPU to finish: how many have.
     Reading { pool: Pool, chunks: Vec<wgpu::Buffer>, ready: std::sync::Arc<std::sync::atomic::AtomicUsize> },
     /// Being packed on a worker.
     Packing(std::sync::mpsc::Receiver<Vec<Vec<u8>>>),
     /// Each target's tiles, packed.
     Packed(Vec<Vec<u8>>),
+}
+
+/// A buffer `chunk` bytes a piece holding byte `at`, and where in it.
+fn in_chunk(at: u64, chunk: u64) -> (usize, u64) {
+    ((at / chunk) as usize, at % chunk)
 }
 
 impl TileSnapshot {
@@ -1790,31 +1956,41 @@ impl TileSnapshot {
         targets: Vec<(wgpu::Texture, u32)>,
         tiles: Vec<[u32; 2]>,
     ) -> Self {
-        let raw: u64 = targets.iter().map(|(_, bpp)| (TILE * TILE * bpp) as u64 * tiles.len() as u64).sum();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("undo tiles"),
-            size: raw.max(4),
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut at = 0;
-        for (tex, (_, bpp)) in sources.iter().zip(&targets) {
+        let mut sections = Vec::with_capacity(targets.len());
+        let mut raw = 0;
+        for (_, bpp) in &targets {
+            let len = (TILE * TILE * bpp) as u64 * tiles.len() as u64;
+            sections.push((raw, len));
+            raw = (raw + len).div_ceil(TILE_ALIGN) * TILE_ALIGN;
+        }
+        let raw = raw.max(4);
+        let chunks: Vec<wgpu::Buffer> = (0..raw.div_ceil(GPU_CHUNK))
+            .map(|k| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("undo tiles"),
+                    size: (raw - k * GPU_CHUNK).min(GPU_CHUNK),
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        for ((tex, (_, bpp)), (start, _)) in sources.iter().zip(&targets).zip(&sections) {
             let tile_bytes = (TILE * TILE * bpp) as u64;
-            for t in &tiles {
-                enc.copy_texture_to_buffer(tile_copy(tex, *t), tile_buffer(&buffer, at, *bpp), tile_extent());
-                at += tile_bytes;
+            for (k, t) in tiles.iter().enumerate() {
+                let (c, at) = in_chunk(start + k as u64 * tile_bytes, GPU_CHUNK);
+                enc.copy_texture_to_buffer(tile_copy(tex, *t), tile_buffer(&chunks[c], at, *bpp), tile_extent());
             }
         }
-        Self { targets, tiles, saved: Saved::Gpu { buffer, host: None }, raw }
+        Self { targets, tiles, saved: Saved::Gpu { chunks, host: None }, sections, raw }
     }
 
-    /// Move along: get a buffer the CPU can read (kept, or made on a worker), copy the tiles
-    /// into it, hand them to a worker to pack once the GPU's done, and take them packed.
+    /// Move along: get buffers the CPU can read (kept, or made on a worker), copy the tiles
+    /// into them, hand them to a worker to pack once the GPU's done, and take them packed.
     /// Cheap; call it every frame.
     pub fn settle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let raw = self.raw.max(4);
+        let raw = self.raw;
         match &mut self.saved {
-            Saved::Gpu { buffer, host } => {
+            Saved::Gpu { chunks: gpu, host } => {
                 let n = raw.div_ceil(READBACK_CHUNK) as usize;
                 let pool = READBACK_POOL.with(Pool::clone);
                 let chunks = match host {
@@ -1829,10 +2005,13 @@ impl TileSnapshot {
                     None => {
                         // Kept ones, and a worker makes the rest a chunk at a time (making one
                         // holds up the GPU's queue for the moment it takes).
-                        let mut chunks = pool.lock().map(|mut kept| {
-                            let k = kept.len().saturating_sub(n);
-                            kept.split_off(k)
-                        }).unwrap_or_default();
+                        let mut chunks = pool
+                            .lock()
+                            .map(|mut kept| {
+                                let k = kept.len().saturating_sub(n);
+                                kept.split_off(k)
+                            })
+                            .unwrap_or_default();
                         if chunks.len() < n {
                             let (tx, rx) = std::sync::mpsc::channel();
                             let device = device.clone();
@@ -1851,7 +2030,8 @@ impl TileSnapshot {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("undo tiles out") });
                 for (i, chunk) in chunks.iter().enumerate() {
                     let at = i as u64 * READBACK_CHUNK;
-                    enc.copy_buffer_to_buffer(buffer, at, chunk, 0, (raw - at).min(READBACK_CHUNK));
+                    let (c, from) = in_chunk(at, GPU_CHUNK);
+                    enc.copy_buffer_to_buffer(&gpu[c], from, chunk, 0, (raw - at).min(READBACK_CHUNK));
                 }
                 queue.submit([enc.finish()]);
                 let ready = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1869,19 +2049,11 @@ impl TileSnapshot {
             }
             Saved::Reading { pool, chunks, ready } if ready.load(std::sync::atomic::Ordering::Acquire) == chunks.len() => {
                 let (pool, chunks) = (pool.clone(), chunks.clone());
-                let lengths = self.target_lengths();
+                let sections = self.sections.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     let data = read_chunks(&pool, chunks, raw);
-                    let mut at = 0;
-                    let packed = lengths
-                        .iter()
-                        .map(|n| {
-                            let part = lz4_flex::compress_prepend_size(&data[at..at + n]);
-                            at += n;
-                            part
-                        })
-                        .collect();
+                    let packed = sections.iter().map(|&(at, len)| lz4_flex::compress_prepend_size(&data[at as usize..(at + len) as usize])).collect();
                     let _ = tx.send(packed);
                 });
                 self.saved = Saved::Packing(rx);
@@ -1895,40 +2067,29 @@ impl TileSnapshot {
         }
     }
 
-    /// Bytes of each target's tiles, unpacked.
-    fn target_lengths(&self) -> Vec<usize> {
-        self.targets.iter().map(|(_, bpp)| (TILE * TILE * bpp) as usize * self.tiles.len()).collect()
-    }
-
-    /// Where the tiles are now, to copy back from: a buffer on the GPU (`Ok`), or their texels
-    /// (waiting for the GPU or the worker if they're on their way).
-    fn take(self, device: &wgpu::Device) -> Result<wgpu::Buffer, Vec<u8>> {
-        let lengths = self.target_lengths();
-        let raw = self.raw.max(4);
+    /// Where the tiles are now, to copy back from: buffers on the GPU (`Ok`), or the saved
+    /// bytes, gaps and all (waiting for the GPU or the worker if they're on their way).
+    fn take(self, device: &wgpu::Device) -> Result<Vec<wgpu::Buffer>, Vec<u8>> {
+        let raw = self.raw;
         let packed = match self.saved {
-            Saved::Gpu { buffer, .. } => return Ok(buffer),
+            Saved::Gpu { chunks, .. } => return Ok(chunks),
             Saved::Reading { pool, chunks, ready } => {
                 while ready.load(std::sync::atomic::Ordering::Acquire) < chunks.len() {
                     if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
                         log::error!("waiting for undo tiles failed: {e}");
-                        return Err(vec![0; self.raw as usize]);
+                        return Err(vec![0; raw as usize]);
                     }
                 }
-                let mut out = read_chunks(&pool, chunks, raw);
-                out.truncate(self.raw as usize);
-                return Err(out);
+                return Err(read_chunks(&pool, chunks, raw));
             }
             Saved::Packing(rx) => rx.recv().unwrap_or_default(),
             Saved::Packed(p) => p,
         };
-        let mut out = Vec::with_capacity(self.raw as usize);
-        for (i, n) in lengths.iter().enumerate() {
+        let mut out = vec![0u8; raw as usize];
+        for (i, &(at, len)) in self.sections.iter().enumerate() {
             match packed.get(i).map(|p| lz4_flex::decompress_size_prepended(p)) {
-                Some(Ok(d)) if d.len() == *n => out.extend_from_slice(&d),
-                _ => {
-                    log::error!("unpacking undo tiles failed");
-                    out.resize(out.len() + n, 0);
-                }
+                Some(Ok(d)) if d.len() as u64 == len => out[at as usize..(at + len) as usize].copy_from_slice(&d),
+                _ => log::error!("unpacking undo tiles failed"),
             }
         }
         Err(out)
@@ -1940,32 +2101,34 @@ impl TileSnapshot {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tile restore") });
         let targets = self.targets.clone();
         let tiles = self.tiles.clone();
+        let sections = self.sections.clone();
         let sources: Vec<wgpu::Texture> = targets.iter().map(|(t, _)| t.clone()).collect();
         let current = Self::encode_capture(device, &mut enc, &sources.iter().collect::<Vec<_>>(), targets.clone(), tiles.clone());
-        let raw = self.raw.max(4);
         // Copied in after the capture above, in the same submit.
         let from = match self.take(device) {
-            Ok(buffer) => buffer,
-            Err(texels) => {
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("undo tiles back"),
-                    size: raw,
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: true,
-                });
-                if let Ok(mut view) = staging.slice(..).get_mapped_range_mut() {
-                    view.slice(..texels.len()).copy_from_slice(&texels);
-                }
-                staging.unmap();
-                staging
-            }
+            Ok(chunks) => chunks,
+            Err(bytes) => bytes
+                .chunks(GPU_CHUNK as usize)
+                .map(|part| {
+                    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("undo tiles back"),
+                        size: part.len() as u64,
+                        usage: wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: true,
+                    });
+                    if let Ok(mut view) = staging.slice(..).get_mapped_range_mut() {
+                        view.slice(..part.len()).copy_from_slice(part);
+                    }
+                    staging.unmap();
+                    staging
+                })
+                .collect(),
         };
-        let mut at = 0;
-        for (tex, bpp) in &targets {
+        for ((tex, bpp), (start, _)) in targets.iter().zip(&sections) {
             let tile_bytes = (TILE * TILE * bpp) as u64;
-            for t in &tiles {
-                enc.copy_buffer_to_texture(tile_buffer(&from, at, *bpp), tile_copy(tex, *t), tile_extent());
-                at += tile_bytes;
+            for (k, t) in tiles.iter().enumerate() {
+                let (c, at) = in_chunk(start + k as u64 * tile_bytes, GPU_CHUNK);
+                enc.copy_buffer_to_texture(tile_buffer(&from[c], at, *bpp), tile_copy(tex, *t), tile_extent());
             }
         }
         queue.submit([enc.finish()]);
@@ -2260,6 +2423,16 @@ pub(crate) mod tests {
     use super::*;
     pub(crate) use super::read_texel;
 
+    pub(crate) fn read_buffer(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer) -> Vec<u8> {
+        let out = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: b.size(), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(b, 0, &out, 0, b.size());
+        queue.submit([enc.finish()]);
+        out.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        out.slice(..).get_mapped_range().expect("mapped").to_vec()
+    }
+
     pub(crate) fn gpu() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("a GPU adapter");
@@ -2520,6 +2693,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// Painting a layer under others composites only the tiles the stroke marked (and their
+    /// neighbours), and every map at every level comes out as compositing all of it would.
+    #[test]
+    fn compositing_only_marked_tiles_matches_a_full_composite() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 1024;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), n);
+        let paint = Layer::paint(&device, "p", n);
+        let px = paint.pixels.clone().unwrap();
+        let mut above = Layer::fill("above", fill(Color32::from_rgb(40, 160, 90)));
+        above.blend = BlendMode::Multiply;
+        above.opacity = 0.6;
+        set.layers = vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), paint, above];
+        comp.update(&device, &queue, &mut set);
+        // Tile (1, 2) painted: a red square with bumps in it.
+        let tiles = (n / TILE) as usize;
+        let marks = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (tiles * tiles * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let mut flags = vec![0u32; tiles * tiles];
+        flags[2 * tiles + 1] = 1;
+        queue.write_buffer(&marks, 0, bytemuck::cast_slice(&flags));
+        let red: Vec<u8> = (0..TILE * TILE).flat_map(|i| [220, 10, 10, if i % 7 == 0 { 255 } else { 180 }]).collect();
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE * 4), rows_per_image: Some(TILE) };
+        queue.write_texture(tile_copy(&px.color, [1, 2]), &red, layout, tile_extent());
+        let one = half::f16::from_f32(1.0).to_bits().to_le_bytes();
+        let bumps: Vec<u8> = (0..TILE * TILE).flat_map(|i| {
+            let h = half::f16::from_f32(if (i / 16) % 2 == 0 { 0.8 } else { 0.4 }).to_bits().to_le_bytes();
+            [one, one, h, one].concat()
+        }).collect();
+        queue.write_texture(tile_copy(&px.mat, [1, 2]), &bumps, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE * 8), rows_per_image: Some(TILE) }, tile_extent());
+        queue.write_texture(tile_copy(&px.cov, [1, 2]), &[255u8; (TILE * TILE * 4) as usize], layout, tile_extent());
+        set.paint_touch(1);
+        comp.painting = Some((n, marks.clone()));
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.only_tiles && !comp.only_top, "only the marked tiles, under another layer");
+        let read_all = |set: &TextureSet| -> Vec<Vec<u8>> {
+            let [c, m, nm] = set.output_textures();
+            (0..c.mip_level_count()).flat_map(|l| [read_level(&device, &queue, c, l, 4).1, read_level(&device, &queue, m, l, 8).1, read_level(&device, &queue, nm, l, 4).1]).collect()
+        };
+        let quick = read_all(&set);
+        let cleared: Vec<u32> = bytemuck::cast_slice(&read_buffer(&device, &queue, &marks)).to_vec();
+        assert!(cleared.iter().all(|&f| f == 0), "marks cleared for next time");
+        comp.painting = None;
+        set.touch();
+        comp.update(&device, &queue, &mut set);
+        assert!(!comp.only_tiles);
+        let full = read_all(&set);
+        for (i, (q, f)) in quick.iter().zip(&full).enumerate() {
+            assert!(q == f, "map {i} (level {}) differs", i / 3);
+        }
+        assert_ne!(quick[0][((2 * TILE + 5) * n + TILE + 5) as usize * 4], quick[0][5 * 4], "the paint shows");
+    }
+
     /// Undo tiles leave video memory, packed small in main memory, and still undo once packed;
     /// the buffer they left through is used again.
     #[test]
@@ -2530,7 +2756,7 @@ pub(crate) mod tests {
         let at = |x, y| read_texel(&device, &queue, &pixels.color, x, y, 4)[0];
         let mut before = TileSnapshot::capture(&device, &queue, pixels.targets(), vec![tile]);
         let raw = before.bytes();
-        assert_eq!(raw, (TILE * TILE * (4 + 8 + 4)) as u64, "colour, material and coverage");
+        assert_eq!(raw, 3 * TILE_ALIGN, "colour, material and coverage, each from a multiple of the biggest tile");
         let started = std::time::Instant::now();
         while !matches!(before.saved, Saved::Packed(_)) {
             device.poll(wgpu::PollType::Poll).unwrap();
@@ -2583,6 +2809,43 @@ pub(crate) mod tests {
         assert_eq!(read_texel(&device, &queue, &b_copy, 5, 5, 4)[0], 0, "the other still waits");
         assert_eq!(copy_deferred(&device, &queue, 1), 0, "one at least, whatever the budget");
         assert_eq!(read_texel(&device, &queue, &b_copy, 5, 5, 4)[0], 20);
+    }
+
+    /// A whole layer's worth of tiles, more than one buffer of video memory holds, undoes from
+    /// video memory and from main memory alike.
+    #[test]
+    fn big_snapshots_span_buffers() {
+        let (device, queue) = gpu();
+        let n = 2048;
+        let pixels = PaintPixels::new(&device, n);
+        pixels.ensure_extras(&device);
+        let all: Vec<[u32; 2]> = (0..n / TILE).flat_map(|y| (0..n / TILE).map(move |x| [x, y])).collect();
+        let fill = |v: u8| {
+            for (tex, bpp) in pixels.textures() {
+                write_full(&queue, tex, &vec![v; (n * n * bpp) as usize], bpp);
+            }
+        };
+        let last = |snap_check: &str| {
+            for (tex, bpp) in pixels.textures() {
+                assert_eq!(read_texel(&device, &queue, tex, n - 1, n - 1, bpp)[0], 7, "{snap_check}: {:?}", tex.format());
+            }
+        };
+        fill(7);
+        let snap = TileSnapshot::capture(&device, &queue, pixels.targets(), all.clone());
+        assert!(snap.raw > GPU_CHUNK, "more than one buffer");
+        fill(99);
+        let mut redo = snap.restore(&device, &queue);
+        last("from video memory");
+        let started = std::time::Instant::now();
+        while !matches!(redo.saved, Saved::Packed(_)) {
+            device.poll(wgpu::PollType::Poll).unwrap();
+            redo.settle(&device, &queue);
+            assert!(started.elapsed().as_secs() < 20, "packed in time");
+        }
+        let undo = redo.restore(&device, &queue);
+        assert_eq!(read_texel(&device, &queue, &pixels.extras().unwrap().aniso, n - 1, n - 1, 4)[0], 99, "redo from main memory");
+        undo.restore(&device, &queue);
+        last("undo again");
     }
 
     #[test]

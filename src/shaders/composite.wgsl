@@ -105,8 +105,18 @@ fn blend(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     }
 }
 
+// The tiles to work on, each 256 texels square, packed x | y << 16: every tile, or only those
+// a stroke reached this frame (and their neighbours). Dispatched 32 x 32 workgroups a tile.
+@group(0) @binding(40) var<storage, read> work_tiles: array<u32>;
+
+fn work_texel(g: vec3<u32>) -> vec2<u32> {
+    let t = work_tiles[g.z];
+    return vec2<u32>(t & 0xffffu, t >> 16u) * 256u + g.xy;
+}
+
 @compute @workgroup_size(8, 8)
-fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
+    let gid = vec3<u32>(work_texel(g), 0u);
     let dims = textureDimensions(dst_color);
     if (gid.x >= dims.x || gid.y >= dims.y) {
         return;
@@ -310,7 +320,8 @@ fn height_at(c: vec2<i32>, dims: vec2<i32>) -> f32 {
 }
 
 @compute @workgroup_size(8, 8)
-fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
+    let gid = vec3<u32>(work_texel(g), 0u);
     let udims = textureDimensions(out_color);
     if (gid.x >= udims.x || gid.y >= udims.y) {
         return;

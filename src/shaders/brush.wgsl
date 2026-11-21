@@ -72,6 +72,8 @@ const TILE: u32 = 256u;
 // Anisotropy, its grain's direction as a doubled angle, and its coverage, likewise.
 @group(0) @binding(18) var base_aniso: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> tiles: array<atomic<u32>>;
+// The same, since the compositor last looked: it composites only these (and their neighbours).
+@group(0) @binding(19) var<storage, read_write> frame_tiles: array<atomic<u32>>;
 @group(0) @binding(8) var brush_colour: texture_2d<f32>;
 @group(0) @binding(9) var brush_height: texture_2d<f32>;
 @group(0) @binding(10) var brush_sampler: sampler;
@@ -449,6 +451,7 @@ fn mark_tile(texel: vec2<i32>) {
     let n = textureDimensions(stroke).x / TILE;
     let t = vec2<u32>(texel) / TILE;
     atomicStore(&tiles[t.y * n + t.x], 1u);
+    atomicStore(&frame_tiles[t.y * n + t.x], 1u);
 }
 
 struct LayerOut {

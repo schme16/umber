@@ -8,6 +8,7 @@
 # of milliseconds and the numbers would mostly be that. The window opens for about a minute;
 # the benchmark feeds its own pointer events to the app, so the mouse is left alone.
 # HIDDEN=1 runs it on Xvfb instead, where only the gpu_* numbers can be trusted.
+# UMBER_BENCH_8K=1 runs the 4K steps at 8K (about 11 GB of video memory).
 #
 # Release build, fresh preferences, output to target/bench/<date>.json unless given.
 set -euo pipefail

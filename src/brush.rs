@@ -26,6 +26,8 @@ fn tile_count(size: u32) -> usize {
 struct Sized {
     size: u32,
     tiles: wgpu::Buffer,
+    /// Tiles marked since the compositor last looked (see [`BrushEngine::frame_marks`]).
+    frame_tiles: wgpu::Buffer,
     tiles_read: wgpu::Buffer,
     stroke_view: wgpu::TextureView,
     /// The painted textures as they were when the stroke started: colour (or mask), material,
@@ -43,6 +45,7 @@ impl Sized {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (tile_count(size) * 4) as u64, usage, mapped_at_creation: false })
         };
         let tiles = buffer("stroke tiles", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        let frame_tiles = buffer("stroke tiles this frame", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         let tiles_read = buffer("stroke tiles readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let texture = |label, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -59,7 +62,7 @@ impl Sized {
         let stroke = texture("stroke", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
         let [cf, mf, vf, ..] = texset::PAINT_FORMATS;
         let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf)].map(|(label, format)| base_texture(device, size, label, format));
-        Self { size, tiles, tiles_read, stroke_view: stroke.create_view(&Default::default()), base, base_extras: None, base_mask: None }
+        Self { size, tiles, frame_tiles, tiles_read, stroke_view: stroke.create_view(&Default::default()), base, base_extras: None, base_mask: None }
     }
 
     /// The stroke's copy of alpha, effects and anisotropy, made the first time it's needed.
@@ -297,6 +300,8 @@ pub struct BrushEngine {
     /// Clamped at the edges, for decals.
     edge_sampler: wgpu::Sampler,
     active: Option<Active>,
+    /// The next composite should cover the whole set (a stroke just started, or was put back).
+    whole_next: bool,
     /// Where strokes can reach (see [`BrushEngine::set_selection`]).
     selection: Option<wgpu::TextureView>,
     /// The picture cloning and smudging paint from.
@@ -371,6 +376,7 @@ impl BrushEngine {
                 tex(5),
                 tex(6),
                 storage_buffer(7, false),
+                storage_buffer(19, false),
                 filterable(8),
                 filterable(9),
                 wgpu::BindGroupLayoutEntry {
@@ -523,6 +529,7 @@ impl BrushEngine {
             sampler,
             edge_sampler,
             active: None,
+            whole_next: true,
             stroke_way: [0.0; 2],
             stroke_from: None,
         }
@@ -608,6 +615,8 @@ impl BrushEngine {
             ..Default::default()
         });
         queue.write_buffer(&self.sized.tiles, 0, &vec![0u8; tile_count(size) * 4]);
+        queue.write_buffer(&self.sized.frame_tiles, 0, &vec![0u8; tile_count(size) * 4]);
+        self.whole_next = true;
         queue.submit([enc.finish()]);
         let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
         self.active = Some(Active { mask, extras, targets, views });
@@ -620,6 +629,8 @@ impl BrushEngine {
     /// has been.
     pub fn restart(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let Some(active) = &self.active else { return };
+        // Everywhere it had painted changes back, not just this frame's tiles.
+        self.whole_next = true;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke restart") });
         for ((tex, _), base) in active.targets.iter().zip(self.sized.bases(active.targets.len(), active.mask)) {
             enc.copy_texture_to_texture(base.as_image_copy(), tex.as_image_copy(), tex.size());
@@ -766,6 +777,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(base_extra(1)) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(base_extra(2)) },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: self.sized.frame_tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.sampler) },
@@ -829,6 +841,17 @@ impl BrushEngine {
             }
             queue.submit([enc.finish()]);
         }
+    }
+
+    /// While a stroke is painting: the size of what it paints and the tiles it has marked since
+    /// this was last asked, for the compositor to work on only those (it clears them). `None`
+    /// when the whole set needs compositing.
+    pub fn frame_marks(&mut self) -> Option<(u32, wgpu::Buffer)> {
+        self.active.as_ref()?;
+        if std::mem::take(&mut self.whole_next) {
+            return None;
+        }
+        Some((self.sized.size, self.sized.frame_tiles.clone()))
     }
 
     /// Finish the stroke. Returns the undo step for it, or `None` when it changed nothing.

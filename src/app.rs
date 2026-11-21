@@ -3777,9 +3777,12 @@ impl UmberApp {
         self.stats.cpu("Painting", painting.elapsed());
 
         let compositing = std::time::Instant::now();
+        // While a stroke paints, only the tiles it reached are composited again.
+        self.compositor.painting = if self.stroke.is_some() || self.quick.is_some() { self.brush_engine.frame_marks() } else { None };
         for set in &mut self.sets {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
         }
+        self.compositor.painting = None;
         self.compositor.keep_sizes(self.sets.iter().map(|s| s.size));
         self.stats.cpu("Compositing layers", compositing.elapsed());
         self.update_id_preview(hover.filter(|p| rect.contains(*p)), rect);
@@ -5158,6 +5161,10 @@ impl UmberApp {
         let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) else { return };
         let label = self.step_label(self.tool.name(), st.set, st.mask);
         self.history.push_as(label, Change::Pixels { set: st.set, tiles });
+        // Once over, all of it: padding past island edges reaches beyond the tiles painted.
+        if let Some(s) = self.sets.get_mut(st.set) {
+            s.touch();
+        }
         if !st.mask && st.paint.mode == brush::Mode::Paint && st.paint.channels[0] {
             let set = &mut self.sets[st.set];
             if let Some(layer) = set.layers.get_mut(set.selected) {
