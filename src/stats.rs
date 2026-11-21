@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui_wgpu::wgpu;
 use egui::{Align2, Color32, CornerRadius, Margin, Order, Rect, Sense, Stroke};
 
-use crate::theme::{self, ACCENT, PANEL_LINE, TEXT, TEXT_2, TEXT_3};
+use crate::theme::{self, pal};
 
 /// Frames kept for the graph and the averages.
 const HISTORY: usize = 240;
@@ -349,10 +349,10 @@ impl Stats {
     fn contents(&self, ui: &mut egui::Ui) {
         let frame = average(&self.frames);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{:.0}", if frame > 0.0 { 1000.0 / frame } else { 0.0 })).font(theme::semibold(22.0)).color(TEXT));
-            ui.label(egui::RichText::new("fps").font(theme::mono(12.0)).color(TEXT_3));
+            ui.label(egui::RichText::new(format!("{:.0}", if frame > 0.0 { 1000.0 / frame } else { 0.0 })).font(theme::semibold(22.0)).color(pal().text));
+            ui.label(egui::RichText::new("fps").font(theme::mono(12.0)).color(pal().text_3));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{frame:.1} ms a frame")).font(theme::mono(12.0)).color(TEXT_2));
+                ui.label(egui::RichText::new(format!("{frame:.1} ms a frame")).font(theme::mono(12.0)).color(pal().text_2));
             });
         });
         self.graph(ui);
@@ -389,27 +389,27 @@ impl Stats {
         row(ui, "Undo history", &bytes(self.memory.undo));
 
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(&self.adapter).font(theme::mono(11.0)).color(TEXT_3));
+        ui.label(egui::RichText::new(&self.adapter).font(theme::mono(11.0)).color(pal().text_3));
     }
 
     /// Frame times, newest on the right, against lines at 60 and 30 fps.
     fn graph(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, CornerRadius::same(4), theme::SEG_BG);
+        p.rect_filled(rect, CornerRadius::same(4), theme::pal().seg_bg);
         let top_ms = self.frames.iter().copied().fold(50.0f32, f32::max).min(200.0);
         let y = |ms: f32| rect.bottom() - (ms / top_ms).min(1.0) * rect.height();
         for (ms, label) in [(1000.0 / 60.0, "60"), (1000.0 / 30.0, "30")] {
             let yy = y(ms);
-            p.line_segment([egui::pos2(rect.left(), yy), egui::pos2(rect.right(), yy)], Stroke::new(1.0, PANEL_LINE));
-            p.text(egui::pos2(rect.right() - 3.0, yy - 1.0), Align2::RIGHT_BOTTOM, label, theme::mono(9.0), TEXT_3);
+            p.line_segment([egui::pos2(rect.left(), yy), egui::pos2(rect.right(), yy)], Stroke::new(1.0, pal().panel_line));
+            p.text(egui::pos2(rect.right() - 3.0, yy - 1.0), Align2::RIGHT_BOTTOM, label, theme::mono(9.0), pal().text_3);
         }
         let bar = rect.width() / HISTORY as f32;
         let start = HISTORY - self.frames.len();
         for (i, &ms) in self.frames.iter().enumerate() {
             let x = rect.left() + (start + i) as f32 * bar;
             // Frames that miss 30 fps stand out.
-            let colour = if ms > 1000.0 / 30.0 + 1.0 { Color32::from_rgb(0xd0, 0x6a, 0x4f) } else { ACCENT };
+            let colour = if ms > 1000.0 / 30.0 + 1.0 { Color32::from_rgb(0xd0, 0x6a, 0x4f) } else { pal().accent };
             p.rect_filled(Rect::from_min_max(egui::pos2(x, y(ms)), egui::pos2(x + bar.max(1.0), rect.bottom())), CornerRadius::ZERO, colour);
         }
     }
@@ -447,19 +447,19 @@ fn average(q: &VecDeque<f32>) -> f32 {
 
 fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(5.0);
-    ui.label(egui::RichText::new(text).font(theme::medium(12.0)).color(TEXT_2));
+    ui.label(egui::RichText::new(text).font(theme::medium(12.0)).color(pal().text_2));
 }
 
 /// A name on the left and its value on the right, one compact line.
 fn row(ui: &mut egui::Ui, name: &str, value: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 15.0), Sense::hover());
     let p = ui.painter();
-    p.text(rect.left_center(), Align2::LEFT_CENTER, name, theme::mono(11.5), TEXT_3);
-    p.text(rect.right_center(), Align2::RIGHT_CENTER, value, theme::mono(11.5), TEXT);
+    p.text(rect.left_center(), Align2::LEFT_CENTER, name, theme::mono(11.5), pal().text_3);
+    p.text(rect.right_center(), Align2::RIGHT_CENTER, value, theme::mono(11.5), pal().text);
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).font(theme::mono(11.5)).color(TEXT_3));
+    ui.label(egui::RichText::new(text).font(theme::mono(11.5)).color(pal().text_3));
 }
 
 fn ms(v: f32) -> String {

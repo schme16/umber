@@ -59,3 +59,9 @@ Better offered later as a second theme than as the default for long painting ses
 Make **Umber and brass** the default, and keep **Parchment** as a light-mode option for
 later. All colours live in `src/theme.rs`, so switching is a small change once the user
 picks. Script that made the variants: `moodboards/theme-variants.py`.
+
+**Done 2026-11-21:** Umber and brass is the default, and Parchment is there as **Interface:
+light** (and back with **Interface: dark**) in the command palette, kept between sessions. Both
+palettes are `DARK` and `LIGHT` in `src/theme.rs`, and everything draws from `theme::pal()`,
+so the switch happens on the spot. Picked list items and selected text sit on a soft tan in the
+light one rather than the umber accent, so the dark text stays readable.

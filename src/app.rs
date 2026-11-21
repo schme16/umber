@@ -40,7 +40,6 @@ use crate::unwrap::{self, Health};
 use crate::{icons, widgets};
 
 /// Overlapping texels on the UV coverage map, and numbers worth a second look.
-const WARN: Color32 = Color32::from_rgb(0xe0, 0x7d, 0x62);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Workspace {
@@ -843,12 +842,12 @@ pub struct UmberApp {
 
 impl UmberApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
-        theme::install(&cc.egui_ctx);
+        let tips = help::Tips::load();
+        theme::install(&cc.egui_ctx, tips.light_theme());
         let rs = cc.wgpu_render_state.clone().expect("Umber needs the wgpu renderer");
         let info = rs.adapter.get_info();
         log::info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
         stats::install_gpu_timer(&rs.device, &rs.queue);
-        let tips = help::Tips::load();
         let stats = Stats::new(tips.stats_open(), &info);
         cc.egui_ctx.set_zoom_factor(tips.ui_scale());
         commands::load_bindings(tips.bindings());
@@ -1493,13 +1492,13 @@ impl UmberApp {
                     ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new("Export to Godot").font(theme::semibold(14.0)));
                     let Some(mesh) = &self.mesh else {
-                        ui.label(egui::RichText::new("Open a model to export it.").color(TEXT_3));
+                        ui.label(egui::RichText::new("Open a model to export it.").color(pal().text_3));
                         return;
                     };
                     let has_uvs = mesh.has_uvs;
                     ui.label(
                         egui::RichText::new("A .glb with the maps inside, and a Godot material for each texture set that uses the same maps.")
-                            .color(TEXT_2),
+                            .color(pal().text_2),
                     );
                     panel_divider(ui);
 
@@ -1516,14 +1515,14 @@ impl UmberApp {
                                     "Not inside a Godot project. The materials point at the maps beside them, so keep the files together.".to_owned(),
                                 ),
                             };
-                            ui.label(egui::RichText::new(path).font(theme::mono(12.0)).color(TEXT)).on_hover_text(plan.dir.display().to_string());
+                            ui.label(egui::RichText::new(path).font(theme::mono(12.0)).color(pal().text)).on_hover_text(plan.dir.display().to_string());
                             ui.add_space(2.0);
-                            ui.label(egui::RichText::new(note).color(TEXT_2));
+                            ui.label(egui::RichText::new(note).color(pal().text_2));
                             ui.add_space(6.0);
                             widgets::button(ui, "Change folder", false, 32.0).clicked()
                         }
                         None => {
-                            ui.label(egui::RichText::new("Pick a folder inside your Godot project, and Umber remembers it for next time.").color(TEXT_2));
+                            ui.label(egui::RichText::new("Pick a folder inside your Godot project, and Umber remembers it for next time.").color(pal().text_2));
                             ui.add_space(6.0);
                             widgets::button(ui, "Choose folder", false, 32.0).clicked()
                         }
@@ -1539,14 +1538,14 @@ impl UmberApp {
                     }
                     widgets::segmented_fill(ui, &mut self.export_size, &sizes, 34.0);
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Pixels along each side of every map. Smaller suits phones and distant props.").color(TEXT_3));
+                    ui.label(egui::RichText::new("Pixels along each side of every map. Smaller suits phones and distant props.").color(pal().text_3));
                     // With several materials, any of them can have a size of its own.
                     if self.sets.len() > 1 {
                         ui.add_space(4.0);
                         let names: Vec<String> = self.sets.iter().map(|s| s.name.clone()).collect();
                         for name in names {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&name).color(TEXT_2)).truncate());
+                                ui.add(egui::Label::new(egui::RichText::new(&name).color(pal().text_2)).truncate());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let mut pick = self.export_sizes.get(&name).copied().unwrap_or(0);
                                     let shown = if pick == 0 { format!("Same ({})", self.export_size) } else { pick.to_string() };
@@ -1571,7 +1570,7 @@ impl UmberApp {
                         widgets::caps_label(ui, "Writes");
                         ui.add_space(4.0);
                         for f in plan.files() {
-                            ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(TEXT_2));
+                            ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(pal().text_2));
                         }
                     }
                     panel_divider(ui);
@@ -1580,22 +1579,22 @@ impl UmberApp {
                     let mut go = false;
                     match job {
                         Some(fraction) => {
-                            ui.label(egui::RichText::new(format!("Exporting… {}", pct(fraction))).color(TEXT_2));
+                            ui.label(egui::RichText::new(format!("Exporting… {}", pct(fraction))).color(pal().text_2));
                             ui.add_space(6.0);
                             let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
-                            ui.painter().rect_filled(bar, CornerRadius::same(3), TRACK);
+                            ui.painter().rect_filled(bar, CornerRadius::same(3), pal().track);
                             let done = Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction.clamp(0.02, 1.0), bar.height()));
-                            ui.painter().rect_filled(done, CornerRadius::same(3), ACCENT);
+                            ui.painter().rect_filled(done, CornerRadius::same(3), pal().accent);
                         }
                         None if !has_uvs => {
-                            ui.label(egui::RichText::new("This model has no UVs yet, so its maps wouldn't line up. Unwrap it in the UV workspace first.").color(WARN));
+                            ui.label(egui::RichText::new("This model has no UVs yet, so its maps wouldn't line up. Unwrap it in the UV workspace first.").color(pal().warn));
                         }
                         None => {
                             let label = if plan.is_some() { "Export" } else { "Choose folder and export" };
                             go = widgets::button_full(ui, label, true, 40.0).clicked();
                             if let Some((msg, at)) = &self.last_export {
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new(format!("{} {}", ago(self.now - at), msg)).color(TEXT_3));
+                                ui.label(egui::RichText::new(format!("{} {}", ago(self.now - at), msg)).color(pal().text_3));
                             }
                         }
                     }
@@ -1616,7 +1615,7 @@ impl UmberApp {
     /// The Export panel's second half: just the texture maps, packed for an engine.
     fn maps_section(&mut self, ui: &mut egui::Ui, has_uvs: bool) {
         ui.label(egui::RichText::new("For other engines").font(theme::semibold(14.0)));
-        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above, and the model as .glb or .fbx if you want it.").color(TEXT_2));
+        ui.label(egui::RichText::new("For Unity, Unreal or anywhere else: the maps packed the way it reads them, at the size above, and the model as .glb or .fbx if you want it.").color(pal().text_2));
         ui.add_space(8.0);
         widgets::caps_label(ui, "Packed for");
         ui.add_space(4.0);
@@ -1626,7 +1625,7 @@ impl UmberApp {
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(self.maps_preset.about()).color(TEXT_3));
+        ui.label(egui::RichText::new(self.maps_preset.about()).color(pal().text_3));
         ui.add_space(8.0);
         widgets::caps_label(ui, "Format");
         ui.add_space(4.0);
@@ -1634,7 +1633,7 @@ impl UmberApp {
         widgets::segmented_fill(ui, &mut self.maps_format, &formats, 32.0);
         if self.maps_format == maps::Format::Exr {
             ui.add_space(2.0);
-            ui.label(egui::RichText::new("32-bit float: bigger files, and height keeps every step.").color(TEXT_3));
+            ui.label(egui::RichText::new("32-bit float: bigger files, and height keeps every step.").color(pal().text_3));
         }
         ui.add_space(8.0);
         widgets::caps_label(ui, "File names");
@@ -1646,10 +1645,10 @@ impl UmberApp {
             let plan = maps::Plan::new(Path::new(""), &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
             ui.add_space(4.0);
             for (_, _, f) in plan.files.iter().take(6) {
-                ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(TEXT_2));
+                ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(pal().text_2));
             }
             if plan.files.len() > 6 {
-                ui.label(egui::RichText::new(format!("and {} more", plan.files.len() - 6)).color(TEXT_3));
+                ui.label(egui::RichText::new(format!("and {} more", plan.files.len() - 6)).color(pal().text_3));
             }
         }
         ui.add_space(6.0);
@@ -1662,7 +1661,7 @@ impl UmberApp {
         ui.add_space(8.0);
         match self.maps_job.as_ref().map(|j| j.done.load(Ordering::Relaxed) as f32 / j.plan.files.len().max(1) as f32) {
             Some(fraction) => {
-                ui.label(egui::RichText::new(format!("Writing maps… {}", pct(fraction))).color(TEXT_2));
+                ui.label(egui::RichText::new(format!("Writing maps… {}", pct(fraction))).color(pal().text_2));
             }
             None => {
                 let c = commands::get(Cmd::ExportMaps);
@@ -2108,7 +2107,7 @@ impl UmberApp {
             ui.label(egui::RichText::new(format!("Save changes to {name}?")).font(theme::semibold(17.0)));
             ui.add_space(6.0);
             let note = if waiting { "Saving…".to_owned() } else { format!("{doing} Changes since the last save are lost if you don't save them.") };
-            ui.label(egui::RichText::new(note).color(TEXT_2));
+            ui.label(egui::RichText::new(note).color(pal().text_2));
             ui.add_space(20.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2340,6 +2339,7 @@ impl UmberApp {
             Cmd::MaterialSize(i) => self.sets.get(self.active_set).is_some_and(|s| s.size == texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
+            Cmd::LightTheme(light) => theme::is_light() == light,
             Cmd::Generator => self.generator.is_some(),
             Cmd::Mirror(axis) => self.mirror_mask() & axis.bit() != 0,
             Cmd::MirrorCentre => self.picking_mirror_centre,
@@ -2459,6 +2459,15 @@ impl UmberApp {
                 let scale = UI_SCALES[i as usize % UI_SCALES.len()];
                 self.ctx.set_zoom_factor(scale);
                 self.tips.set_ui_scale(scale);
+            }
+            Cmd::LightTheme(light) => {
+                theme::set_light(&self.ctx, light);
+                self.tips.set_light_theme(light);
+                // Tip and grain pictures are drawn in the panel's ink, so draw them again.
+                self.tip_thumbs.clear();
+                self.grain_thumbs.clear();
+                self.brush_stamp = None;
+                self.uv_health = None;
             }
             Cmd::TogglePanels => {
                 let hidden = !self.tips.panels_hidden();
@@ -2713,27 +2722,27 @@ impl UmberApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, TOPBAR_LINE));
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal().topbar_line));
 
         ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
             let (mark, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            ui.painter().rect_filled(mark, CornerRadius::same(7), ACCENT);
+            ui.painter().rect_filled(mark, CornerRadius::same(7), pal().accent);
             draw_logo_u(ui.painter(), mark);
             ui.label(egui::RichText::new("Umber").font(theme::semibold(14.0)));
             widgets::vdivider(ui, 18.0);
             if self.mesh.is_none() {
-                ui.label(egui::RichText::new("No model open").color(TEXT_2));
+                ui.label(egui::RichText::new("No model open").color(pal().text_2));
                 return;
             }
-            let name = ui.label(egui::RichText::new(self.work_name()).color(TEXT_2));
+            let name = ui.label(egui::RichText::new(self.work_name()).color(pal().text_2));
             if let Some(path) = &self.project_path {
                 name.on_hover_text(home_relative(path));
             }
             if let Some(job) = &self.save_job {
                 let f = job.done.load(Ordering::Relaxed) as f32 / job.steps.max(1) as f32;
-                ui.label(egui::RichText::new(format!("Saving {}", pct(f))).color(TEXT_3));
+                ui.label(egui::RichText::new(format!("Saving {}", pct(f))).color(pal().text_3));
             } else if self.unsaved() {
-                ui.label(egui::RichText::new("●").size(10.0).color(ACCENT)).on_hover_text(format!("Unsaved changes ({} saves)", commands::key_label(Cmd::Save).unwrap_or_default()));
+                ui.label(egui::RichText::new("●").size(10.0).color(pal().accent)).on_hover_text(format!("Unsaved changes ({} saves)", commands::key_label(Cmd::Save).unwrap_or_default()));
             }
         });
 
@@ -3190,7 +3199,7 @@ impl UmberApp {
                         }
                     }
                     for (a, b) in lit {
-                        p.line_segment([at(a, drag), at(b, drag)], Stroke::new(2.5, ACCENT));
+                        p.line_segment([at(a, drag), at(b, drag)], Stroke::new(2.5, pal().accent));
                     }
                 }
             }
@@ -3229,7 +3238,7 @@ impl UmberApp {
             let p = ui.painter_at(rect);
             let to_screen = self.to_screen(rect);
             let size = self.model_size() * 0.08;
-            for (c, w) in [(Color32::from_black_alpha(170), 3.5), (ACCENT, 1.5)] {
+            for (c, w) in [(Color32::from_black_alpha(170), 3.5), (pal().accent, 1.5)] {
                 for axis in [Axis::X, Axis::Y, Axis::Z] {
                     if self.mirror_mask() & axis.bit() != 0 {
                         let mut d = Vec3::ZERO;
@@ -3281,12 +3290,12 @@ impl UmberApp {
                 let at = egui::pos2(rect.left() + (ndc.x + 1.0) * 0.5 * rect.width(), rect.top() + (1.0 - ndc.y) * 0.5 * rect.height());
                 let p = ui.painter();
                 p.circle_filled(at, 5.0, Color32::from_black_alpha(140));
-                p.circle_filled(at, 3.5, ACCENT);
+                p.circle_filled(at, 3.5, pal().accent);
             }
         }
 
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-            ui.painter().rect_stroke(rect.shrink(8.0), CornerRadius::same(16), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.shrink(8.0), CornerRadius::same(16), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
         }
         rect
     }
@@ -5326,7 +5335,7 @@ impl UmberApp {
                 let r = Rect::from_center_size(c, Vec2::splat(9.0));
                 p.rect(r, CornerRadius::same(2), light, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Outside);
             }
-            p.circle(h.knob, 6.0, ACCENT, Stroke::new(1.5, Color32::from_black_alpha(160)));
+            p.circle(h.knob, 6.0, pal().accent, Stroke::new(1.5, Color32::from_black_alpha(160)));
             p.circle(h.centre, 2.5, light, Stroke::new(1.0, Color32::from_black_alpha(160)));
         }
 
@@ -5389,19 +5398,19 @@ impl UmberApp {
                     }
                     ui.add_space(4.0);
                     let (line, _) = ui.allocate_exact_size(egui::vec2(32.0, 1.0), Sense::hover());
-                    ui.painter().rect_filled(line, CornerRadius::ZERO, PANEL_LINE);
+                    ui.painter().rect_filled(line, CornerRadius::ZERO, pal().panel_line);
                     ui.add_space(4.0);
                     let (puck, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
                     let p = ui.painter();
                     let back = puck.max - Vec2::splat(15.0);
-                    p.circle(back, 11.0, self.secondary, Stroke::new(2.0, PANEL));
+                    p.circle(back, 11.0, self.secondary, Stroke::new(2.0, pal().panel));
                     let front = puck.min + Vec2::splat(17.0);
-                    p.circle(front, 13.0, self.primary, Stroke::new(2.0, PANEL));
+                    p.circle(front, 13.0, self.primary, Stroke::new(2.0, pal().panel));
                     if let (true, Some((_, thumb, _))) = (self.brush.use_texture, &self.brush_texture) {
                         let r = Rect::from_center_size(front, Vec2::splat(26.0));
                         egui::Image::new((thumb.id(), r.size())).corner_radius(13).paint_at(ui, r);
                     }
-                    p.circle_stroke(front, 14.5, Stroke::new(1.0, Color32::from_rgb(0x54, 0x4a, 0x3f)));
+                    p.circle_stroke(front, 14.5, Stroke::new(1.0, pal().swatch_ring));
                     if resp.on_hover_text("Colour").clicked() {
                         self.colour_open = !self.colour_open;
                     }
@@ -5466,14 +5475,14 @@ impl UmberApp {
                         if map {
                             // The texture's own map paints this; the slider has nothing to say.
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(label).color(TEXT_2));
+                                ui.label(egui::RichText::new(label).color(pal().text_2));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let text = match (on, decal) {
                                         (true, true) => "From the decal",
                                         (true, false) => "From the texture",
                                         (false, _) => "Off (Rough/Metal in the brush bar)",
                                     };
-                                    ui.label(egui::RichText::new(text).color(TEXT_3));
+                                    ui.label(egui::RichText::new(text).color(pal().text_3));
                                 });
                             });
                             continue;
@@ -5525,24 +5534,24 @@ impl UmberApp {
                                     egui::Image::new((t.id(), rect.size())).corner_radius(8).paint_at(ui, rect);
                                 }
                                 None => {
-                                    p.rect_filled(rect, CornerRadius::same(8), RAISED);
+                                    p.rect_filled(rect, CornerRadius::same(8), pal().raised);
                                 }
                             }
                             let on = self.brush.texture.as_ref() == Some(src);
                             if on {
-                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                             } else if resp.hovered() {
-                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().text_3), egui::StrokeKind::Inside);
                             }
                             if widgets::tapped(&resp.on_hover_text(src.name(&materials))) {
                                 chosen = Some(src.clone());
                             }
                         }
                         None => {
-                            let fill = if resp.hovered() { RAISED } else { SEG_BG };
+                            let fill = if resp.hovered() { pal().raised } else { pal().seg_bg };
                             p.rect_filled(rect, CornerRadius::same(8), fill);
-                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
-                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
+                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
+                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), pal().icon);
                             let tip = format!("{}\n{}", commands::get(Cmd::OpenBrushTexture).name, commands::get(Cmd::OpenBrushTexture).about);
                             if resp.on_hover_text(tip).clicked() {
                                 open = true;
@@ -5565,7 +5574,7 @@ impl UmberApp {
         if let Some(src) = &self.brush.texture {
             let name = src.name(&materials);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&name).color(TEXT_2));
+                ui.label(egui::RichText::new(&name).color(pal().text_2));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let c = commands::get(Cmd::FillNewLayer);
                     if widgets::button(ui, "Fill a new layer", false, 26.0).on_hover_text(c.about).clicked() {
@@ -5579,7 +5588,7 @@ impl UmberApp {
         widgets::caps_label(ui, "Lay it on");
         let options: Vec<(Projection, &str)> = Projection::ALL.iter().map(|p| (*p, p.name())).collect();
         widgets::segmented_fill(ui, &mut self.brush.projection, &options, 28.0);
-        ui.add(egui::Label::new(egui::RichText::new(self.brush.projection.about()).color(TEXT_3).size(12.0)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(self.brush.projection.about()).color(pal().text_3).size(12.0)).wrap());
         ui.add_space(6.0);
         // Scale moves in doublings, so small and large are equally easy to reach.
         let mut doublings = self.brush.texture_scale.max(1e-3).log2();
@@ -5696,12 +5705,12 @@ impl UmberApp {
     fn decal_controls(&mut self, ui: &mut egui::Ui, one_row: bool) {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(8), RAISED);
+        p.rect_filled(rect, CornerRadius::same(8), pal().raised);
         if let Some((_, thumb, _, _)) = &self.decal_picture {
             let inner = rect.shrink(3.0);
             egui::Image::new((thumb.id(), inner.size())).paint_at(ui, inner);
         }
-        let line = if self.decal_open { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, TEXT_3) } else { Stroke::new(1.0, PANEL_LINE) };
+        let line = if self.decal_open { Stroke::new(2.0, pal().accent) } else if resp.hovered() { Stroke::new(1.0, pal().text_3) } else { Stroke::new(1.0, pal().panel_line) };
         p.rect_stroke(rect, CornerRadius::same(8), line, egui::StrokeKind::Inside);
         let tip = format!("Decal: {}\n{}", self.brush.decal.name(), commands::get(Cmd::DecalPicture).about);
         if widgets::tapped(&resp.on_hover_text(tip)) {
@@ -5779,7 +5788,7 @@ impl UmberApp {
                     self.choose_decal(decal::Source::Text { text: self.decal_text.trim().to_owned(), style: self.decal_text_style, colour: [c.r(), c.g(), c.b()] });
                 }
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(self.brush.decal.name()).color(TEXT_2));
+                ui.label(egui::RichText::new(self.brush.decal.name()).color(pal().text_2));
                 hint(ui, "A PNG with a see-through background places just its shape. Pick any map of a texture set and its height, roughness and metal come too");
                 ui.add_space(6.0);
                 let b = &mut self.brush;
@@ -5854,15 +5863,15 @@ impl UmberApp {
                             let p = ui.painter_at(rect.expand(2.0));
                             match choice {
                                 Some(src) => {
-                                    p.rect_filled(rect, CornerRadius::same(8), RAISED);
+                                    p.rect_filled(rect, CornerRadius::same(8), pal().raised);
                                     if let Some(t) = self.decal_thumb(src) {
                                         let inner = rect.shrink(side * 0.08);
                                         egui::Image::new((t.id(), inner.size())).paint_at(ui, inner);
                                     }
                                     if self.brush.decal == *src {
-                                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                                     } else if resp.hovered() {
-                                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().text_3), egui::StrokeKind::Inside);
                                     }
                                     let name = match src {
                                         decal::Source::File(p) => names.get(p).cloned().unwrap_or_else(|| src.name()),
@@ -5886,13 +5895,13 @@ impl UmberApp {
                                     }
                                 }
                                 None => {
-                                    let fill = if resp.hovered() { RAISED } else { SEG_BG };
+                                    let fill = if resp.hovered() { pal().raised } else { pal().seg_bg };
                                     p.rect_filled(rect, CornerRadius::same(8), fill);
-                                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+                                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
                                     // The last tile adds a whole folder of decals; the one before, one picture.
                                     let folder = choices.last().is_some_and(|l| std::ptr::eq(l, choice));
                                     let (icon, cmd) = if folder { (icons::FOLDER_OPEN, Cmd::AddDecals) } else { (icons::IMAGE_PLUS, Cmd::OpenDecal) };
-                                    p.text(rect.center(), Align2::CENTER_CENTER, icon, theme::icon_font(20.0), ICON);
+                                    p.text(rect.center(), Align2::CENTER_CENTER, icon, theme::icon_font(20.0), pal().icon);
                                     let c = commands::get(cmd);
                                     if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
                                         if folder {
@@ -5934,11 +5943,11 @@ impl UmberApp {
     fn tip_button(&mut self, ui: &mut egui::Ui) {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(8), RAISED);
+        p.rect_filled(rect, CornerRadius::same(8), pal().raised);
         if let Some((_, thumb)) = &self.brush_stamp {
             egui::Image::new((thumb.id(), rect.size())).corner_radius(8).paint_at(ui, rect.shrink(1.0));
         }
-        let line = if self.tip_open { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, TEXT_3) } else { Stroke::new(1.0, PANEL_LINE) };
+        let line = if self.tip_open { Stroke::new(2.0, pal().accent) } else if resp.hovered() { Stroke::new(1.0, pal().text_3) } else { Stroke::new(1.0, pal().panel_line) };
         p.rect_stroke(rect, CornerRadius::same(8), line, egui::StrokeKind::Inside);
         let tip = format!("Brush tip: {}\n{}", self.brush.tip.name(), commands::get(Cmd::BrushTip).about);
         if widgets::tapped(&resp.on_hover_text(tip)) {
@@ -5964,7 +5973,7 @@ impl UmberApp {
                     });
                 });
                 self.tip_grid(ui, w);
-                ui.label(egui::RichText::new(self.brush.tip.name()).color(TEXT_2));
+                ui.label(egui::RichText::new(self.brush.tip.name()).color(pal().text_2));
                 hint(ui, "Picking a tip sets the spacing, scatter and grain that suit it");
                 ui.add_space(6.0);
 
@@ -6021,19 +6030,19 @@ impl UmberApp {
             for g in Grain::ALL {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
                 let p = ui.painter_at(rect.expand(2.0));
-                p.rect_filled(rect, CornerRadius::same(8), if g == Grain::None && !resp.hovered() { SEG_BG } else { RAISED });
+                p.rect_filled(rect, CornerRadius::same(8), if g == Grain::None && !resp.hovered() { pal().seg_bg } else { pal().raised });
                 match self.grain_thumb(g) {
                     Some(t) => {
                         egui::Image::new((t.id(), rect.size())).corner_radius(8).paint_at(ui, rect.shrink(2.0));
                     }
                     None => {
-                        p.text(rect.center(), Align2::CENTER_CENTER, "None", egui::FontId::proportional(12.0), TEXT_2);
+                        p.text(rect.center(), Align2::CENTER_CENTER, "None", egui::FontId::proportional(12.0), pal().text_2);
                     }
                 }
                 if self.brush.dynamics.grain == g {
-                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                 } else if resp.hovered() {
-                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().text_3), egui::StrokeKind::Inside);
                 }
                 if widgets::tapped(&resp.on_hover_text(g.name())) {
                     chosen = Some(g);
@@ -6044,7 +6053,7 @@ impl UmberApp {
             self.brush.dynamics.grain = g;
         }
         if self.brush.dynamics.grain != Grain::None {
-            ui.label(egui::RichText::new(self.brush.dynamics.grain.name()).color(TEXT_2));
+            ui.label(egui::RichText::new(self.brush.dynamics.grain.name()).color(pal().text_2));
         }
     }
 
@@ -6077,26 +6086,26 @@ impl UmberApp {
                     let p = ui.painter_at(rect.expand(2.0));
                     match choice {
                         Some(tip) => {
-                            p.rect_filled(rect, CornerRadius::same(8), RAISED);
+                            p.rect_filled(rect, CornerRadius::same(8), pal().raised);
                             if let Some(t) = self.tip_thumb(tip) {
                                 // Inset, so a tip that fills its square still reads as a shape.
                                 let inner = rect.shrink(side * 0.1);
                                 egui::Image::new((t.id(), inner.size())).paint_at(ui, inner);
                             }
                             if self.brush.tip == *tip {
-                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                             } else if resp.hovered() {
-                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().text_3), egui::StrokeKind::Inside);
                             }
                             if widgets::tapped(&resp.on_hover_text(tip.name())) {
                                 chosen = Some(tip.clone());
                             }
                         }
                         None => {
-                            let fill = if resp.hovered() { RAISED } else { SEG_BG };
+                            let fill = if resp.hovered() { pal().raised } else { pal().seg_bg };
                             p.rect_filled(rect, CornerRadius::same(8), fill);
-                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
-                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), ICON);
+                            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
+                            p.text(rect.center(), Align2::CENTER_CENTER, icons::IMAGE_PLUS, theme::icon_font(20.0), pal().icon);
                             let c = commands::get(Cmd::OpenBrushTip);
                             if resp.on_hover_text(format!("{}\n{}", c.name, c.about)).clicked() {
                                 open = true;
@@ -6232,7 +6241,7 @@ impl UmberApp {
                     (None, Some(problem)) => format!("No pen: {problem}"),
                     (None, None) => "Looking for a pen…".to_owned(),
                 };
-                ui.label(egui::RichText::new(status).font(theme::mono(11.0)).color(TEXT_3));
+                ui.label(egui::RichText::new(status).font(theme::mono(11.0)).color(pal().text_3));
             });
         });
     }
@@ -6264,9 +6273,9 @@ impl UmberApp {
                 let sub = format!("{name} · {} px", self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size));
                 if self.sets.len() > 1 {
                     // One painted widget, so the whole line (text and chevron) takes the click.
-                    let galley = ui.painter().layout_no_wrap(sub, egui::FontId::proportional(12.0), TEXT_3);
+                    let galley = ui.painter().layout_no_wrap(sub, egui::FontId::proportional(12.0), pal().text_3);
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 18.0, galley.size().y.max(16.0)), Sense::click());
-                    let colour = if resp.hovered() { TEXT } else { TEXT_3 };
+                    let colour = if resp.hovered() { pal().text } else { pal().text_3 };
                     ui.painter().galley(egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5), galley, colour);
                     ui.painter().text(
                         egui::pos2(rect.right() - 6.0, rect.center().y),
@@ -6284,7 +6293,7 @@ impl UmberApp {
                         }
                     });
                 } else {
-                    ui.label(egui::RichText::new(sub).color(TEXT_3).size(12.0));
+                    ui.label(egui::RichText::new(sub).color(pal().text_3).size(12.0));
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6504,7 +6513,7 @@ impl UmberApp {
     /// The stack, top layer first.
     fn layer_list(&mut self, ui: &mut egui::Ui) {
         let Some(set) = self.sets.get_mut(self.active_set) else {
-            ui.label(egui::RichText::new("Open a model to add layers.").color(TEXT_3));
+            ui.label(egui::RichText::new("Open a model to add layers.").color(pal().text_3));
             return;
         };
         let mut select = None;
@@ -6563,7 +6572,7 @@ impl UmberApp {
         let w = ui.available_width();
         let Some(layer) = set.layers.get_mut(i) else { return };
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Blend").color(TEXT_2));
+            ui.label(egui::RichText::new("Blend").color(pal().text_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("blend_mode").selected_text(layer.blend.name()).width(150.0).show_ui(ui, |ui| {
                     for mode in BlendMode::ALL {
@@ -6619,7 +6628,7 @@ impl UmberApp {
             match pl.source.clone() {
                 Source::Generated(g) => {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("Filled with {}", g.name().to_lowercase())).color(TEXT_2));
+                        ui.label(egui::RichText::new(format!("Filled with {}", g.name().to_lowercase())).color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::button(ui, "Edit pattern", false, 26.0).on_hover_text("Open the pattern generator on this layer: what you change is laid on it as you go").clicked() {
                                 edit_live = Some(Source::Generated(g.clone()));
@@ -6629,7 +6638,7 @@ impl UmberApp {
                 }
                 Source::Graph(g) => {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Filled from the material graph").color(TEXT_2));
+                        ui.label(egui::RichText::new("Filled from the material graph").color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::button(ui, "Edit in graph", false, 26.0).on_hover_text("Open the material graph on this layer: what you change is laid on it as you go").clicked() {
                                 edit_live = Some(Source::Graph(g.clone()));
@@ -6639,7 +6648,7 @@ impl UmberApp {
                 }
                 Source::Material(m) => {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Material").color(TEXT_2));
+                        ui.label(egui::RichText::new("Material").color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("layer material").selected_text(m.name()).width(150.0).height(360.0).show_ui(ui, |ui| {
                                 for other in materials::Material::ALL {
@@ -6657,7 +6666,7 @@ impl UmberApp {
             let first = pl.paint.texture.map_or(1.0, |t| t.tile / pl.base_tile);
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Placement").color(TEXT_2));
+                ui.label(egui::RichText::new("Placement").color(pal().text_2));
                 if pl.scale != first || pl.turn != 0.0 || pl.offset != [0.0; 2] {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::button(ui, "Reset", false, 26.0).on_hover_text("Back to how it was first laid").clicked() {
@@ -6685,7 +6694,7 @@ impl UmberApp {
         let mut mask_from: Option<Option<bake::MaskFrom>> = None;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Mask").color(TEXT_2));
+            ui.label(egui::RichText::new("Mask").color(pal().text_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if layer.mask.is_some() {
@@ -6744,7 +6753,7 @@ impl UmberApp {
             ui.add_space(6.0);
             if f.channels.colour {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Colour").color(TEXT_2));
+                    ui.label(egui::RichText::new("Colour").color(pal().text_2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         widgets::colour_button(ui, &mut f.colour);
                     });
@@ -6808,7 +6817,7 @@ impl UmberApp {
                     ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new("UV health").font(theme::semibold(14.0)));
                     let Some(mesh) = &self.mesh else {
-                        ui.label(egui::RichText::new("Open a model to check its UVs.").color(TEXT_3));
+                        ui.label(egui::RichText::new("Open a model to check its UVs.").color(pal().text_3));
                         return;
                     };
                     let set = self.active_set.min(self.sets.len().saturating_sub(1));
@@ -6824,7 +6833,7 @@ impl UmberApp {
                         });
                     } else {
                         let (name, size) = self.sets.first().map_or(("", texset::size()), |s| (s.name.as_str(), s.size));
-                        ui.label(egui::RichText::new(format!("{name} · {size} px")).color(TEXT_3).size(12.0));
+                        ui.label(egui::RichText::new(format!("{name} · {size} px")).color(pal().text_3).size(12.0));
                     }
                     ui.add_space(8.0);
 
@@ -6839,15 +6848,15 @@ impl UmberApp {
                     let side = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
                     let p = ui.painter();
-                    p.rect_filled(rect, CornerRadius::same(6), SEG_BG);
+                    p.rect_filled(rect, CornerRadius::same(6), pal().seg_bg);
                     for k in 1..4 {
                         let t = k as f32 / 4.0;
-                        let line = Stroke::new(1.0, PANEL_LINE);
+                        let line = Stroke::new(1.0, pal().grid);
                         p.vline(rect.left() + rect.width() * t, rect.y_range(), line);
                         p.hline(rect.x_range(), rect.top() + rect.height() * t, line);
                     }
                     p.image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+                    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
                     ui.add_space(8.0);
 
                     let none_or = |v: f32, cut: f32| if v < cut { "none".to_owned() } else { pct(v) };
@@ -6871,15 +6880,15 @@ impl UmberApp {
                     ];
                     for (label, value, warn, tip) in rows {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(label).color(TEXT_2)).on_hover_text(tip);
+                            ui.label(egui::RichText::new(label).color(pal().text_2)).on_hover_text(tip);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(egui::RichText::new(value).font(theme::mono(12.0)).color(if warn { WARN } else { TEXT }));
+                                ui.label(egui::RichText::new(value).font(theme::mono(12.0)).color(if warn { pal().warn } else { pal().text }));
                             });
                         });
                     }
                     panel_divider(ui);
                     for line in uv_advice(health) {
-                        ui.label(egui::RichText::new(line).color(TEXT_2));
+                        ui.label(egui::RichText::new(line).color(pal().text_2));
                         ui.add_space(2.0);
                     }
                     ui.add_space(8.0);
@@ -6905,7 +6914,7 @@ impl UmberApp {
                             } else {
                                 ("Around", "The axis the model is wrapped around: Y is up.")
                             };
-                            ui.label(egui::RichText::new(label).color(TEXT_2)).on_hover_text(tip);
+                            ui.label(egui::RichText::new(label).color(pal().text_2)).on_hover_text(tip);
                             // Right-aligned, with the choices still reading left to right.
                             let labels: Vec<&str> = axes.iter().map(|a| a.1).collect();
                             ui.add_space(ui.available_width() - widgets::segmented_width(ui.ctx(), &labels));
@@ -6914,7 +6923,7 @@ impl UmberApp {
                         });
                     }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(self.unwrap_method.about()).color(TEXT_3).size(12.0));
+                    ui.label(egui::RichText::new(self.unwrap_method.about()).color(pal().text_3).size(12.0));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -6947,7 +6956,7 @@ impl UmberApp {
                             self.arranging = false;
                         }
                         if !self.seams.is_empty() {
-                            ui.label(egui::RichText::new(format!("{} marked", self.seams.len())).color(TEXT_3));
+                            ui.label(egui::RichText::new(format!("{} marked", self.seams.len())).color(pal().text_3));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::button(ui, "Clear", false, 26.0).on_hover_text("Take every seam away").clicked() {
                                     self.seams.clear();
@@ -6962,7 +6971,7 @@ impl UmberApp {
                         }
                         if !self.picked_islands.is_empty() {
                             let n = self.picked_islands.len();
-                            ui.label(egui::RichText::new(format!("{n} picked")).color(TEXT_3));
+                            ui.label(egui::RichText::new(format!("{n} picked")).color(pal().text_3));
                         }
                     });
                     if self.arranging {
@@ -7016,7 +7025,7 @@ impl UmberApp {
                             let (name, now) = (self.sets[i].name.clone(), self.sets[i].size);
                             let mut pick = now;
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&name).color(if i == self.active_set { TEXT } else { TEXT_2 })).truncate());
+                                ui.add(egui::Label::new(egui::RichText::new(&name).color(if i == self.active_set { pal().text } else { pal().text_2 })).truncate());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt(("material size", i)).selected_text(size_label(now)).width(70.0).show_ui(ui, |ui| {
                                         for (s, l) in &sizes {
@@ -7031,7 +7040,7 @@ impl UmberApp {
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("All").color(TEXT_2));
+                            ui.label(egui::RichText::new("All").color(pal().text_2));
                             let mut n = if self.sets.iter().all(|s| s.size == self.sets[0].size) { self.sets[0].size } else { 0 };
                             if widgets::segmented_fill(ui, &mut n, &sizes, 28.0) {
                                 self.change_texture_size(n);
@@ -7131,12 +7140,12 @@ impl UmberApp {
                             ui.label(egui::RichText::new(format!("{title} {name}…")).font(theme::semibold(14.0)));
                             ui.add_space(8.0);
                             let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
-                            ui.painter().rect_filled(bar, CornerRadius::same(3), TRACK);
+                            ui.painter().rect_filled(bar, CornerRadius::same(3), pal().track);
                             let done = Rect::from_min_size(bar.min, egui::vec2(bar.width() * progress.fraction().clamp(0.02, 1.0), bar.height()));
-                            ui.painter().rect_filled(done, CornerRadius::same(3), ACCENT);
+                            ui.painter().rect_filled(done, CornerRadius::same(3), pal().accent);
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(pct(progress.fraction())).font(theme::mono(12.0)).color(TEXT_3));
+                                ui.label(egui::RichText::new(pct(progress.fraction())).font(theme::mono(12.0)).color(pal().text_3));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if widgets::button(ui, "Cancel", false, 32.0).clicked() {
                                         progress.cancel();
@@ -7157,7 +7166,7 @@ impl UmberApp {
                             };
                             ui.label(egui::RichText::new(title).font(theme::semibold(14.0)));
                             ui.add_space(2.0);
-                            ui.label(egui::RichText::new(body).color(TEXT_2));
+                            ui.label(egui::RichText::new(body).color(pal().text_2));
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -7198,7 +7207,7 @@ impl UmberApp {
                             Some(m) => format!("{} tris · {} verts", fmt_count(m.triangle_count()), fmt_count(m.vertices.len())),
                             None => "No model".into(),
                         };
-                        ui.label(egui::RichText::new(status).font(theme::mono(12.0)).color(TEXT_3));
+                        ui.label(egui::RichText::new(status).font(theme::mono(12.0)).color(pal().text_3));
                         ui.add_space(6.0);
                         widgets::segmented(
                             ui,
@@ -7268,7 +7277,7 @@ impl UmberApp {
                         let presets = LightPreset::ALL.map(|p| (p, p.name()));
                         widgets::segmented_fill(ui, &mut self.light_preset, &presets, 30.0);
                         ui.add_space(2.0);
-                        ui.label(egui::RichText::new(self.light_preset.about()).color(TEXT_3));
+                        ui.label(egui::RichText::new(self.light_preset.about()).color(pal().text_3));
                     });
                     ui.add_space(6.0);
                     let mut deg = self.light_yaw.to_degrees().rem_euclid(360.0);
@@ -7283,7 +7292,7 @@ impl UmberApp {
                         Some(path) => {
                             ui.horizontal(|ui| {
                                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(TEXT)).on_hover_text(path.display().to_string());
+                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(pal().text)).on_hover_text(path.display().to_string());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if widgets::icon_action(ui, icons::TRASH, true, 26.0, "Stop using it").clicked() {
                                         self.renderer.set_environment(&self.rs, None);
@@ -7302,7 +7311,7 @@ impl UmberApp {
                             labelled_slider(ui, "Background blur", &mut self.env_blur, 0.0..=1.0, w, pct);
                         }
                         None => {
-                            ui.label(egui::RichText::new("Light the model from an HDR panorama (.hdr or .exr), the way a game scene would.").color(TEXT_3));
+                            ui.label(egui::RichText::new("Light the model from an HDR panorama (.hdr or .exr), the way a game scene would.").color(pal().text_3));
                             ui.add_space(4.0);
                             load = widgets::button(ui, "Load HDRI…", false, 30.0).clicked();
                         }
@@ -7311,7 +7320,7 @@ impl UmberApp {
                     if let Some(dir) = bundled_environments() {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Or").color(TEXT_3));
+                            ui.label(egui::RichText::new("Or").color(pal().text_3));
                             for (file, label, about) in [("studio.hdr", "Studio", "A photo studio: soft boxes, even light"), ("forest.hdr", "Forest", "Daylight through trees, green and dappled"), ("night.hdr", "Night", "A golf course under a moonless sky: dark, with distant lamps")] {
                                 let path = dir.join(file);
                                 let on = self.env_path.as_ref() == Some(&path);
@@ -7361,10 +7370,10 @@ impl UmberApp {
                         });
                     });
                     ui.add_space(2.0);
-                    ui.label(egui::RichText::new("Turns about").color(TEXT_2).size(12.0));
+                    ui.label(egui::RichText::new("Turns about").color(pal().text_2).size(12.0));
                     widgets::segmented_fill(ui, &mut prefs.pivot, &[(Pivot::Cursor, "What you grab"), (Pivot::Centre, "Model centre")], 30.0);
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Turning").color(TEXT_2).size(12.0));
+                    ui.label(egui::RichText::new("Turning").color(pal().text_2).size(12.0));
                     widgets::segmented_fill(ui, &mut prefs.turning, &[(Turning::Turntable, "Up stays up"), (Turning::Free, "Free")], 30.0);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -7375,7 +7384,7 @@ impl UmberApp {
                     });
                     ui.add_space(6.0);
                     let how = "Right-drag, or Space+drag, turns. Shift, or both pen buttons, moves it instead. Scroll zooms.";
-                    ui.label(egui::RichText::new(how).color(TEXT_3).size(11.5));
+                    ui.label(egui::RichText::new(how).color(pal().text_3).size(11.5));
                 });
             });
         if prefs != self.cam_prefs {
@@ -7392,19 +7401,19 @@ impl UmberApp {
             theme::panel_frame().inner_margin(Margin::same(28)).show(ui, |ui| {
                 ui.set_width(380.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(icons::BOX).font(theme::icon_font(34.0)).color(ACCENT));
+                    ui.label(egui::RichText::new(icons::BOX).font(theme::icon_font(34.0)).color(pal().accent));
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Open a model to start painting").font(theme::semibold(18.0)));
                     ui.add_space(2.0);
-                    ui.label(egui::RichText::new("Drop a model or an .umber project anywhere in this window.").color(TEXT_3));
+                    ui.label(egui::RichText::new("Drop a model or an .umber project anywhere in this window.").color(pal().text_3));
                     ui.add_space(16.0);
                     if widgets::button(ui, "Open model…", true, 40.0).clicked() {
                         self.open_dialog();
                     }
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(commands::key_label(Cmd::Open).unwrap_or_default()).font(theme::mono(11.0)).color(TEXT_3));
+                    ui.label(egui::RichText::new(commands::key_label(Cmd::Open).unwrap_or_default()).font(theme::mono(11.0)).color(pal().text_3));
                     ui.add_space(14.0);
-                    ui.label(egui::RichText::new("or try a shape").color(TEXT_3).size(12.0));
+                    ui.label(egui::RichText::new("or try a shape").color(pal().text_3).size(12.0));
                     ui.add_space(4.0);
                     // Measured, so the pair sits exactly on the card's centre line.
                     let gap = 8.0;
@@ -7433,19 +7442,19 @@ impl UmberApp {
         }
         ui.add_space(10.0);
         panel_divider(ui);
-        ui.label(egui::RichText::new("Unsaved work from last time").color(TEXT_3).size(12.0));
+        ui.label(egui::RichText::new("Unsaved work from last time").color(pal().text_3).size(12.0));
         ui.add_space(4.0);
         let (mut recover, mut discard) = (None, None);
         for (i, r) in self.recoverable.iter().take(3).enumerate() {
             let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::hover());
             ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
-                ui.label(egui::RichText::new(icons::HISTORY).font(theme::icon_font(16.0)).color(ACCENT));
+                ui.label(egui::RichText::new(icons::HISTORY).font(theme::icon_font(16.0)).color(pal().accent));
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add(egui::Label::new(egui::RichText::new(&r.name).color(TEXT)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(&r.name).color(pal().text)).truncate());
                     let age = r.modified.elapsed().map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                    ui.label(egui::RichText::new(when(age)).color(TEXT_3).size(11.5));
+                    ui.label(egui::RichText::new(when(age)).color(pal().text_3).size(11.5));
                 });
             });
             ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -7675,7 +7684,7 @@ impl UmberApp {
                         back = widgets::button(ui, "Your shelf", false, 28.0).on_hover_text("Back to the Materials shelf").clicked();
                     });
                 });
-                ui.label(egui::RichText::new("Materials people have shared at materialmaker.org. Pick one and Material Maker draws it (it needs to be installed); it goes on your shelf, credited.").color(TEXT_2));
+                ui.label(egui::RichText::new("Materials people have shared at materialmaker.org. Pick one and Material Maker draws it (it needs to be installed); it goes on your shelf, credited.").color(pal().text_2));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -7693,11 +7702,11 @@ impl UmberApp {
                 ui.add_space(8.0);
                 let all = match &list {
                     None => {
-                        ui.label(egui::RichText::new("Fetching the list from materialmaker.org…").color(TEXT_3));
+                        ui.label(egui::RichText::new("Fetching the list from materialmaker.org…").color(pal().text_3));
                         return;
                     }
                     Some(Err(e)) => {
-                        ui.label(egui::RichText::new(format!("Couldn't get the list: {e}.")).color(TEXT_2));
+                        ui.label(egui::RichText::new(format!("Couldn't get the list: {e}.")).color(pal().text_2));
                         return;
                     }
                     Some(Ok(all)) => all.clone(),
@@ -7711,7 +7720,7 @@ impl UmberApp {
                 let side = ((width - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
                 let mut budget = 8;
                 egui::ScrollArea::vertical().max_height((vp.height() - 300.0).max(240.0)).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.label(egui::RichText::new(format!("{} found", found.len())).color(TEXT_3));
+                    ui.label(egui::RichText::new(format!("{} found", found.len())).color(pal().text_3));
                     for row in found.iter().take(self.mm_shown).collect::<Vec<_>>().chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
@@ -7720,7 +7729,7 @@ impl UmberApp {
                                     ui.set_width(side);
                                     ui.spacing_mut().item_spacing.y = 3.0;
                                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-                                    ui.painter().rect_filled(rect, CornerRadius::same(10), RAISED);
+                                    ui.painter().rect_filled(rect, CornerRadius::same(10), pal().raised);
                                     // Its thumbnail: from the cache when there, otherwise asked for once.
                                     if !self.mm_thumbs.contains_key(&m.id) {
                                         let cached = material_maker::cache_dir().map(|d| d.join("material-maker").join(format!("material_{}.webp", m.id)));
@@ -7745,11 +7754,11 @@ impl UmberApp {
                                     }
                                     let on = self.mm_picked == Some(m.id);
                                     if on {
-                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                                     } else if resp.hovered() {
-                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal().text_3), egui::StrokeKind::Inside);
                                     }
-                                    ui.add(egui::Label::new(egui::RichText::new(&m.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate());
+                                    ui.add(egui::Label::new(egui::RichText::new(&m.name).color(if on { pal().text } else { pal().text_2 }).size(12.0)).truncate());
                                     if widgets::tapped(&resp.on_hover_text(format!("{}\nby {} · {}", m.name, m.author, m.license))) {
                                         self.mm_picked = Some(m.id);
                                     }
@@ -7771,10 +7780,10 @@ impl UmberApp {
                 ui.horizontal(|ui| match &picked {
                     Some(m) => {
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(format!("{} by {}", m.name, m.author)).color(TEXT));
-                            ui.label(egui::RichText::new(format!("{}: {}", m.license, m.licence_note())).color(TEXT_3).size(12.0));
+                            ui.label(egui::RichText::new(format!("{} by {}", m.name, m.author)).color(pal().text));
+                            ui.label(egui::RichText::new(format!("{}: {}", m.license, m.licence_note())).color(pal().text_3).size(12.0));
                             if !m.description.trim().is_empty() {
-                                ui.add(egui::Label::new(egui::RichText::new(m.description.trim()).color(TEXT_3).size(12.0)).truncate());
+                                ui.add(egui::Label::new(egui::RichText::new(m.description.trim()).color(pal().text_3).size(12.0)).truncate());
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7785,7 +7794,7 @@ impl UmberApp {
                         });
                     }
                     None => {
-                        ui.label(egui::RichText::new("Tap one to see who made it and what its licence asks.").color(TEXT_3));
+                        ui.label(egui::RichText::new("Tap one to see who made it and what its licence asks.").color(pal().text_3));
                     }
                 });
             });
@@ -7841,7 +7850,7 @@ impl UmberApp {
             ui.set_width(380.0);
             ui.label(egui::RichText::new(format!("Add {name} to your materials?")).font(theme::semibold(17.0)));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("It's a Material Maker material: Material Maker draws its maps (a few seconds), then it goes on the Materials shelf under Yours, for every project. The work you have open doesn't change.").color(TEXT_2));
+            ui.label(egui::RichText::new("It's a Material Maker material: Material Maker draws its maps (a few seconds), then it goes on the Materials shelf under Yours, for every project. The work you have open doesn't change.").color(pal().text_2));
             ui.add_space(20.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -7904,7 +7913,7 @@ impl UmberApp {
             ui.label(egui::RichText::new(title).font(theme::semibold(16.0)));
             ui.add_space(4.0);
             let note = if folder { "Your materials are shown in their folders under Yours. Leave it empty for none." } else { "Words to find it by, with commas between: metal, worn, sci-fi. They show as filters on the shelf." };
-            ui.label(egui::RichText::new(note).color(TEXT_2));
+            ui.label(egui::RichText::new(note).color(pal().text_2));
             ui.add_space(10.0);
             let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(if folder { "Folder" } else { "metal, worn" }).desired_width(f32::INFINITY));
             if ui.memory(|m| m.focused().is_none()) {
@@ -7974,7 +7983,7 @@ impl UmberApp {
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new(format!("Add {} to your materials?", m.name)).font(theme::semibold(17.0)));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("It goes on the Materials shelf under Yours, for every project. The work you have open doesn't change.").color(TEXT_2));
+                    ui.label(egui::RichText::new("It goes on the Materials shelf under Yours, for every project. The work you have open doesn't change.").color(pal().text_2));
                 });
             });
             ui.add_space(20.0);
@@ -8053,7 +8062,7 @@ impl UmberApp {
                     ui.menu_button(egui::RichText::new("Add node").font(theme::medium(13.0)), |ui| {
                         let palette = graph::Node::palette();
                         for group in ["Inputs", "Generators", "Adjust", "Combine"] {
-                            ui.label(egui::RichText::new(group).color(TEXT_3).size(12.0));
+                            ui.label(egui::RichText::new(group).color(pal().text_3).size(12.0));
                             for (k, n) in palette.iter().enumerate().filter(|(_, n)| n.group() == group) {
                                 if ui.button(n.name()).clicked() {
                                     add = Some(k);
@@ -8069,7 +8078,7 @@ impl UmberApp {
                 ui.add_space(6.0);
                 let canvas_h = (area.height() - 120.0).max(240.0);
                 let (canvas, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::hover());
-                ui.painter().rect_filled(canvas, CornerRadius::same(10), SEG_BG);
+                ui.painter().rect_filled(canvas, CornerRadius::same(10), pal().seg_bg);
                 let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0);
                 // Socket positions as laid out this frame: (node, slot, is_output) -> point.
                 let mut sockets: Vec<((usize, usize, bool), Pos2, graph::Kind)> = Vec::new();
@@ -8080,14 +8089,14 @@ impl UmberApp {
                     let node = self.graph.nodes[i].node.clone();
                     let body = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
                         ui.set_width(w);
-                        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, if node == graph::Node::Output { ACCENT_SOFT_LINE } else { PANEL_LINE })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                        egui::Frame::new().fill(pal().panel).stroke(Stroke::new(1.0, if node == graph::Node::Output { pal().accent_soft_line } else { pal().panel_line })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(w - 20.0);
                             let (head, head_resp) = ui.allocate_exact_size(egui::vec2(w - 20.0, 20.0), Sense::drag());
-                            ui.painter().text(head.left_center(), Align2::LEFT_CENTER, node.name(), theme::medium(13.0), TEXT);
+                            ui.painter().text(head.left_center(), Align2::LEFT_CENTER, node.name(), theme::medium(13.0), pal().text);
                             if node != graph::Node::Output {
                                 let x = Rect::from_center_size(head.right_center() - egui::vec2(8.0, 0.0), Vec2::splat(16.0));
                                 let xr = ui.interact(x, ui.scope_id().with(("graph_x", i)), Sense::click());
-                                ui.painter().text(x.center(), Align2::CENTER_CENTER, icons::X, theme::icon_font(11.0), if xr.hovered() { TEXT } else { TEXT_3 });
+                                ui.painter().text(x.center(), Align2::CENTER_CENTER, icons::X, theme::icon_font(11.0), if xr.hovered() { pal().text } else { pal().text_3 });
                                 if xr.on_hover_text("Remove this node").clicked() {
                                     remove = Some(i);
                                 }
@@ -8099,12 +8108,12 @@ impl UmberApp {
                             }
                             for (k, (name, kind)) in node.inputs().iter().enumerate() {
                                 let (row, _) = ui.allocate_exact_size(egui::vec2(w - 20.0, 18.0), Sense::hover());
-                                ui.painter().text(row.left_center() + egui::vec2(6.0, 0.0), Align2::LEFT_CENTER, *name, egui::FontId::proportional(12.0), TEXT_2);
+                                ui.painter().text(row.left_center() + egui::vec2(6.0, 0.0), Align2::LEFT_CENTER, *name, egui::FontId::proportional(12.0), pal().text_2);
                                 sockets.push(((i, k, false), row.left_center() - egui::vec2(10.0, 0.0), *kind));
                             }
                             for (k, (name, kind)) in node.outputs().iter().enumerate() {
                                 let (row, _) = ui.allocate_exact_size(egui::vec2(w - 20.0, 18.0), Sense::hover());
-                                ui.painter().text(row.right_center() - egui::vec2(6.0, 0.0), Align2::RIGHT_CENTER, *name, egui::FontId::proportional(12.0), TEXT_2);
+                                ui.painter().text(row.right_center() - egui::vec2(6.0, 0.0), Align2::RIGHT_CENTER, *name, egui::FontId::proportional(12.0), pal().text_2);
                                 sockets.push(((i, k, true), row.right_center() + egui::vec2(10.0, 0.0), *kind));
                             }
                             // Settings.
@@ -8255,12 +8264,12 @@ impl UmberApp {
                 let pos_of = |key: (usize, usize, bool)| sockets.iter().find(|(k, ..)| *k == key).map(|(_, p, _)| *p);
                 for l in &self.graph.links {
                     if let (Some(a), Some(b)) = (pos_of((l.from.0, l.from.1, true)), pos_of((l.to.0, l.to.1, false))) {
-                        wire(a, b, ACCENT);
+                        wire(a, b, pal().accent);
                     }
                 }
                 for (key, at, kind) in &sockets {
                     let fill = if *kind == graph::Kind::Colour { Color32::from_rgb(0xd8, 0x9a, 0x50) } else { Color32::from_rgb(0x9a, 0xa4, 0xb0) };
-                    p.circle(*at, 5.0, fill, Stroke::new(1.5, PANEL));
+                    p.circle(*at, 5.0, fill, Stroke::new(1.5, pal().panel));
                     let r = ui.interact(Rect::from_center_size(*at, Vec2::splat(16.0)), ui.scope_id().with(("socket", key.0, key.1, key.2)), Sense::drag());
                     if r.drag_started() {
                         if key.2 {
@@ -8274,7 +8283,7 @@ impl UmberApp {
                 }
                 if let Some(from) = self.graph_wire {
                     if let (Some(a), Some(h)) = (pos_of((from.0, from.1, true)), hover) {
-                        wire(a, h, TEXT_2);
+                        wire(a, h, pal().text_2);
                     }
                     if ui.input(|i| !i.pointer.primary_down()) {
                         if let Some(h) = hover
@@ -8291,7 +8300,7 @@ impl UmberApp {
                     ui.horizontal(|ui| {
                         if live {
                             back |= widgets::button(ui, "Done", true, 32.0).clicked();
-                            ui.label(egui::RichText::new(format!("Changes go on {layer_name}")).color(TEXT_2));
+                            ui.label(egui::RichText::new(format!("Changes go on {layer_name}")).color(pal().text_2));
                         } else {
                             paint = widgets::button(ui, "Paint with it", false, 32.0).clicked();
                             fill = widgets::button(ui, "Fill a new layer", true, 32.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
@@ -8404,7 +8413,7 @@ impl UmberApp {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(width);
                 ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
-                ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(TEXT_2));
+                ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(pal().text_2));
                 ui.add_space(10.0);
                 // Find one: by name or tag, or narrowed to favourites or a tag.
                 let tags: Vec<String> = {
@@ -8498,7 +8507,7 @@ impl UmberApp {
                 let mut star = None;
                 egui::ScrollArea::vertical().max_height((vp.height() - 260.0).max(240.0)).auto_shrink([false, true]).show(ui, |ui| {
                     for (heading, list) in &sections {
-                        ui.label(egui::RichText::new(heading).font(theme::medium(13.0)).color(TEXT_2));
+                        ui.label(egui::RichText::new(heading).font(theme::medium(13.0)).color(pal().text_2));
                         ui.add_space(4.0);
                         for row in list.chunks(cols) {
                             ui.horizontal(|ui| {
@@ -8512,15 +8521,15 @@ impl UmberApp {
                                         }
                                         let on = self.brush.texture.as_ref() == Some(&t.src);
                                         if on {
-                                            ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                                            ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                                         } else if resp.hovered() {
-                                            ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, TEXT_3), egui::StrokeKind::Inside);
+                                            ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal().text_3), egui::StrokeKind::Inside);
                                         }
                                         let fav = favourites.contains(&t.key);
                                         if fav {
-                                            ui.painter().text(rect.right_top() + egui::vec2(-8.0, 8.0), Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), ACCENT);
+                                            ui.painter().text(rect.right_top() + egui::vec2(-8.0, 8.0), Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), pal().accent);
                                         }
-                                        ui.add(egui::Label::new(egui::RichText::new(&t.name).color(if on { TEXT } else { TEXT_2 }).size(12.0)).truncate());
+                                        ui.add(egui::Label::new(egui::RichText::new(&t.name).color(if on { pal().text } else { pal().text_2 }).size(12.0)).truncate());
                                         let mut hover = if t.tags.is_empty() { t.name.clone() } else { format!("{}\n{}", t.name, t.tags.join(", ")) };
                                         if let Some(c) = t.mine.as_ref().and_then(|m| m.credit.as_ref()) {
                                             hover.push_str(&format!("\nby {c}"));
@@ -8595,7 +8604,7 @@ impl UmberApp {
                             Source::Graph(g) => self.my_materials.iter().find(|m| m.graph == *g).map(|m| m.name.clone()),
                             _ => None,
                         };
-                        ui.label(egui::RichText::new(saved.unwrap_or_else(|| p.name(&names))).color(TEXT_3));
+                        ui.label(egui::RichText::new(saved.unwrap_or_else(|| p.name(&names))).color(pal().text_3));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         generator = widgets::button(ui, "Pattern generator…", false, 34.0).on_hover_text(commands::get(Cmd::Generator).about).clicked();
@@ -8684,13 +8693,13 @@ impl UmberApp {
             .fixed_pos(egui::pos2((vp.left() + 92.0 + vp.right() - 352.0) * 0.5, vp.bottom() - 16.0 - 48.0 - 10.0))
             .show(ctx, |ui| {
                 theme::panel_frame()
-                    .fill(ACCENT_SOFT_BG)
-                    .stroke(Stroke::new(1.0, ACCENT_SOFT_LINE))
+                    .fill(pal().accent_soft_bg)
+                    .stroke(Stroke::new(1.0, pal().accent_soft_line))
                     .inner_margin(Margin { left: 14, right: 6, top: 5, bottom: 5 })
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
-                            ui.label(egui::RichText::new(icons::MASK).font(theme::icon_font(16.0)).color(ACCENT));
-                            ui.label(egui::RichText::new(format!("Mask of {name}")).font(theme::medium(13.0)).color(ACCENT_SOFT_TEXT));
+                            ui.label(egui::RichText::new(icons::MASK).font(theme::icon_font(16.0)).color(pal().accent));
+                            ui.label(egui::RichText::new(format!("Mask of {name}")).font(theme::medium(13.0)).color(pal().accent_soft_text));
                             ui.add_space(4.0);
                             widgets::segmented(ui, &mut self.mask_alone, &[(false, "Over paint"), (true, "Mask alone")], 32.0);
                             let key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
@@ -8716,8 +8725,8 @@ impl UmberApp {
             let size = Vec2::splat((radius + item + 8.0) * 2.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let p = ui.painter_at(rect);
-            p.circle_filled(centre, radius + item + 4.0, PANEL.gamma_multiply(0.92));
-            p.circle_stroke(centre, radius + item + 4.0, Stroke::new(1.0, PANEL_LINE));
+            p.circle_filled(centre, radius + item + 4.0, pal().panel.gamma_multiply(0.92));
+            p.circle_stroke(centre, radius + item + 4.0, Stroke::new(1.0, pal().panel_line));
             let hover = ui.input(|i| i.pointer.hover_pos());
             let mut label = None;
             for (k, tool) in tools.iter().enumerate() {
@@ -8727,9 +8736,9 @@ impl UmberApp {
                 let resp = ui.interact(r, ui.scope_id().with(("radial", k)), Sense::click());
                 let on = self.tool == *tool;
                 let hot = resp.hovered() || hover.is_some_and(|h| r.contains(h));
-                let fill = if on { ACCENT } else if hot { RAISED } else { SEG_BG };
+                let fill = if on { pal().accent } else if hot { pal().raised } else { pal().seg_bg };
                 p.circle_filled(at, item, fill);
-                p.text(at, Align2::CENTER_CENTER, tool.icon(), theme::icon_font(20.0), if on { ON_ACCENT } else { ICON });
+                p.text(at, Align2::CENTER_CENTER, tool.icon(), theme::icon_font(20.0), if on { pal().on_accent } else { pal().icon });
                 if hot {
                     label = Some(tool.name());
                 }
@@ -8741,8 +8750,8 @@ impl UmberApp {
                 let at = centre + Vec2::new(if k == 0 { -22.0 } else { 22.0 }, 0.0);
                 let r = Rect::from_center_size(at, Vec2::splat(36.0));
                 let resp = ui.interact(r, ui.scope_id().with(("radial_mid", k)), Sense::click());
-                p.circle_filled(at, 17.0, if resp.hovered() { RAISED } else { SEG_BG });
-                p.text(at, Align2::CENTER_CENTER, icon, theme::icon_font(16.0), ICON);
+                p.circle_filled(at, 17.0, if resp.hovered() { pal().raised } else { pal().seg_bg });
+                p.text(at, Align2::CENTER_CENTER, icon, theme::icon_font(16.0), pal().icon);
                 if resp.hovered() {
                     label = Some(commands::get(cmd).name);
                 }
@@ -8751,7 +8760,7 @@ impl UmberApp {
                 }
             }
             if let Some(l) = label {
-                p.text(centre + Vec2::new(0.0, radius + item + 20.0), Align2::CENTER_CENTER, l, theme::medium(13.0), TEXT);
+                p.text(centre + Vec2::new(0.0, radius + item + 20.0), Align2::CENTER_CENTER, l, theme::medium(13.0), pal().text);
             }
         });
         if let Some(tool) = picked {
@@ -8826,7 +8835,7 @@ impl UmberApp {
                 row_slider(ui, "Raised", &mut g.bevel, 0.0..=1.0, w, pct);
                 row_slider(ui, "Roughness", &mut g.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Colours").color(TEXT_2));
+                    ui.label(egui::RichText::new("Colours").color(pal().text_2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::button(ui, "Shuffle", false, 26.0).on_hover_text("Lay the pieces out differently").clicked() {
                             g.seed = g.seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
@@ -8844,7 +8853,7 @@ impl UmberApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if live {
-                        ui.label(egui::RichText::new(format!("Changes go on {layer_name}")).color(TEXT_2));
+                        ui.label(egui::RichText::new(format!("Changes go on {layer_name}")).color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             close |= widgets::button(ui, "Done", true, 32.0).clicked();
                         });
@@ -8886,7 +8895,7 @@ impl UmberApp {
             .show(ctx, |ui| {
                 theme::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                     ui.set_max_width(420.0);
-                    ui.label(egui::RichText::new(msg).color(TEXT));
+                    ui.label(egui::RichText::new(msg).color(pal().text));
                 });
             });
     }
@@ -8894,7 +8903,7 @@ impl UmberApp {
 
 impl eframe::App for UmberApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        GROUND.to_normalized_gamma_f32()
+        pal().ground.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self) {
@@ -8942,11 +8951,11 @@ impl eframe::App for UmberApp {
         egui::Panel::top("top_bar")
             .exact_size(52.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(TOPBAR).inner_margin(Margin::symmetric(16, 0)))
+            .frame(egui::Frame::new().fill(pal().topbar).inner_margin(Margin::symmetric(16, 0)))
             .show(ui, |ui| self.top_bar(ui));
 
         let vp = egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(VIEWPORT))
+            .frame(egui::Frame::new().fill(pal().viewport))
             .show(ui, |ui| self.viewport(ui))
             .inner;
 
@@ -9083,7 +9092,7 @@ fn labelled_slider(
     fmt: impl Fn(f32) -> String,
 ) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).color(TEXT_2));
+        ui.label(egui::RichText::new(label).color(pal().text_2));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(egui::RichText::new(fmt(*value)).font(theme::mono(12.0)));
         });
@@ -9105,7 +9114,7 @@ fn row_slider(
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(88.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(88.0);
-            ui.label(egui::RichText::new(label).color(TEXT_2));
+            ui.label(egui::RichText::new(label).color(pal().text_2));
         });
         let r = widgets::track_slider(ui, value, range, width - 88.0 - 56.0 - 2.0 * ui.spacing().item_spacing.x);
         ui.add_sized([56.0, 20.0], egui::Label::new(egui::RichText::new(fmt(*value)).font(theme::mono(12.0))).halign(Align::RIGHT));
@@ -9116,7 +9125,7 @@ fn row_slider(
 
 /// A quiet line of help text in a bar.
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(TEXT_3).size(12.0));
+    ui.label(egui::RichText::new(text).color(pal().text_3).size(12.0));
 }
 
 /// A path with the home folder shown as ~.
@@ -9157,7 +9166,7 @@ fn pct(v: f32) -> String {
 fn panel_divider(ui: &mut egui::Ui) {
     ui.add_space(8.0);
     let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(line, CornerRadius::ZERO, PANEL_LINE);
+    ui.painter().rect_filled(line, CornerRadius::ZERO, pal().panel_line);
     ui.add_space(8.0);
 }
 
@@ -9167,12 +9176,12 @@ fn save_menu_arrow(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 36.0), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
     if hovered {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), RAISED);
+        ui.painter().rect_filled(rect, CornerRadius::same(8), pal().raised);
     }
     let fg = match (enabled, hovered) {
-        (false, _) => ICON_OFF,
-        (true, true) => TEXT,
-        (true, false) => ICON,
+        (false, _) => pal().icon_off,
+        (true, true) => pal().text,
+        (true, false) => pal().icon,
     };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::CHEVRON_DOWN, theme::icon_font(13.0), fg);
     resp.on_hover_text(format!("Save as… ({})", commands::key_label(Cmd::SaveAs).unwrap_or_default()))
@@ -9182,10 +9191,10 @@ fn menu_item(ui: &mut egui::Ui, title: &str, detail: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(240.0, 44.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(8), RAISED);
+        p.rect_filled(rect, CornerRadius::same(8), pal().raised);
     }
-    p.text(rect.left_top() + egui::vec2(10.0, 13.0), Align2::LEFT_CENTER, title, theme::medium(13.0), TEXT);
-    p.text(rect.left_top() + egui::vec2(10.0, 31.0), Align2::LEFT_CENTER, detail, egui::FontId::proportional(12.0), TEXT_3);
+    p.text(rect.left_top() + egui::vec2(10.0, 13.0), Align2::LEFT_CENTER, title, theme::medium(13.0), pal().text);
+    p.text(rect.left_top() + egui::vec2(10.0, 31.0), Align2::LEFT_CENTER, detail, egui::FontId::proportional(12.0), pal().text_3);
     resp
 }
 
@@ -9204,9 +9213,9 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
     let p = ui.painter_at(rect.expand(1.0));
     if selected {
-        p.rect(rect, CornerRadius::same(10), RAISED, Stroke::new(1.0, Color32::from_rgb(0x5a, 0x4a, 0x33)), egui::StrokeKind::Inside);
+        p.rect(rect, CornerRadius::same(10), pal().raised, Stroke::new(1.0, pal().selected_line), egui::StrokeKind::Inside);
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(0x22, 0x1e, 0x19));
+        p.rect_filled(rect, CornerRadius::same(10), pal().hover);
     }
     let thumb = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), Vec2::splat(38.0));
     match layer.thumb_colour() {
@@ -9217,21 +9226,21 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
     }
     if let LayerKind::Fill(_) = layer.kind {
         let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
-        p.rect_filled(badge, CornerRadius::same(4), PANEL);
-        p.text(badge.center(), Align2::CENTER_CENTER, icons::FILL, theme::icon_font(10.0), ICON);
+        p.rect_filled(badge, CornerRadius::same(4), pal().panel);
+        p.text(badge.center(), Align2::CENTER_CENTER, icons::FILL, theme::icon_font(10.0), pal().icon);
     }
     let x = thumb.right() + 10.0;
-    let name_color = if layer.visible { TEXT } else { TEXT_3 };
+    let name_color = if layer.visible { pal().text } else { pal().text_3 };
     let mut mask_clicked = false;
     let badge_w = if layer.mask.is_some() {
         let r = Rect::from_center_size(egui::pos2(rect.right() - 90.0, rect.center().y), Vec2::splat(26.0));
         let b = ui.interact(r, ui.scope_id().with(("layer_mask", index)), Sense::click());
         if masking {
-            p.rect(r, CornerRadius::same(7), ACCENT_SOFT_BG, Stroke::new(1.0, ACCENT_SOFT_LINE), egui::StrokeKind::Inside);
+            p.rect(r, CornerRadius::same(7), pal().accent_soft_bg, Stroke::new(1.0, pal().accent_soft_line), egui::StrokeKind::Inside);
         } else if b.hovered() {
-            p.rect_filled(r, CornerRadius::same(7), SEG_ON);
+            p.rect_filled(r, CornerRadius::same(7), pal().seg_on);
         }
-        let colour = if masking { ACCENT } else if b.hovered() { TEXT } else { ICON };
+        let colour = if masking { pal().accent } else if b.hovered() { pal().text } else { pal().icon };
         p.text(r.center(), Align2::CENTER_CENTER, icons::MASK, theme::icon_font(15.0), colour);
         let tip = if masking { "Painting this mask. Click to paint the layer again" } else { "This layer has a mask. Click to paint it" };
         mask_clicked = b.on_hover_text(tip).clicked();
@@ -9249,12 +9258,12 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         }
     });
     p.galley(egui::pos2(x, rect.top() + 18.0 - name.size().y * 0.5), name, name_color);
-    p.text(egui::pos2(x, rect.top() + 36.0), Align2::LEFT_CENTER, layer.kind_label(), egui::FontId::proportional(12.0), TEXT_3);
+    p.text(egui::pos2(x, rect.top() + 36.0), Align2::LEFT_CENTER, layer.kind_label(), egui::FontId::proportional(12.0), pal().text_3);
 
     let eye_rect = Rect::from_center_size(egui::pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(32.0));
     let eye = ui.interact(eye_rect, ui.scope_id().with(("layer_eye", index)), Sense::click());
     let eye_icon = if layer.visible { icons::EYE } else { icons::EYE_OFF };
-    p.text(eye_rect.center(), Align2::CENTER_CENTER, eye_icon, theme::icon_font(16.0), if eye.hovered() { TEXT } else { ICON });
+    p.text(eye_rect.center(), Align2::CENTER_CENTER, eye_icon, theme::icon_font(16.0), if eye.hovered() { pal().text } else { pal().icon });
     if eye.on_hover_text(if layer.visible { "Hide layer" } else { "Show layer" }).clicked() {
         layer.visible = !layer.visible;
     }
@@ -9263,7 +9272,7 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         Align2::RIGHT_CENTER,
         pct(layer.opacity),
         theme::mono(12.0),
-        TEXT_2,
+        pal().text_2,
     );
     if mask_clicked {
         RowClick::Mask
@@ -9276,17 +9285,17 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
 
 /// Checkerboard for a layer with nothing painted yet.
 fn empty_thumb(p: &egui::Painter, r: Rect) {
-    p.rect_filled(r, CornerRadius::same(7), Color32::from_rgb(0x2a, 0x25, 0x1f));
+    p.rect_filled(r, CornerRadius::same(7), pal().checker_a);
     let cell = r.width() / 4.0;
     for y in 0..4 {
         for x in 0..4 {
             if (x + y) % 2 == 0 {
                 let c = Rect::from_min_size(r.min + egui::vec2(x as f32 * cell, y as f32 * cell), Vec2::splat(cell));
-                p.rect_filled(c.intersect(r.shrink(0.5)), CornerRadius::ZERO, Color32::from_rgb(0x36, 0x2f, 0x28));
+                p.rect_filled(c.intersect(r.shrink(0.5)), CornerRadius::ZERO, pal().checker_b);
             }
         }
     }
-    p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+    p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
 }
 
 fn draw_logo_u(p: &egui::Painter, r: Rect) {
@@ -9300,7 +9309,7 @@ fn draw_logo_u(p: &egui::Painter, r: Rect) {
     let mut path = vec![egui::pos2(c.x - 5.0, c.y - 6.0)];
     path.extend(pts);
     path.push(egui::pos2(c.x + 5.0, c.y - 6.0));
-    p.add(egui::Shape::line(path, Stroke::new(2.2, ON_ACCENT)));
+    p.add(egui::Shape::line(path, Stroke::new(2.2, pal().on_accent)));
 }
 
 /// The coverage map as an image: islands in brass, overlaps in red, the rest clear.
@@ -9312,7 +9321,7 @@ fn coverage_image(health: &Health) -> egui::ColorImage {
         .map(|&c| match c {
             0 => Color32::TRANSPARENT,
             1 => island,
-            _ => WARN,
+            _ => pal().warn,
         })
         .collect();
     egui::ColorImage::new([unwrap::MAP, unwrap::MAP], pixels)

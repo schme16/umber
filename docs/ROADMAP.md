@@ -136,6 +136,10 @@ with the pen, see it lit, export to Godot.
   splatter, dry brush, spray, leaf, grass, hatching, scratches, grunge and cloud, or any image as a
   stamp, with spacing, scatter and per-dab size, angle and opacity. The tip can follow the stroke
   or turn the way the pen leans. Paper, canvas, rough, wood or cracks grain fixed to the surface.
+- **Light interface.** Done 2026-11-21. **Interface: light** in the command palette draws the
+  panels in the Parchment palette (warm paper, umber ink, a mid-grey viewport) for bright rooms;
+  **Interface: dark** goes back. Kept between sessions; Show tips again no longer resets it, the
+  interface size, folded panels or changed keys.
 
 ## Later milestones
 

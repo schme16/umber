@@ -309,7 +309,7 @@ pub fn thumbnail(img: &Image, size: u32) -> egui::ColorImage {
     let crop = image::imageops::crop_imm(&src, (img.width - side) / 2, (img.height - side) / 2, side, side).to_image();
     let small = image::imageops::resize(&crop, size, size, image::imageops::FilterType::Triangle);
     // Over the panel colour, so see-through patterns read as what they'd lay down.
-    let bg = crate::theme::RAISED;
+    let bg = crate::theme::pal().raised;
     let mut rgb = Vec::with_capacity((size * size * 3) as usize);
     for p in small.pixels() {
         let a = p[3] as f32 / 255.0;

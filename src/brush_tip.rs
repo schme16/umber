@@ -541,7 +541,7 @@ pub fn load_stamp(path: &Path) -> anyhow::Result<Image> {
 
 /// A picture of a stamp for the picker: light marks on the panel colour.
 pub fn thumbnail(stamp: &Image, size: u32) -> egui::ColorImage {
-    let ink = crate::theme::TEXT;
+    let ink = crate::theme::pal().text;
     let rgba = stamp.rgba.chunks_exact(4).flat_map(|p| [ink.r(), ink.g(), ink.b(), p[0]]).collect();
     crate::brush_texture::thumbnail(&Image { width: stamp.width, height: stamp.height, rgba }, size)
 }

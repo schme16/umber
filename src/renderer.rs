@@ -641,7 +641,7 @@ impl ViewportRenderer {
         let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
         let timer = crate::stats::timestamps("Drawing the model");
         {
-            let bg = srgb_to_linear(crate::theme::VIEWPORT);
+            let bg = srgb_to_linear(crate::theme::pal().viewport);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

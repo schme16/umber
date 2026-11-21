@@ -92,7 +92,7 @@ impl Palette {
                 let edit = egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Type what you want to do…")
                     .font(theme::medium(15.0))
-                    .frame(egui::Frame::new().fill(SEG_BG).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 10)))
+                    .frame(egui::Frame::new().fill(pal().seg_bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 10)))
                     .desired_width(f32::INFINITY);
                 let resp = ui.add(edit);
                 resp.request_focus();
@@ -104,9 +104,9 @@ impl Palette {
                 if rows.is_empty() {
                     ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("Nothing by that name yet.").color(TEXT_2));
+                        ui.label(egui::RichText::new("Nothing by that name yet.").color(pal().text_2));
                         let sheet = commands::key_label(Cmd::Shortcuts).unwrap_or_default();
-                        ui.label(egui::RichText::new(format!("Try another word, or {sheet} for every key.")).color(TEXT_3).size(12.0));
+                        ui.label(egui::RichText::new(format!("Try another word, or {sheet} for every key.")).color(pal().text_3).size(12.0));
                     });
                     ui.add_space(12.0);
                     return;
@@ -140,7 +140,7 @@ impl Palette {
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
                     let note = "↑↓ to choose · Enter to run · Esc to close";
-                    ui.label(egui::RichText::new(note).color(TEXT_3).size(11.5));
+                    ui.label(egui::RichText::new(note).color(pal().text_3).size(11.5));
                 });
             });
         if enter {
@@ -169,7 +169,7 @@ fn palette_row(ui: &mut egui::Ui, cmd: Cmd, st: &CmdState, selected: bool) -> eg
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, CornerRadius::same(8), RAISED);
+        p.rect_filled(rect, CornerRadius::same(8), pal().raised);
     }
     let off = st.reason.is_some();
     let x = rect.left() + 12.0;
@@ -177,16 +177,16 @@ fn palette_row(ui: &mut egui::Ui, cmd: Cmd, st: &CmdState, selected: bool) -> eg
     if let Some(on) = st.on {
         let dot = egui::pos2(x + 4.0, rect.top() + 15.0);
         if on {
-            p.circle_filled(dot, 4.0, ACCENT);
+            p.circle_filled(dot, 4.0, pal().accent);
         } else {
-            p.circle_stroke(dot, 3.5, Stroke::new(1.0, TEXT_3));
+            p.circle_stroke(dot, 3.5, Stroke::new(1.0, pal().text_3));
         }
         name_x += 16.0;
     }
-    p.text(egui::pos2(name_x, rect.top() + 15.0), Align2::LEFT_CENTER, c.name, theme::medium(14.0), if off { TEXT_3 } else { TEXT });
+    p.text(egui::pos2(name_x, rect.top() + 15.0), Align2::LEFT_CENTER, c.name, theme::medium(14.0), if off { pal().text_3 } else { pal().text });
     let (detail, colour) = match &st.reason {
-        Some(r) => (r.as_str(), ACCENT_SOFT_TEXT),
-        None => (c.about, TEXT_3),
+        Some(r) => (r.as_str(), pal().accent_soft_text),
+        None => (c.about, pal().text_3),
     };
     let current = commands::keys(c.cmd);
     let keys_w = current.first().map_or(0.0, |k| keycaps_width(ui, *k)) + 12.0;
@@ -216,7 +216,7 @@ pub fn capturing_key(ctx: &egui::Context) -> bool {
 const CAP_FONT: f32 = 11.5;
 
 fn cap_width(ui: &egui::Ui, text: &str) -> f32 {
-    let w = ui.painter().layout_no_wrap(text.to_owned(), theme::mono(CAP_FONT), TEXT).size().x;
+    let w = ui.painter().layout_no_wrap(text.to_owned(), theme::mono(CAP_FONT), pal().text).size().x;
     (w + 12.0).max(22.0)
 }
 
@@ -232,9 +232,9 @@ fn keycaps(ui: &egui::Ui, at: egui::Pos2, k: commands::Shortcut, bright: bool) {
     for cap in k.caps() {
         let w = cap_width(ui, &cap);
         let r = egui::Rect::from_min_size(egui::pos2(x, at.y - 11.0), egui::vec2(w, 22.0));
-        p.rect_filled(r, CornerRadius::same(5), SEG_BG);
-        p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, cap, theme::mono(CAP_FONT), if bright { TEXT_2 } else { TEXT_3 });
+        p.rect_filled(r, CornerRadius::same(5), pal().seg_bg);
+        p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
+        p.text(r.center(), Align2::CENTER_CENTER, cap, theme::mono(CAP_FONT), if bright { pal().text_2 } else { pal().text_3 });
         x += w + 4.0;
     }
 }
@@ -303,7 +303,7 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
                 });
             });
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Click a key to change it, then press the new one: Backspace takes it away, Esc leaves it. Express keys and pen buttons that send keys work the same way.").color(TEXT_3).size(12.0));
+            ui.label(egui::RichText::new("Click a key to change it, then press the new one: Backspace takes it away, Esc leaves it. Express keys and pen buttons that send keys work the same way.").color(pal().text_3).size(12.0));
             ui.add_space(14.0);
             let col_w = 290.0;
             let listed = |c: &&commands::Command| show_all || !commands::keys(c.cmd).is_empty();
@@ -327,20 +327,20 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
                                 let keys = commands::keys(c.cmd);
                                 let (row, resp) = ui.allocate_exact_size(egui::vec2(col_w, 28.0), Sense::click());
                                 if resp.hovered() {
-                                    ui.painter().rect_filled(row, CornerRadius::same(6), RAISED);
+                                    ui.painter().rect_filled(row, CornerRadius::same(6), pal().raised);
                                 }
-                                ui.painter().text(egui::pos2(row.left() + 6.0, row.center().y), Align2::LEFT_CENTER, c.name, egui::FontId::proportional(13.0), TEXT_2);
+                                ui.painter().text(egui::pos2(row.left() + 6.0, row.center().y), Align2::LEFT_CENTER, c.name, egui::FontId::proportional(13.0), pal().text_2);
                                 // The key end of the row changes the key; the rest runs the command.
                                 let caps_w = keys.first().map_or(64.0, |k| keycaps_width(ui, *k)).max(if capturing == Some(c.cmd) { 84.0 } else { 0.0 });
                                 let caps = egui::Rect::from_min_max(egui::pos2(row.right() - 10.0 - caps_w, row.top()), row.max);
                                 let caps_resp = ui.interact(caps, ui.scope_id().with(("rebind", c.name)), Sense::click());
                                 if capturing == Some(c.cmd) {
-                                    ui.painter().rect(caps, CornerRadius::same(6), ACCENT_SOFT_BG, Stroke::new(1.0, ACCENT_SOFT_LINE), egui::StrokeKind::Inside);
-                                    ui.painter().text(egui::pos2(caps.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "press a key", egui::FontId::proportional(12.0), ACCENT_SOFT_TEXT);
+                                    ui.painter().rect(caps, CornerRadius::same(6), pal().accent_soft_bg, Stroke::new(1.0, pal().accent_soft_line), egui::StrokeKind::Inside);
+                                    ui.painter().text(egui::pos2(caps.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "press a key", egui::FontId::proportional(12.0), pal().accent_soft_text);
                                 } else if let Some(k) = keys.first() {
                                     keycaps(ui, egui::pos2(row.right() - 6.0 - keycaps_width(ui, *k), row.center().y), *k, true);
                                 } else {
-                                    ui.painter().text(egui::pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "set key", egui::FontId::proportional(12.0), TEXT_3);
+                                    ui.painter().text(egui::pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "set key", egui::FontId::proportional(12.0), pal().text_3);
                                 }
                                 if caps_resp.on_hover_text("Change this key").clicked() {
                                     ctx.data_mut(|d| d.insert_temp(capture_id(), c.cmd));
@@ -365,8 +365,8 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
                                     ui.add_space(6.0);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(egui::RichText::new(*what).color(TEXT_2));
-                                        ui.label(egui::RichText::new(*how).color(TEXT_3).size(12.0));
+                                        ui.label(egui::RichText::new(*what).color(pal().text_2));
+                                        ui.label(egui::RichText::new(*how).color(pal().text_3).size(12.0));
                                     });
                                 });
                                 ui.add_space(6.0);
@@ -377,7 +377,7 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
             });
             ui.add_space(6.0);
             let palette = commands::key_label(Cmd::Palette).unwrap_or_default();
-            ui.label(egui::RichText::new(format!("Commands without a key are in the command palette: {palette}, then type what you want.")).color(TEXT_3).size(12.0));
+            ui.label(egui::RichText::new(format!("Commands without a key are in the command palette: {palette}, then type what you want.")).color(pal().text_3).size(12.0));
         });
     ctx.data_mut(|d| d.insert_temp(every, show_all));
     // Esc while choosing a key only stops choosing.
@@ -476,6 +476,8 @@ struct Prefs {
     ui_scale: Option<f32>,
     /// The side panels are folded away.
     panels_hidden: bool,
+    /// The light Parchment palette rather than the dark one.
+    light_theme: bool,
 }
 
 /// Remembers which tips have been seen, in `$XDG_CONFIG_HOME/umber/prefs.json`.
@@ -556,6 +558,10 @@ impl Tips {
             last_folder: self.prefs.last_folder.take(),
             brush: self.prefs.brush.take(),
             pen_curve: self.prefs.pen_curve,
+            bindings: std::mem::take(&mut self.prefs.bindings),
+            ui_scale: self.prefs.ui_scale,
+            panels_hidden: self.prefs.panels_hidden,
+            light_theme: self.prefs.light_theme,
             ..Prefs::default()
         };
         self.write();
@@ -580,6 +586,15 @@ impl Tips {
 
     pub fn set_ui_scale(&mut self, scale: f32) {
         self.prefs.ui_scale = Some(scale);
+        self.write();
+    }
+
+    pub fn light_theme(&self) -> bool {
+        self.prefs.light_theme
+    }
+
+    pub fn set_light_theme(&mut self, light: bool) {
+        self.prefs.light_theme = light;
         self.write();
     }
 
@@ -689,10 +704,10 @@ pub fn tip_card(ctx: &egui::Context, pos: egui::Pos2, tip: Tip, tips: &mut Tips)
             theme::panel_frame().inner_margin(Margin { left: 16, right: 12, top: 12, bottom: 10 }).show(ui, |ui| {
                 ui.set_width(400.0);
                 ui.horizontal_top(|ui| {
-                    ui.label(egui::RichText::new(crate::icons::LIGHTBULB).font(theme::icon_font(16.0)).color(ACCENT));
+                    ui.label(egui::RichText::new(crate::icons::LIGHTBULB).font(theme::icon_font(16.0)).color(pal().accent));
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(tip.text()).color(TEXT_2));
+                        ui.label(egui::RichText::new(tip.text()).color(pal().text_2));
                         ui.add_space(8.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
