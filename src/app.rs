@@ -197,6 +197,9 @@ struct BrushSettings {
     pen_tilt: bool,
     #[serde(skip)]
     curve: PressureCurve,
+    /// How far the brush trails the pen, as a share of [`STEADY_REACH`]: 0 paints where the
+    /// pen is; more smooths out a shaky hand.
+    steady: f32,
     paint_colour: bool,
     paint_rough: bool,
     paint_metal: bool,
@@ -279,6 +282,7 @@ impl Default for BrushSettings {
             pen_opacity: true,
             pen_tilt: false,
             curve: PressureCurve::default(),
+            steady: 0.0,
             paint_colour: true,
             paint_rough: true,
             paint_metal: false,
@@ -337,7 +341,13 @@ struct StrokeState {
     /// Which way the stroke is heading on screen (a unit vector), smoothed, for tips that
     /// follow it.
     heading: Vec2,
+    /// With Steady on: where the brush is, trailing the pen on a string, and where the pen is.
+    lazy: Pos2,
+    pointer: Pos2,
 }
+
+/// The longest the Steady string gets, in points.
+const STEADY_REACH: f32 = 60.0;
 
 /// A decal being placed. It is painted onto the layer for real, and painted afresh whenever it
 /// moves or its settings change, until it's set down (one undo step) or removed.
@@ -612,6 +622,8 @@ pub struct UmberApp {
     clone_from: Option<Pos2>,
     /// The viewport as last drawn, in points, and pixels per point.
     view: (Rect, f32),
+    /// Where the last stroke ended on the model, so Shift+click can draw a straight line on.
+    stroke_end: Option<glam::Vec3>,
     brush: BrushSettings,
     pen: PenInput,
     pen_open: bool,
@@ -899,6 +911,7 @@ impl UmberApp {
             pasting: None,
             clone_from: None,
             view: (Rect::NOTHING, 1.0),
+            stroke_end: None,
             brush: remembered_brush(&tips),
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
@@ -1170,6 +1183,7 @@ impl UmberApp {
         self.uv_trouble = uv_trouble(&mesh);
         self.high_poly = None;
         self.high_loading = None;
+        self.stroke_end = None;
         self.mesh = Some(mesh);
         self.mesh_to_gpu();
     }
@@ -3236,6 +3250,17 @@ impl UmberApp {
                         self.clone_from = Some(origin);
                         self.toast = Some(("Cloning from here. Paint somewhere else to copy it.".into(), self.now));
                     }
+                    // Shift+click carries on from where the last stroke ended, in a straight line.
+                    t if t.strokes() && shift && self.flat.is_none() && let Some(from) = self.stroke_end.and_then(|w| self.to_screen(rect)(w)) => {
+                        if self.begin_stroke(from, rect) {
+                            self.stroke_frame(&[from], rect, ppp, &cam);
+                            if let Some(st) = self.stroke.as_mut() {
+                                // The line goes all the way, Steady or not.
+                                st.lazy = origin;
+                            }
+                            self.stroke_frame(&[origin], rect, ppp, &cam);
+                        }
+                    }
                     t if t.strokes() => {
                         if self.begin_stroke(origin, rect) {
                             self.stroke_frame(&[origin], rect, ppp, &cam);
@@ -3627,6 +3652,18 @@ impl UmberApp {
         let pen = self.pen.status();
         let r = self.brush.size * 0.5;
         let light = Color32::from_rgb(0xf4, 0xf2, 0xee);
+        // With Steady, the ring is where the brush is, on a string the pen pulls along.
+        let pos = match &self.stroke {
+            Some(st) if self.brush.steady > 0.005 => {
+                if (st.lazy - pos).length() > 1.0 {
+                    p.line_segment([st.lazy, pos], Stroke::new(3.0, Color32::from_black_alpha(90)));
+                    p.line_segment([st.lazy, pos], Stroke::new(1.2, light));
+                    p.circle(pos, 3.0, light, Stroke::new(1.0, Color32::from_black_alpha(120)));
+                }
+                st.lazy
+            }
+            _ => pos,
+        };
 
         let (axis, squash) = self.tilt_shape(&pen);
         let ellipse = |radius: f32| -> Vec<Pos2> {
@@ -4430,7 +4467,7 @@ impl UmberApp {
         let finding_face = one_face && only.is_none();
         // A new pattern of scatter for every stroke.
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO });
+        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos });
         true
     }
 
@@ -4483,6 +4520,31 @@ impl UmberApp {
 
     /// Lay dabs along the pointer's path since last frame.
     fn stroke_frame(&mut self, points: &[Pos2], rect: Rect, ppp: f32, cam: &brush::View) {
+        // Steady: the brush follows the pen on a string, moving only once the pen pulls it
+        // taut, so a wobble shorter than the string never reaches the paint.
+        let reach = self.brush.steady.clamp(0.0, 1.0) * STEADY_REACH;
+        let steadied: Vec<Pos2>;
+        let points = match self.stroke.as_mut() {
+            Some(st) if reach > 0.0 => {
+                steadied = points
+                    .iter()
+                    .filter_map(|&p| {
+                        st.pointer = p;
+                        let d = p - st.lazy;
+                        let l = d.length();
+                        if l == 0.0 {
+                            return Some(p);
+                        }
+                        (l > reach).then(|| {
+                            st.lazy += d * ((l - reach) / l);
+                            st.lazy
+                        })
+                    })
+                    .collect();
+                &steadied[..]
+            }
+            _ => points,
+        };
         // Smudge carries what was there when the stroke began from just behind the brush, the
         // way it's heading, so it smears without picking its own smear back up.
         if self.tool == Tool::Smudge
@@ -4598,6 +4660,8 @@ impl UmberApp {
     /// Finish the stroke and keep it as one undo step.
     fn end_stroke(&mut self) {
         let Some(st) = self.stroke.take() else { return };
+        // Where it ended on the model, for Shift+click to carry on from in a straight line.
+        self.stroke_end = self.surface_at(st.last, self.view.0).map(|(at, ..)| at).filter(|_| self.flat.is_none());
         if let Some((set, scratch, combine)) = self.quick.take() {
             self.brush_engine.end(&self.rs.device, &self.rs.queue);
             self.finish_quick(set, &scratch, combine);
@@ -4824,7 +4888,7 @@ impl UmberApp {
         let paint = brush::Paint { mode: brush::Mode::Paint, colour: [1.0; 3], texture: None, grain: None, stamped: false, decal: false, square: false, ..self.paint_values() };
         let pressure = self.pressure();
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO });
+        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos });
         self.quick = Some((set, scratch, combine));
         true
     }
@@ -6601,6 +6665,8 @@ impl UmberApp {
                     }
                 });
                 labelled_slider(ui, "Lightest touch", &mut self.brush.curve.minimum, 0.0..=0.8, 240.0, pct);
+                labelled_slider(ui, "Steady", &mut self.brush.steady, 0.0..=1.0, 240.0, |v| if v < 0.005 { "Off".to_owned() } else { pct(v) })
+                    .on_hover_text("The brush trails the pen on a string, so a shaky hand still draws a smooth line. More is steadier, and lags further behind");
                 let status = match (&pen.device, &pen.problem) {
                     (Some(name), _) if pen.active => {
                         format!("{name}\n{} levels · pressure {:.0}%", pen.levels, pen.sample.pressure * 100.0)

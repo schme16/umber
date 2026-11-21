@@ -247,6 +247,7 @@ const GESTURES: &[(&str, &str)] = &[
     ("Move the model", "Shift+right-drag, or hold Ctrl+Z and drag (a Huion pen's undo button); a tap still undoes"),
     ("Zoom", "Scroll"),
     ("Fill the whole material", "Shift+click with Fill"),
+    ("Straight line", "Shift+click with the brush, eraser, smudge or clone: carries on from where the last stroke ended"),
 ];
 
 /// Every command that has a key, by group (or every command, to give one a key). Returns a
