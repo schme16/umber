@@ -8120,9 +8120,10 @@ impl UmberApp {
                                         *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
                                     }
                                 }
-                                graph::Node::Levels { low, high } => {
+                                graph::Node::Levels { low, high, mid } => {
                                     ui.add(egui::Slider::new(low, 0.0..=1.0).text("low"));
                                     ui.add(egui::Slider::new(high, 0.0..=1.0).text("high"));
+                                    ui.add(egui::Slider::new(mid, 0.2..=5.0).logarithmic(true).text("middle"));
                                 }
                                 graph::Node::Pattern(g) => {
                                     let mut kind = g.kind;
@@ -8200,6 +8201,32 @@ impl UmberApp {
                                 }
                                 graph::Node::HeightBlend { contrast } => {
                                     ui.add(egui::Slider::new(contrast, 0.0..=0.5).text("softness"));
+                                }
+                                graph::Node::Weave { count, seed } => {
+                                    ui.add(egui::Slider::new(count, 2..=64).text("threads"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Truchet { count, width, seed } => {
+                                    ui.add(egui::Slider::new(count, 1..=32).text("across"));
+                                    ui.add(egui::Slider::new(width, 0.02..=0.5).text("width"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Fibres { count, length, seed } => {
+                                    ui.add(egui::Slider::new(count, 10..=400).text("count"));
+                                    ui.add(egui::Slider::new(length, 0.05..=1.0).text("length"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::SlopeBlur { length } => {
+                                    ui.add(egui::Slider::new(length, 0.0..=0.2).text("length"));
+                                }
+                                graph::Node::Edges { width } => {
+                                    ui.add(egui::Slider::new(width, 0.001..=0.05).text("width"));
                                 }
                                 graph::Node::Scatter { count, size, jitter, seed } => {
                                     ui.add(egui::Slider::new(count, 1..=24).text("across"));

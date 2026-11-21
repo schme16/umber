@@ -27,8 +27,14 @@ pub enum Node {
     Material(crate::materials::Material),
     /// A and B, mixed by the factor.
     Mix,
-    /// Stretch a value so `low` becomes 0 and `high` becomes 1.
-    Levels { low: f32, high: f32 },
+    /// Stretch a value so `low` becomes 0 and `high` becomes 1, then lift or sink the middle
+    /// greys (`mid` above 1 brightens them).
+    Levels {
+        low: f32,
+        high: f32,
+        #[serde(default = "one")]
+        mid: f32,
+    },
     Invert,
     /// Cells round scattered points: distance to the nearest, the edges between, a number
     /// for each cell. After Material Maker's Voronoi.
@@ -53,6 +59,23 @@ pub enum Node {
     NormalMap { strength: f32 },
     /// A and B mixed by which is higher, so one fills the other's low spots.
     HeightBlend { contrast: f32 },
+    /// Cloth: threads going over and under each other, `count` across. After Material Maker's
+    /// weave.
+    Weave { count: u32, seed: u32 },
+    /// Quarter circles in squares turned at random, which join into winding lines. After
+    /// Material Maker's truchet.
+    Truchet { count: u32, width: f32, seed: u32 },
+    /// Long soft strands, mostly one way and gently bent: fabric, hair, wood fibre.
+    Fibres { count: u32, length: f32, seed: u32 },
+    /// In, smeared downhill along the slope of By: drips, runs and erosion. After Material
+    /// Maker's slope blur.
+    SlopeBlur { length: f32 },
+    /// Where In changes sharply: its edges, `width` wide. After Material Maker's edge detect.
+    Edges { width: f32 },
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 /// How Blend combines A and B.
@@ -122,7 +145,7 @@ impl Node {
             Node::Pattern(crate::generators::Kind::Bricks.starter()),
             Node::Material(crate::materials::Material::Steel),
             Node::Mix,
-            Node::Levels { low: 0.3, high: 0.7 },
+            Node::Levels { low: 0.3, high: 0.7, mid: 1.0 },
             Node::Invert,
             Node::Voronoi { scale: 8, seed: 1 },
             Node::Blend(BlendMode::Multiply),
@@ -135,6 +158,11 @@ impl Node {
             Node::Emboss { strength: 1.0 },
             Node::NormalMap { strength: 1.0 },
             Node::HeightBlend { contrast: 0.1 },
+            Node::Weave { count: 12, seed: 1 },
+            Node::Truchet { count: 8, width: 0.12, seed: 1 },
+            Node::Fibres { count: 120, length: 0.5, seed: 1 },
+            Node::SlopeBlur { length: 0.05 },
+            Node::Edges { width: 0.01 },
         ]
     }
 
@@ -142,8 +170,24 @@ impl Node {
     pub fn group(&self) -> &'static str {
         match self {
             Node::Colour(_) | Node::Value(_) | Node::Output => "Inputs",
-            Node::Noise { .. } | Node::Voronoi { .. } | Node::Streaks { .. } | Node::Scratches { .. } | Node::Pattern(_) | Node::Material(_) => "Generators",
-            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Blur { .. } | Node::Warp { .. } | Node::Emboss { .. } | Node::NormalMap { .. } => "Adjust",
+            Node::Noise { .. }
+            | Node::Voronoi { .. }
+            | Node::Streaks { .. }
+            | Node::Scratches { .. }
+            | Node::Weave { .. }
+            | Node::Truchet { .. }
+            | Node::Fibres { .. }
+            | Node::Pattern(_)
+            | Node::Material(_) => "Generators",
+            Node::Levels { .. }
+            | Node::Invert
+            | Node::Colourise { .. }
+            | Node::Blur { .. }
+            | Node::Warp { .. }
+            | Node::SlopeBlur { .. }
+            | Node::Edges { .. }
+            | Node::Emboss { .. }
+            | Node::NormalMap { .. } => "Adjust",
             Node::Mix | Node::Blend(_) | Node::Scatter { .. } | Node::HeightBlend { .. } => "Combine",
         }
     }
@@ -170,6 +214,11 @@ impl Node {
             Node::Emboss { .. } => "Emboss".into(),
             Node::NormalMap { .. } => "Normal map".into(),
             Node::HeightBlend { .. } => "Height blend".into(),
+            Node::Weave { .. } => "Weave".into(),
+            Node::Truchet { .. } => "Truchet".into(),
+            Node::Fibres { .. } => "Fibres".into(),
+            Node::SlopeBlur { .. } => "Slope blur".into(),
+            Node::Edges { .. } => "Edges".into(),
         }
     }
 
@@ -177,7 +226,8 @@ impl Node {
         match self {
             Node::Output => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
             Node::Mix => &[("A", Kind::Colour), ("B", Kind::Colour), ("Factor", Kind::Value)],
-            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } => &[("In", Kind::Value)],
+            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Edges { .. } => &[("In", Kind::Value)],
+            Node::SlopeBlur { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
             Node::Blend(_) => &[("A", Kind::Colour), ("B", Kind::Colour), ("Amount", Kind::Value)],
             Node::Warp { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
             Node::Blur { .. } | Node::Scatter { .. } => &[("In", Kind::Colour)],
@@ -190,7 +240,9 @@ impl Node {
     pub fn outputs(&self) -> &'static [(&'static str, Kind)] {
         match self {
             Node::Output => &[],
-            Node::Colour(_) | Node::Mix | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::Colourise { .. } | Node::Scatter { .. } => &[("Colour", Kind::Colour)],
+            Node::Colour(_) | Node::Mix | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Colourise { .. } | Node::Scatter { .. } => &[("Colour", Kind::Colour)],
+            Node::Weave { .. } => &[("Height", Kind::Value), ("Threads", Kind::Value)],
+            Node::Truchet { .. } | Node::Fibres { .. } | Node::Edges { .. } => &[("Value", Kind::Value)],
             Node::Voronoi { .. } => &[("Distance", Kind::Value), ("Edges", Kind::Value), ("Cells", Kind::Value)],
             Node::Streaks { .. } | Node::Scratches { .. } | Node::Emboss { .. } => &[("Value", Kind::Value)],
             Node::NormalMap { .. } => &[("Normal", Kind::Colour)],
@@ -211,7 +263,7 @@ impl Node {
             (Node::Mix, 0) => Val::C([0.0; 3]),
             (Node::Mix, 1) => Val::C([1.0; 3]),
             (Node::Blend(_), 2) => Val::V(1.0),
-            (Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. }, 0) => Val::C([0.5; 3]),
+            (Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Scatter { .. }, 0) => Val::C([0.5; 3]),
             (Node::HeightBlend { .. }, 0) => Val::C([0.2; 3]),
             (Node::HeightBlend { .. }, 2) => Val::C([0.8; 3]),
             _ => Val::V(0.5),
@@ -247,7 +299,7 @@ impl Default for Graph {
                 Placed { node: Node::Material(crate::materials::Material::Brass), at: [10.0, 10.0] },
                 Placed { node: Node::Colour([40, 34, 26]), at: [10.0, 200.0] },
                 Placed { node: Node::Noise { scale: 4, detail: 5, seed: 7 }, at: [10.0, 310.0] },
-                Placed { node: Node::Levels { low: 0.45, high: 0.65 }, at: [210.0, 310.0] },
+                Placed { node: Node::Levels { low: 0.45, high: 0.65, mid: 1.0 }, at: [210.0, 310.0] },
                 Placed { node: Node::Mix, at: [410.0, 150.0] },
                 Placed { node: Node::Output, at: [610.0, 40.0] },
             ],
@@ -423,7 +475,7 @@ impl Graph {
                 let (a, b, f) = (input(0).colour(), input(1).colour(), input(2).value().clamp(0.0, 1.0));
                 Val::C([0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f))
             }
-            Node::Levels { low, high } => Val::V(((input(0).value() - low) / (high - low).max(1e-4)).clamp(0.0, 1.0)),
+            Node::Levels { low, high, mid } => Val::V(((input(0).value() - low) / (high - low).max(1e-4)).clamp(0.0, 1.0).powf(1.0 / mid.max(0.05))),
             Node::Invert => Val::V(1.0 - input(0).value()),
             Node::Voronoi { scale, seed } => {
                 let (f1, f2, id) = cells(p, (*scale).max(1) as i32, *seed);
@@ -542,6 +594,102 @@ impl Graph {
                 // Umber's v runs down the picture; an OpenGL normal map's green runs up.
                 let n = glam::Vec3::new(-slope.x * 0.04 * strength, slope.y * 0.04 * strength, 1.0).normalize();
                 Val::C([n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5])
+            }
+            Node::Weave { count, seed } => {
+                // Warp threads run down, weft across; in each square one of them is on top,
+                // taking turns like a chequerboard, so each thread bows over one and under the
+                // next.
+                let n = (*count).max(1) as i32;
+                let q = p * n as f32;
+                let (ix, iy) = (q.x.floor() as i32, q.y.floor() as i32);
+                let (fx, fy) = (q.x - ix as f32, q.y - iy as f32);
+                let warp_top = (ix + iy).rem_euclid(2) == 0;
+                // Round across a thread, with a little gap between neighbours.
+                let round = |a: f32, thick: f32| {
+                    let t = ((a - 0.5).abs() * 2.0 / (0.82 + 0.1 * thick)).min(1.0);
+                    (1.0 - t * t).sqrt()
+                };
+                let pi = std::f32::consts::PI;
+                let thick = |k: i32, salt: u32| crate::brush_texture::hash(k.rem_euclid(n), 3, seed.wrapping_add(salt));
+                let bow = |top: bool, along: f32| if top { 0.55 + 0.45 * (pi * along).sin() } else { 0.55 - 0.35 * (pi * along).sin() };
+                let warp = round(fx, thick(ix, 0)) * bow(warp_top, fy);
+                let weft = round(fy, thick(iy, 1)) * bow(!warp_top, fx);
+                if out == 0 {
+                    Val::V(warp.max(weft))
+                } else {
+                    // Which thread shows (dark warp, light weft), each a touch different.
+                    Val::V(if warp >= weft { 0.25 + 0.1 * thick(ix, 2) } else { 0.75 - 0.1 * thick(iy, 3) })
+                }
+            }
+            Node::Truchet { count, width, seed } => {
+                // Each square holds two quarter circles round opposite corners, one way or the
+                // other at random; neighbours' arcs meet at the middles of the sides.
+                let n = (*count).max(1) as i32;
+                let q = p * n as f32;
+                let (ix, iy) = (q.x.floor() as i32, q.y.floor() as i32);
+                let mut f = Vec2::new(q.x - ix as f32, q.y - iy as f32);
+                if crate::brush_texture::hash(ix.rem_euclid(n), iy.rem_euclid(n), *seed) < 0.5 {
+                    f.x = 1.0 - f.x;
+                }
+                let d = (f.length() - 0.5).abs().min(((f - Vec2::ONE).length() - 0.5).abs());
+                let w = width.max(0.01) * 0.5;
+                let t = (1.0 - d / w).clamp(0.0, 1.0);
+                // Rounded across, like a tube.
+                Val::V((t * (2.0 - t)).sqrt())
+            }
+            Node::Fibres { count, length, seed } => {
+                // Long thin strands, soft across, laid over each other; mostly along one way
+                // and bent a little.
+                let mut v = 0.0f32;
+                for k in 0..(*count).min(400) as i32 {
+                    let h = |j: u32| crate::brush_texture::hash(k, 11, seed.wrapping_add(j));
+                    let a = 0.15 * (h(0) - 0.5);
+                    let half = length * (0.5 + 0.5 * h(1)) * 0.5;
+                    let c = Vec2::new(h(2), h(3));
+                    let d = Vec2::new((p.x - c.x + 0.5).rem_euclid(1.0) - 0.5, (p.y - c.y + 0.5).rem_euclid(1.0) - 0.5);
+                    let dir = Vec2::from_angle(a);
+                    let along = d.dot(dir);
+                    if along.abs() > half {
+                        continue;
+                    }
+                    let s = along / half.max(1e-4);
+                    let bend = (h(4) - 0.5) * 0.03 * (1.0 - s * s);
+                    let across = d.dot(Vec2::new(-dir.y, dir.x)) - bend;
+                    let w = 0.002 + 0.004 * h(5);
+                    let fade = 1.0 - s.abs().powi(3);
+                    v += (-(across / w).powi(2)).exp() * fade * (0.3 + 0.4 * h(6));
+                }
+                Val::V(v.min(1.0))
+            }
+            Node::SlopeBlur { length } => {
+                // Step downhill on By a few times, averaging In along the way.
+                let by = |q: Vec2| input_at(1, q).value();
+                let e = 1.0 / 256.0;
+                let mut at = p;
+                let mut sum = input(0).colour();
+                let mut n = 1.0;
+                for _ in 0..8 {
+                    let slope = Vec2::new(by(at + Vec2::X * e) - by(at - Vec2::X * e), by(at + Vec2::Y * e) - by(at - Vec2::Y * e));
+                    if slope.length_squared() < 1e-10 {
+                        break;
+                    }
+                    // Uphill from here, so this point gathers what runs down onto it.
+                    at += slope.normalize() * *length / 8.0;
+                    let c = input_at(0, at).colour();
+                    sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+                    n += 1.0;
+                }
+                Val::C(sum.map(|v| v / n))
+            }
+            Node::Edges { width } => {
+                // The biggest difference between here and the points round a small circle.
+                let here = input(0).value();
+                let mut most = 0.0f32;
+                for k in 0..8 {
+                    let a = k as f32 / 8.0 * std::f32::consts::TAU;
+                    most = most.max((input_at(0, p + Vec2::from_angle(a) * width.max(0.001)).value() - here).abs());
+                }
+                Val::V((most * 4.0).min(1.0))
             }
             Node::HeightBlend { contrast } => {
                 let (ha, hb) = (input(1).value(), input(3).value());
@@ -707,9 +855,9 @@ impl Graph {
                 Node::Mix => {
                     let _ = writeln!(body, "\tvec3 n{n}_0 = mix({}, {}, clamp({}, 0.0, 1.0));", input(n, 0, Kind::Colour), input(n, 1, Kind::Colour), input(n, 2, Kind::Value));
                 }
-                Node::Levels { low, high } => {
-                    let _ = writeln!(uniforms, "uniform float low_{n} : hint_range(0.0, 1.0) = {low:.3};\nuniform float high_{n} : hint_range(0.0, 1.0) = {high:.3};");
-                    let _ = writeln!(body, "\tfloat n{n}_0 = clamp(({} - low_{n}) / max(high_{n} - low_{n}, 0.0001), 0.0, 1.0);", input(n, 0, Kind::Value));
+                Node::Levels { low, high, mid } => {
+                    let _ = writeln!(uniforms, "uniform float low_{n} : hint_range(0.0, 1.0) = {low:.3};\nuniform float high_{n} : hint_range(0.0, 1.0) = {high:.3};\nuniform float mid_{n} : hint_range(0.2, 5.0) = {mid:.3};");
+                    let _ = writeln!(body, "\tfloat n{n}_0 = pow(clamp(({} - low_{n}) / max(high_{n} - low_{n}, 0.0001), 0.0, 1.0), 1.0 / max(mid_{n}, 0.05));", input(n, 0, Kind::Value));
                 }
                 Node::Invert => {
                     let _ = writeln!(body, "\tfloat n{n}_0 = 1.0 - {};", input(n, 0, Kind::Value));
@@ -729,7 +877,19 @@ impl Graph {
                     let _ = writeln!(body, "\tfloat t{n} = smoothstep(0.0, 1.0, clamp(({hb} - {ha}) / max(contrast_{n}, 0.005) * 0.5 + 0.5, 0.0, 1.0));");
                     let _ = writeln!(body, "\tvec3 n{n}_0 = mix({}, {}, t{n});\n\tfloat n{n}_1 = mix({ha}, {hb}, t{n});", input(n, 0, Kind::Colour), input(n, 2, Kind::Colour));
                 }
-                Node::Voronoi { .. } | Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. } | Node::Streaks { .. } | Node::Scratches { .. } | Node::Emboss { .. } | Node::NormalMap { .. } => {
+                Node::Voronoi { .. }
+                | Node::Warp { .. }
+                | Node::Blur { .. }
+                | Node::Scatter { .. }
+                | Node::Streaks { .. }
+                | Node::Scratches { .. }
+                | Node::Emboss { .. }
+                | Node::NormalMap { .. }
+                | Node::Weave { .. }
+                | Node::Truchet { .. }
+                | Node::Fibres { .. }
+                | Node::SlopeBlur { .. }
+                | Node::Edges { .. } => {
                     // Everything feeding it drawn into a small tiling image with it, sampled in place.
                     let size = 512;
                     let mut sub = self.clone();
@@ -747,8 +907,10 @@ impl Graph {
                     files.push(dir.join(&file));
                     files.push(dir.join(&surface_file));
                     let _ = writeln!(uniforms, "uniform sampler2D baked_{n} : source_color, repeat_enable, filter_linear_mipmap;\nuniform sampler2D baked_surface_{n} : repeat_enable, filter_linear_mipmap;");
-                    if outputs.len() == 1 {
+                    if outputs.len() == 1 && outputs[0].1 == Kind::Colour {
                         let _ = writeln!(body, "\tvec3 n{n}_0 = texture(baked_{n}, uv).rgb;");
+                    } else if outputs.len() == 1 {
+                        let _ = writeln!(body, "\tfloat n{n}_0 = texture(baked_{n}, uv).r;");
                     } else {
                         // Distance in colour, edges in roughness, cells in metal.
                         let _ = writeln!(body, "\tfloat n{n}_0 = texture(baked_{n}, uv).r;\n\tfloat n{n}_1 = texture(baked_surface_{n}, uv).g;\n\tfloat n{n}_2 = texture(baked_surface_{n}, uv).b;");
@@ -862,6 +1024,11 @@ mod new_node_tests {
             ("Bricks embossed", chain(vec![Node::Pattern(crate::generators::Kind::Bricks.starter()), Node::Emboss { strength: 2.0 }], vec![((0, 1), (1, 0)), ((1, 0), (out(2), 0))])),
             ("Noise as a normal map", chain(vec![Node::Noise { scale: 4, detail: 5, seed: 2 }, Node::NormalMap { strength: 1.5 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
             ("Moss in the cobbles' gaps", chain(vec![Node::Material(crate::materials::Material::Cobblestone), Node::Material(crate::materials::Material::Moss), Node::Invert, Node::HeightBlend { contrast: 0.08 }], vec![((0, 0), (3, 0)), ((0, 3), (3, 1)), ((1, 0), (3, 2)), ((0, 3), (2, 0)), ((2, 0), (3, 3)), ((3, 0), (out(4), 0)), ((3, 1), (out(4), 3))])),
+            ("Weave, by thread", chain(vec![Node::Weave { count: 12, seed: 1 }, Node::Colourise { dark: [50, 60, 90], light: [225, 215, 190] }, Node::Mix, Node::Invert], vec![((0, 1), (1, 0)), ((1, 0), (2, 1)), ((0, 0), (2, 2)), ((2, 0), (out(4), 0)), ((0, 0), (out(4), 3)), ((0, 0), (3, 0)), ((3, 0), (out(4), 1))])),
+            ("Truchet", chain(vec![Node::Truchet { count: 8, width: 0.15, seed: 4 }, Node::Colourise { dark: [30, 34, 40], light: [200, 160, 90] }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0)), ((0, 0), (out(2), 3))])),
+            ("Fibres", chain(vec![Node::Fibres { count: 160, length: 0.5, seed: 2 }, Node::Colourise { dark: [60, 40, 28], light: [210, 180, 140] }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("Rust run down by noise", chain(vec![Node::Material(crate::materials::Material::Rust), Node::Noise { scale: 3, detail: 4, seed: 6 }, Node::SlopeBlur { length: 0.12 }], vec![((0, 0), (2, 0)), ((1, 0), (2, 1)), ((2, 0), (out(3), 0))])),
+            ("Edges of Voronoi cells", chain(vec![Node::Voronoi { scale: 6, seed: 2 }, Node::Edges { width: 0.006 }, Node::Colourise { dark: [30, 30, 34], light: [230, 200, 120] }], vec![((0, 2), (1, 0)), ((1, 0), (2, 0)), ((2, 0), (out(3), 0))])),
         ]
     }
 
@@ -879,7 +1046,13 @@ mod new_node_tests {
     /// Streaks and scratches tile: a point and the same point a whole square along match.
     #[test]
     fn new_generators_tile() {
-        for node in [Node::Streaks { scale: 5, stretch: 9.0, angle: 37.0, seed: 3 }, Node::Scratches { count: 50, length: 0.3, seed: 2 }] {
+        for node in [
+            Node::Streaks { scale: 5, stretch: 9.0, angle: 37.0, seed: 3 },
+            Node::Scratches { count: 50, length: 0.3, seed: 2 },
+            Node::Weave { count: 10, seed: 2 },
+            Node::Truchet { count: 7, width: 0.2, seed: 3 },
+            Node::Fibres { count: 60, length: 0.6, seed: 4 },
+        ] {
             let g = chain(vec![node], vec![((0, 0), (1, 3))]);
             for i in 0..50 {
                 let p = Vec2::new(crate::brush_texture::hash(i, 0, 9), crate::brush_texture::hash(i, 1, 9));
@@ -931,7 +1104,7 @@ mod new_node_tests {
                 vec![((0, 1), (1, 0)), ((2, 0), (3, 0)), ((0, 0), (3, 1)), ((3, 0), (4, 0)), ((4, 0), (5, 0)), ((1, 0), (6, 0)), ((5, 0), (6, 1)), ((6, 0), (7, 0)), ((0, 2), (7, 1))],
             );
             g.write_godot_shader(std::path::Path::new(&dir), "new nodes").unwrap();
-            // And the second batch, through the moss-in-the-cobbles graph and a normal map.
+            // And the later batches, one graph each.
             for (name, g) in demos().into_iter().skip(5) {
                 g.write_godot_shader(std::path::Path::new(&dir), name).unwrap();
             }
