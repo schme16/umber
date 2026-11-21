@@ -208,10 +208,18 @@ impl Plan {
         let mut files = Vec::new();
         let mut taken = std::collections::HashSet::new();
         for (i, material) in materials.iter().enumerate() {
-            // One material needs no name in its files; several each get theirs.
-            let material = if materials.len() == 1 { "" } else { material };
+            // One material needs no name in its files; several each get theirs. With {udim} in
+            // the template, a tile's number goes there and comes off its material's name.
+            let udim = crate::mesh::udim_of(material).filter(|_| template.contains("{udim}"));
+            let base = match udim {
+                Some(n) => material.trim_end_matches(&format!(" {n}")).to_owned(),
+                None => material.to_string(),
+            };
+            let one_name = materials.iter().map(|m| crate::mesh::udim_of(m).map_or(m.to_string(), |n| m.trim_end_matches(&format!(" {n}")).to_owned())).collect::<std::collections::HashSet<_>>().len() == 1;
+            let material = if materials.len() == 1 || (udim.is_some() && one_name) { "" } else { base.as_str() };
             for spec in preset.maps() {
-                let mut name = file_name(template, &model, material, spec.name);
+                let template = template.replace("{udim}", &udim.map_or(String::new(), |n| n.to_string()));
+                let mut name = file_name(&template, &model, material, spec.name);
                 if name.is_empty() {
                     name = spec.name.to_owned();
                 }
@@ -293,6 +301,10 @@ mod tests {
         assert_eq!(file_name(DEFAULT_TEMPLATE, "crate", "", "albedo"), "crate_albedo");
         assert_eq!(file_name(DEFAULT_TEMPLATE, "crate", "Iron Trim", "ORM"), "crate_Iron_Trim_ORM");
         assert_eq!(file_name("T_{model}_{map}", "crate", "x", "BaseColor"), "T_crate_BaseColor");
+        // UDIM tiles: the number where {udim} is, off the material's name.
+        let plan = Plan::new(Path::new("/x"), "{model}_{material}_{map}.{udim}", "hero.fbx", &["Body 1001", "Body 1002"], Preset::Godot, Format::Png);
+        assert_eq!(plan.files[0].2, "hero_albedo.1001.png");
+        assert_eq!(plan.files[4].2, "hero_albedo.1002.png");
         assert_eq!(file_name("{material}/{map}", "", "", "N"), "N", "no folders sneak in");
     }
 

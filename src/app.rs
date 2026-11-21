@@ -1545,7 +1545,7 @@ impl UmberApp {
         widgets::caps_label(ui, "File names");
         ui.add_space(4.0);
         ui.add(egui::TextEdit::singleline(&mut self.maps_template).font(theme::mono(12.0)).desired_width(f32::INFINITY))
-            .on_hover_text("{model}, {material} and {map} are filled in. With one material, {material} drops out");
+            .on_hover_text("{model}, {material} and {map} are filled in. With one material, {material} drops out. {udim} puts a UDIM tile's number in, as Mari and Substance name them: {model}_{map}.{udim}");
         if let Some(mesh) = &self.mesh {
             let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
             let plan = maps::Plan::new(Path::new(""), &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
@@ -1637,7 +1637,14 @@ impl UmberApp {
         match mesh::load(path) {
             Ok(mesh) => {
                 // A model without UVs gets the unwrap card instead.
-                let note = mesh.has_uvs.then(|| format!("Opened {} · {} triangles", mesh.name, fmt_count(mesh.triangle_count())));
+                let tiles = mesh.materials.iter().filter(|m| mesh::udim_of(&m.name).is_some()).count();
+                let note = mesh.has_uvs.then(|| {
+                    if tiles > 1 {
+                        format!("Opened {}: its UVs use {tiles} UDIM tiles, so each tile is a texture set of its own, painted and exported as its own material. Put {{udim}} in the map file names to number them.", mesh.name)
+                    } else {
+                        format!("Opened {} · {} triangles", mesh.name, fmt_count(mesh.triangle_count()))
+                    }
+                });
                 self.set_mesh(mesh);
                 self.model_path = Some(path.to_owned());
                 self.toast = note.map(|n| (n, self.now));

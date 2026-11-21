@@ -269,8 +269,85 @@ pub fn load(path: &Path) -> Result<Mesh> {
     if mesh.materials.is_empty() {
         mesh.materials.push(Material::named("Material"));
     }
+    split_udim_tiles(&mut mesh);
     compute_tangents(&mut mesh.vertices, &mesh.indices);
     Ok(mesh)
+}
+
+/// The UDIM tile number a material was split off for ("Body 1002" is tile 1002).
+pub fn udim_of(name: &str) -> Option<u32> {
+    let n: u32 = name.rsplit(' ').next()?.parse().ok()?;
+    (1001..=1100).contains(&n).then_some(n)
+}
+
+/// A model whose UVs spread over several UDIM tiles (u past 1, or v past the top) gets each
+/// tile of each material as a material of its own ("Body 1001", "Body 1002"), its UVs brought
+/// back into the square, so every tile is painted and exported as its own texture set, which
+/// is what game engines want. Returns how many tiles it found (1 when there was nothing to do).
+pub fn split_udim_tiles(mesh: &mut Mesh) -> usize {
+    if !mesh.has_uvs {
+        return 1;
+    }
+    // Each triangle's tile, from the middle of its UVs. Umber's v runs down; UDIM rows run up.
+    let tile_of = |t: usize| -> (i32, i32) {
+        let c = (0..3).fold([0.0f32; 2], |a, k| {
+            let uv = mesh.vertices[mesh.indices[t * 3 + k] as usize].uv;
+            [a[0] + uv[0] / 3.0, a[1] + uv[1] / 3.0]
+        });
+        (c[0].floor() as i32, (1.0 - c[1]).floor() as i32)
+    };
+    let tris = mesh.indices.len() / 3;
+    let tiles: Vec<(i32, i32)> = (0..tris).map(tile_of).collect();
+    let mut distinct: Vec<(i32, i32)> = tiles.clone();
+    distinct.sort();
+    distinct.dedup();
+    let in_range = distinct.iter().all(|&(c, r)| (0..10).contains(&c) && (0..10).contains(&r));
+    if distinct.len() < 2 || !in_range {
+        return 1;
+    }
+    // Every (material, tile) in the order they come, each a material of its own.
+    let material_of = |t: usize| -> usize {
+        mesh.submeshes.iter().find(|s| (s.index_start as usize / 3..(s.index_start + s.index_count) as usize / 3).contains(&t)).map_or(0, |s| s.material)
+    };
+    let mut groups: Vec<((usize, (i32, i32)), Vec<usize>)> = Vec::new();
+    for t in 0..tris {
+        let key = (material_of(t), tiles[t]);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, list)) => list.push(t),
+            None => groups.push((key, vec![t])),
+        }
+    }
+    groups.sort_by_key(|((m, (c, r)), _)| (*m, *r, *c));
+    let mut vertices = Vec::new();
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut submeshes = Vec::new();
+    let mut materials = Vec::new();
+    for ((m, (c, r)), list) in &groups {
+        let udim = 1001 + *c as u32 + 10 * *r as u32;
+        let mut material = mesh.materials.get(*m).cloned().unwrap_or_else(|| Material::named("Material"));
+        material.name = format!("{} {udim}", material.name);
+        let start = indices.len() as u32;
+        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for &t in list {
+            for k in 0..3 {
+                let old = mesh.indices[t * 3 + k];
+                let new = *remap.entry(old).or_insert_with(|| {
+                    let mut v = mesh.vertices[old as usize];
+                    v.uv = [v.uv[0] - *c as f32, v.uv[1] + *r as f32];
+                    vertices.push(v);
+                    vertices.len() as u32 - 1
+                });
+                indices.push(new);
+            }
+        }
+        submeshes.push(Submesh { material: materials.len(), index_start: start, index_count: indices.len() as u32 - start });
+        materials.push(material);
+    }
+    mesh.vertices = vertices;
+    mesh.indices = indices;
+    mesh.submeshes = submeshes;
+    mesh.materials = materials;
+    distinct.len()
 }
 
 fn load_gltf(path: &Path) -> Result<Mesh> {
@@ -726,6 +803,37 @@ fn builtin(name: &str, mut vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
         indices,
         has_uvs: true,
         materials: vec![material],
+    }
+}
+
+#[cfg(test)]
+mod udim_tests {
+    use super::*;
+
+    /// Two faces of the cube moved one tile to the right become a material of their own,
+    /// "Default 1002", with their UVs back in the square.
+    #[test]
+    fn tiles_split_into_materials() {
+        let mut mesh = cube();
+        let mut moved: Vec<usize> = (0..12).map(|c| mesh.indices[c] as usize).collect();
+        moved.sort_unstable();
+        moved.dedup();
+        for v in moved {
+            mesh.vertices[v].uv[0] += 1.0;
+        }
+        let tris = mesh.triangle_count();
+        assert_eq!(split_udim_tiles(&mut mesh), 2);
+        assert_eq!(mesh.triangle_count(), tris);
+        let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Default 1001", "Default 1002"]);
+        assert!(mesh.vertices.iter().all(|v| (0.0..=1.0).contains(&v.uv[0]) && (0.0..=1.0).contains(&v.uv[1])));
+        assert_eq!(mesh.submeshes[1].index_count, 12);
+        assert_eq!(udim_of("Default 1002"), Some(1002));
+        assert_eq!(udim_of("Crate 2"), None);
+        // One tile only: nothing changes.
+        let mut plain = cube();
+        assert_eq!(split_udim_tiles(&mut plain), 1);
+        assert_eq!(plain.materials.len(), 1);
     }
 }
 
