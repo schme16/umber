@@ -274,6 +274,12 @@ with the pen, see it lit, export to Godot.
   along the same line blend cleanly. In the view: anisotropic GGX under the light rig, and
   reflections bent along the grain under an environment. Exports: Godot's anisotropy flowmap,
   glTF's KHR_materials_anisotropy, and an anisotropy map in the Godot and Separate presets.
+- **Starter materials, third rebuild: the metals.** Done 2026-11-21. Every metal gets broad
+  smudges, fingerprints and wipes, short fine scratches lying several ways and the odd small
+  dent; Steel adds mill streaks, Brushed steel brushing at three widths with deeper scratches
+  across it, Gold a warm tint in the low spots, Aluminium a satin grain and oxide bloom, Chrome
+  only smudges and wipes, Galvanised feathered spangle and white rust, Corrugated rust streaking
+  down from the top and chipped paint on the ridges.
 
 ## Later milestones
 

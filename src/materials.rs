@@ -208,11 +208,29 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 /// A metal: `base` colour, its roughness wandering by `wander` over smudges and fine scratches.
 fn metal(p: Vec2, base: [f32; 3], rough: f32, wander: f32, seed: u32) -> Texel {
+    // Broad smudges: the tone and roughness drift over the sheet.
     let smudge = noise(p, 4, 4, seed);
-    let scratch = lines(p, 96, seed + 7) * 0.6 + noise(p, 16, 2, seed + 9) * 0.4;
-    let scratches = smoothstep(0.72, 0.8, scratch);
-    let tone = 0.9 + 0.12 * smudge;
-    Texel { colour: base.map(|c| c * tone), height: 0.5 - 0.01 * scratches, rough: (rough + wander * (smudge - 0.5) * 2.0 - 0.1 * scratches).clamp(0.02, 1.0), metal: 1.0 }
+    // Fingerprints and wipes: patches a little rougher, with a fine whorl in them.
+    let prints = smoothstep(0.6, 0.85, noise(p, 7, 3, seed + 3)) * (0.5 + 0.5 * noise(p, 90, 2, seed + 4));
+    // Fine scratches lying four ways at odd angles, sparse, in short runs.
+    let scratch = |q: Vec2, n: i32, s: u32| {
+        smoothstep(0.01, 0.0, (wavy_lines(q, n, 0.04, s) - 0.5).abs()) * smoothstep(0.62, 0.8, noise(p, 16, 2, s + 1))
+    };
+    let scratches = (scratch(Vec2::new(p.x, p.x + 2.0 * p.y), 13, seed + 7)
+        + scratch(Vec2::new(p.y, 2.0 * p.x - p.y), 11, seed + 11)
+        + scratch(Vec2::new(p.x, 3.0 * p.x + p.y), 9, seed + 15)
+        + scratch(Vec2::new(p.y, p.x - 3.0 * p.y), 7, seed + 17))
+        .min(1.0);
+    // The odd small dent.
+    let (f1, _, id) = cells(p, 12, seed + 19);
+    let dent = smoothstep(0.12, 0.0, f1) * (id > 0.9) as u8 as f32;
+    let tone = 0.9 + 0.12 * smudge - 0.04 * prints;
+    Texel {
+        colour: base.map(|c| c * tone),
+        height: 0.5 - 0.008 * scratches - 0.03 * dent,
+        rough: (rough + wander * (smudge - 0.5) * 2.0 + 0.12 * prints + 0.12 * scratches).clamp(0.02, 1.0),
+        metal: 1.0,
+    }
 }
 
 /// Scattered cells that tile, `n` across: the distance to the nearest centre and to the next
@@ -247,8 +265,21 @@ fn stones(p: Vec2, n: i32, seed: u32) -> (f32, f32) {
 
 fn texel(m: Material, p: Vec2) -> Texel {
     match m {
-        Material::Steel => metal(p, [0.62, 0.63, 0.65], 0.35, 0.12, 11),
-        Material::Gold => metal(p, [1.0, 0.78, 0.34], 0.25, 0.08, 13),
+        Material::Steel => {
+            // Rolled steel: faint mill streaks along the roll under the wear.
+            let mut t = metal(p, [0.62, 0.63, 0.65], 0.35, 0.12, 11);
+            let mill = wavy_lines(Vec2::new(p.y, p.x), 24, 0.02, 12);
+            t.colour = t.colour.map(|c| c * (0.96 + 0.06 * mill));
+            t.rough += 0.06 * (mill - 0.5);
+            t
+        }
+        Material::Gold => {
+            // Polished gold: smoother than the rest, warm in the low spots.
+            let mut t = metal(p, [1.0, 0.78, 0.34], 0.2, 0.06, 13);
+            let low = smoothstep(0.6, 0.8, noise(p, 5, 3, 14));
+            t.colour = mix3(t.colour, [0.85, 0.55, 0.22], low * 0.35);
+            t
+        }
         Material::Brass => {
             let mut t = metal(p, [0.85, 0.68, 0.36], 0.32, 0.1, 17);
             // A little tarnish gathering in patches.
@@ -268,9 +299,15 @@ fn texel(m: Material, p: Vec2) -> Texel {
             t
         }
         Material::BrushedSteel => {
-            // Fine lines running one way.
-            let l = wavy_lines(p, 192, 0.01, 31) * 0.7 + wavy_lines(p, 48, 0.01, 33) * 0.3;
-            Texel { colour: [0.56 + 0.12 * l, 0.57 + 0.12 * l, 0.59 + 0.12 * l], height: 0.5 + 0.01 * (l - 0.5), rough: 0.28 + 0.18 * l, metal: 1.0 }
+            // Brushed steel: fine lines running one way at several widths, the odd deeper
+            // scratch across them, and the brushing a little uneven over the sheet.
+            let fine = wavy_lines(p, 384, 0.006, 31);
+            let mid = wavy_lines(p, 96, 0.008, 33);
+            let broad = noise(p, 3, 3, 35);
+            let l = fine * 0.55 + mid * 0.3 + broad * 0.15;
+            let deep = smoothstep(0.01, 0.0, (wavy_lines(Vec2::new(p.x, p.x + p.y * 3.0), 23, 0.05, 36) - 0.5).abs()) * smoothstep(0.6, 0.75, noise(p, 5, 3, 37));
+            let shade = 0.54 + 0.14 * l - 0.06 * deep;
+            Texel { colour: [shade, shade * 1.01, shade * 1.04], height: 0.5 + 0.012 * (l - 0.5) - 0.02 * deep, rough: 0.26 + 0.16 * l + 0.1 * (broad - 0.5) + 0.15 * deep, metal: 1.0 }
         }
         Material::PaintedMetal => {
             // Industrial paint over steel: an orange-peel skin, small chips with a raised lip of
@@ -402,9 +439,20 @@ fn texel(m: Material, p: Vec2) -> Texel {
             t.rough += 0.15 * pits;
             t
         }
-        Material::Aluminium => metal(p, [0.8, 0.81, 0.83], 0.42, 0.08, 217),
+        Material::Aluminium => {
+            // Satin aluminium: a soft sheen with a faint brushed grain and a pale oxide bloom.
+            let mut t = metal(p, [0.8, 0.81, 0.83], 0.42, 0.08, 217);
+            let grain = wavy_lines(p, 220, 0.01, 218);
+            let bloom = smoothstep(0.6, 0.85, noise(p, 4, 4, 216));
+            t.colour = mix3(t.colour.map(|c| c * (0.97 + 0.05 * grain)), [0.76, 0.77, 0.78], bloom * 0.5);
+            t.rough += 0.05 * (grain - 0.5) + 0.15 * bloom;
+            t
+        }
         Material::Chrome => {
+            // Chrome: near-mirror, only smudges and the faintest wipe marks show.
             let mut t = metal(p, [0.88, 0.89, 0.9], 0.06, 0.03, 219);
+            let wipe = wavy_lines(Vec2::new(p.x + p.y, p.y), 30, 0.2, 220);
+            t.rough = (0.05 + 0.04 * smoothstep(0.5, 0.9, noise(p, 6, 3, 221)) + 0.02 * wipe).clamp(0.02, 1.0);
             t.height = 0.5;
             t
         }
@@ -417,22 +465,30 @@ fn texel(m: Material, p: Vec2) -> Texel {
             t
         }
         Material::Galvanised => {
-            // Zinc spangle: flat crystals, each catching the light a little differently.
-            let (_, _, id) = cells(p, 18, 229);
-            let shade = 0.66 + 0.08 * id + 0.03 * noise(p, 32, 2, 231);
-            Texel { colour: [shade * 0.97, shade * 0.98, shade], height: 0.5, rough: 0.28 + 0.16 * (1.0 - id) + 0.05 * noise(p, 6, 3, 232), metal: 1.0 }
+            // Zinc spangle: flat crystals with feathered edges, each catching the light a little
+            // differently, dulled in patches by white rust.
+            let (f1, f2, id) = cells(p, 18, 229);
+            let edge = smoothstep(0.03, 0.0, f2 - f1);
+            let feather = wavy_lines(Vec2::new(p.x + p.y * (id * 4.0).floor(), p.y), 120, 0.05, 230);
+            let dull = smoothstep(0.6, 0.85, noise(p, 5, 4, 234));
+            let shade = 0.64 + 0.09 * id + 0.03 * feather - 0.015 * edge;
+            let colour = mix3([shade * 0.97, shade * 0.98, shade], [0.72, 0.73, 0.72], dull * 0.6);
+            Texel { colour, height: 0.5 - 0.006 * edge, rough: 0.26 + 0.16 * (1.0 - id) + 0.04 * feather + 0.35 * dull, metal: 1.0 - 0.6 * dull }
         }
         Material::Corrugated => {
-            // Ridges running down the sheet, painted, with rust bleeding down from the top.
+            // Ridges running down the sheet, painted, with rust bleeding down in streaks from
+            // the top and gathering in the troughs.
             let ridge = (p.x * 16.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            let streak = noise(Vec2::new(p.x, p.y * 0.25), 24, 3, 233);
-            let rust = smoothstep(0.55, 0.85, streak * 0.7 + noise(p, 6, 4, 237) * 0.5);
+            let streak = wavy_lines(Vec2::new(p.y, p.x), 48, 0.01, 233) * noise(p, 3, 3, 235);
+            let rust = smoothstep(0.5, 0.8, streak * 0.6 + noise(p, 6, 4, 237) * 0.5 + (1.0 - ridge) * 0.15);
+            let chips = smoothstep(0.75, 0.8, noise(p, 30, 3, 238)) * ridge;
             let paint = [0.55, 0.57, 0.58].map(|c| c * (0.85 + 0.2 * ridge));
+            let colour = mix3(mix3(paint, [0.42, 0.2, 0.08], rust), [0.5, 0.5, 0.52], chips);
             Texel {
-                colour: mix3(paint, [0.42, 0.2, 0.08], rust),
-                height: 0.35 + 0.3 * ridge,
-                rough: 0.5 + 0.4 * rust,
-                metal: 0.6 * (1.0 - rust),
+                colour,
+                height: 0.35 + 0.3 * ridge - 0.01 * chips,
+                rough: 0.5 + 0.4 * rust - 0.15 * chips,
+                metal: chips,
             }
         }
         Material::Marble => {
