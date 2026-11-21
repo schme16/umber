@@ -7596,21 +7596,33 @@ impl UmberApp {
         egui::Area::new(egui::Id::unique("layers")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(width - 26.0);
+                // Two parts, each scrolling on its own: the layers on top, never scrolled away,
+                // with room for 5 to 10 of them as the window allows, and the chosen layer's
+                // properties below them in the rest.
+                let bottom = ui.ctx().content_rect().bottom() - 16.0 - 12.0;
                 self.layers_header(ui);
                 ui.add_space(6.0);
-                self.layer_list(ui);
+                let rows = ((bottom - ui.cursor().top() - 330.0) / 54.0).floor().clamp(5.0, 10.0);
+                let list = 54.0 * rows + 10.0;
+                let space = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), list));
+                // An area only offers last frame's height, so each part is offered its room outright.
+                ui.scope_builder(UiBuilder::new().max_rect(space), |ui| {
+                    no_scroll_backing(ui);
+                    self.layer_list(ui, list);
+                });
                 if self.sets.get(self.active_set).and_then(TextureSet::selected_layer).is_some() {
                     panel_divider(ui);
-                    // In a short window the settings scroll, so the panel never grows up over
-                    // the top bar.
-                    let room = (ui.ctx().content_rect().bottom() - 16.0 - 12.0 - ui.cursor().top()).max(120.0);
-                    // The area only offers last frame's height, so offer the room outright.
-                    let space = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), room));
-                    ui.scope_builder(UiBuilder::new().max_rect(space), |ui| {
-                        egui::ScrollArea::vertical().id_salt("layer_properties").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-                            self.layer_properties(ui);
+                    if self.layer_properties_header(ui) {
+                        ui.add_space(6.0);
+                        let room = (bottom - ui.cursor().top()).max(120.0);
+                        let space = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), room));
+                        ui.scope_builder(UiBuilder::new().max_rect(space), |ui| {
+                            no_scroll_backing(ui);
+                            egui::ScrollArea::vertical().id_salt("layer_properties").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                                self.layer_properties(ui);
+                            });
                         });
-                    });
+                    }
                 }
             });
         });
@@ -7951,14 +7963,14 @@ impl UmberApp {
     }
 
     /// The stack, top layer first.
-    fn layer_list(&mut self, ui: &mut egui::Ui) {
+    fn layer_list(&mut self, ui: &mut egui::Ui, height: f32) {
         let Some(set) = self.sets.get_mut(self.active_set) else {
             ui.label(egui::RichText::new("Open a model to add layers.").color(pal().text_3));
             return;
         };
         let mut select = None;
         let mask_mode = self.mask_mode;
-        egui::ScrollArea::vertical().max_height(54.0 * 6.0 + 10.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("layer_list").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for i in (0..set.layers.len()).rev() {
                 let folder = texset::folder_of(&set.layers, i);
@@ -7996,14 +8008,28 @@ impl UmberApp {
     }
 
     /// Settings for the selected layer: order, blend mode, opacity, and a fill layer's values.
-    fn layer_properties(&mut self, ui: &mut egui::Ui) {
+    /// The Layer properties heading: the chosen layer's name and kind, and moving, copying and
+    /// deleting it. False when one of those ran, so its properties wait a frame.
+    fn layer_properties_header(&mut self, ui: &mut egui::Ui) -> bool {
         let mut action = None;
+        // The layer's name: its kind is already on its row in the list.
+        let layer = self.sets.get(self.active_set).and_then(TextureSet::selected_layer);
+        let sub = layer.map(|l| l.name.clone());
+        let in_folder = layer.is_some_and(|l| l.in_folder || l.is_folder());
+        let buttons = if in_folder { 5.0 } else { 4.0 };
         ui.horizontal(|ui| {
-            widgets::caps_label(ui, "Selected layer");
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // The buttons beside it keep their room; a long name is cut short.
+                ui.set_max_width(ui.available_width() - buttons * 32.0 - 4.0);
+                ui.label(egui::RichText::new("Layer properties").font(theme::semibold(14.0)));
+                if let Some(sub) = sub {
+                    ui.add(egui::Label::new(egui::RichText::new(sub).color(pal().text_3).size(12.0)).truncate());
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // Out of a folder, only offered where there's a folder to come out of.
-                let in_folder = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).is_some_and(|l| l.in_folder || l.is_folder());
                 let out = in_folder.then_some((icons::FOLDER_OUT, Cmd::LeaveFolder));
                 for (icon, cmd) in [
                     Some((icons::TRASH, Cmd::DeleteLayer)),
@@ -8022,10 +8048,16 @@ impl UmberApp {
                 }
             });
         });
-        if let Some(cmd) = action {
-            self.run(cmd);
-            return;
+        match action {
+            Some(cmd) => {
+                self.run(cmd);
+                false
+            }
+            None => true,
         }
+    }
+
+    fn layer_properties(&mut self, ui: &mut egui::Ui) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let asked = self.weathering;
         let set_index = self.active_set;
@@ -10939,6 +10971,15 @@ fn when(seconds: f64) -> String {
 fn pct(v: f32) -> String {
     // Small shares keep a decimal, so 0.4 % doesn't read as none.
     if v > 0.0 && v < 0.0995 { format!("{:.1}%", v * 100.0) } else { format!("{:.0}%", v * 100.0) }
+}
+
+/// A scroll bar that shows only its handle, so the values along the right edge of a panel
+/// stay readable while it scrolls.
+fn no_scroll_backing(ui: &mut egui::Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.0;
+    scroll.interact_background_opacity = 0.0;
 }
 
 fn panel_divider(ui: &mut egui::Ui) {
