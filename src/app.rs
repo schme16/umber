@@ -2396,7 +2396,7 @@ impl UmberApp {
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
-            Cmd::Smart(_) if model.is_none() => no_model(),
+            Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
@@ -2712,6 +2712,7 @@ impl UmberApp {
             Cmd::MaskFrom(from) => self.mask_from_bake(from),
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Smart(i) => self.apply_smart(i as usize),
+            Cmd::Wetness => self.add_wet_layer(),
             Cmd::MaskFromId => {
                 if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
                     self.bake_maps();
@@ -5424,6 +5425,28 @@ impl UmberApp {
         self.toast = Some((format!("Added {} as a folder of {} layers. Each can be changed, masks and all.", recipe.name, recipe.parts.len()), self.now));
     }
 
+    /// A layer for painting wetness: multiplied over what's under it, so a mid grey darkens the
+    /// colour and a low roughness makes it glossy, as wet things are. The brush is set to paint
+    /// just those two.
+    fn add_wet_layer(&mut self) {
+        self.set_down_decal();
+        self.end_stroke();
+        self.add_layer(false);
+        let set = self.active_set;
+        let Some(s) = self.sets.get_mut(set) else { return };
+        let Some(layer) = s.layers.get_mut(s.selected) else { return };
+        layer.name = "Wet".into();
+        layer.blend = BlendMode::Multiply;
+        self.primary = Color32::from_gray(150);
+        let b = &mut self.brush;
+        (b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height) = (true, true, false, false);
+        (b.paint_glow, b.paint_alpha, b.paint_coat) = (false, false, false);
+        b.rough = 0.08;
+        b.use_texture = false;
+        self.tool = Tool::Brush;
+        self.toast = Some(("Added Wet: paint where it's wet, and it goes darker and glossier. The layer's opacity makes it damp rather than soaked.".into(), self.now));
+    }
+
     /// The selected layer gets a mask that shows it only where the selection is.
     fn mask_from_selection(&mut self) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -7069,12 +7092,16 @@ impl UmberApp {
                 let resp = widgets::icon_action(ui, icons::PLUS, !self.sets.is_empty(), 34.0, "Add a layer or folder");
                 let mut add = None;
                 let mut add_folder = false;
+                let mut add_wet = false;
                 egui::Popup::menu(&resp).show(|ui| {
                     if menu_item(ui, "Paint layer", "Empty, for the brush to paint on").clicked() {
                         add = Some(false);
                     }
                     if menu_item(ui, "Fill layer", "One colour and material everywhere").clicked() {
                         add = Some(true);
+                    }
+                    if menu_item(ui, "Wet layer", "Paint wetness: darker and glossier where you paint").clicked() {
+                        add_wet = true;
                     }
                     let key = commands::key_label(Cmd::NewFolder).unwrap_or_default();
                     if menu_item(ui, "Folder", &format!("Holds the selected layer; its eye, opacity and mask work on all it holds · {key}")).clicked() {
@@ -7086,6 +7113,9 @@ impl UmberApp {
                 }
                 if add_folder {
                     self.run(Cmd::NewFolder);
+                }
+                if add_wet {
+                    self.run(Cmd::Wetness);
                 }
             });
         });

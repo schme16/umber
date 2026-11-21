@@ -248,6 +248,10 @@ with the pen, see it lit, export to Godot.
   sharp reflection along the surface's shape, taking its share of light from beneath. Exports:
   Godot's clear coat with a coat map, glTF's KHR_materials_clearcoat, and a clear coat map in
   the Godot, Unreal and Separate presets.
+- **Painting wetness.** Done 2026-11-21. **Paint wetness** (palette, or Wet layer under + in
+  Layers) adds a layer called Wet set to Multiply and readies the brush with a mid grey and a low
+  roughness, painting colour and roughness only: wherever it goes is darker and glossier, as
+  wet things are. The layer's opacity takes it from soaked to damp.
 
 ## Later milestones
 
