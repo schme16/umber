@@ -200,6 +200,8 @@ struct BrushSettings {
     /// How far the brush trails the pen, as a share of [`STEADY_REACH`]: 0 paints where the
     /// pen is; more smooths out a shaky hand.
     steady: f32,
+    /// With Steady: when the pen lifts, finish the stroke to where it is.
+    catch_up: bool,
     paint_colour: bool,
     paint_rough: bool,
     paint_metal: bool,
@@ -283,6 +285,7 @@ impl Default for BrushSettings {
             pen_tilt: false,
             curve: PressureCurve::default(),
             steady: 0.0,
+            catch_up: false,
             paint_colour: true,
             paint_rough: true,
             paint_metal: false,
@@ -3237,9 +3240,8 @@ impl UmberApp {
             (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.press_origin(), moves)
         });
         if self.stroke.is_some() && (!primary_down || !in_paint) {
-            // With Steady, the brush catches up with where the pen lifted, so the stroke ends
-            // where it was meant to.
-            if in_paint && self.brush.steady > 0.005 {
+            // With Steady and Catch up, the brush finishes the stroke to where the pen lifted.
+            if in_paint && self.brush.steady > 0.005 && self.brush.catch_up {
                 let cam = self.brush_view(rect, size);
                 if !moves.is_empty() {
                     self.stroke_frame(&moves, rect, ppp, &cam);
@@ -6734,6 +6736,10 @@ impl UmberApp {
                 labelled_slider(ui, "Lightest touch", &mut self.brush.curve.minimum, 0.0..=0.8, 240.0, pct);
                 labelled_slider(ui, "Steady", &mut self.brush.steady, 0.0..=1.0, 240.0, |v| if v < 0.005 { "Off".to_owned() } else { pct(v) })
                     .on_hover_text("The brush trails the pen on a string, so a shaky hand still draws a smooth line. More is steadier, and lags further behind");
+                if self.brush.steady > 0.005 {
+                    widgets::chip(ui, "Catch up at the end", &mut self.brush.catch_up)
+                        .on_hover_text("When the pen lifts, finish the stroke to where the pen is, rather than where the string left the brush");
+                }
                 let status = match (&pen.device, &pen.problem) {
                     (Some(name), _) if pen.active => {
                         format!("{name}\n{} levels · pressure {:.0}%", pen.levels, pen.sample.pressure * 100.0)

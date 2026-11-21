@@ -172,8 +172,8 @@ with the pen, see it lit, export to Godot.
   hold folders. Kept in projects.
 - **Steadier strokes.** Done 2026-11-21. **Steady** in Pen pressure… makes the brush trail the
   pen on a string up to 60 points long, so a wobble shorter than the string never reaches the
-  paint; a faint line shows the string while painting, and the brush catches up with the pen
-  when it lifts, so the stroke ends where it was meant to. **Shift+click** with the brush, eraser,
+  paint; a faint line shows the string while painting, and with **Catch up at the end** (off
+  to start with) the brush finishes the stroke to where the pen lifted. **Shift+click** with the brush, eraser,
   smudge or clone draws a straight line on from where the last stroke ended, found again on the
   model so it still works after the view turns. Both are on the shortcut sheet and found by
   "stabilizer" and "smoothing".
