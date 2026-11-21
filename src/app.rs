@@ -1232,7 +1232,21 @@ impl UmberApp {
 
     fn set_mesh(&mut self, mesh: Mesh) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let sets = mesh.materials.iter().map(|m| self.compositor.new_set(device, queue, m, texset::size())).collect();
+        let sets = mesh
+            .materials
+            .iter()
+            .map(|m| {
+                let mut set = self.compositor.new_set(device, queue, m, texset::size());
+                // A model with no texture of its own opens with an empty paint layer chosen, so
+                // the first stroke paints rather than landing on the fill layer.
+                if !set.layers.iter().any(|l| l.kind == LayerKind::Paint) {
+                    set.layers.push(Layer::paint(device, "Paint layer 1", set.size));
+                    set.selected = set.layers.len() - 1;
+                    set.committed = set.layers.clone();
+                }
+                set
+            })
+            .collect();
         self.install(mesh, sets);
     }
 
@@ -7587,7 +7601,16 @@ impl UmberApp {
                 self.layer_list(ui);
                 if self.sets.get(self.active_set).and_then(TextureSet::selected_layer).is_some() {
                     panel_divider(ui);
-                    self.layer_properties(ui);
+                    // In a short window the settings scroll, so the panel never grows up over
+                    // the top bar.
+                    let room = (ui.ctx().content_rect().bottom() - 16.0 - 12.0 - ui.cursor().top()).max(120.0);
+                    // The area only offers last frame's height, so offer the room outright.
+                    let space = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), room));
+                    ui.scope_builder(UiBuilder::new().max_rect(space), |ui| {
+                        egui::ScrollArea::vertical().id_salt("layer_properties").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                            self.layer_properties(ui);
+                        });
+                    });
                 }
             });
         });
@@ -10398,14 +10421,17 @@ impl UmberApp {
         let radius = 92.0;
         let item = 26.0;
         // Opened near an edge, the wheel moves in so all of it is on the window.
+        // The name of the tool under the pointer shows below the ring, so leave room for it.
         let half = radius + item + 8.0;
-        let room = ctx.content_rect().shrink(half);
-        let centre = if room.is_positive() { room.clamp(centre) } else { ctx.content_rect().center() };
+        let below = 26.0;
+        let screen = ctx.content_rect();
+        let room = Rect::from_min_max(screen.min + Vec2::splat(half), screen.max - Vec2::new(half, half + below));
+        let centre = if room.is_positive() { room.clamp(centre) } else { screen.center() };
         let tools = Tool::ALL;
         let mut picked = None;
         let mut act = None;
-        let resp = egui::Area::new(egui::Id::unique("radial")).order(Order::Foreground).fixed_pos(centre - Vec2::splat(radius + item + 8.0)).show(ctx, |ui| {
-            let size = Vec2::splat((radius + item + 8.0) * 2.0);
+        let resp = egui::Area::new(egui::Id::unique("radial")).order(Order::Foreground).fixed_pos(centre - Vec2::splat(half)).show(ctx, |ui| {
+            let size = Vec2::new(half * 2.0, half * 2.0 + below);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let p = ui.painter_at(rect);
             p.circle_filled(centre, radius + item + 4.0, pal().panel.gamma_multiply(0.92));
@@ -10574,6 +10600,8 @@ impl UmberApp {
         }
         let mut pressed = None;
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        // One line when the room between the tool rail and the panels allows it.
+        let room = (vp.right() - 352.0 - vp.left() - 92.0 - 32.0).max(240.0);
         egui::Area::new(egui::Id::unique("toast"))
             .order(Order::Tooltip)
             // Centred just above the view bar, so it never covers it on narrow windows.
@@ -10581,7 +10609,7 @@ impl UmberApp {
             .fixed_pos(egui::pos2((vp.left() + 92.0 + vp.right() - 352.0) * 0.5, vp.bottom() - 16.0 - 48.0 - 10.0 - if self.mask_mode { 52.0 } else { 0.0 }))
             .show(ctx, |ui| {
                 theme::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                    ui.set_max_width(420.0);
+                    ui.set_max_width(room);
                     match button {
                         Some((label, cmd, _)) => {
                             ui.horizontal(|ui| {
