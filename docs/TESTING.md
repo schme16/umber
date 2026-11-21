@@ -69,6 +69,24 @@ UMBER_DECAL_SHEET=/tmp/sheet.png UMBER_DECAL_ONLY="Road cracks;Manhole cover" \
     cargo test --release decal_sheet -- --ignored   # built-ins on one sheet, lit
 ```
 
+Material Maker (installed here at `lutris-applications/material-maker`) is found through
+`UMBER_MATERIAL_MAKER`. Under Xvfb it needs the software Vulkan device and doesn't quit after
+exporting (Umber closes it once the maps are written), so captures pass
+`UMBER_MATERIAL_MAKER_ARGS="--gpu-index 1"`. The online library's list and thumbnails are
+cached; point `UMBER_CACHE_DIR` at a scratch folder:
+
+```bash
+MM=/mnt/109313D2109313D2/lutris-applications/material-maker
+UMBER_MATERIAL_MAKER=$MM/material_maker.x86_64 UMBER_MATERIAL_MAKER_ARGS="--gpu-index 1" \
+    UMBER_CONFIG_DIR=$PWD/target/mm-cfg UMBER_CACHE_DIR=$PWD/target/mm-cache \
+    scripts/capture.sh scripts/captures/material-maker.sh $MM/examples/rusted_metal.ptex
+UMBER_NODE_SHEET=/tmp/nodes.png UMBER_SHADER_DIR=$PWD/target/godot-test/models \
+    cargo test --release node_sheet -- --ignored   # every graph node's demo, and as Godot shaders
+```
+
+Godot's headless renderer doesn't compile shaders: to check a `.gdshader`, draw it under
+`xvfb-run` with `--gpu-index 1` and look for `SHADER ERROR`.
+
 Project files need the same for the save dialog, and a recovery folder of their own so a run
 never offers your real unsaved work back (or throws it away). `UMBER_SAVE_PATH` and
 `UMBER_RECOVERY_DIR` preset them. Ctrl+Q stands in for the window's close button, since Xvfb has
