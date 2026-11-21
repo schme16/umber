@@ -7602,8 +7602,14 @@ impl UmberApp {
                 let bottom = ui.ctx().content_rect().bottom() - 16.0 - 12.0;
                 self.layers_header(ui);
                 ui.add_space(6.0);
-                let rows = ((bottom - ui.cursor().top() - 330.0) / 54.0).floor().clamp(5.0, 10.0);
-                let list = 54.0 * rows + 10.0;
+                let top = ui.cursor().top();
+                // The divider under the list can be dragged; until it is, the list takes room
+                // for 5 to 10 rows. Either way the properties keep room for a few settings.
+                let (least, most) = (54.0 * 2.0 + 10.0, (bottom - top - 190.0).max(54.0 * 2.0 + 10.0));
+                let list = match self.tips.layer_list_height() {
+                    Some(h) => h.clamp(least, most),
+                    None => 54.0 * ((bottom - top - 330.0) / 54.0).floor().clamp(5.0, 10.0) + 10.0,
+                };
                 let space = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), list));
                 // An area only offers last frame's height, so each part is offered its room outright.
                 ui.scope_builder(UiBuilder::new().max_rect(space), |ui| {
@@ -7611,7 +7617,19 @@ impl UmberApp {
                     self.layer_list(ui, list);
                 });
                 if self.sets.get(self.active_set).and_then(TextureSet::selected_layer).is_some() {
-                    panel_divider(ui);
+                    let drag = drag_divider(ui);
+                    if drag.dragged() {
+                        // The divider follows the pen, so the list ends where it is.
+                        if let Some(at) = drag.interact_pointer_pos() {
+                            self.tips.set_layer_list_height(Some((at.y - 8.0 - top).clamp(least, most)), false);
+                        }
+                    }
+                    if drag.drag_stopped() {
+                        self.tips.set_layer_list_height(Some(list), true);
+                    }
+                    if drag.double_clicked() {
+                        self.tips.set_layer_list_height(None, true);
+                    }
                     if self.layer_properties_header(ui) {
                         ui.add_space(6.0);
                         let room = (bottom - ui.cursor().top()).max(120.0);
@@ -10980,6 +10998,23 @@ fn no_scroll_backing(ui: &mut egui::Ui) {
     scroll.dormant_background_opacity = 0.0;
     scroll.active_background_opacity = 0.0;
     scroll.interact_background_opacity = 0.0;
+}
+
+/// A divider that can be dragged up and down, with a grip in its middle that shows when the
+/// pen is over it.
+fn drag_divider(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 17.0), Sense::click_and_drag());
+    let resp = resp.on_hover_text("Drag to resize. Double-click to reset");
+    let live = resp.hovered() || resp.dragged();
+    if live {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let y = rect.top() + 8.0;
+    let line = Rect::from_min_max(egui::pos2(rect.left(), y), egui::pos2(rect.right(), y + 1.0));
+    ui.painter().rect_filled(line, CornerRadius::ZERO, if live { pal().accent } else { pal().panel_line });
+    let grip = Rect::from_center_size(egui::pos2(rect.center().x, y + 0.5), egui::vec2(32.0, 4.0));
+    ui.painter().rect_filled(grip, CornerRadius::same(2), if live { pal().accent } else { pal().track });
+    resp
 }
 
 fn panel_divider(ui: &mut egui::Ui) {

@@ -504,6 +504,9 @@ struct Prefs {
     panels_hidden: bool,
     /// The light Parchment palette rather than the dark one.
     light_theme: bool,
+    /// How tall the list in the Layers panel was dragged, in points; none shares the height out
+    /// by itself.
+    layer_list_height: Option<f32>,
 }
 
 /// Remembers which tips have been seen, in `$XDG_CONFIG_HOME/umber/prefs.json`.
@@ -588,6 +591,7 @@ impl Tips {
             ui_scale: self.prefs.ui_scale,
             panels_hidden: self.prefs.panels_hidden,
             light_theme: self.prefs.light_theme,
+            layer_list_height: self.prefs.layer_list_height,
             ..Prefs::default()
         };
         self.write();
@@ -622,6 +626,18 @@ impl Tips {
     pub fn set_light_theme(&mut self, light: bool) {
         self.prefs.light_theme = light;
         self.write();
+    }
+
+    pub fn layer_list_height(&self) -> Option<f32> {
+        self.prefs.layer_list_height
+    }
+
+    /// Kept only in memory while a drag is under way, and written when it ends.
+    pub fn set_layer_list_height(&mut self, height: Option<f32>, save: bool) {
+        self.prefs.layer_list_height = height;
+        if save {
+            self.write();
+        }
     }
 
     pub fn panels_hidden(&self) -> bool {
