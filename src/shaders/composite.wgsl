@@ -93,7 +93,8 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(dst_cov, c, vec4<f32>(0.0));
             return;
         }
-        textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 1.0));
+        // Alpha is the glow so far: none to start with.
+        textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 0.0));
         textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 1.0));
         return;
     }
@@ -103,15 +104,24 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sc: vec3<f32>;
     var sm: vec3<f32>;
     var cov: vec4<f32>;
+    // Glow: how strong, and how much of the texel the layer's glow covers.
+    var sg = 0.0;
+    var gcov = 0.0;
     if (p.kind == 1u) {
         let lc = textureLoad(layer_color, c, 0);
+        let lm = textureLoad(layer_mat, c, 0);
+        let lv = textureLoad(layer_cov, c, 0);
         sc = lc.rgb;
-        sm = textureLoad(layer_mat, c, 0).xyz;
-        cov = vec4<f32>(lc.a, textureLoad(layer_cov, c, 0).xyz);
+        sm = lm.xyz;
+        cov = vec4<f32>(lc.a, lv.xyz);
+        sg = lm.w;
+        gcov = lv.w;
     } else {
         sc = p.fill_color.rgb;
         sm = p.fill_mat.xyz;
         cov = p.channels;
+        sg = p.fill_mat.w;
+        gcov = p.fill_color.a;
     }
 
     // Masks may be smaller than the texture set (a 1x1 white texture stands in for "no mask").
@@ -128,6 +138,7 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     m *= fm;
     sc = adjusted(sc);
     let a = clamp(cov * p.opacity * m, vec4<f32>(0.0), vec4<f32>(1.0));
+    let ga = clamp(gcov * p.opacity * m, 0.0, 1.0);
 
     if (p.group != 0u) {
         // Into an empty folder: where nothing's under the layer yet it lays down as it is;
@@ -139,15 +150,20 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         let src_mat = mix(sm, blend(p.mode, bm.xyz, sm), under.yzw);
         let rgb = (src_rgb * a.x + bc.rgb * under.x * (1.0 - a.x)) / keep.x;
         let mat = (src_mat * a.yzw + bm.xyz * under.yzw * (vec3<f32>(1.0) - a.yzw)) / keep.yzw;
+        // Glow builds up the same way: its amount in the material's fourth channel, its
+        // coverage in the coverage's, as a paint layer keeps them.
+        let under_g = textureLoad(src_cov, c, 0).w;
+        let over_g = ga + under_g * (1.0 - ga);
+        let glow = (sg * ga + bm.w * under_g * (1.0 - ga)) / max(over_g, 1e-5);
         textureStore(dst_color, c, vec4<f32>(rgb, over.x));
-        textureStore(dst_mat, c, vec4<f32>(mat, 0.0));
-        textureStore(dst_cov, c, vec4<f32>(over.yzw, 0.0));
+        textureStore(dst_mat, c, vec4<f32>(mat, glow));
+        textureStore(dst_cov, c, vec4<f32>(over.yzw, over_g));
         return;
     }
 
     let rgb = mix(bc.rgb, blend(p.mode, bc.rgb, sc), a.x);
     let mat = mix(bm.xyz, blend(p.mode, bm.xyz, sm), a.yzw);
-    textureStore(dst_color, c, vec4<f32>(rgb, 1.0));
+    textureStore(dst_color, c, vec4<f32>(rgb, mix(bc.a, sg, ga)));
     textureStore(dst_mat, c, vec4<f32>(mat, bm.w));
 }
 
@@ -210,7 +226,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         // baked normal map already carries this shape.
         mat.z += textureLoad(baked_height, c, 0).r - 0.5;
     }
-    textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    // Alpha carries the glow: the viewport and exports read it as emission of this colour.
+    textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(col.a, 0.0, 1.0)));
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
 
     // Tangent-space normal, OpenGL convention (+Y points to the top of the image, as Godot

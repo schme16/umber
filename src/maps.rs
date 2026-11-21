@@ -38,11 +38,11 @@ impl Preset {
     /// What it packs where, in a sentence.
     pub fn about(self) -> &'static str {
         match self {
-            Preset::Godot => "Albedo, ORM (occlusion, roughness, metal in red, green, blue), an OpenGL normal map and height.",
-            Preset::UnityUrp => "Base map, metallic in red with smoothness in alpha, an OpenGL normal map, occlusion and height.",
-            Preset::UnityHdrp => "Base map, a mask map (metal, occlusion, detail, smoothness), an OpenGL normal map and height.",
-            Preset::Unreal => "Base colour, ORM (occlusion, roughness, metal), a DirectX normal map (green flipped) and height.",
-            Preset::Separate => "Every channel in a file of its own: base colour, roughness, metalness, occlusion, height and an OpenGL normal map, as Blender's Principled shader takes them.",
+            Preset::Godot => "Albedo, ORM (occlusion, roughness, metal in red, green, blue), an OpenGL normal map, height and emission.",
+            Preset::UnityUrp => "Base map, metallic in red with smoothness in alpha, an OpenGL normal map, occlusion, height and emission.",
+            Preset::UnityHdrp => "Base map, a mask map (metal, occlusion, detail, smoothness), an OpenGL normal map, height and emission.",
+            Preset::Unreal => "Base colour, ORM (occlusion, roughness, metal), a DirectX normal map (green flipped), height and emission.",
+            Preset::Separate => "Every channel in a file of its own: base colour, roughness, metalness, occlusion, height, an OpenGL normal map and emission, as Blender's Principled shader takes them.",
         }
     }
 
@@ -50,12 +50,14 @@ impl Preset {
         use Ch::*;
         const COLOUR: &[Ch] = &[R, G, B];
         const NORMAL: &[Ch] = &[Nx, Ny, Nz];
+        const GLOW: &[Ch] = &[GlowR, GlowG, GlowB];
         match self {
             Preset::Godot => &[
                 MapSpec { name: "albedo", channels: COLOUR, srgb: true },
                 MapSpec { name: "orm", channels: &[Ao, Rough, Metal], srgb: false },
                 MapSpec { name: "normal", channels: NORMAL, srgb: false },
                 MapSpec { name: "height", channels: &[Height], srgb: false },
+                MapSpec { name: "emission", channels: GLOW, srgb: true },
             ],
             Preset::UnityUrp => &[
                 MapSpec { name: "BaseMap", channels: COLOUR, srgb: true },
@@ -63,18 +65,21 @@ impl Preset {
                 MapSpec { name: "Normal", channels: NORMAL, srgb: false },
                 MapSpec { name: "Occlusion", channels: &[Ao], srgb: false },
                 MapSpec { name: "Height", channels: &[Height], srgb: false },
+                MapSpec { name: "Emission", channels: GLOW, srgb: true },
             ],
             Preset::UnityHdrp => &[
                 MapSpec { name: "BaseMap", channels: COLOUR, srgb: true },
                 MapSpec { name: "MaskMap", channels: &[Metal, Ao, Zero, Smooth], srgb: false },
                 MapSpec { name: "Normal", channels: NORMAL, srgb: false },
                 MapSpec { name: "Height", channels: &[Height], srgb: false },
+                MapSpec { name: "Emissive", channels: GLOW, srgb: true },
             ],
             Preset::Unreal => &[
                 MapSpec { name: "BaseColor", channels: COLOUR, srgb: true },
                 MapSpec { name: "ORM", channels: &[Ao, Rough, Metal], srgb: false },
                 MapSpec { name: "Normal", channels: &[Nx, NyFlipped, Nz], srgb: false },
                 MapSpec { name: "Height", channels: &[Height], srgb: false },
+                MapSpec { name: "Emissive", channels: GLOW, srgb: true },
             ],
             Preset::Separate => &[
                 MapSpec { name: "BaseColor", channels: COLOUR, srgb: true },
@@ -83,6 +88,7 @@ impl Preset {
                 MapSpec { name: "AO", channels: &[Ao], srgb: false },
                 MapSpec { name: "Height", channels: &[Height], srgb: false },
                 MapSpec { name: "Normal", channels: NORMAL, srgb: false },
+                MapSpec { name: "Emission", channels: GLOW, srgb: true },
             ],
         }
     }
@@ -135,6 +141,10 @@ pub enum Ch {
     NyFlipped,
     Nz,
     Zero,
+    /// Emission: the colour times its glow, in linear light, sRGB-encoded again.
+    GlowR,
+    GlowG,
+    GlowB,
 }
 
 /// One file of a preset: its name in the template's `{map}`, and its channels in order.
@@ -188,6 +198,17 @@ impl Raw {
             Ch::NyFlipped => 1.0 - byte(&self.normal, 1),
             Ch::Nz => byte(&self.normal, 2),
             Ch::Zero => 0.0,
+            Ch::GlowR | Ch::GlowG | Ch::GlowB => {
+                let k = match c {
+                    Ch::GlowR => 0,
+                    Ch::GlowG => 1,
+                    _ => 2,
+                };
+                let srgb = byte(&self.color, k);
+                let lin = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
+                let l = lin * byte(&self.color, 3);
+                if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+            }
         }
         .clamp(0.0, 1.0)
     }
@@ -304,7 +325,7 @@ mod tests {
         // UDIM tiles: the number where {udim} is, off the material's name.
         let plan = Plan::new(Path::new("/x"), "{model}_{material}_{map}.{udim}", "hero.fbx", &["Body 1001", "Body 1002"], Preset::Godot, Format::Png);
         assert_eq!(plan.files[0].2, "hero_albedo.1001.png");
-        assert_eq!(plan.files[4].2, "hero_albedo.1002.png");
+        assert_eq!(plan.files[5].2, "hero_albedo.1002.png");
         assert_eq!(file_name("{material}/{map}", "", "", "N"), "N", "no folders sneak in");
     }
 
@@ -312,9 +333,9 @@ mod tests {
     fn several_materials_get_their_own_files() {
         let plan = Plan::new(Path::new("/tmp/x"), DEFAULT_TEMPLATE, "crate.glb", &["wood", "iron"], Preset::Unreal, Format::Tga);
         let names: Vec<&str> = plan.files.iter().map(|(_, _, f)| f.as_str()).collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 10);
         assert_eq!(names[0], "crate_wood_BaseColor.tga");
-        assert_eq!(names[5], "crate_iron_ORM.tga");
+        assert_eq!(names[6], "crate_iron_ORM.tga");
         // A template without {material} still gives every file its own name.
         let plan = Plan::new(Path::new("/tmp/x"), "{map}", "crate.glb", &["wood", "iron"], Preset::Godot, Format::Png);
         let unique: std::collections::HashSet<_> = plan.files.iter().map(|(_, _, f)| f.clone()).collect();

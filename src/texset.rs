@@ -1140,7 +1140,8 @@ impl Compositor {
             };
             if let LayerKind::Fill(f) = &layer.kind {
                 p.kind = 2;
-                p.fill_color = [f.colour.r() as f32 / 255.0, f.colour.g() as f32 / 255.0, f.colour.b() as f32 / 255.0, 1.0];
+                // Alpha is how much glow the fill lays down: none, so glow under it shows.
+                p.fill_color = [f.colour.r() as f32 / 255.0, f.colour.g() as f32 / 255.0, f.colour.b() as f32 / 255.0, 0.0];
                 p.fill_mat = [f.rough, f.metal, f.height, 0.0];
                 p.channels = f.channels.as_vec4();
             }
@@ -1643,7 +1644,7 @@ pub(crate) mod tests {
         assert!(comp.update(&device, &queue, &mut set));
         assert!(!comp.update(&device, &queue, &mut set), "unchanged stack recomposites");
         let color = set.output_textures()[0].clone();
-        assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4), vec![200, 100, 50, 255]);
+        assert_eq!(read_texel(&device, &queue, &color, 10, 10, 4), vec![200, 100, 50, 0]);
 
         // Multiply by mid grey at half opacity: 200 -> mix(200, 200 * 128/255, 0.5) ~ 150.
         let mut top = Layer::fill("b", fill(Color32::from_gray(128)));
@@ -1717,8 +1718,8 @@ pub(crate) mod tests {
         }
         assert_eq!(small.output_textures()[0].width(), 512);
         assert_eq!(big.output_textures()[0].width(), 1024);
-        assert_eq!(read_texel(&device, &queue, small.output_textures()[0], 511, 511, 4), vec![10, 20, 30, 255]);
-        assert_eq!(read_texel(&device, &queue, big.output_textures()[0], 1023, 1023, 4), vec![200, 100, 50, 255]);
+        assert_eq!(read_texel(&device, &queue, small.output_textures()[0], 511, 511, 4), vec![10, 20, 30, 0]);
+        assert_eq!(read_texel(&device, &queue, big.output_textures()[0], 1023, 1023, 4), vec![200, 100, 50, 0]);
         let layer = Layer::paint(&device, "p", small.size);
         assert_eq!(layer.pixels.as_ref().unwrap().size(), 512);
     }
@@ -1740,7 +1741,7 @@ pub(crate) mod tests {
         set.layers = vec![Layer::fill("base", fill(Color32::from_gray(10))), paint];
         comp.update(&device, &queue, &mut set);
         let [color, mat_out, _] = set.output_textures();
-        assert_eq!(read_texel(&device, &queue, color, 5, 5, 4), vec![255, 0, 0, 255]);
+        assert_eq!(read_texel(&device, &queue, color, 5, 5, 4), vec![255, 0, 0, 0]);
         let m = read_texel(&device, &queue, mat_out, 5, 5, 8);
         let f = |i: usize| half::f16::from_le_bytes([m[i * 2], m[i * 2 + 1]]).to_f32();
         assert_eq!((f(0), f(1), f(2)), (1.0, 1.0, 0.5), "roughness painted, metal and height untouched");

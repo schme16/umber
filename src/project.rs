@@ -178,6 +178,7 @@ impl PlacedInfo {
                 colour: self.colour,
                 material: self.material,
                 channels: self.channels,
+                glow: None,
                 hardness: self.hardness,
                 fill_opacity: self.fill_opacity,
                 texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2] }),

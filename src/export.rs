@@ -37,7 +37,14 @@ pub struct SetMaps {
     pub uses_ao: bool,
     /// Grey height, 128 level, white up; `None` when the material is flat everywhere.
     pub height: Option<Vec<u8>>,
+    /// RGB emission (sRGB): the colour where it glows, scaled by how strongly; `None` when
+    /// nothing glows.
+    pub emission: Option<Vec<u8>>,
 }
+
+/// How bright full glow is, over the surface's colour: the viewport's `GLOW_STRENGTH`, and the
+/// emission strength engines are given.
+pub const GLOW_STRENGTH: f32 = 2.0;
 
 /// Read a texture set's composited maps back at `size` (one of [`SIZES`]).
 pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: u32) -> SetMaps {
@@ -50,6 +57,21 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let mut uses_ao = false;
     let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
     let height = height.iter().any(|&h| h.abs_diff(128) > 2).then_some(height);
+    // Emission: the colour, in linear light, times the glow in alpha, back to sRGB.
+    let emission = color.chunks_exact(4).any(|p| p[3] > 2).then(|| {
+        let to_lin = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let to_srgb = |l: f32| {
+            let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            unit(s)
+        };
+        color.chunks_exact(4).flat_map(|p| {
+            let g = p[3] as f32 / 255.0;
+            [to_srgb(to_lin(p[0]) * g), to_srgb(to_lin(p[1]) * g), to_srgb(to_lin(p[2]) * g)]
+        }).collect()
+    });
     let orm = mat
         .chunks_exact(8)
         .flat_map(|m| {
@@ -67,6 +89,7 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
         normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
         uses_ao,
         height,
+        emission,
     }
 }
 
@@ -98,8 +121,11 @@ pub struct MaterialFiles {
     pub images: [String; 3],
     /// Albedo, ORM, normal PNGs.
     pub maps: [String; 3],
-    /// The grey height map PNG, written when the material isn't flat.
+    /// The grey height map PNG (flat where there's no relief).
     pub height: String,
+    /// The emission map PNG (black where nothing glows), and what the GLB calls it.
+    pub emission: String,
+    pub emission_image: String,
     pub tres: String,
 }
 
@@ -145,6 +171,8 @@ impl Plan {
                     images: MAP_SUFFIXES.map(joined),
                     maps: MAP_SUFFIXES.map(|s| format!("{stem}_{}.png", joined(s))),
                     height: format!("{stem}_{}.png", joined("height")),
+                    emission: format!("{stem}_{}.png", joined("emission")),
+                    emission_image: joined("emission"),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
@@ -159,6 +187,7 @@ impl Plan {
             out.push(&m.tres);
             out.extend(m.maps.iter().map(String::as_str));
             out.push(&m.height);
+            out.push(&m.emission);
         }
         out
     }
@@ -265,7 +294,16 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
         };
         write_file(&plan.dir.join(&files.height), &encode_grey_png(grey, maps[i].size)?)?;
         let height = maps[i].height.is_some();
-        let tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief));
+        let black;
+        let emission = match &maps[i].emission {
+            Some(e) => e,
+            None => {
+                black = vec![0u8; (maps[i].size * maps[i].size * 3) as usize];
+                &black
+            }
+        };
+        write_file(&plan.dir.join(&files.emission), &encode_png(emission, maps[i].size)?)?;
+        let tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some());
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
     }
     let glb = glb(plan, mesh, maps, &pngs)?;
@@ -334,9 +372,9 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// An `ORMMaterial3D`: Godot's StandardMaterial3D that reads occlusion, roughness and
 /// metalness from one packed texture.
-fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Option<f32>) -> String {
+fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Option<f32>, glows: bool) -> String {
     let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let steps = 4 + relief.is_some() as usize;
+    let steps = 4 + relief.is_some() as usize + glows as usize;
     let mut out = format!("[gd_resource type=\"ORMMaterial3D\" load_steps={steps} format=3]\n\n");
     for (k, map) in files.maps.iter().enumerate() {
         out += &format!(
@@ -348,6 +386,9 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Opt
     }
     if relief.is_some() {
         out += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"4_height\"]\n", quoted(&plan.resource_path(&files.height)));
+    }
+    if glows {
+        out += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"5_emission\"]\n", quoted(&plan.resource_path(&files.emission)));
     }
     out += "\n[resource]\n";
     out += &format!("resource_name = \"{}\"\n", quoted(&files.name));
@@ -364,6 +405,15 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Opt
         out += "heightmap_deep_parallax = true\n";
         out += &format!("heightmap_scale = {scale:.3}\n");
         out += "heightmap_texture = ExtResource(\"4_height\")\n";
+    }
+    if glows {
+        // Light of its own colour where it was painted to glow.
+        out += "emission_enabled = true\n";
+        // Godot adds the colour to the texture (its default operator): black leaves just the
+        // painted glow.
+        out += "emission = Color(0, 0, 0, 1)\n";
+        out += &format!("emission_energy_multiplier = {GLOW_STRENGTH:.1}\n");
+        out += "emission_texture = ExtResource(\"5_emission\")\n";
     }
     out
 }
@@ -453,6 +503,16 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             images.push(json!({ "name": files.images[k], "bufferView": view, "mimeType": "image/png" }));
         }
     }
+    // Emission maps go in after the rest, only for materials that glow.
+    let mut emission_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(e) = &maps[i].emission {
+            let png = encode_png(e, maps[i].size)?;
+            let view = push_view(&mut bin, &png, None);
+            images.push(json!({ "name": files.emission_image, "bufferView": view, "mimeType": "image/png" }));
+            emission_index[i] = Some(images.len() - 1);
+        }
+    }
     let textures: Vec<_> = (0..images.len()).map(|i| json!({ "sampler": 0, "source": i })).collect();
     let materials: Vec<_> = plan
         .materials
@@ -470,6 +530,11 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             });
             if maps[i].uses_ao {
                 m["occlusionTexture"] = json!({ "index": t + 1 });
+            }
+            if let Some(e) = emission_index[i] {
+                m["emissiveTexture"] = json!({ "index": e });
+                m["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+                m["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": GLOW_STRENGTH } });
             }
             m
         })
@@ -494,6 +559,10 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
         "bufferViews": views,
         "buffers": [{ "byteLength": bin.len() }],
     });
+    let mut doc = doc;
+    if emission_index.iter().any(Option::is_some) {
+        doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+    }
     let mut json = serde_json::to_vec(&doc)?;
     while !json.len().is_multiple_of(4) {
         json.push(b' ');
@@ -526,6 +595,7 @@ mod tests {
             normal: [128, 128, 255].repeat(n),
             uses_ao: false,
             height: None,
+            emission: None,
         }
     }
 
@@ -549,7 +619,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png"]);
     }
 
     #[test]
@@ -561,17 +631,17 @@ mod tests {
         let plan = Plan::new(&dir, "crate.glb", &["Wood"]);
         assert_eq!(plan.godot.as_ref().unwrap().name, "Sewer Shift");
         assert_eq!(plan.res_dir().as_deref(), Some("res://models/props"));
-        let tres = godot_material(&plan, &plan.materials[0], false, None);
+        let tres = godot_material(&plan, &plan.materials[0], false, None, false);
         assert!(tres.contains("path=\"res://models/props/crate_albedo.png\""), "{tres}");
         assert!(!tres.contains("ao_enabled"));
 
         let at_root = Plan::new(&root, "crate.glb", &["Wood"]);
         assert_eq!(at_root.res_dir().as_deref(), Some("res://"));
-        assert!(godot_material(&at_root, &at_root.materials[0], true, None).contains("path=\"res://crate_orm.png\""));
+        assert!(godot_material(&at_root, &at_root.materials[0], true, None, false).contains("path=\"res://crate_orm.png\""));
 
         let outside = Plan::new(&std::env::temp_dir(), "crate.glb", &["Wood"]);
         if outside.godot.is_none() {
-            assert!(godot_material(&outside, &outside.materials[0], false, None).contains("path=\"crate_normal.png\""));
+            assert!(godot_material(&outside, &outside.materials[0], false, None, false).contains("path=\"crate_normal.png\""));
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

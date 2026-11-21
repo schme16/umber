@@ -14,7 +14,7 @@ struct Stroke {
     eye: vec4<f32>,
     // Viewport size in pixels, dab count, mode.
     viewport: vec4<f32>,
-    // Paint values: sRGB colour, then roughness, metalness, height.
+    // Paint values: sRGB colour, then roughness, metalness, height and glow.
     colour: vec4<f32>,
     material: vec4<f32>,
     // Channels the brush paints: colour, rough, metal, height (0 or 1).
@@ -31,7 +31,7 @@ struct Stroke {
     // Projecting straight along one direction (a decal) rather than from the eye: the
     // direction towards the eye, then 1 when it applies.
     along: vec4<f32>,
-    // The brush texture's shift across and up, in repeats.
+    // The brush texture's shift across and up, in repeats; then 1 when the brush paints glow.
     shift: vec4<f32>,
     // Mirroring: the centre, then which axes as a mask (x 1, y 2, z 4).
     mirror: vec4<f32>,
@@ -446,11 +446,13 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let bm = textureLoad(base_mat, texel, 0);
     let bv = textureLoad(base_cov, texel, 0);
     var o: LayerOut;
+    // Glow: its amount in the material's fourth channel, its coverage in the coverage's.
+    let glow_on = s.shift.z;
     if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
         o.mat = bm;
-        o.cov = vec4<f32>(bv.xyz * (vec3<f32>(1.0) - a.yzw), 0.0);
+        o.cov = vec4<f32>(bv.xyz * (vec3<f32>(1.0) - a.yzw), bv.w * (1.0 - clamp(m * glow_on, 0.0, 1.0)));
         return o;
     }
     // Where the texture is see-through, the brush lays nothing down.
@@ -466,8 +468,11 @@ fn fs_layer(i: UvOut) -> LayerOut {
     o.color = vec4<f32>(select(bc.rgb, rgb, ca > 0.0), ca);
     let cv = a.yzw + bv.xyz * (vec3<f32>(1.0) - a.yzw);
     let mv = (material * a.yzw + bm.xyz * bv.xyz * (vec3<f32>(1.0) - a.yzw)) / max(cv, vec3<f32>(1e-5));
-    o.mat = vec4<f32>(select(bm.xyz, mv, cv > vec3<f32>(0.0)), bm.w);
-    o.cov = vec4<f32>(cv, 0.0);
+    let ga = clamp(m * k.colour.a * glow_on, 0.0, 1.0);
+    let gc = ga + bv.w * (1.0 - ga);
+    let gv = (s.material.w * ga + bm.w * bv.w * (1.0 - ga)) / max(gc, 1e-5);
+    o.mat = vec4<f32>(select(bm.xyz, mv, cv > vec3<f32>(0.0)), select(bm.w, gv, gc > 0.0));
+    o.cov = vec4<f32>(cv, gc);
     return o;
 }
 

@@ -32,6 +32,8 @@ struct Globals {
 @group(0) @binding(4) var brdf_lut: texture_2d<f32>;
 
 const TAU: f32 = 6.2831853;
+// How bright full glow is, over the surface's colour; exports use the same.
+const GLOW_STRENGTH: f32 = 2.0;
 
 /// A direction turned with the environment.
 fn env_dir(d: vec3<f32>) -> vec3<f32> {
@@ -280,7 +282,10 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 
     let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
     var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
-    var albedo = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy).rgb;
+    let col_glow = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy);
+    var albedo = col_glow.rgb;
+    // Glow: light of the surface's own colour, as strong as painted (alpha).
+    let glow = col_glow.a;
     let mat = textureSampleGrad(mat_tex, samp, uv, duv_dx, duv_dy);
 
     let mode = u32(g.params.z + 0.5);
@@ -336,6 +341,9 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
     }
 
+    if (mode != 2u) {
+        color += albedo * glow * GLOW_STRENGTH;
+    }
     return with_selection(with_mask(aces(color * g.misc.x), uv), uv, i.clip.xy);
 }
 

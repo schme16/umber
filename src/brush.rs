@@ -104,6 +104,9 @@ pub struct Paint {
     pub material: [f32; 3],
     /// Colour, roughness, metalness, height.
     pub channels: [bool; 4],
+    /// Glow: how strongly the paint lays down light of its own colour, 0 to 1, when the brush
+    /// paints glow (`None` leaves glow as it is).
+    pub glow: Option<f32>,
     pub hardness: f32,
     /// Fill mode only: the coverage the fill lays down.
     pub fill_opacity: f32,
@@ -193,7 +196,7 @@ struct Uniforms {
     tex: [f32; 4],
     tip: [f32; 4],
     along: [f32; 4],
-    /// The texture's shift, in repeats; unused.
+    /// The texture's shift, in repeats; 1 when the brush paints glow; unused.
     shift: [f32; 4],
     /// The mirror's centre, then its axes as a mask (0 for none).
     mirror: [f32; 4],
@@ -572,7 +575,7 @@ impl BrushEngine {
             eye: view.eye.extend(0.0).to_array(),
             target: [size[0] as f32, size[1] as f32, 0.0, paint.mode as u32 as f32],
             colour: [paint.colour[0], paint.colour[1], paint.colour[2], 1.0],
-            material: [paint.material[0], paint.material[1], paint.material[2], 0.0],
+            material: [paint.material[0], paint.material[1], paint.material[2], paint.glow.unwrap_or(0.0)],
             channels: paint.channels.map(|c| if c { 1.0 } else { 0.0 }),
             shape: {
                 let maps = if paint.decal {
@@ -598,7 +601,11 @@ impl BrushEngine {
                 let tip = if paint.decal || paint.square { 2.0 } else { paint.stamped as u32 as f32 };
                 [tip, crate::brush_tip::TIP as f32, repeat, depth]
             },
-            shift: paint.texture.map_or([0.0; 4], |t| [t.offset[0], t.offset[1], 0.0, 0.0]),
+            // The texture's shift, then whether the brush paints glow.
+            shift: {
+                let [x, y] = paint.texture.map_or([0.0; 2], |t| t.offset);
+                [x, y, paint.glow.is_some() as u32 as f32, 0.0]
+            },
             mirror: paint.mirror.map_or([0.0; 4], |(mask, c)| [c[0], c[1], c[2], mask as f32]),
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
         };
@@ -800,7 +807,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
     }
 
     #[test]
@@ -1091,10 +1098,10 @@ mod tests {
         set.layers = vec![layer];
         comp.update(&device, &queue, &mut set);
         let color = set.output_textures()[0].clone();
-        assert_eq!(read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4), vec![0, 0, 255, 255], "unpadded first");
+        assert_eq!(read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4), vec![0, 0, 255, 0], "unpadded first");
         comp.set_islands(&device, &queue, &mut set, &vb, &ib, &[0..6]);
         comp.update(&device, &queue, &mut set);
         let px = read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4);
-        assert_eq!(px, vec![10, 200, 30, 255], "outside the island takes the nearest island colour");
+        assert_eq!(px, vec![10, 200, 30, 0], "outside the island takes the nearest island colour");
     }
 }

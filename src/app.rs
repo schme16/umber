@@ -205,6 +205,9 @@ struct BrushSettings {
     paint_colour: bool,
     paint_rough: bool,
     paint_metal: bool,
+    /// The brush paints glow: light of the paint's own colour, `glow` strong (0 to 1).
+    paint_glow: bool,
+    glow: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -289,6 +292,8 @@ impl Default for BrushSettings {
             paint_colour: true,
             paint_rough: true,
             paint_metal: false,
+            paint_glow: false,
+            glow: 1.0,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -1521,7 +1526,7 @@ impl UmberApp {
         match outcome {
             Ok(()) => {
                 let plan = &job.plan;
-                let maps = plan.materials.len() * 4;
+                let maps = plan.materials.len() * 5;
                 let what = match plan.materials.len() {
                     1 => format!("{} (drag it into a level) with its model, material and {maps} maps", plan.scene),
                     n => format!("{} (drag it into a level) with its model, {n} materials and {maps} maps", plan.scene),
@@ -2431,6 +2436,7 @@ impl UmberApp {
             Cmd::PaintRough => b.paint_rough,
             Cmd::PaintMetal => b.paint_metal,
             Cmd::PaintHeight => b.paint_height,
+            Cmd::PaintGlow => b.paint_glow,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -2459,6 +2465,7 @@ impl UmberApp {
                 | Cmd::PaintRough
                 | Cmd::PaintMetal
                 | Cmd::PaintHeight
+                | Cmd::PaintGlow
                 | Cmd::DecalPicture
                 | Cmd::Frame
                 | Cmd::CameraSettings
@@ -2667,6 +2674,7 @@ impl UmberApp {
             Cmd::PaintRough => self.brush.paint_rough = !self.brush.paint_rough,
             Cmd::PaintMetal => self.brush.paint_metal = !self.brush.paint_metal,
             Cmd::PaintHeight => self.brush.paint_height = !self.brush.paint_height,
+            Cmd::PaintGlow => self.brush.paint_glow = !self.brush.paint_glow,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
@@ -3843,6 +3851,7 @@ impl UmberApp {
             colour: [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0],
             material: [b.rough, b.metal, b.height],
             channels: [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height],
+            glow: b.paint_glow.then_some(b.glow),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -4880,6 +4889,7 @@ impl UmberApp {
             colour: [1.0; 3],
             material: [0.5; 3],
             channels: [true; 4],
+            glow: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -6128,6 +6138,15 @@ impl UmberApp {
                             r.on_disabled_hover_text(tip);
                         });
                     }
+                    // Glow: light of the paint's own colour, for lamps, screens, lava and runes.
+                    if !decal {
+                        let b = &mut self.brush;
+                        ui.add_enabled_ui(b.paint_glow, |ui| {
+                            labelled_slider(ui, "Glow", &mut b.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                                .on_hover_text("How brightly the paint gives off light of its own colour")
+                                .on_disabled_hover_text("Turn on Glow in the brush bar to paint it");
+                        });
+                    }
                 });
             });
             // A press anywhere else closes it (the rail is left alone, so the colour circles
@@ -6842,6 +6861,7 @@ impl UmberApp {
         widgets::chip(ui, "Rough", &mut self.brush.paint_rough).on_hover_text("This brush paints roughness");
         widgets::chip(ui, "Metal", &mut self.brush.paint_metal).on_hover_text("This brush paints metalness");
         widgets::chip(ui, "Height", &mut self.brush.paint_height).on_hover_text("This brush paints height (bumps)");
+        widgets::chip(ui, "Glow", &mut self.brush.paint_glow).on_hover_text(self.tip(Cmd::PaintGlow));
     }
 
     /// Pressure curve settings, opened from the curve thumbnail in the brush bar.

@@ -216,6 +216,14 @@ with the pen, see it lit, export to Godot.
   where there's relief, its depth set from the model's own texel scale to match Umber's view.
   Checked in Godot 4.7: the scene loads, each surface's albedo, ORM, normal, AO and height are
   set, and it renders as painted.
+- **Painting glow.** Done 2026-11-21. **Glow** beside Colour, Rough, Metal and Height in the
+  brush bar (and a Glow amount in the brush's paint popover) paints light of the paint's own
+  colour: lamps, screens, lava, runes. The eraser takes it away; it builds through layers and
+  folders like the other channels (in the fourth channel of a paint layer's material and
+  coverage, and the colour map's alpha after compositing). The view adds it as emission
+  (full glow is twice the colour's brightness); exports write an emission map: Godot's material
+  gets emission switched on at the same strength, the GLB an emissive texture with
+  KHR_materials_emissive_strength, and every texture-map preset an emission map.
 
 ## Later milestones
 
