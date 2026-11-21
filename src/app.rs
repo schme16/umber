@@ -815,6 +815,12 @@ pub struct UmberApp {
     /// making a new one; when it was last laid again.
     live_layer: bool,
     live_relaid: f64,
+    /// A starter material asked for at a new age, wear or material, for this set's layer: it's
+    /// drawn on a worker and laid on the layer once it's ready.
+    weathering: Option<(usize, usize, materials::Starter)>,
+    /// What was asked for on the way there, oldest first: whichever is drawn is laid while the
+    /// newest is still drawing, so dragging shows the change as it goes.
+    weathering_asked: Vec<materials::Starter>,
     focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
@@ -1061,6 +1067,8 @@ impl UmberApp {
             decal_text_style: decal::TextStyle::Stencil,
             live_layer: false,
             live_relaid: 0.0,
+            weathering: None,
+            weathering_asked: Vec::new(),
             focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
@@ -2422,6 +2430,9 @@ impl UmberApp {
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
             Cmd::Practice(i) if practice::path(i as usize).is_none() => Some("Its file isn't beside Umber".into()),
+            Cmd::MaterialAge(_) | Cmd::MaterialWear(_) if self.layer_starter().is_none() => {
+                Some("Select a layer filled with a starter material (from the shelf, with New material layer)".into())
+            }
             Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
@@ -2462,6 +2473,8 @@ impl UmberApp {
                 texset::size() == n && self.sets.iter().all(|s| s.size == n)
             }
             Cmd::MaterialSize(i) => self.sets.get(self.active_set).is_some_and(|s| s.size == texset::SIZES[i as usize % texset::SIZES.len()]),
+            Cmd::MaterialAge(i) => self.layer_starter().is_some_and(|st| (st.age - commands::LEVELS[i as usize % 3]).abs() < 0.005),
+            Cmd::MaterialWear(i) => self.layer_starter().is_some_and(|st| (st.wear - commands::LEVELS[i as usize % 3]).abs() < 0.005),
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
             Cmd::Parallax => self.parallax,
@@ -2752,6 +2765,19 @@ impl UmberApp {
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
+            Cmd::MaterialAge(i) | Cmd::MaterialWear(i) => {
+                if let Some(mut st) = self.layer_starter() {
+                    let level = commands::LEVELS[i as usize % 3];
+                    if matches!(cmd, Cmd::MaterialAge(_)) {
+                        st.age = level;
+                    } else {
+                        st.wear = level;
+                    }
+                    let layer = self.sets.get(self.active_set).map_or(0, |s| s.selected);
+                    self.weathering = Some((self.active_set, layer, st));
+                    self.poll_weathering();
+                }
+            }
             Cmd::Practice(i) => self.start_practice(i as usize),
             Cmd::Wetness => self.add_wet_layer(),
             Cmd::MaskFromId => {
@@ -4477,7 +4503,7 @@ impl UmberApp {
 
     /// Every texture the picker offers: patterns, the model's own, then recent images.
     fn texture_choices(&self) -> Vec<Source> {
-        let mut out: Vec<Source> = materials::Material::ALL.into_iter().map(Source::Material).collect();
+        let mut out: Vec<Source> = materials::Material::ALL.into_iter().map(|m| Source::Material(m.into())).collect();
         out.extend(brush_texture::Pattern::ALL.into_iter().map(Source::Pattern));
         if let Some(mesh) = &self.mesh {
             out.extend(mesh.materials.iter().enumerate().filter(|(_, m)| m.base_color_texture.is_some()).map(|(i, _)| Source::Model(i)));
@@ -5428,10 +5454,10 @@ impl UmberApp {
         let mut made = Vec::new();
         for part in recipe.parts {
             // Loaded onto the GPU now, so the fill lays the material rather than plain colour.
-            self.choose_texture(Source::Material(part.material));
+            self.choose_texture(Source::Material(part.material.into()));
             self.fill_new_layer();
             // The layer's picture in the list: the material's average colour.
-            let swatch = self.texture_pixels(&Source::Material(part.material)).ok().map(|px| {
+            let swatch = self.texture_pixels(&Source::Material(part.material.into())).ok().map(|px| {
                 let n = (px.colour.rgba.len() / 4).max(1) as u64;
                 let sum = px.colour.rgba.chunks_exact(4).fold([0u64; 3], |a, c| [a[0] + c[0] as u64, a[1] + c[1] as u64, a[2] + c[2] as u64]);
                 Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
@@ -5448,7 +5474,6 @@ impl UmberApp {
                 l.name = part.name.to_owned();
                 l.opacity = part.opacity;
                 l.swatch = swatch;
-                l.placed = None;
                 made.push(s.selected);
             }
         }
@@ -7334,36 +7359,86 @@ impl UmberApp {
         self.sets.get(self.active_set)?.selected_layer()?.placed.as_ref().map(|p| p.source.clone())
     }
 
+    /// The selected layer's starter material, as last asked for.
+    fn layer_starter(&self) -> Option<materials::Starter> {
+        let set = self.sets.get(self.active_set)?;
+        if let Some((s, l, st)) = self.weathering
+            && (s, l) == (self.active_set, set.selected)
+        {
+            return Some(st);
+        }
+        match set.selected_layer()?.placed.as_ref()?.source {
+            Source::Material(st) => Some(st),
+            _ => None,
+        }
+    }
+
+    /// Lay a starter material's new age, wear or material on the layer it was asked for, once
+    /// the worker has drawn it.
+    fn poll_weathering(&mut self) {
+        let Some((set, layer, starter)) = self.weathering else { return };
+        let still = set == self.active_set && self.sets.get(set).is_some_and(|s| s.selected == layer && s.layers.get(layer).is_some_and(|l| l.placed.is_some()));
+        if !still {
+            self.weathering = None;
+            self.weathering_asked.clear();
+            return;
+        }
+        if self.weathering_asked.last() != Some(&starter) {
+            self.weathering_asked.push(starter);
+        }
+        if materials::ready(starter) {
+            if self.relay_from(Source::Material(starter)) {
+                self.weathering = None;
+                self.weathering_asked.clear();
+            }
+            return;
+        }
+        self.ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        // The newest drawn on the way there, if it isn't laid already.
+        if let Some(i) = self.weathering_asked.iter().rposition(|s| materials::is_drawn(*s)) {
+            let st = self.weathering_asked[i];
+            if self.placed_source() == Some(Source::Material(st)) || self.relay_from(Source::Material(st)) {
+                self.weathering_asked.drain(..=i);
+            }
+        }
+    }
+
     /// Fill the selected layer again from `source` (a changed pattern, graph or material),
     /// keeping its placement. While a control is held it lays at most every 0.15 s, and the
-    /// changes so far are one undo step.
-    fn relay_from(&mut self, source: Source) {
+    /// changes so far are one undo step. False when it waited for that.
+    fn relay_from(&mut self, source: Source) -> bool {
         let held = self.ctx.input(|i| i.pointer.any_down());
         if held && self.now - self.live_relaid < 0.15 {
             self.ctx.request_repaint_after(std::time::Duration::from_millis(160));
-            return;
+            return false;
         }
-        let Ok(px) = self.texture_pixels(&source) else { return };
+        let Ok(px) = self.texture_pixels(&source) else { return true };
         let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
         let set = self.active_set;
-        let Some(s) = self.sets.get_mut(set) else { return };
+        let Some(s) = self.sets.get_mut(set) else { return true };
         let sel = s.selected;
-        let Some(placed) = s.layers.get_mut(sel).and_then(|l| l.placed.as_mut()) else { return };
-        placed.source = source.clone();
+        let Some(placed) = s.layers.get_mut(sel).and_then(|l| l.placed.as_mut()) else { return true };
+        let before = placed.clone();
+        let was = std::mem::replace(&mut placed.source, source.clone());
         placed.texture = gpu;
+        // Named after what fills it, unless it has a name of its own (a smart material's part).
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
-        if let Some(layer) = self.sets[set].layers.get_mut(sel) {
+        if let Some(layer) = self.sets[set].layers.get_mut(sel)
+            && layer.name == was.name(&names)
+        {
             layer.name = source.name(&names);
         }
         let first = !self.placing;
-        self.relay_placed(first);
+        self.relay_placed(first.then_some(before));
         self.placing = held;
         self.live_relaid = self.now;
+        true
     }
 
     /// Lay the selected layer's texture again with its placement as it is now, in place of
-    /// what's there. While a slider is held, every change after the first is one undo step.
-    fn relay_placed(&mut self, first: bool) {
+    /// what's there. While a slider is held, every change after the first is one undo step:
+    /// the first is given the placement from before, so undo puts that back with the pixels.
+    fn relay_placed(&mut self, first: Option<texset::Placement>) {
         let set = self.active_set;
         let Some(s) = self.sets.get(set) else { return };
         let Some(layer) = s.selected_layer() else { return };
@@ -7381,7 +7456,7 @@ impl UmberApp {
         });
         let clear = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, texture: None, ..placed.paint };
         let fill = brush::Paint { texture, ..placed.paint };
-        if first {
+        if first.is_some() {
             self.history.record_stack_changes(&mut self.sets);
         }
         // Two strokes, since a stroke lays over how the layer was when it began. Undo swaps
@@ -7392,9 +7467,12 @@ impl UmberApp {
         self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
         self.brush_engine.paint(device, queue, &draw, &placed.view, &fill, &[]);
         self.brush_engine.end(device, queue);
-        if first && let Some(tiles) = tiles {
+        if let Some(before) = first
+            && let Some(tiles) = tiles
+        {
             let label = self.step_label("Placed the picture", set, false);
-            self.history.push_as(label, Change::Pixels { set, tiles });
+            let layer = self.sets[set].selected;
+            self.history.push_as(label, Change::Group(vec![Change::Pixels { set, tiles }, Change::Placed { set, layer, placed: Box::new(Some(before)) }]));
         }
         self.brush_engine.set_texture(&brush_texture);
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
@@ -7517,6 +7595,8 @@ impl UmberApp {
             return;
         }
         let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let asked = self.weathering;
+        let set_index = self.active_set;
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let i = set.selected;
         let set_size = set.size;
@@ -7594,9 +7674,12 @@ impl UmberApp {
         }
         // A layer filled with a picture or material: move, size and turn it again.
         let mut relay = false;
-        // A pattern, graph or material to change what the layer is filled with.
-        let mut live: Option<Source> = None;
+        // A pattern or graph to change what the layer is filled with.
         let mut edit_live: Option<Source> = None;
+        // A starter material at a new age, wear or material, drawn on a worker.
+        let mut weather: Option<materials::Starter> = None;
+        // How it was filled before the sliders below move it, for undo.
+        let placed_was = layer.placed.clone();
         if let Some(pl) = &mut layer.placed {
             match pl.source.clone() {
                 Source::Generated(g) => {
@@ -7619,19 +7702,27 @@ impl UmberApp {
                         });
                     });
                 }
-                Source::Material(m) => {
+                Source::Material(laid) => {
+                    // What's being drawn shows, so the sliders don't jump back while it is.
+                    let mut st = asked.filter(|(s, l, _)| (*s, *l) == (set_index, i)).map_or(laid, |(_, _, st)| st);
+                    let was = st;
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Material").color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            egui::ComboBox::from_id_salt("layer material").selected_text(m.name()).width(150.0).height(360.0).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("layer material").selected_text(st.name()).width(150.0).height(360.0).show_ui(ui, |ui| {
                                 for other in materials::Material::ALL {
-                                    if ui.selectable_label(other == m, other.name()).clicked() && other != m {
-                                        live = Some(Source::Material(other));
+                                    if ui.selectable_label(other == st.material, other.name()).clicked() {
+                                        st.material = other;
                                     }
                                 }
                             });
                         });
                     });
+                    row_slider(ui, "Age", &mut st.age, 0.0..=1.0, w, pct).on_hover_text("How old it is: tarnish, rust, patina, lichen, fading and grime creep in from the low spots");
+                    row_slider(ui, "Wear", &mut st.wear, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
+                    if st != was {
+                        weather = Some(st);
+                    }
                 }
                 _ => {}
             }
@@ -7760,10 +7851,11 @@ impl UmberApp {
         }
         if relay {
             let first = !self.placing;
-            self.relay_placed(first);
+            self.relay_placed(placed_was.filter(|_| first));
         }
-        if let Some(source) = live {
-            self.relay_from(source);
+        if let Some(st) = weather {
+            self.weathering = Some((self.active_set, i, st));
+            self.poll_weathering();
         }
         match edit_live {
             Some(Source::Generated(g)) => {
@@ -7778,7 +7870,8 @@ impl UmberApp {
             }
             _ => {}
         }
-        self.placing = (relay || self.placing) && ui.input(|i| i.pointer.any_down());
+        // Held through a drawing still on its way, so it lands in the same undo step.
+        self.placing = (relay || self.placing) && (ui.input(|i| i.pointer.any_down()) || self.weathering.is_some());
     }
 
     // ---------------------------------------------------------------- UV workspace
@@ -9541,7 +9634,7 @@ impl UmberApp {
                     .map(|m| Tile {
                         key: format!("starter:{}", m.name()),
                         name: m.name().to_owned(),
-                        src: Source::Material(*m),
+                        src: Source::Material((*m).into()),
                         tags: m.tags().iter().map(|t| t.to_string()).collect(),
                         mine: None,
                         starter: Some(*m),
@@ -10119,6 +10212,7 @@ impl eframe::App for UmberApp {
         self.settle_mask_mode();
         self.settle_decal();
         self.poll_high_poly(&ctx);
+        self.poll_weathering();
         self.previews_this_frame = 0;
         // UMBER_PREVIEW_SHEET=out.png: every starter material as a ball, in one picture, then
         // close. For looking materials over at a useful size.

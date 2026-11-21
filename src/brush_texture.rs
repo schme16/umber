@@ -41,8 +41,8 @@ impl Pattern {
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     Pattern(Pattern),
-    /// A starter material: colour, height, roughness and metal together.
-    Material(crate::materials::Material),
+    /// A starter material: colour, height, roughness and metal together, aged and worn.
+    Material(crate::materials::Starter),
     /// A pattern drawn from settings (see [`crate::generators`]).
     Generated(crate::generators::Generator),
     /// A material built in the node graph (see [`crate::graph`]).

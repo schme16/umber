@@ -28,6 +28,8 @@ pub enum Change {
     Pixels { set: usize, tiles: TileSnapshot },
     /// The selection from before.
     Selection { set: usize, before: Option<Selection> },
+    /// How a layer was filled (material, age, wear, size, turn) from before it was laid again.
+    Placed { set: usize, layer: usize, placed: Box<Option<crate::texset::Placement>> },
     /// Several steps taken as one, applied in order.
     Group(Vec<Change>),
     /// The mesh and, per set, its stack and selection from before.
@@ -39,7 +41,7 @@ impl Change {
     fn bytes(&self) -> u64 {
         match self {
             Change::Pixels { tiles, .. } => tiles.bytes(),
-            Change::Stack { .. } => 0,
+            Change::Stack { .. } | Change::Placed { .. } => 0,
             Change::Selection { before, .. } => before.as_ref().map_or(0, Selection::bytes_used),
             Change::Group(steps) => steps.iter().map(Change::bytes).sum(),
             Change::Mesh { stacks, .. } => {
@@ -199,7 +201,7 @@ impl History {
 /// A name for a step nobody named.
 fn default_label(change: &Change) -> String {
     match change {
-        Change::Stack { .. } => "Layers".into(),
+        Change::Stack { .. } | Change::Placed { .. } => "Layers".into(),
         Change::Pixels { .. } => "Painting".into(),
         Change::Selection { .. } => "Selection".into(),
         Change::Group(steps) if steps.iter().all(|c| matches!(c, Change::Selection { .. })) => "Selection".into(),
@@ -297,6 +299,11 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
             s.selected = selected.min(s.layers.len().saturating_sub(1));
             s.committed = s.layers.clone();
             (set, Change::Stack { set, layers: current, selected: current_selected })
+        }
+        Change::Placed { set, layer, placed } => {
+            let Some(l) = sets.get_mut(set).and_then(|s| s.layers.get_mut(layer)) else { return (set, Change::Group(Vec::new())) };
+            let current = std::mem::replace(&mut l.placed, *placed);
+            (set, Change::Placed { set, layer, placed: Box::new(current) })
         }
         Change::Pixels { set, tiles } => {
             let back = tiles.restore(device, queue);

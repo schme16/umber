@@ -177,7 +177,420 @@ impl Material {
     }
 }
 
+/// A starter material as it's laid: how old it is and how worn, each 0..1. Both 0 is the
+/// material as it comes. Saved as just the material's name then, as before there was age.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Starter {
+    pub material: Material,
+    /// Tarnish, patina, rust, fading, drying and grime, creeping in from the low spots.
+    pub age: f32,
+    /// Scratches, chips and edges rubbed smooth or through to what's under.
+    pub wear: f32,
+}
+
+impl Starter {
+    pub fn new(material: Material) -> Self {
+        Self { material, age: 0.0, wear: 0.0 }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.material.name()
+    }
+
+    /// As it comes: no age, no wear.
+    pub fn fresh(self) -> bool {
+        self.key().1 == 0 && self.key().2 == 0
+    }
+
+    /// Ages and wears a percent apart draw the same.
+    fn key(self) -> Key {
+        let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+        (self.material, pct(self.age), pct(self.wear))
+    }
+}
+
+impl From<Material> for Starter {
+    fn from(m: Material) -> Self {
+        Self::new(m)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Aged {
+    material: Material,
+    #[serde(default)]
+    age: f32,
+    #[serde(default)]
+    wear: f32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SavedStarter {
+    Plain(Material),
+    Aged(Aged),
+}
+
+impl serde::Serialize for Starter {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.fresh() { self.material.serialize(s) } else { Aged { material: self.material, age: self.age, wear: self.wear }.serialize(s) }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Starter {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match SavedStarter::deserialize(d)? {
+            SavedStarter::Plain(material) => Self::new(material),
+            SavedStarter::Aged(a) => Self { material: a.material, age: a.age.clamp(0.0, 1.0), wear: a.wear.clamp(0.0, 1.0) },
+        })
+    }
+}
+
+/// A surface's colour (sRGB), roughness and metalness.
+#[derive(Clone, Copy)]
+struct Look {
+    colour: [f32; 3],
+    rough: f32,
+    metal: f32,
+}
+
+const fn look(colour: [f32; 3], rough: f32, metal: f32) -> Look {
+    Look { colour, rough, metal }
+}
+
+const RUST: Look = look([0.42, 0.2, 0.09], 0.88, 0.0);
+const BARE_STEEL: Look = look([0.58, 0.58, 0.6], 0.3, 1.0);
+const LICHEN: Look = look([0.6, 0.62, 0.47], 0.92, 0.0);
+const SOIL: Look = look([0.29, 0.23, 0.17], 0.95, 0.0);
+
+/// How a material ages and wears.
+#[derive(Clone, Copy)]
+struct Weathering {
+    /// With age, all over: this colour multiplied in, unevenly, and this much rougher.
+    tone: [f32; 3],
+    dull: f32,
+    /// Bleached towards a pale, chalky grey, as sun does to paint, plastic, cloth and timber.
+    fade: f32,
+    /// A film that creeps out of the low spots in patches: tarnish, patina, rust, lichen, a
+    /// dried or dirtied top.
+    film: Option<Look>,
+    /// How far the film gets at full age, 0..1, and how big its patches are (across the picture).
+    reach: f32,
+    patches: i32,
+    /// Dirt settling in the cracks and running down in streaks.
+    grime: f32,
+    /// A coat that wears through to this at its edges, chips and scratches.
+    under: Option<Look>,
+    /// What's under the coat rusts where it shows, with age.
+    under_rusts: bool,
+    /// What a scuff or scratch shows when there's no coat: fresh wood, broken stone. `None`:
+    /// metal brightens, anything else goes a little paler.
+    scuff: Option<Look>,
+    /// High spots rubbed smooth and bright (and clean of the film).
+    polish: f32,
+    /// Chips knocked out, this many cells across (0: none).
+    chips: i32,
+    /// Trodden or worn flat.
+    flatten: f32,
+}
+
+const AGES: Weathering = Weathering {
+    tone: [1.0; 3],
+    dull: 0.1,
+    fade: 0.0,
+    film: None,
+    reach: 0.6,
+    patches: 4,
+    grime: 0.4,
+    under: None,
+    under_rusts: false,
+    scuff: None,
+    polish: 0.4,
+    chips: 0,
+    flatten: 0.0,
+};
+
+/// What each material turns into with age, and what wear shows.
+fn weathering(m: Material) -> Weathering {
+    match m {
+        Material::Steel => Weathering { tone: [0.9, 0.88, 0.86], dull: 0.15, film: Some(RUST), reach: 0.8, polish: 0.7, ..AGES },
+        Material::BrushedSteel => Weathering { tone: [0.94, 0.92, 0.9], film: Some(look([0.52, 0.35, 0.2], 0.6, 0.3)), reach: 0.6, patches: 6, polish: 0.5, ..AGES },
+        Material::PaintedMetal => Weathering {
+            tone: [0.95, 0.95, 0.93],
+            dull: 0.25,
+            fade: 0.6,
+            film: Some(RUST),
+            reach: 0.35,
+            patches: 5,
+            grime: 0.5,
+            under: Some(BARE_STEEL),
+            under_rusts: true,
+            chips: 18,
+            polish: 0.0,
+            ..AGES
+        },
+        Material::Rust => Weathering { tone: [0.8, 0.75, 0.7], dull: 0.05, film: Some(look([0.24, 0.11, 0.05], 0.95, 0.0)), reach: 0.7, patches: 5, grime: 0.3, under: Some(look([0.38, 0.37, 0.38], 0.45, 1.0)), chips: 24, ..AGES },
+        Material::Brass => Weathering { tone: [0.78, 0.7, 0.52], dull: 0.15, film: Some(look([0.4, 0.33, 0.18], 0.5, 0.85)), reach: 0.6, grime: 0.35, polish: 0.8, ..AGES },
+        Material::Copper => Weathering { tone: [0.72, 0.56, 0.48], dull: 0.15, film: Some(look([0.34, 0.6, 0.5], 0.85, 0.0)), reach: 0.8, grime: 0.3, polish: 0.8, ..AGES },
+        Material::Gold => Weathering { tone: [0.97, 0.95, 0.9], dull: 0.05, grime: 0.3, polish: 0.6, ..AGES },
+        Material::Wood => Weathering {
+            tone: [0.85, 0.85, 0.88],
+            dull: 0.15,
+            fade: 0.55,
+            film: Some(look([0.3, 0.29, 0.25], 0.85, 0.0)),
+            reach: 0.35,
+            patches: 6,
+            grime: 0.45,
+            scuff: Some(look([0.72, 0.56, 0.38], 0.6, 0.0)),
+            ..AGES
+        },
+        Material::Concrete => Weathering {
+            tone: [0.92, 0.92, 0.9],
+            dull: 0.05,
+            film: Some(look([0.26, 0.28, 0.22], 0.9, 0.0)),
+            reach: 0.5,
+            patches: 5,
+            grime: 0.9,
+            scuff: Some(look([0.66, 0.64, 0.6], 0.9, 0.0)),
+            chips: 20,
+            polish: 0.2,
+            ..AGES
+        },
+        Material::Leather => Weathering {
+            tone: [0.78, 0.72, 0.66],
+            dull: 0.2,
+            fade: 0.2,
+            film: Some(look([0.5, 0.45, 0.38], 0.85, 0.0)),
+            reach: 0.3,
+            grime: 0.3,
+            scuff: Some(look([0.62, 0.47, 0.34], 0.75, 0.0)),
+            polish: 0.5,
+            ..AGES
+        },
+        Material::Slate => Weathering { tone: [0.95, 0.95, 0.93], film: Some(LICHEN), reach: 0.45, patches: 9, scuff: Some(look([0.55, 0.56, 0.58], 0.6, 0.0)), chips: 16, polish: 0.3, ..AGES },
+        Material::Moss => Weathering { tone: [0.9, 0.88, 0.75], fade: 0.2, film: Some(look([0.46, 0.38, 0.2], 0.95, 0.0)), reach: 0.85, grime: 0.1, under: Some(SOIL), polish: 0.0, flatten: 0.6, ..AGES },
+        Material::Rubber => Weathering { fade: 0.55, scuff: Some(look([0.22, 0.22, 0.22], 0.75, 0.0)), polish: 0.6, ..AGES },
+        Material::Fabric => Weathering { dull: 0.05, fade: 0.7, grime: 0.45, polish: 0.3, flatten: 0.4, ..AGES },
+        Material::Iron => Weathering { tone: [0.9, 0.88, 0.86], film: Some(RUST), reach: 0.9, polish: 0.7, ..AGES },
+        Material::Aluminium => Weathering { tone: [0.95; 3], dull: 0.2, film: Some(look([0.78, 0.78, 0.76], 0.85, 0.15)), reach: 0.7, patches: 6, grime: 0.35, polish: 0.6, ..AGES },
+        Material::Chrome => Weathering {
+            tone: [0.95, 0.94, 0.92],
+            film: Some(look([0.42, 0.3, 0.2], 0.8, 0.3)),
+            reach: 0.5,
+            patches: 14,
+            grime: 0.3,
+            under: Some(look([0.5, 0.47, 0.43], 0.6, 1.0)),
+            under_rusts: true,
+            chips: 30,
+            ..AGES
+        },
+        Material::Silver => Weathering { tone: [0.72, 0.65, 0.54], dull: 0.05, film: Some(look([0.3, 0.27, 0.23], 0.45, 0.9)), reach: 0.6, grime: 0.2, polish: 0.9, ..AGES },
+        Material::Galvanised => Weathering { film: Some(look([0.76, 0.76, 0.73], 0.9, 0.05)), reach: 0.7, under: Some(BARE_STEEL), under_rusts: true, ..AGES },
+        Material::Corrugated => Weathering { film: Some(RUST), reach: 0.9, grime: 0.5, polish: 0.5, ..AGES },
+        Material::Marble => Weathering { tone: [0.97, 0.94, 0.85], dull: 0.3, grime: 0.5, scuff: Some(look([0.9, 0.9, 0.88], 0.6, 0.0)), chips: 18, polish: 0.0, flatten: 0.2, ..AGES },
+        Material::Granite => Weathering { film: Some(LICHEN), reach: 0.4, patches: 8, polish: 0.6, chips: 16, ..AGES },
+        Material::Sandstone => Weathering {
+            tone: [0.9, 0.86, 0.8],
+            film: Some(look([0.36, 0.31, 0.25], 0.95, 0.0)),
+            reach: 0.4,
+            grime: 0.7,
+            scuff: Some(look([0.82, 0.68, 0.5], 0.9, 0.0)),
+            chips: 14,
+            polish: 0.0,
+            flatten: 0.5,
+            ..AGES
+        },
+        Material::Asphalt => Weathering { fade: 0.6, grime: 0.3, polish: 0.5, chips: 12, flatten: 0.5, ..AGES },
+        Material::Plaster => Weathering {
+            fade: 0.3,
+            film: Some(look([0.5, 0.48, 0.4], 0.95, 0.0)),
+            reach: 0.4,
+            grime: 0.7,
+            under: Some(look([0.6, 0.42, 0.35], 0.9, 0.0)),
+            chips: 10,
+            polish: 0.0,
+            ..AGES
+        },
+        Material::Cobblestone => Weathering { film: Some(look([0.3, 0.38, 0.17], 0.95, 0.0)), reach: 0.6, patches: 10, grime: 0.5, polish: 0.8, ..AGES },
+        Material::Dirt => Weathering { fade: 0.35, grime: 0.0, polish: 0.3, flatten: 0.7, ..AGES },
+        Material::Sand => Weathering { fade: 0.2, film: Some(look([0.66, 0.6, 0.48], 0.95, 0.0)), reach: 0.4, grime: 0.0, polish: 0.0, flatten: 0.6, ..AGES },
+        Material::Gravel => Weathering { film: Some(SOIL), reach: 0.6, patches: 8, grime: 0.3, flatten: 0.4, ..AGES },
+        Material::Snow => Weathering { tone: [0.92; 3], film: Some(look([0.55, 0.54, 0.52], 0.5, 0.0)), reach: 0.6, grime: 0.6, under: Some(look([0.7, 0.76, 0.82], 0.08, 0.0)), polish: 0.0, flatten: 0.7, ..AGES },
+        Material::Ice => Weathering { fade: 0.4, dull: 0.3, film: Some(look([0.88, 0.9, 0.93], 0.7, 0.0)), reach: 0.6, patches: 7, grime: 0.2, scuff: Some(look([0.9, 0.92, 0.95], 0.5, 0.0)), polish: 0.0, ..AGES },
+        Material::Plastic => Weathering { fade: 0.6, dull: 0.2, polish: 0.3, ..AGES },
+        Material::CarbonFibre => Weathering { tone: [1.04, 1.0, 0.92], dull: 0.25, fade: 0.25, grime: 0.2, scuff: Some(look([0.35, 0.35, 0.36], 0.5, 0.0)), chips: 30, polish: 0.0, ..AGES },
+        Material::Ceramic => Weathering { tone: [0.97, 0.95, 0.9], dull: 0.08, grime: 0.6, under: Some(look([0.82, 0.74, 0.62], 0.9, 0.0)), chips: 14, polish: 0.0, ..AGES },
+        Material::Bark => Weathering { fade: 0.4, film: Some(LICHEN), reach: 0.55, patches: 9, grime: 0.2, under: Some(look([0.55, 0.43, 0.31], 0.75, 0.0)), chips: 10, polish: 0.0, ..AGES },
+        Material::Grass => Weathering { fade: 0.15, film: Some(look([0.58, 0.5, 0.27], 0.85, 0.0)), reach: 0.9, grime: 0.1, under: Some(SOIL), polish: 0.0, flatten: 0.6, ..AGES },
+        Material::Skin => Weathering {
+            tone: [0.95, 0.9, 0.85],
+            dull: 0.15,
+            film: Some(look([0.56, 0.4, 0.32], 0.6, 0.0)),
+            reach: 0.25,
+            patches: 30,
+            grime: 0.25,
+            scuff: Some(look([0.65, 0.3, 0.25], 0.4, 0.0)),
+            polish: 0.0,
+            ..AGES
+        },
+        Material::Bone => Weathering { tone: [0.95, 0.9, 0.78], film: Some(look([0.55, 0.42, 0.25], 0.7, 0.0)), reach: 0.6, patches: 5, grime: 0.5, polish: 0.6, chips: 14, ..AGES },
+    }
+}
+
+/// Fine scratches lying four ways at odd angles, in short runs; more of them, and longer,
+/// the higher `amount`.
+fn scratches(p: Vec2, amount: f32, seed: u32) -> f32 {
+    let from = 0.72 - 0.22 * amount;
+    let scratch = |q: Vec2, n: i32, s: u32| smoothstep(0.012, 0.0, (wavy_lines(q, n, 0.04, s) - 0.5).abs()) * smoothstep(from, from + 0.12, noise(p, 14, 2, s + 1));
+    (scratch(Vec2::new(p.x, p.x + 2.0 * p.y), 17, seed)
+        + scratch(Vec2::new(p.y, 2.0 * p.x - p.y), 13, seed + 4)
+        + scratch(Vec2::new(p.x, 3.0 * p.x + p.y), 11, seed + 8)
+        + scratch(Vec2::new(p.y, p.x - 3.0 * p.y), 9, seed + 12))
+        .min(1.0)
+}
+
+/// Noise in streaks running down the picture: `across` of them side by side, each changing
+/// `down` times on its way down. Tiles.
+fn drips(p: Vec2, across: i32, down: i32, seed: u32) -> f32 {
+    let (x, y) = (p.x * across as f32, p.y * down as f32);
+    let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - xi as f32, y - yi as f32);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let at = |i: i32, j: i32| crate::brush_texture::hash(i.rem_euclid(across), j.rem_euclid(down), seed);
+    let a = at(xi, yi) + (at(xi + 1, yi) - at(xi, yi)) * sx;
+    let b = at(xi, yi + 1) + (at(xi + 1, yi + 1) - at(xi, yi + 1)) * sx;
+    a + (b - a) * sy
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Age and wear laid over a texel, `soft` being the height around it.
+fn weather(w: &Weathering, t: &mut Texel, p: Vec2, soft: f32, age: f32, wear: f32, seed: u32) {
+    // Below the height around it is a crack or a pit; above it, an edge or a bump.
+    let cavity = ((soft - t.height) * 14.0).clamp(0.0, 1.0);
+    let ridge = ((t.height - soft) * 14.0).clamp(0.0, 1.0);
+    // Worn first: the masks, so polish can take off the film where it rubs.
+    let (mut worn, mut chip, mut scratch) = (0.0, 0.0, 0.0);
+    if wear > 0.0 {
+        let ragged = noise(p, 24, 4, seed + 20);
+        let from = 1.02 - 0.5 * wear;
+        worn = smoothstep(from, from + 0.2, 0.7 * ridge + ragged);
+        if w.chips > 0 {
+            // Cells pushed about, so chips come out ragged rather than round.
+            let k = 0.6 / w.chips as f32;
+            let q = p + k * Vec2::new(noise(p, w.chips * 3, 3, seed + 25) - 0.5, noise(p, w.chips * 3, 3, seed + 26) - 0.5);
+            let (f1, _, id) = cells(q, w.chips, seed + 21);
+            if id < wear * 0.45 {
+                let r = 0.12 + 0.3 * (id / (wear * 0.45).max(1e-3)) * wear + 0.35 * (noise(p, w.chips * 8, 3, seed + 22) - 0.5);
+                chip = smoothstep(r, r - 0.03, f1);
+            }
+        }
+        scratch = scratches(p, wear, seed + 23) * smoothstep(0.0, 0.25, wear);
+    }
+    if age > 0.0 {
+        let a = age * (0.7 + 0.6 * noise(p, 3, 3, seed));
+        for (c, k) in t.colour.iter_mut().zip(w.tone) {
+            *c *= 1.0 + (k - 1.0) * a;
+        }
+        t.rough += w.dull * a;
+        if w.fade > 0.0 {
+            let lum = 0.3 * t.colour[0] + 0.59 * t.colour[1] + 0.11 * t.colour[2];
+            let pale = 0.38 + 0.55 * lum;
+            t.colour = mix3(t.colour, [pale, pale, pale * 0.97], w.fade * a * 0.75);
+            t.rough += 0.15 * w.fade * a;
+        }
+        if let Some(f) = w.film {
+            let field = 0.7 * noise(p, w.patches, 5, seed + 1) + 0.3 * noise(p, w.patches * 5, 3, seed + 2) + 0.3 * cavity - 0.15 * ridge;
+            // Ragged at its edge, and a faint stain ahead of it.
+            let field = field + 0.06 * (noise(p, 160, 2, seed + 7) - 0.5);
+            let from = 0.74 - 0.44 * age * w.reach;
+            let clean = 1.0 - w.polish * worn;
+            let film = smoothstep(from, from + 0.025, field) * clean;
+            let stain = smoothstep(from - 0.07, from, field) * clean * 0.3;
+            // Thicker and darker towards the middle of a patch, and blotchy all through.
+            let depth = smoothstep(from, from + 0.18, field);
+            let fine = 0.82 + 0.3 * noise(p, 64, 2, seed + 3) + 0.12 * (noise(p, w.patches * 3, 3, seed + 8) - 0.5);
+            let colour = f.colour.map(|c| c * fine * (1.08 - 0.22 * depth));
+            t.colour = mix3(t.colour, colour, stain.max(film));
+            t.rough = lerp(t.rough, f.rough, film);
+            t.metal = lerp(t.metal, f.metal, film);
+            t.height += 0.004 * film + 0.006 * depth * film;
+        }
+        if w.grime > 0.0 {
+            // Streaks run down the picture, broken up.
+            let streak = smoothstep(0.62, 0.9, drips(p, 90, 5, seed + 4)) * smoothstep(0.4, 0.65, drips(p, 30, 3, seed + 5));
+            let g = (w.grime * age * (1.2 * cavity + 0.5 * streak + 0.3 * noise(p, 6, 4, seed + 6)) * (1.0 - 0.7 * worn)).min(0.85);
+            t.colour = mix3(t.colour, [0.15, 0.12, 0.09], g * 0.75);
+            t.rough += 0.15 * g;
+            t.metal *= 1.0 - 0.6 * g;
+        }
+    }
+    if wear > 0.0 {
+        if let Some(u) = w.under {
+            let mut u = u;
+            if w.under_rusts {
+                let r = age * smoothstep(0.35, 0.6, noise(p, 9, 3, seed + 24));
+                u = Look { colour: mix3(u.colour, RUST.colour, r), rough: lerp(u.rough, RUST.rough, r), metal: lerp(u.metal, RUST.metal, r) };
+            }
+            let bare = worn.max(chip).max(scratch);
+            t.colour = mix3(t.colour, u.colour, bare);
+            t.rough = lerp(t.rough, u.rough, bare);
+            t.metal = lerp(t.metal, u.metal, bare);
+            t.height -= 0.03 * worn.max(chip) + 0.006 * scratch;
+        } else {
+            let polish = w.polish * worn;
+            t.rough *= 1.0 - 0.65 * polish;
+            let scuffed = (scratch + chip).min(1.0);
+            match w.scuff {
+                Some(s) => {
+                    let k = scuffed * 0.8 + worn * (1.0 - w.polish) * 0.4;
+                    t.colour = mix3(t.colour, s.colour, k);
+                    t.rough = lerp(t.rough, s.rough, k);
+                }
+                None if t.metal > 0.5 => {
+                    t.colour = t.colour.map(|c| c * (1.0 + 0.08 * polish + 0.2 * scratch));
+                    t.rough += 0.1 * scratch;
+                }
+                None => {
+                    let k = scuffed * 0.5 + worn * (1.0 - w.polish) * 0.25;
+                    t.colour = mix3(t.colour, t.colour.map(|c| 0.25 + 0.75 * c), k);
+                    t.rough += 0.15 * k;
+                }
+            }
+            t.height -= 0.035 * chip + 0.005 * scratch;
+        }
+        t.height = lerp(t.height, soft, w.flatten * wear);
+    }
+    t.rough = t.rough.clamp(0.02, 1.0);
+    t.metal = t.metal.clamp(0.0, 1.0);
+}
+
+/// Heights averaged over about 1% of the picture (a box, twice each way, wrapping).
+fn soften(t: &[Texel], n: u32) -> Vec<f32> {
+    let n = n as usize;
+    let r = (n / 96).max(2);
+    let w = (2 * r + 1) as f32;
+    // One pass along rows of `src`, written transposed, so two passes cover both ways.
+    let pass = |src: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0; src.len()];
+        for y in 0..n {
+            let row = &src[y * n..(y + 1) * n];
+            let mut sum: f32 = (0..=2 * r).map(|k| row[(k + n - r) % n]).sum();
+            for x in 0..n {
+                out[x * n + y] = sum / w;
+                sum += row[(x + r + 1) % n] - row[(x + n - r) % n];
+            }
+        }
+        out
+    };
+    let heights: Vec<f32> = t.iter().map(|t| t.height).collect();
+    pass(&pass(&pass(&pass(&heights))))
+}
+
 /// One texel: sRGB colour, height (0.5 flat), roughness, metalness.
+#[derive(Clone)]
 struct Texel {
     colour: [f32; 3],
     height: f32,
@@ -782,26 +1195,8 @@ fn texel(m: Material, p: Vec2) -> Texel {
 fn finish(m: Material, t: &mut [Texel], n: u32) {
     let seed = m as u32 * 7919 + 17;
     let at = |x: u32, y: u32| Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
-    // Height blurred across about 1% of the picture (box, twice, wrapping): what's below it is
-    // a crack or a gap, and light reaches it less.
-    let r = (n / 96).max(2) as i64;
-    let heights: Vec<f32> = t.iter().map(|t| t.height).collect();
-    let blur = |src: &[f32], horizontal: bool| -> Vec<f32> {
-        let mut out = vec![0.0; src.len()];
-        let w = (2 * r + 1) as f32;
-        for y in 0..n as i64 {
-            for x in 0..n as i64 {
-                let mut sum = 0.0;
-                for k in -r..=r {
-                    let (sx, sy) = if horizontal { ((x + k).rem_euclid(n as i64), y) } else { (x, (y + k).rem_euclid(n as i64)) };
-                    sum += src[(sy * n as i64 + sx) as usize];
-                }
-                out[(y * n as i64 + x) as usize] = sum / w;
-            }
-        }
-        out
-    };
-    let soft = blur(&blur(&blur(&blur(&heights, true), false), true), false);
+    // What's below the height around it is a crack or a gap, and light reaches it less.
+    let soft = soften(t, n);
     for y in 0..n {
         for x in 0..n {
             let i = (y * n + x) as usize;
@@ -827,26 +1222,52 @@ fn finish(m: Material, t: &mut [Texel], n: u32) {
     }
 }
 
-static DRAWN: std::sync::Mutex<Vec<(Material, Pixels)>> = std::sync::Mutex::new(Vec::new());
+/// A material at an age and wear, each in percent.
+type Key = (Material, u8, u8);
 
-fn drawn(m: Material) -> Option<Pixels> {
-    DRAWN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == m).map(|(_, px)| px.clone())
+/// Drawn maps: every material as it comes, kept, and the last few aged or worn ones.
+static DRAWN: std::sync::Mutex<Vec<(Key, Pixels)>> = std::sync::Mutex::new(Vec::new());
+/// Aged or worn maps kept at once.
+const KEEP_WEATHERED: usize = 6;
+
+/// Drawn already, without asking for it.
+pub fn is_drawn(s: Starter) -> bool {
+    let key = s.key();
+    DRAWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, _)| *k == key)
+}
+
+/// Drawn already; if not, it's asked for on the worker (see [`pixels_ready`]).
+pub fn ready(s: Starter) -> bool {
+    is_drawn(s) || pixels_ready(s).is_some()
+}
+
+fn drawn(s: Starter) -> Option<Pixels> {
+    let key = s.key();
+    DRAWN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, px)| px.clone())
 }
 
 /// The material's maps if they're drawn; otherwise they're queued to be drawn on a worker, and
-/// `None` until they are. For the shelf, which mustn't wait for forty materials at once.
-pub fn pixels_ready(m: Material) -> Option<Pixels> {
+/// `None` until they are. For the shelf, which mustn't wait for forty materials at once, and for
+/// the Age and Wear sliders: a newer ask for the same material takes the place of one still
+/// waiting, so dragging doesn't pile up drawings no one will see.
+pub fn pixels_ready(s: impl Into<Starter>) -> Option<Pixels> {
     use std::collections::VecDeque;
     use std::sync::{Condvar, Mutex};
-    static QUEUE: Mutex<(VecDeque<Material>, Vec<Material>, bool)> = Mutex::new((VecDeque::new(), Vec::new(), false));
+    static QUEUE: Mutex<(VecDeque<Starter>, Vec<Key>, bool)> = Mutex::new((VecDeque::new(), Vec::new(), false));
     static WAKE: Condvar = Condvar::new();
-    if let Some(px) = drawn(m) {
+    let s = s.into();
+    if let Some(px) = drawn(s) {
         return Some(px);
     }
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if !q.1.contains(&m) {
-        q.1.push(m);
-        q.0.push_back(m);
+    if !q.1.contains(&s.key()) {
+        if !s.fresh() {
+            let (stale, keep): (Vec<Starter>, Vec<Starter>) = q.0.drain(..).partition(|w| !w.fresh() && w.material == s.material);
+            q.0 = keep.into();
+            q.1.retain(|k| !stale.iter().any(|w| w.key() == *k));
+        }
+        q.1.push(s.key());
+        q.0.push_back(s);
         WAKE.notify_one();
     }
     if !q.2 {
@@ -855,43 +1276,80 @@ pub fn pixels_ready(m: Material) -> Option<Pixels> {
             let next = {
                 let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(m) = q.0.pop_front() {
-                        break m;
+                    if let Some(s) = q.0.pop_front() {
+                        break s;
                     }
                     q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
             pixels(next);
+            // Aged ones can be let go of later, and asked for again.
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).1.retain(|k| *k != next.key() || next.fresh());
         });
     }
     None
 }
 
-/// A material's maps. Each is drawn once and kept.
-pub fn pixels(m: Material) -> Pixels {
-    if let Some(px) = drawn(m) {
+/// Runs `f` over `n` rows of `n` texels, a band of rows per core.
+fn by_rows(t: &mut [Texel], n: u32, f: impl Fn(&mut Texel, u32, u32) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()) as u32;
+    let band = n.div_ceil(threads) as usize;
+    std::thread::scope(|scope| {
+        for (b, rows) in t.chunks_mut(band * n as usize).enumerate() {
+            let f = &f;
+            scope.spawn(move || {
+                for (i, texel) in rows.iter_mut().enumerate() {
+                    let i = b * band * n as usize + i;
+                    f(texel, i as u32 % n, i as u32 / n);
+                }
+            });
+        }
+    });
+}
+
+/// The material drawn as it comes, before [`finish`]. The last two are kept, so dragging Age or
+/// Wear only weathers and finishes.
+fn base(m: Material, n: u32) -> std::sync::Arc<Vec<Texel>> {
+    use std::sync::{Arc, Mutex};
+    static KEPT: Mutex<Vec<(Material, Arc<Vec<Texel>>)>> = Mutex::new(Vec::new());
+    if let Some((_, t)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == m) {
+        return t.clone();
+    }
+    let mut t: Vec<Texel> = (0..n * n).map(|_| Texel { colour: [0.0; 3], height: 0.5, rough: 0.5, metal: 0.0 }).collect();
+    by_rows(&mut t, n, |texel, x, y| *texel = texel_at(m, x, y, n));
+    let t = Arc::new(t);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| *k != m);
+    kept.push((m, t.clone()));
+    if kept.len() > 2 {
+        kept.remove(0);
+    }
+    t
+}
+
+fn texel_at(m: Material, x: u32, y: u32, n: u32) -> Texel {
+    texel(m, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32))
+}
+
+/// A material's maps, aged and worn as asked. Each is drawn once and kept (the aged and worn
+/// ones only for a while).
+pub fn pixels(s: impl Into<Starter>) -> Pixels {
+    let s = s.into();
+    if let Some(px) = drawn(s) {
         return px;
     }
     let n = SIZE;
-    // Drawn a band of rows per core.
-    let mut texels: Vec<Texel> = Vec::with_capacity((n * n) as usize);
-    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()) as u32;
-    let band = n.div_ceil(threads);
-    let bands: Vec<Vec<Texel>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|b| {
-                scope.spawn(move || {
-                    let (y0, y1) = (b * band, ((b + 1) * band).min(n));
-                    (y0..y1)
-                        .flat_map(|y| (0..n).map(move |x| texel(m, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32))))
-                        .collect()
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("drawing a material panicked")).collect()
-    });
-    for b in bands {
-        texels.extend(b);
+    let m = s.material;
+    let mut texels: Vec<Texel> = base(m, n).as_ref().clone();
+    if !s.fresh() {
+        let soft = soften(&texels, n);
+        let w = weathering(m);
+        let seed = m as u32 * 6151 + 101;
+        let (age, wear) = (s.age.clamp(0.0, 1.0), s.wear.clamp(0.0, 1.0));
+        by_rows(&mut texels, n, |t, x, y| {
+            let p = Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
+            weather(&w, t, p, soft[(y * n + x) as usize], age, wear, seed);
+        });
     }
     finish(m, &mut texels, n);
     let mut colour = Vec::with_capacity((n * n * 4) as usize);
@@ -908,8 +1366,14 @@ pub fn pixels(m: Material) -> Pixels {
         found: vec!["colour", "height", "roughness", "metal"],
     };
     let mut all = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-    if !all.iter().any(|(k, _)| *k == m) {
-        all.push((m, px.clone()));
+    if !all.iter().any(|(k, _)| *k == s.key()) {
+        all.push((s.key(), px.clone()));
+        let weathered = all.iter().filter(|(k, _)| k.1 != 0 || k.2 != 0).count();
+        if weathered > KEEP_WEATHERED
+            && let Some(oldest) = all.iter().position(|(k, _)| k.1 != 0 || k.2 != 0)
+        {
+            all.remove(oldest);
+        }
     }
     px
 }
@@ -933,10 +1397,62 @@ mod tests {
             }
         }
     }
+
+    /// Aged and worn, they still tile.
+    #[test]
+    fn weathered_tile() {
+        for m in [Material::PaintedMetal, Material::Concrete, Material::Grass] {
+            let px = pixels(Starter { material: m, age: 1.0, wear: 1.0 });
+            let n = SIZE as usize;
+            let at = |x: usize, y: usize, k: usize| px.colour.rgba[(y * n + x) * 4 + k] as i32;
+            let jump = |a: &dyn Fn(usize) -> (usize, usize), b: &dyn Fn(usize) -> (usize, usize)| {
+                let mut d: Vec<i32> = (0..n).map(|i| (0..3).map(|k| (at(a(i).0, a(i).1, k) - at(b(i).0, b(i).1, k)).abs()).max().unwrap_or(0)).collect();
+                d.sort();
+                d[n * 9 / 10]
+            };
+            assert!(jump(&|y| (0, y), &|y| (n - 1, y)) < 40, "{} jumps across", m.name());
+            assert!(jump(&|x| (x, 0), &|x| (x, n - 1)) < 40, "{} jumps down", m.name());
+        }
+    }
+
+    /// As it comes, a starter saves as just its name, as it did before there was age, so older
+    /// files open and older Umbers read new ones; aged, with its age and wear.
+    #[test]
+    fn starter_saves() {
+        let fresh = serde_json::to_string(&Starter::new(Material::Rust)).unwrap();
+        assert_eq!(fresh, "\"Rust\"");
+        let back: Starter = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(back, Starter::new(Material::Rust));
+        let aged = Starter { material: Material::Copper, age: 0.5, wear: 0.25 };
+        let back: Starter = serde_json::from_str(&serde_json::to_string(&aged).unwrap()).unwrap();
+        assert_eq!(back, aged);
+    }
+}
+
+/// One material, lit from the top left by its height with shine where it's smooth, drawn at
+/// half size into `sheet` at `(ox, oy)`.
+#[cfg(test)]
+fn draw_lit(sheet: &mut image::RgbImage, px: &Pixels, ox: u32, oy: u32, step: usize) {
+    let n = SIZE as usize;
+    let l = glam::Vec3::new(-0.5, -0.5, 0.7).normalize();
+    let at = |x: usize, y: usize, k: usize, img: &Image| img.rgba[((y % n) * n + (x % n)) * 4 + k] as f32 / 255.0;
+    for y in 0..n / step {
+        for x in 0..n / step {
+            let (sx, sy) = (x * step, y * step);
+            let h = |x: usize, y: usize| at(x, y, 0, &px.height);
+            let nrm = glam::Vec3::new(-(h(sx + 1, sy) - h(sx + n - 1, sy)) * 30.0, -(h(sx, sy + 1) - h(sx, sy + n - 1)) * 30.0, 1.0).normalize();
+            let diffuse = 0.35 + 0.75 * nrm.dot(l).max(0.0);
+            let rough = at(sx, sy, 1, &px.height);
+            let metal = at(sx, sy, 2, &px.height);
+            let spec = nrm.dot((l + glam::Vec3::Z).normalize()).max(0.0).powf(2.0 + 60.0 * (1.0 - rough)) * (1.0 - rough) * (0.3 + 0.7 * metal);
+            let c = |k: usize| ((at(sx, sy, k, &px.colour) * diffuse + spec * 0.8) * 255.0).clamp(0.0, 255.0) as u8;
+            sheet.put_pixel(ox + x as u32, oy + y as u32, image::Rgb([c(0), c(1), c(2)]));
+        }
+    }
 }
 
 /// `UMBER_MATERIAL_SHEET=out.png cargo test material_sheet -- --ignored` draws every material
-/// lit from the top left by its height, with shine where it's smooth, to look them over.
+/// lit, to look them over.
 #[cfg(test)]
 #[test]
 #[ignore]
@@ -945,24 +1461,32 @@ fn material_sheet() {
     let (cell, cols) = (SIZE / 2 + 12, 7u32);
     let rows = (Material::ALL.len() as u32).div_ceil(cols);
     let mut sheet = image::RgbImage::from_pixel(cell * cols, cell * rows, image::Rgb([40, 38, 36]));
-    let l = glam::Vec3::new(-0.5, -0.5, 0.7).normalize();
     for (i, m) in Material::ALL.iter().enumerate() {
-        let px = pixels(*m);
-        let n = SIZE as usize;
-        let (ox, oy) = ((i as u32 % cols) * cell + 6, (i as u32 / cols) * cell + 6);
-        let at = |x: usize, y: usize, k: usize, img: &Image| img.rgba[((y % n) * n + (x % n)) * 4 + k] as f32 / 255.0;
-        for y in 0..n / 2 {
-            for x in 0..n / 2 {
-                let (sx, sy) = (x * 2, y * 2);
-                let h = |x: usize, y: usize| at(x, y, 0, &px.height);
-                let nrm = glam::Vec3::new(-(h(sx + 1, sy) - h(sx + n - 1, sy)) * 30.0, -(h(sx, sy + 1) - h(sx, sy + n - 1)) * 30.0, 1.0).normalize();
-                let diffuse = 0.35 + 0.75 * nrm.dot(l).max(0.0);
-                let rough = at(sx, sy, 1, &px.height);
-                let metal = at(sx, sy, 2, &px.height);
-                let spec = nrm.dot((l + glam::Vec3::Z).normalize()).max(0.0).powf(2.0 + 60.0 * (1.0 - rough)) * (1.0 - rough) * (0.3 + 0.7 * metal);
-                let c = |k: usize| ((at(sx, sy, k, &px.colour) * diffuse + spec * 0.8) * 255.0).clamp(0.0, 255.0) as u8;
-                sheet.put_pixel(ox + x as u32, oy + y as u32, image::Rgb([c(0), c(1), c(2)]));
+        draw_lit(&mut sheet, &pixels(*m), (i as u32 % cols) * cell + 6, (i as u32 / cols) * cell + 6, 2);
+    }
+    sheet.save(out).unwrap();
+}
+
+/// `UMBER_WEATHER_SHEET=out.png cargo test weather_sheet -- --ignored` draws each material (or
+/// those named in `UMBER_WEATHER_ONLY`, comma separated) as it comes, aged, worn, and both.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn weather_sheet() {
+    let Ok(out) = std::env::var("UMBER_WEATHER_SHEET") else { return };
+    let only = std::env::var("UMBER_WEATHER_ONLY").unwrap_or_default().to_lowercase();
+    let list: Vec<Material> = Material::ALL.into_iter().filter(|m| only.is_empty() || only.split(',').any(|o| m.name().to_lowercase() == o.trim())).collect();
+    let looks = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (0.0, 1.0), (1.0, 1.0)];
+    let cell = SIZE / 4 + 6;
+    let mut sheet = image::RgbImage::from_pixel(cell * looks.len() as u32, cell * list.len() as u32, image::Rgb([40, 38, 36]));
+    for (r, m) in list.iter().enumerate() {
+        for (c, (age, wear)) in looks.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let px = pixels(Starter { material: *m, age: *age, wear: *wear });
+            if c == 5 {
+                eprintln!("{} aged and worn in {:?}", m.name(), t.elapsed());
             }
+            draw_lit(&mut sheet, &px, c as u32 * cell + 3, r as u32 * cell + 3, 4);
         }
     }
     sheet.save(out).unwrap();

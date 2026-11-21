@@ -73,6 +73,10 @@ pub enum Cmd {
     MaskFromId,
     /// One of [`crate::smart::ALL`].
     Smart(u8),
+    /// The selected layer's starter material at one of [`LEVELS`] of age.
+    MaterialAge(u8),
+    /// The selected layer's starter material at one of [`LEVELS`] of wear.
+    MaterialWear(u8),
     /// Open a practice model and start its steps.
     Practice(u8),
     /// A mask made from one of the mesh bakes.
@@ -250,6 +254,9 @@ const fn c(cmd: Cmd, name: &'static str, group: Group, keys: &'static [Shortcut]
 use Group as G;
 use crate::bake::MaskFrom as MF;
 
+/// The age and wear the palette offers: none, part way, all the way.
+pub const LEVELS: [f32; 3] = [0.0, 0.5, 1.0];
+
 pub const COMMANDS: &[Command] = &[
     // File
     c(Cmd::Open, "Open…", G::File, &[ctrl(Key::O)], "load import model project file fbx gltf glb obj stl ply scan mesh", "Open a model (glTF, OBJ, FBX, STL, PLY) or an .umber project"),
@@ -319,6 +326,12 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::NewFillLayer, "New fill layer", G::Layers, &[], "add create solid base", "Add a layer of one colour and material everywhere"),
     c(Cmd::Generator, "Pattern generator…", G::Brush, &[], "procedural pattern generate bricks planks tiles hexagons stones cobblestones cobbles paving noise stripes checker dots tile", "Make bricks, planks, tiles, stones, stripes and more from a few settings, then paint or fill with them"),
     c(Cmd::FillNewLayer, "New material layer", G::Layers, &[], "fill material texture steel rust wood leather concrete layer whole", "A new layer filled with the brush's material or texture, inside the selection if there is one"),
+    c(Cmd::MaterialAge(0), "Material age: as new", G::Layers, &[], "age new clean fresh shiny untarnished material layer", "The selected layer's starter material as it comes, with no tarnish, rust, fading or grime"),
+    c(Cmd::MaterialAge(1), "Material age: weathered", G::Layers, &[], "age old weathered tarnish patina rust verdigris lichen moss faded sun bleached grime dirt streaks stains material layer", "Age the selected layer's starter material part way: tarnish, rust, patina, lichen or fading creep in from the low spots, and grime runs down"),
+    c(Cmd::MaterialAge(2), "Material age: old", G::Layers, &[], "age old ancient weathered tarnish patina rust verdigris lichen moss faded sun bleached grime dirt streaks stains material layer", "Age the selected layer's starter material all the way: tarnished, rusted, faded or grown over"),
+    c(Cmd::MaterialWear(0), "Material wear: none", G::Layers, &[], "wear new unworn unscratched clean material layer", "The selected layer's starter material with no added scratches, chips or worn edges"),
+    c(Cmd::MaterialWear(1), "Material wear: some", G::Layers, &[], "wear worn scratches scratched chips chipped scuffs scuffed rubbed polished trodden material layer", "Wear the selected layer's starter material part way: scratches, chips, scuffs and high spots rubbed smooth or through the paint"),
+    c(Cmd::MaterialWear(2), "Material wear: heavy", G::Layers, &[], "wear worn heavy battered scratches scratched chips chipped scuffs scuffed rubbed polished trodden material layer", "Wear the selected layer's starter material hard: paint and plating worn through, stone chipped, ground trodden flat"),
     c(Cmd::ImportImages, "Add images as layers…", G::Layers, &[], "import texture textures png jpg tga picture photo albedo diffuse layers drag drop several my add", "Each image becomes a layer laid along the UVs; you can also drop images on the window"),
     c(Cmd::AddMask, "Add mask", G::Layers, &[], "layer hide stencil", "Give the selected layer a mask and start painting it"),
     c(Cmd::MaskFromSelection, "Mask from selection", G::Layers, &[], "selection hide stencil layer mask", "Give the selected layer a mask that shows it only where the selection is"),
@@ -657,6 +670,11 @@ mod tests {
         ("rust material", Cmd::FillNewLayer),
         ("fill with wood", Cmd::FillNewLayer),
         ("material layer", Cmd::FillNewLayer),
+        ("tarnish", Cmd::MaterialAge(1)),
+        ("make it old", Cmd::MaterialAge(2)),
+        ("scratched", Cmd::MaterialWear(1)),
+        ("weathered", Cmd::MaterialAge(1)),
+        ("battered", Cmd::MaterialWear(2)),
         ("import texture", Cmd::ImportImages),
         ("add my textures", Cmd::ImportImages),
         ("ambient occlusion", Cmd::Bake),

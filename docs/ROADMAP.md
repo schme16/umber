@@ -306,6 +306,21 @@ with the pen, see it lit, export to Godot.
   that command runs or a stroke is painted. Together they teach base materials, layers, masks
   from edges and colour IDs, smart materials, decals, folders, clear coat, glow, cut-outs,
   anisotropy and subsurface.
+- **Age and Wear on every starter material.** Done 2026-11-21 (the sliders from stage 4 of the
+  Substance plan). A layer filled with a starter material has **Age** and **Wear** under its
+  **Material**, and the palette has **Material age** (as new, weathered, old) and **Material
+  wear** (none, some, heavy). Each material says how it ages and wears: what it turns into (rust
+  on steel and iron, verdigris on copper, tarnish on brass and silver, white rust on
+  galvanised, lichen on stone and bark, dried grass and moss), how much sun fades it (paint,
+  plastic, cloth, timber), how much grime settles in its cracks and runs down in drips, what's
+  under its coat (steel under paint, which rusts as it ages; bisque under glaze; brick under
+  plaster; soil under grass), whether its high spots rub smooth and bright, whether it chips,
+  and whether it's trodden flat. The film creeps out of the low spots in ragged patches with a
+  faint stain ahead of it. Drawn on a worker in about a quarter of a second, so dragging a slider
+  shows the change as it goes; the whole drag is one undo step, and undo puts the sliders back
+  too (as it now does for Size and Turn). A starter as it comes still saves as just its name.
+  Smart material parts keep what they were filled with, so their Steel, Paint and Grime can be
+  aged and worn as well.
 
 ## Later milestones
 
