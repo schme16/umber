@@ -708,6 +708,9 @@ pub struct UmberApp {
     placing: bool,
     /// The next tap on the model sets where the mirrors cross.
     picking_mirror_centre: bool,
+    /// Lettering typed in the decal popover, and how it's drawn.
+    decal_text: String,
+    decal_text_style: decal::TextStyle,
     /// The pattern generator or the graph edits the selected layer's fill, live, rather than
     /// making a new one; when it was last laid again.
     live_layer: bool,
@@ -919,6 +922,8 @@ impl UmberApp {
             save_name: None,
             placing: false,
             picking_mirror_centre: false,
+            decal_text: String::new(),
+            decal_text_style: decal::TextStyle::Stencil,
             live_layer: false,
             live_relaid: 0.0,
             focus_save_name: false,
@@ -5651,6 +5656,23 @@ impl UmberApp {
                     });
                 });
                 self.decal_grid(ui, w);
+                // Lettering: numbers, labels and warnings, in the brush's colour.
+                widgets::caps_label(ui, "Lettering");
+                ui.add_space(2.0);
+                let mut place_text = false;
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.decal_text).hint_text("A-113, DANGER, 07…").desired_width(w - 70.0).min_size(egui::vec2(0.0, 28.0)));
+                    place_text |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    place_text |= ui.add_enabled_ui(!self.decal_text.trim().is_empty(), |ui| widgets::button(ui, "Use", true, 28.0)).inner.on_hover_text("Place this lettering, in the brush colour").clicked();
+                });
+                let before = self.decal_text_style;
+                widgets::segmented_fill(ui, &mut self.decal_text_style, &decal::TextStyle::ALL.map(|s| (s, s.name())), 28.0);
+                let restyled = before != self.decal_text_style && matches!(self.brush.decal, decal::Source::Text { .. });
+                if (place_text || restyled) && !self.decal_text.trim().is_empty() {
+                    let c = self.primary;
+                    self.choose_decal(decal::Source::Text { text: self.decal_text.trim().to_owned(), style: self.decal_text_style, colour: [c.r(), c.g(), c.b()] });
+                }
+                ui.add_space(4.0);
                 ui.label(egui::RichText::new(self.brush.decal.name()).color(TEXT_2));
                 hint(ui, "A PNG with a see-through background places just its shape. Pick any map of a texture set and its height, roughness and metal come too");
                 ui.add_space(6.0);

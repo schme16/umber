@@ -42,7 +42,7 @@ impl Preset {
             Preset::UnityUrp => "Base map, metallic in red with smoothness in alpha, an OpenGL normal map, occlusion and height.",
             Preset::UnityHdrp => "Base map, a mask map (metal, occlusion, detail, smoothness), an OpenGL normal map and height.",
             Preset::Unreal => "Base colour, ORM (occlusion, roughness, metal), a DirectX normal map (green flipped) and height.",
-            Preset::Separate => "Every channel in a file of its own: base colour, roughness, metalness, occlusion, height and normal.",
+            Preset::Separate => "Every channel in a file of its own: base colour, roughness, metalness, occlusion, height and an OpenGL normal map, as Blender's Principled shader takes them.",
         }
     }
 

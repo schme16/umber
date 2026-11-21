@@ -206,6 +206,30 @@ pub enum Source {
     File(PathBuf),
     /// What was last copied or cut from a layer; the number tells one copy from the next.
     Pasted(u32),
+    /// Words or numbers, in a style and a colour (sRGB).
+    Text { text: String, style: TextStyle, colour: [u8; 3] },
+}
+
+/// How lettering is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum TextStyle {
+    /// Bold, every hole bridged to the outside, as a sprayed stencil leaves it.
+    Stencil,
+    Plain,
+    /// Seven-segment, like a display or a painted serial plate.
+    Digital,
+}
+
+impl TextStyle {
+    pub const ALL: [TextStyle; 3] = [TextStyle::Stencil, TextStyle::Plain, TextStyle::Digital];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TextStyle::Stencil => "Stencil",
+            TextStyle::Plain => "Plain",
+            TextStyle::Digital => "Digital",
+        }
+    }
 }
 
 impl Default for Source {
@@ -220,6 +244,7 @@ impl Source {
             Source::BuiltIn(k) => k.name().to_owned(),
             Source::File(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
             Source::Pasted(_) => "Pasted piece".to_owned(),
+            Source::Text { text, .. } => format!("“{text}”"),
         }
     }
 }
@@ -231,6 +256,7 @@ pub fn pixels(source: &Source) -> anyhow::Result<Pixels> {
         Source::BuiltIn(k) => Ok(built_in(*k)),
         // Decals are painted through a 1024 px view, so a 4K set only costs time.
         Source::File(p) => crate::brush_texture::load_file_within(p, Some(2048)),
+        Source::Text { text, style, colour } => text_pixels(text, *style, *colour),
         Source::Pasted(n) => {
             let clip = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             match &*clip {
@@ -1356,4 +1382,203 @@ fn decal_sheet() {
         }
     }
     sheet.save(out).unwrap();
+}
+
+
+// ---------------------------------------------------------------- lettering
+
+/// Pixels tall a line of lettering is drawn.
+const TEXT_HEIGHT: u32 = 256;
+
+/// Words drawn as a decal: coverage from the font (or segments), in `colour`, a touch raised.
+fn text_pixels(text: &str, style: TextStyle, colour: [u8; 3]) -> anyhow::Result<Pixels> {
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "there's no text to place");
+    let (w, h, mut cover) = match style {
+        TextStyle::Digital => segments(text),
+        _ => glyphs(text)?,
+    };
+    if style == TextStyle::Stencil {
+        bridge_holes(&mut cover, w, h);
+    }
+    let colour_rgba: Vec<u8> = cover.iter().flat_map(|&a| [colour[0], colour[1], colour[2], a]).collect();
+    // A thin coat of paint: a little proud of the surface, satin.
+    let surface: Vec<u8> = cover.iter().flat_map(|&a| [128 + a / 24, 150, 0, 255]).collect();
+    Ok(Pixels {
+        colour: Image { width: w, height: h, rgba: colour_rgba },
+        height: Image { width: w, height: h, rgba: surface },
+        rough_map: true,
+        metal_map: true,
+        found: vec!["colour", "height"],
+    })
+}
+
+/// Coverage of `text` in Inter SemiBold, one line, with a margin.
+fn glyphs(text: &str) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    let font = FontRef::try_from_slice(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))?;
+    let scale = PxScale::from(TEXT_HEIGHT as f32 * 0.8);
+    let scaled = font.as_scaled(scale);
+    let margin = (TEXT_HEIGHT / 10) as f32;
+    // Lay the glyphs out along the line, kerned.
+    let mut x = margin;
+    let mut placed = Vec::new();
+    let mut prev = None;
+    for c in text.chars() {
+        let id = font.glyph_id(c);
+        if let Some(p) = prev {
+            x += scaled.kern(p, id);
+        }
+        placed.push(id.with_scale_and_position(scale, ab_glyph::point(x, margin + scaled.ascent())));
+        x += scaled.h_advance(id);
+        prev = Some(id);
+    }
+    let w = (x + margin).ceil().max(1.0) as u32;
+    let h = (scaled.ascent() - scaled.descent() + 2.0 * margin).ceil() as u32;
+    let mut cover = vec![0u8; (w * h) as usize];
+    for g in placed {
+        if let Some(outlined) = font.outline_glyph(g) {
+            let b = outlined.px_bounds();
+            outlined.draw(|gx, gy, v| {
+                let (px, py) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
+                if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                    let i = (py as u32 * w + px as u32) as usize;
+                    cover[i] = cover[i].max((v * 255.0).round() as u8);
+                }
+            });
+        }
+    }
+    Ok((w, h, cover))
+}
+
+/// Cut a bridge through the ink above and below every hole (the inside of an O, A or 8), so
+/// each piece of the stencil holds together, the way stencil lettering is cut.
+fn bridge_holes(cover: &mut [u8], w: u32, h: u32) {
+    let (w, h) = (w as usize, h as usize);
+    let ink = |c: &[u8], i: usize| c[i] > 110;
+    // Background reachable from the border is outside; any left over is a hole.
+    let mut outside = vec![false; w * h];
+    let mut stack: Vec<usize> = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1])).filter(|&i| !ink(cover, i)).collect();
+    while let Some(i) = stack.pop() {
+        if outside[i] || ink(cover, i) {
+            continue;
+        }
+        outside[i] = true;
+        let (x, y) = (i % w, i / w);
+        if x > 0 { stack.push(i - 1) }
+        if x + 1 < w { stack.push(i + 1) }
+        if y > 0 { stack.push(i - w) }
+        if y + 1 < h { stack.push(i + w) }
+    }
+    let mut seen = vec![false; w * h];
+    let bar = (h / 40).max(3);
+    for start in 0..w * h {
+        if seen[start] || outside[start] || ink(cover, start) {
+            continue;
+        }
+        // One hole: its extent.
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            if seen[i] || outside[i] || ink(cover, i) {
+                continue;
+            }
+            seen[i] = true;
+            let (x, y) = (i % w, i / w);
+            (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            if x > 0 { stack.push(i - 1) }
+            if x + 1 < w { stack.push(i + 1) }
+            if y > 0 { stack.push(i - w) }
+            if y + 1 < h { stack.push(i + w) }
+        }
+        if (x1 - x0) * (y1 - y0) < 16 {
+            continue;
+        }
+        // Up from its top and down from its bottom, through the ink to open air.
+        let cx = (x0 + x1) / 2;
+        for x in cx.saturating_sub(bar / 2)..(cx + bar / 2 + 1).min(w) {
+            let mut y = y0;
+            while y > 0 && !outside[(y - 1) * w + x] {
+                y -= 1;
+                cover[y * w + x] = 0;
+            }
+            let mut y = y1;
+            while y + 1 < h && !outside[(y + 1) * w + x] {
+                y += 1;
+                cover[y * w + x] = 0;
+            }
+        }
+    }
+}
+
+/// Seven-segment lettering: digits, a few letters, a dash and a colon.
+fn segments(text: &str) -> (u32, u32, Vec<u8>) {
+    // Segments a..g as a bit mask: a top, b top right, c bottom right, d bottom, e bottom left,
+    // f top left, g middle.
+    let mask = |c: char| -> Option<u8> {
+        Some(match c.to_ascii_uppercase() {
+            '0' | 'O' => 0b0111111, '1' | 'I' => 0b0000110, '2' | 'Z' => 0b1011011, '3' => 0b1001111, '4' => 0b1100110,
+            '5' | 'S' => 0b1101101, '6' => 0b1111101, '7' => 0b0000111, '8' | 'B' => 0b1111111, '9' => 0b1101111,
+            'A' => 0b1110111, 'C' => 0b0111001, 'D' => 0b1011110, 'E' => 0b1111001, 'F' => 0b1110001, 'H' => 0b1110110,
+            'L' => 0b0111000, 'P' => 0b1110011, 'U' => 0b0111110, 'R' => 0b1010000, 'N' => 0b1010100, 'T' => 0b1111000,
+            'Y' => 0b1101110, 'J' => 0b0011110, 'G' => 0b0111101, 'Q' => 0b1100111, 'K' | 'X' => 0b1110110, 'V' => 0b0111110,
+            'M' => 0b0110111, 'W' => 0b0111110, '-' => 0b1000000, '_' => 0b0001000, ' ' => 0,
+            _ => return None,
+        })
+    };
+    let h = TEXT_HEIGHT as usize;
+    let cell = h * 6 / 10;
+    let (glyph_w, glyph_h, thick) = (cell * 7 / 10, h * 8 / 10, h / 11);
+    let margin = h / 10;
+    let chars: Vec<char> = text.chars().collect();
+    let w = margin * 2 + chars.len() * cell;
+    let mut cover = vec![0u8; w * h];
+    let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                cover[y * w + x] = 255;
+            }
+        }
+    };
+    for (k, c) in chars.iter().enumerate() {
+        let x = margin + k * cell + (cell - glyph_w) / 2;
+        let y = (h - glyph_h) / 2;
+        let gap = thick / 3;
+        if *c == ':' || *c == '.' {
+            let cx = x + glyph_w / 2 - thick / 2;
+            if *c == ':' {
+                fill(cx, y + glyph_h / 3 - thick / 2, cx + thick, y + glyph_h / 3 + thick / 2);
+            }
+            fill(cx, y + glyph_h * 2 / 3 - thick / 2 + if *c == '.' { glyph_h / 3 - thick } else { 0 }, cx + thick, y + glyph_h * 2 / 3 + thick / 2 + if *c == '.' { glyph_h / 3 - thick } else { 0 });
+            continue;
+        }
+        let m = mask(*c).unwrap_or(0b1000000);
+        let mid = y + glyph_h / 2;
+        let (l, r, t, b) = (x, x + glyph_w, y, y + glyph_h);
+        if m & 1 != 0 { fill(l + thick, t, r - thick, t + thick) }
+        if m & 2 != 0 { fill(r - thick, t + thick + gap, r, mid - gap) }
+        if m & 4 != 0 { fill(r - thick, mid + gap, r, b - thick - gap) }
+        if m & 8 != 0 { fill(l + thick, b - thick, r - thick, b) }
+        if m & 16 != 0 { fill(l, mid + gap, l + thick, b - thick - gap) }
+        if m & 32 != 0 { fill(l, t + thick + gap, l + thick, mid - gap) }
+        if m & 64 != 0 { fill(l + thick, mid - thick / 2, r - thick, mid + thick / 2 + 1) }
+    }
+    (w as u32, h as u32, cover)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    /// A stencilled O loses ink where its hole is bridged; digital lettering lies along a line.
+    #[test]
+    fn stencil_opens_holes() {
+        let (w, h, plain) = glyphs("O").unwrap();
+        let mut stencil = plain.clone();
+        bridge_holes(&mut stencil, w, h);
+        let ink = |c: &[u8]| c.iter().filter(|&&v| v > 110).count();
+        assert!(ink(&stencil) < ink(&plain), "something was cut");
+        let px = text_pixels("A-12", TextStyle::Digital, [255, 200, 0]).unwrap();
+        assert!(px.colour.width > px.colour.height);
+    }
 }
