@@ -80,6 +80,9 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(6) var extra_tex: texture_2d<f32>;
 // Sheen in red, subsurface in green.
 @group(1) @binding(7) var effects_tex: texture_2d<f32>;
+// Anisotropy in red, its grain's direction across the texture as a doubled angle in green and
+// blue (cosine and sine, 0.5 for zero).
+@group(1) @binding(8) var aniso_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -132,6 +135,28 @@ fn shade(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, albedo: 
     let vh = max(dot(v, h), 0.0);
     let a = max(rough * rough, 0.002);
     let spec = d_ggx(nh, a) * v_smith(nv, nl, a) * f_schlick(f0, vh);
+    let diffuse = (1.0 - metal) * albedo / PI;
+    return (diffuse + spec) * radiance * nl;
+}
+
+/// `shade` for an anisotropic surface: the highlight's roughness stretched across the grain
+/// `gr` (unit, in the surface), by `aniso`, as glTF's anisotropy does.
+fn shade_aniso(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, rough: f32, metal: f32, gr: vec3<f32>, aniso: f32) -> vec3<f32> {
+    let h = normalize(v + l);
+    let nl = max(dot(n, l), 0.0);
+    let nv = max(dot(n, v), 1e-4);
+    let vh = max(dot(v, h), 0.0);
+    let a = max(rough * rough, 0.002);
+    // Rough across the grain, as smooth as before along it.
+    let across = normalize(cross(n, gr));
+    let at = mix(a, 1.0, aniso * aniso);
+    let ab = a;
+    let th = dot(across, h);
+    let bh = dot(gr, h);
+    let nh = dot(n, h);
+    let d2 = th * th / (at * at) + bh * bh / (ab * ab) + nh * nh;
+    let d = 1.0 / (PI * at * ab * d2 * d2);
+    let spec = d * v_smith(nv, nl, mix(a, at, 0.5)) * f_schlick(f0, vh);
     let diffuse = (1.0 - metal) * albedo / PI;
     return (diffuse + spec) * radiance * nl;
 }
@@ -291,6 +316,7 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     }
     let coat = extra.g;
     let fx = textureSampleGrad(effects_tex, samp, uv, duv_dx, duv_dy);
+    let an = textureSampleGrad(aniso_tex, samp, uv, duv_dx, duv_dy);
     let sheen = fx.r;
     let subsurface = fx.g;
     let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
@@ -325,7 +351,18 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // Rim light sits behind the model relative to the camera.
     let rim = normalize(-v + vec3<f32>(0.0, 0.6, 0.0));
 
-    let r = reflect(-v, n);
+    // Anisotropy: the grain's way across the texture (half the doubled angle) taken onto the
+    // surface; with none, zero and the surface shades as before.
+    let way2 = an.gb * 2.0 - vec2<f32>(1.0);
+    let aniso = select(an.r, 0.0, mode == 2u || dot(way2, way2) < 1e-4);
+    let half_angle = 0.5 * atan2(way2.y, way2.x);
+    let gw = t * cos(half_angle) - b_up * sin(half_angle);
+    let gr = normalize(gw - n * dot(n, gw));
+    // Reflections bend as off fibres running along the grain (Filament's bent normal).
+    let bent_t = cross(gr, v);
+    let bent_n = cross(bent_t, gr);
+    let n_spec = normalize(mix(n, bent_n, aniso * clamp(5.0 * rough, 0.0, 1.0)));
+    let r = reflect(-v, n_spec);
     var color = vec3<f32>(0.0);
     if (g.env.x > 0.5 && mode != 2u) {
         // Lit by the environment, split-sum style: reflections from the GGX-prefiltered
@@ -355,9 +392,15 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
             color += sheen * rim * (e / 3.14159265) * mix(vec3<f32>(1.0), albedo, 0.4) * 1.8 * ao;
         }
     } else {
-        color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal);
-        color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
-        color += shade(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal);
+        if (aniso > 0.0) {
+            color = shade_aniso(n, v, key, g.key_col.rgb, albedo, f0, rough, metal, gr, aniso);
+            color += shade_aniso(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal, gr, aniso);
+            color += shade_aniso(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal, gr, aniso);
+        } else {
+            color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal);
+            color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
+            color += shade(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal);
+        }
         let hemi = mix(g.ground.rgb, g.sky.rgb, n.y * 0.5 + 0.5);
         let env_spec = mix(g.ground.rgb, g.sky.rgb * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
         color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;

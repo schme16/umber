@@ -39,6 +39,9 @@ pub struct SetMaps {
     pub sheen: Option<Vec<u8>>,
     /// RGB subsurface: how much, in all three; `None` when there's none.
     pub subsurface: Option<Vec<u8>>,
+    /// RGB anisotropy as glTF has it: the way highlights stretch in red and green, how much in
+    /// blue (see [`crate::maps::aniso_flow`]); `None` when there's none.
+    pub aniso: Option<Vec<u8>>,
     /// R occlusion, G roughness, B metalness: the order glTF and Godot's ORM textures use.
     pub orm: Vec<u8>,
     /// RGB tangent-space normal, +Y up (the OpenGL convention glTF and Godot both use).
@@ -69,6 +72,13 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let (_, effects) = texset::read_level(device, queue, set.effects_texture(), level, 4);
     let sheen = effects.chunks_exact(4).any(|p| p[0] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[0], 128, 0]).collect());
     let subsurface = effects.chunks_exact(4).any(|p| p[1] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[1]; 3]).collect());
+    let (_, aniso_raw) = texset::read_level(device, queue, set.aniso_texture(), level, 4);
+    let aniso = aniso_raw.chunks_exact(4).any(|p| p[0] > 2).then(|| {
+        aniso_raw
+            .chunks_exact(4)
+            .flat_map(|p| crate::maps::aniso_flow([p[0], p[1], p[2]]).map(|v| (v * 255.0).round() as u8))
+            .collect()
+    });
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut uses_ao = false;
     let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
@@ -109,6 +119,7 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
         coat,
         sheen,
         subsurface,
+        aniso,
         orm,
         normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
         uses_ao,
@@ -157,6 +168,9 @@ pub struct MaterialFiles {
     pub sheen: String,
     pub sheen_image: String,
     pub subsurface: String,
+    /// Godot's anisotropy flowmap PNG, and the GLB's anisotropy image name.
+    pub aniso: String,
+    pub aniso_image: String,
     pub tres: String,
 }
 
@@ -209,6 +223,8 @@ impl Plan {
                     sheen: format!("{stem}_{}.png", joined("sheen")),
                     sheen_image: joined("sheen"),
                     subsurface: format!("{stem}_{}.png", joined("subsurface")),
+                    aniso: format!("{stem}_{}.png", joined("anisotropy")),
+                    aniso_image: joined("anisotropy"),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
@@ -227,6 +243,7 @@ impl Plan {
             out.push(&m.coat);
             out.push(&m.sheen);
             out.push(&m.subsurface);
+            out.push(&m.aniso);
         }
         out
     }
@@ -355,8 +372,14 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
         write_file(&plan.dir.join(&files.sheen), &encode_png(maps[i].sheen.as_deref().unwrap_or(&blank), maps[i].size)?)?;
         let none = vec![0u8; (maps[i].size * maps[i].size * 3) as usize];
         write_file(&plan.dir.join(&files.subsurface), &encode_png(maps[i].subsurface.as_deref().unwrap_or(&none), maps[i].size)?)?;
+        // Godot's flowmap: the direction in red and green, how much in alpha.
+        let flow: Vec<u8> = match &maps[i].aniso {
+            Some(a) => a.chunks_exact(3).flat_map(|p| [p[0], p[1], 0, p[2]]).collect(),
+            None => [128u8, 255, 0, 0].repeat((maps[i].size * maps[i].size) as usize),
+        };
+        write_file(&plan.dir.join(&files.aniso), &encode_png(&flow, maps[i].size)?)?;
         let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some(), maps[i].coat.is_some());
-        tres = godot_effects(plan, files, tres, maps[i].sheen.is_some(), maps[i].subsurface.is_some());
+        tres = godot_effects(plan, files, tres, maps[i].sheen.is_some(), maps[i].subsurface.is_some(), maps[i].aniso.is_some());
         if maps[i].cutout {
             // Cut away below a half, both sides drawn so holes show what's behind.
             tres += "transparency = 2\nalpha_scissor_threshold = 0.5\ncull_mode = 2\n";
@@ -431,7 +454,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Sheen (as Godot's rim: amount in red, tint in green) and subsurface scattering, added to a
 /// material when they were painted.
-fn godot_effects(plan: &Plan, files: &MaterialFiles, mut tres: String, sheen: bool, subsurface: bool) -> String {
+fn godot_effects(plan: &Plan, files: &MaterialFiles, mut tres: String, sheen: bool, subsurface: bool, aniso: bool) -> String {
     let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let mut refs = String::new();
     let mut extra = 0;
@@ -443,6 +466,11 @@ fn godot_effects(plan: &Plan, files: &MaterialFiles, mut tres: String, sheen: bo
     if subsurface {
         refs += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"8_subsurface\"]\n", quoted(&plan.resource_path(&files.subsurface)));
         tres += "subsurf_scatter_enabled = true\nsubsurf_scatter_strength = 1.0\nsubsurf_scatter_texture = ExtResource(\"8_subsurface\")\n";
+        extra += 1;
+    }
+    if aniso {
+        refs += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"9_aniso\"]\n", quoted(&plan.resource_path(&files.aniso)));
+        tres += "anisotropy_enabled = true\nanisotropy = 1.0\nanisotropy_flowmap = ExtResource(\"9_aniso\")\n";
         extra += 1;
     }
     if extra > 0 {
@@ -618,6 +646,15 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             coat_index[i] = Some(images.len() - 1);
         }
     }
+    let mut aniso_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(a) = &maps[i].aniso {
+            let png = encode_png(a, maps[i].size)?;
+            let view = push_view(&mut bin, &png, None);
+            images.push(json!({ "name": files.aniso_image, "bufferView": view, "mimeType": "image/png" }));
+            aniso_index[i] = Some(images.len() - 1);
+        }
+    }
     let mut sheen_index = vec![None; plan.materials.len()];
     for (i, files) in plan.materials.iter().enumerate() {
         if let Some(sh) = &maps[i].sheen {
@@ -661,6 +698,9 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             if let Some(c) = coat_index[i] {
                 ext.insert("KHR_materials_clearcoat".into(), json!({ "clearcoatFactor": 1.0, "clearcoatTexture": { "index": c }, "clearcoatRoughnessFactor": 0.05 }));
             }
+            if let Some(an) = aniso_index[i] {
+                ext.insert("KHR_materials_anisotropy".into(), json!({ "anisotropyStrength": 1.0, "anisotropyTexture": { "index": an } }));
+            }
             if let Some(sh) = sheen_index[i] {
                 ext.insert("KHR_materials_sheen".into(), json!({ "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": { "index": sh }, "sheenRoughnessFactor": 0.5 }));
             }
@@ -700,6 +740,9 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
     }
     if sheen_index.iter().any(Option::is_some) {
         used.push("KHR_materials_sheen");
+    }
+    if aniso_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_anisotropy");
     }
     if !used.is_empty() {
         doc["extensionsUsed"] = json!(used);
@@ -741,6 +784,7 @@ mod tests {
             coat: None,
             sheen: None,
             subsurface: None,
+            aniso: None,
         }
     }
 
@@ -764,7 +808,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png", "crate_anisotropy.png"]);
     }
 
     #[test]

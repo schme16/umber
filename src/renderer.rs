@@ -300,6 +300,7 @@ impl ViewportRenderer {
                 texture_entry(5),
                 texture_entry(6),
                 texture_entry(7),
+                texture_entry(8),
             ],
         });
 
@@ -598,6 +599,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(selection.unwrap_or(&self.no_overlay)) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(set.extra_view()) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(set.effects_view()) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(set.aniso_view()) },
             ],
         })
     }
@@ -834,6 +836,8 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&extra_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&effects_view) },
+                // No anisotropy either: the same empty texture.
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&effects_view) },
             ],
         });
         // A sphere, the texture round it twice so its texels stay square at the equator.

@@ -267,6 +267,13 @@ with the pen, see it lit, export to Godot.
   with Subsurface), Bone (grain, porous patches, hairline cracks, staining), Snow (drifts, wind
   ripples, crust, sparkle) and Ceramic (glaze pooling, iron flecks, craze) redrawn. Grass and Bark
   now tile cleanly.
+- **Painting anisotropy.** Done 2026-11-21. **Anisotropy** (under Effects) paints a grain
+  that runs the way the stroke goes, and highlights stretch across it as on brushed metal, hair
+  and satin; a fill runs it along U. It needs some roughness to show. It is kept in a sixth texture
+  per paint layer, with the direction stored as a doubled angle, so strokes going opposite ways
+  along the same line blend cleanly. In the view: anisotropic GGX under the light rig, and
+  reflections bent along the grain under an environment. Exports: Godot's anisotropy flowmap,
+  glTF's KHR_materials_anisotropy, and an anisotropy map in the Godot and Separate presets.
 
 ## Later milestones
 

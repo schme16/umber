@@ -30,7 +30,7 @@ struct Sized {
     stroke_view: wgpu::TextureView,
     /// The painted textures as they were when the stroke started: colour (or mask), material,
     /// coverage.
-    base: [(wgpu::Texture, wgpu::TextureView); 5],
+    base: [(wgpu::Texture, wgpu::TextureView); 6],
 }
 
 impl Sized {
@@ -53,8 +53,8 @@ impl Sized {
             })
         };
         let stroke = texture("stroke", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let [cf, mf, vf, xf, ef] = texset::PAINT_FORMATS;
-        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf), ("stroke base alpha", xf), ("stroke base effects", ef)].map(|(label, format)| {
+        let [cf, mf, vf, xf, ef, af] = texset::PAINT_FORMATS;
+        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf), ("stroke base alpha", xf), ("stroke base effects", ef), ("stroke base anisotropy", af)].map(|(label, format)| {
             let t = texture(label, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
             let v = t.create_view(&Default::default());
             (t, v)
@@ -117,6 +117,9 @@ pub struct Paint {
     pub sheen: Option<f32>,
     /// Subsurface: light passing into the surface and out softened, 0 to 1 (`None` leaves it).
     pub subsurface: Option<f32>,
+    /// Anisotropy: highlights stretched across a grain running the way the stroke goes, as in
+    /// brushed metal, hair and satin, 0 to 1 (`None` leaves it).
+    pub aniso: Option<f32>,
     pub hardness: f32,
     /// Fill mode only: the coverage the fill lays down.
     pub fill_opacity: f32,
@@ -213,6 +216,8 @@ struct Uniforms {
     /// 1 when the brush paints clear coat, then how much; then the sheen and the subsurface
     /// it paints, -1 for none.
     coat: [f32; 4],
+    /// The anisotropy it paints (-1 for none), then the stroke's way on screen (zero: along U).
+    aniso: [f32; 4],
 }
 
 struct Active {
@@ -259,6 +264,14 @@ pub struct BrushEngine {
     selection: Option<wgpu::TextureView>,
     /// The picture cloning and smudging paint from.
     source: Option<wgpu::TextureView>,
+    /// Which way the stroke runs on screen (unit), for anisotropy's grain; zero until it moves.
+    stroke_way: [f32; 2],
+    /// Where the stroke's way was last measured from.
+    stroke_from: Option<[f32; 2]>,
+}
+
+fn whole_layer(mode: Mode) -> bool {
+    matches!(mode, Mode::Fill | Mode::Clear)
 }
 
 impl BrushEngine {
@@ -341,6 +354,7 @@ impl BrushEngine {
                 filterable(15),
                 tex(16),
                 tex(17),
+                tex(18),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -390,8 +404,8 @@ impl BrushEngine {
             })
         };
         let out = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let [cf, mf, vf, xf, ef] = texset::PAINT_FORMATS;
-        let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf), out(ef)], false);
+        let [cf, mf, vf, xf, ef, af] = texset::PAINT_FORMATS;
+        let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf), out(ef), out(af)], false);
         let mask_pipeline = pipeline("brush mask", &layout, "vs_uv", "fs_mask", &[out(texset::MASK_FORMAT)], false);
         let dist_pipeline = pipeline("brush distance", &dist_layout, "vs_dist", "fs_dist", &[out(DIST_FORMAT)], true);
 
@@ -470,6 +484,8 @@ impl BrushEngine {
             sampler,
             edge_sampler,
             active: None,
+            stroke_way: [0.0; 2],
+            stroke_from: None,
         }
     }
 
@@ -549,6 +565,8 @@ impl BrushEngine {
         queue.submit([enc.finish()]);
         let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
         self.active = Some(Active { mask, targets, views });
+        self.stroke_way = [0.0; 2];
+        self.stroke_from = None;
     }
 
     /// Put the target back as it was when the stroke started and clear the stroke, keeping it
@@ -624,6 +642,23 @@ impl BrushEngine {
             mirror: paint.mirror.map_or([0.0; 4], |(mask, c)| [c[0], c[1], c[2], mask as f32]),
             // Coat on and how much; then sheen and subsurface, each -1 when not painted.
             coat: [paint.coat.is_some() as u32 as f32, paint.coat.unwrap_or(0.0), paint.sheen.unwrap_or(-1.0), paint.subsurface.unwrap_or(-1.0)],
+            aniso: {
+                // The way the stroke is going: from where it was a few pixels back to its newest
+                // dab (a batch often holds just one), or as it last went.
+                if let Some(b) = dabs.last() {
+                    let from = self.stroke_from.or(dabs.first().map(|a| a.center)).unwrap_or(b.center);
+                    let d = [b.center[0] - from[0], b.center[1] - from[1]];
+                    let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                    if len > 3.0 {
+                        self.stroke_way = [d[0] / len, d[1] / len];
+                        self.stroke_from = Some(b.center);
+                    } else if self.stroke_from.is_none() {
+                        self.stroke_from = Some(from);
+                    }
+                }
+                let way = if whole_layer(paint.mode) { [0.0; 2] } else { self.stroke_way };
+                [paint.aniso.unwrap_or(-1.0), way[0], way[1], 0.0]
+            },
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
@@ -649,6 +684,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.sized.base[2].1) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.sized.base[3].1) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&self.sized.base[4].1) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&self.sized.base[5].1) },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
@@ -826,7 +862,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, aniso: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
     }
 
     #[test]

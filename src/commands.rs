@@ -57,6 +57,7 @@ pub enum Cmd {
     PaintCoat,
     PaintSheen,
     PaintSubsurface,
+    PaintAniso,
     Wetness,
     NewPaintLayer,
     NewFillLayer,
@@ -307,6 +308,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::PaintCoat, "Paint clear coat", G::Brush, &[], "channel clearcoat clear coat varnish lacquer gloss glossy car paint polish shine wet", "Whether the brush paints clear coat: a glossy varnish over the surface"),
     c(Cmd::PaintSheen, "Paint sheen", G::Brush, &[], "channel sheen velvet cloth fabric fuzz rim soft satin", "Whether the brush paints sheen: the soft light along the edges of cloth and velvet"),
     c(Cmd::PaintSubsurface, "Paint subsurface", G::Brush, &[], "channel subsurface scattering sss translucent translucency skin wax leaves leaf marble jade candle", "Whether the brush paints subsurface: light passing into skin, wax and leaves, softened and warmed"),
+    c(Cmd::PaintAniso, "Paint anisotropy", G::Brush, &[], "channel anisotropy anisotropic brushed metal hair satin stretched highlight grain direction flow", "Whether the brush paints anisotropy: highlights stretched across a grain that runs the way you stroke, as on brushed metal, hair and satin"),
     c(Cmd::Wetness, "Paint wetness", G::Layers, &[], "wet wetness damp rain puddle puddles water soaked dark glossy", "A Wet layer and the brush set for it: wherever you paint goes darker and glossier, as wet surfaces do"),
     c(Cmd::PaintHeight, "Paint height", G::Brush, &[], "channel bump bumps displacement normal", "Whether the brush and fill paint height (bumps)"),
     // Layers
@@ -733,6 +735,7 @@ mod tests {
         ("puddles", Cmd::Wetness),
         ("velvet", Cmd::PaintSheen),
         ("translucent", Cmd::PaintSubsurface),
+        ("brushed metal", Cmd::PaintAniso),
         ("new layer", Cmd::NewPaintLayer),
         ("add layer", Cmd::NewPaintLayer),
         ("solid colour layer", Cmd::NewFillLayer),

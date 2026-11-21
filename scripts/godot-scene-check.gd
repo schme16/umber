@@ -22,5 +22,6 @@ func _init() -> void:
 				print("    surface ", s, ": ", mat.get_class(), " \"", mat.resource_name, "\" from ", mat.resource_path)
 				print("      albedo ", mat.albedo_texture != null, " orm ", mat.orm_texture != null, " normal ", mat.normal_enabled and mat.normal_texture != null)
 				print("      ao ", mat.ao_enabled, " height ", mat.heightmap_enabled and mat.heightmap_texture != null, " scale ", mat.heightmap_scale)
+				print("      rim ", mat.rim_enabled, " subsurface ", mat.subsurf_scatter_enabled, " anisotropy ", mat.anisotropy_enabled and mat.anisotropy_flowmap != null)
 		scene.free()
 	quit()

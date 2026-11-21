@@ -38,6 +38,8 @@ struct Stroke {
     // 1 when the brush paints clear coat, then how much; then the sheen and the subsurface it
     // paints, -1 for none.
     coat: vec4<f32>,
+    // The anisotropy it paints (-1 for none), then the stroke's way on screen (zero: along U).
+    aniso: vec4<f32>,
 };
 
 struct Dab {
@@ -67,6 +69,8 @@ const TILE: u32 = 256u;
 @group(0) @binding(16) var base_extra: texture_2d<f32>;
 // Sheen and its coverage, subsurface and its coverage, likewise.
 @group(0) @binding(17) var base_effects: texture_2d<f32>;
+// Anisotropy, its grain's direction as a doubled angle, and its coverage, likewise.
+@group(0) @binding(18) var base_aniso: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> tiles: array<atomic<u32>>;
 @group(0) @binding(8) var brush_colour: texture_2d<f32>;
 @group(0) @binding(9) var brush_height: texture_2d<f32>;
@@ -262,6 +266,25 @@ fn screen_px(world: vec3<f32>) -> vec2<f32> {
 
 /// How many screen pixels apart neighbouring texels land, so stamps are sampled at the right
 /// mip level. Takes derivatives, so it runs before anything branches.
+/// The stroke's way on screen turned into the way it runs across the texture (unit, in texels,
+/// +x along U and +y along V), through how texels land on screen here. Along U for a fill.
+/// Takes derivatives, so it runs before anything branches.
+fn uv_way(i: UvOut) -> vec2<f32> {
+    let p = screen_px(placed(i));
+    let jx = dpdx(p);
+    let jy = dpdy(p);
+    let d = s.aniso.yz;
+    let det = jx.x * jy.y - jy.x * jx.y;
+    if (dot(d, d) < 1e-6 || abs(det) < 1e-12) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let t = vec2<f32>(jy.y * d.x - jy.x * d.y, jx.x * d.y - jx.y * d.x) / det;
+    if (dot(t, t) < 1e-20) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    return normalize(t);
+}
+
 fn footprint(i: UvOut) -> f32 {
     let p = screen_px(placed(i));
     return max(length(dpdx(p)), length(dpdy(p)));
@@ -434,6 +457,7 @@ struct LayerOut {
     @location(2) cov: vec4<f32>,
     @location(3) extra: vec4<f32>,
     @location(4) effects: vec4<f32>,
+    @location(5) aniso: vec4<f32>,
 };
 
 /// Paint layers: colour with its coverage in alpha, material values, material coverage.
@@ -442,6 +466,7 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let k = ink(i);
     let fp = footprint(i);
     let g = grain(i);
+    let grain_way = uv_way(i);
     let texel = vec2<i32>(floor(i.clip.xy));
     let stroked = stroke_value(i, texel, fp);
     if (stroked < 0.0) {
@@ -463,6 +488,8 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let be = textureLoad(base_effects, texel, 0);
     let sheen_on = select(0.0, 1.0, s.coat.z >= 0.0);
     let sss_on = select(0.0, 1.0, s.coat.w >= 0.0);
+    let aniso_on = select(0.0, 1.0, s.aniso.x >= 0.0);
+    let ba = textureLoad(base_aniso, texel, 0);
     if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
@@ -470,6 +497,7 @@ fn fs_layer(i: UvOut) -> LayerOut {
         o.cov = vec4<f32>(bv.xyz * (vec3<f32>(1.0) - a.yzw), bv.w * (1.0 - clamp(m * glow_on, 0.0, 1.0)));
         o.extra = vec4<f32>(bx.r, bx.g * (1.0 - clamp(m * alpha_on, 0.0, 1.0)), bx.b, bx.a * (1.0 - clamp(m * s.coat.x, 0.0, 1.0)));
         o.effects = vec4<f32>(be.r, be.g * (1.0 - clamp(m * sheen_on, 0.0, 1.0)), be.b, be.a * (1.0 - clamp(m * sss_on, 0.0, 1.0)));
+        o.aniso = vec4<f32>(ba.rgb, ba.a * (1.0 - clamp(m * aniso_on, 0.0, 1.0)));
         return o;
     }
     // Where the texture is see-through, the brush lays nothing down.
@@ -507,6 +535,12 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let uc = ua + be.a * (1.0 - ua);
     let uv2 = (max(s.coat.w, 0.0) * ua + be.b * be.a * (1.0 - ua)) / max(uc, 1e-5);
     o.effects = vec4<f32>(select(be.r, sv, sc2 > 0.0), sc2, select(be.b, uv2, uc > 0.0), uc);
+    // Anisotropy and the way its grain runs, the same way.
+    let aa = clamp(m * k.colour.a * aniso_on, 0.0, 1.0);
+    let ac = aa + ba.a * (1.0 - aa);
+    let way2 = vec2<f32>(grain_way.x * grain_way.x - grain_way.y * grain_way.y, 2.0 * grain_way.x * grain_way.y) * 0.5 + vec2<f32>(0.5);
+    let av = (vec3<f32>(max(s.aniso.x, 0.0), way2) * aa + ba.rgb * ba.a * (1.0 - aa)) / max(ac, 1e-5);
+    o.aniso = vec4<f32>(select(ba.rgb, av, ac > 0.0), ac);
     return o;
 }
 

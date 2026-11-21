@@ -220,6 +220,10 @@ struct BrushSettings {
     /// The brush paints subsurface: light passing into skin, wax or leaves, `subsurface` of it.
     paint_subsurface: bool,
     subsurface: f32,
+    /// The brush paints anisotropy: highlights stretched across a grain that runs the way the
+    /// stroke goes (brushed metal, hair, satin), `aniso` of it.
+    paint_aniso: bool,
+    aniso: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -314,6 +318,8 @@ impl Default for BrushSettings {
             sheen: 1.0,
             paint_subsurface: false,
             subsurface: 1.0,
+            paint_aniso: false,
+            aniso: 0.8,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -2469,6 +2475,7 @@ impl UmberApp {
             Cmd::PaintCoat => b.paint_coat,
             Cmd::PaintSheen => b.paint_sheen,
             Cmd::PaintSubsurface => b.paint_subsurface,
+            Cmd::PaintAniso => b.paint_aniso,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -2502,6 +2509,7 @@ impl UmberApp {
                 | Cmd::PaintCoat
                 | Cmd::PaintSheen
                 | Cmd::PaintSubsurface
+                | Cmd::PaintAniso
                 | Cmd::DecalPicture
                 | Cmd::Frame
                 | Cmd::CameraSettings
@@ -2715,6 +2723,7 @@ impl UmberApp {
             Cmd::PaintCoat => self.brush.paint_coat = !self.brush.paint_coat,
             Cmd::PaintSheen => self.brush.paint_sheen = !self.brush.paint_sheen,
             Cmd::PaintSubsurface => self.brush.paint_subsurface = !self.brush.paint_subsurface,
+            Cmd::PaintAniso => self.brush.paint_aniso = !self.brush.paint_aniso,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
@@ -3897,6 +3906,7 @@ impl UmberApp {
             coat: b.paint_coat.then_some(b.coat),
             sheen: b.paint_sheen.then_some(b.sheen),
             subsurface: b.paint_subsurface.then_some(b.subsurface),
+            aniso: b.paint_aniso.then_some(b.aniso),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -5002,6 +5012,7 @@ impl UmberApp {
             coat: None,
             sheen: None,
             subsurface: None,
+            aniso: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -6304,6 +6315,11 @@ impl UmberApp {
                                 .on_hover_text("Light passing into the surface and out softened and warmed: skin, wax, leaves, marble")
                                 .on_disabled_hover_text("Turn on Subsurface under Effects in the brush bar to paint it");
                         });
+                        ui.add_enabled_ui(b.paint_aniso, |ui| {
+                            labelled_slider(ui, "Anisotropy", &mut b.aniso, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                                .on_hover_text("Highlights stretched across a grain that runs the way you stroke: brushed metal, hair, satin. Needs some roughness to show.")
+                                .on_disabled_hover_text("Turn on Anisotropy under Effects in the brush bar to paint it");
+                        });
                     }
                 });
             });
@@ -7021,13 +7037,20 @@ impl UmberApp {
         widgets::chip(ui, "Height", &mut self.brush.paint_height).on_hover_text("This brush paints height (bumps)");
         // The effects in one chip that names those on, so the bar stays short on a small tablet.
         let b = &self.brush;
-        let on: Vec<&str> = [(b.paint_glow, "Glow"), (b.paint_alpha, "Alpha"), (b.paint_coat, "Coat"), (b.paint_sheen, "Sheen"), (b.paint_subsurface, "Subsurface")]
+        let on: Vec<&str> = [
+            (b.paint_glow, "Glow"),
+            (b.paint_alpha, "Alpha"),
+            (b.paint_coat, "Coat"),
+            (b.paint_sheen, "Sheen"),
+            (b.paint_subsurface, "Subsurface"),
+            (b.paint_aniso, "Anisotropy"),
+        ]
             .into_iter()
             .filter_map(|(o, n)| o.then_some(n))
             .collect();
         let label = if on.is_empty() { "Effects".to_owned() } else { format!("Effects: {}", on.join(", ")) };
         let mut lit = !on.is_empty();
-        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen and subsurface: what else the brush paints");
+        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen, subsurface and anisotropy: what else the brush paints");
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(300.0);
             for (cmd, label) in [
@@ -7036,6 +7059,7 @@ impl UmberApp {
                 (Cmd::PaintCoat, "Coat: a glossy varnish"),
                 (Cmd::PaintSheen, "Sheen: the soft rim of cloth"),
                 (Cmd::PaintSubsurface, "Subsurface: light passing into skin, wax, leaves"),
+                (Cmd::PaintAniso, "Anisotropy: brushed metal, hair, satin"),
             ] {
                 let b = &mut self.brush;
                 let flag = match cmd {
@@ -7043,7 +7067,8 @@ impl UmberApp {
                     Cmd::PaintAlpha => &mut b.paint_alpha,
                     Cmd::PaintCoat => &mut b.paint_coat,
                     Cmd::PaintSheen => &mut b.paint_sheen,
-                    _ => &mut b.paint_subsurface,
+                    Cmd::PaintSubsurface => &mut b.paint_subsurface,
+                    _ => &mut b.paint_aniso,
                 };
                 ui.checkbox(flag, label).on_hover_text(commands::get(cmd).about);
             }

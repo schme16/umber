@@ -62,6 +62,8 @@ impl Preset {
                 MapSpec { name: "clearcoat", channels: &[Coat], srgb: false },
                 MapSpec { name: "sheen", channels: &[Sheen], srgb: false },
                 MapSpec { name: "subsurface", channels: &[Subsurface], srgb: false },
+                // Godot's anisotropy flowmap: the direction in red and green, how much in alpha.
+                MapSpec { name: "anisotropy", channels: &[FlowX, FlowY, Zero, Aniso], srgb: false },
             ],
             Preset::UnityUrp => &[
                 MapSpec { name: "BaseMap", channels: COLOUR, srgb: true },
@@ -98,6 +100,8 @@ impl Preset {
                 MapSpec { name: "ClearCoat", channels: &[Coat], srgb: false },
                 MapSpec { name: "Sheen", channels: &[Sheen], srgb: false },
                 MapSpec { name: "Subsurface", channels: &[Subsurface], srgb: false },
+                // glTF's layout: the direction in red and green, how much in blue.
+                MapSpec { name: "Anisotropy", channels: &[FlowX, FlowY, Aniso], srgb: false },
             ],
         }
     }
@@ -156,6 +160,12 @@ pub enum Ch {
     Coat,
     Sheen,
     Subsurface,
+    /// Anisotropy: how much; then the way its highlights stretch (across the grain) in tangent
+    /// space, X and Y (Y up, as normal maps have it), 0.5 for zero. glTF and Godot both read
+    /// the direction this way.
+    Aniso,
+    FlowX,
+    FlowY,
     /// Emission: the colour times its glow, in linear light, sRGB-encoded again.
     GlowR,
     GlowG,
@@ -186,6 +196,20 @@ pub struct Raw {
     extra: Vec<u8>,
     /// RGBA8, sheen in red, subsurface in green.
     effects: Vec<u8>,
+    /// RGBA8, anisotropy in red, its grain's way as a doubled angle in green and blue.
+    aniso: Vec<u8>,
+}
+
+/// Anisotropy as glTF and Godot read it, from Umber's map (how much, then the grain's way
+/// across the texture as a doubled angle): the way its highlights stretch, across the grain,
+/// in tangent space with Y up, each 0..1 with 0.5 for zero; then how much.
+pub fn aniso_flow(texel: [u8; 3]) -> [f32; 3] {
+    let c2 = texel[1] as f32 / 255.0 * 2.0 - 1.0;
+    let s2 = texel[2] as f32 / 255.0 * 2.0 - 1.0;
+    let half = 0.5 * s2.atan2(c2);
+    // The grain runs (cos, sin) in (u, v); across it is (-sin, cos), and v runs down where
+    // tangent space's Y runs up: (-sin, -cos), the same line as (sin, cos).
+    [half.sin() * 0.5 + 0.5, half.cos() * 0.5 + 0.5, texel[0] as f32 / 255.0]
 }
 
 /// Read `set`'s maps back at `size` (one of [`crate::export::SIZES`]).
@@ -197,7 +221,8 @@ pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: 
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
     let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
     let (_, effects) = texset::read_level(device, queue, set.effects_texture(), level, 4);
-    Raw { size, color, mat, normal, extra, effects }
+    let (_, aniso) = texset::read_level(device, queue, set.aniso_texture(), level, 4);
+    Raw { size, color, mat, normal, extra, effects, aniso }
 }
 
 impl Raw {
@@ -223,6 +248,15 @@ impl Raw {
             Ch::Coat => byte(&self.extra, 1),
             Ch::Sheen => byte(&self.effects, 0),
             Ch::Subsurface => byte(&self.effects, 1),
+            Ch::Aniso | Ch::FlowX | Ch::FlowY => {
+                let a = &self.aniso[i * 4..i * 4 + 3];
+                let f = aniso_flow([a[0], a[1], a[2]]);
+                match c {
+                    Ch::FlowX => f[0],
+                    Ch::FlowY => f[1],
+                    _ => f[2],
+                }
+            }
             Ch::GlowR | Ch::GlowG | Ch::GlowB => {
                 let k = match c {
                     Ch::GlowR => 0,
@@ -343,6 +377,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn anisotropy_stretches_across_the_grain() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        // Grain along U (doubled angle 0): highlights stretch along tangent-space Y.
+        assert!(near(aniso_flow([255, 255, 128]), [0.5, 1.0, 1.0]));
+        // Grain along V (doubled angle 180 degrees): they stretch along X.
+        assert!(near(aniso_flow([128, 0, 128]), [1.0, 0.5, 128.0 / 255.0]));
+    }
+
+    #[test]
     fn names_drop_what_is_empty() {
         assert_eq!(file_name(DEFAULT_TEMPLATE, "crate", "", "albedo"), "crate_albedo");
         assert_eq!(file_name(DEFAULT_TEMPLATE, "crate", "Iron Trim", "ORM"), "crate_Iron_Trim_ORM");
@@ -350,7 +393,7 @@ mod tests {
         // UDIM tiles: the number where {udim} is, off the material's name.
         let plan = Plan::new(Path::new("/x"), "{model}_{material}_{map}.{udim}", "hero.fbx", &["Body 1001", "Body 1002"], Preset::Godot, Format::Png);
         assert_eq!(plan.files[0].2, "hero_albedo.1001.png");
-        assert_eq!(plan.files[8].2, "hero_albedo.1002.png");
+        assert_eq!(plan.files[9].2, "hero_albedo.1002.png");
         assert_eq!(file_name("{material}/{map}", "", "", "N"), "N", "no folders sneak in");
     }
 
@@ -372,7 +415,7 @@ mod tests {
         // One texel: colour (200, 100, 50), roughness 0.25, metal 1, height 0.5, AO 0.75, normal up.
         let f = |v: f32| half_bytes(v);
         let mat: Vec<u8> = [f(0.25), f(1.0), f(0.5), f(0.75)].concat();
-        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255], effects: vec![0, 0, 0, 255] };
+        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255], effects: vec![0, 0, 0, 255], aniso: vec![0, 128, 128, 255] };
         assert!((raw.get(Ch::Smooth, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::Ao, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::NyFlipped, 0) - (1.0 - 200.0 / 255.0)).abs() < 1e-3);
@@ -384,7 +427,7 @@ mod tests {
     fn every_format_writes_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("umber-maps-{}", std::process::id()));
         let mat: Vec<u8> = [half_bytes(0.25), half_bytes(1.0), half_bytes(0.5), half_bytes(0.75)].concat().repeat(4);
-        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4), effects: [0, 0, 0, 255].repeat(4) };
+        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4), effects: [0, 0, 0, 255].repeat(4), aniso: [0, 128, 128, 255].repeat(4) };
         for format in Format::ALL {
             for preset in Preset::ALL {
                 let plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], preset, format);
