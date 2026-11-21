@@ -282,10 +282,12 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         / max(sqrt(dot(duv_dx, duv_dx) + dot(duv_dy, duv_dy)), 1e-8);
     let uv = parallax_uv(i.uv, v, t, b_up, ng, world_per_uv, duv_dx, duv_dy);
 
-    // Cut out where it was painted see-through.
-    if (textureSampleGrad(extra_tex, samp, uv, duv_dx, duv_dy).r < 0.5) {
+    // Cut out where it was painted see-through; green is the clear coat.
+    let extra = textureSampleGrad(extra_tex, samp, uv, duv_dx, duv_dy);
+    if (extra.r < 0.5) {
         discard;
     }
+    let coat = extra.g;
     let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
     var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
     let col_glow = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy);
@@ -349,6 +351,20 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 
     if (mode != 2u) {
         color += albedo * glow * GLOW_STRENGTH;
+        // Clear coat: a smooth varnish over everything, reflecting along the surface's own
+        // shape (not its bumps), taking its share of the light from what's under it.
+        if (coat > 0.0) {
+            let nv_c = clamp(dot(ng, v), 1e-4, 1.0);
+            let fc = f_schlick(vec3<f32>(0.04), nv_c) * coat;
+            let rc = reflect(-v, ng);
+            var coat_light = vec3<f32>(0.0);
+            if (g.env.x > 0.5) {
+                coat_light = spec_at(rc, 0.04);
+            } else {
+                coat_light = shade(ng, v, g.key_dir.xyz, g.key_col.rgb, vec3<f32>(0.0), vec3<f32>(1.0), 0.06, 0.0) + mix(g.ground.rgb, g.sky.rgb * 1.4, rc.y * 0.5 + 0.5);
+            }
+            color = color * (vec3<f32>(1.0) - fc) + coat_light * fc;
+        }
     }
     return with_selection(with_mask(aces(color * g.misc.x), uv), uv, i.clip.xy);
 }

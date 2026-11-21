@@ -242,6 +242,12 @@ with the pen, see it lit, export to Godot.
   within 30 to 240 sRGB. Wood, Fabric (denim twill), Concrete, Marble, Slate, Rubber, Plaster
   and Dirt are redrawn with detail at several scales. `UMBER_PREVIEW_SHEET=out.png` renders
   every starter as a ball into one picture, to look them over.
+- **Painting clear coat.** Done 2026-11-21. **Coat** beside Alpha in the brush bar, with a Coat
+  amount: a smooth varnish over the surface (car paint, lacquered wood, wet plastic), in the
+  alpha texture's spare channels, built through layers and folders. The view gives it its own
+  sharp reflection along the surface's shape, taking its share of light from beneath. Exports:
+  Godot's clear coat with a coat map, glTF's KHR_materials_clearcoat, and a clear coat map in
+  the Godot, Unreal and Separate presets.
 
 ## Later milestones
 

@@ -211,6 +211,9 @@ struct BrushSettings {
     /// The brush paints alpha: how solid the surface is, `alpha` (0 see-through, 1 solid).
     paint_alpha: bool,
     alpha: f32,
+    /// The brush paints clear coat: a glossy varnish over the surface, `coat` of it.
+    paint_coat: bool,
+    coat: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -299,6 +302,8 @@ impl Default for BrushSettings {
             glow: 1.0,
             paint_alpha: false,
             alpha: 0.0,
+            paint_coat: false,
+            coat: 1.0,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -2451,6 +2456,7 @@ impl UmberApp {
             Cmd::PaintHeight => b.paint_height,
             Cmd::PaintGlow => b.paint_glow,
             Cmd::PaintAlpha => b.paint_alpha,
+            Cmd::PaintCoat => b.paint_coat,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -2481,6 +2487,7 @@ impl UmberApp {
                 | Cmd::PaintHeight
                 | Cmd::PaintGlow
                 | Cmd::PaintAlpha
+                | Cmd::PaintCoat
                 | Cmd::DecalPicture
                 | Cmd::Frame
                 | Cmd::CameraSettings
@@ -2691,6 +2698,7 @@ impl UmberApp {
             Cmd::PaintHeight => self.brush.paint_height = !self.brush.paint_height,
             Cmd::PaintGlow => self.brush.paint_glow = !self.brush.paint_glow,
             Cmd::PaintAlpha => self.brush.paint_alpha = !self.brush.paint_alpha,
+            Cmd::PaintCoat => self.brush.paint_coat = !self.brush.paint_coat,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
@@ -3869,6 +3877,7 @@ impl UmberApp {
             channels: [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height],
             glow: b.paint_glow.then_some(b.glow),
             alpha: b.paint_alpha.then_some(b.alpha),
+            coat: b.paint_coat.then_some(b.coat),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -4971,6 +4980,7 @@ impl UmberApp {
             channels: [true; 4],
             glow: None,
             alpha: None,
+            coat: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -6236,6 +6246,11 @@ impl UmberApp {
                             .on_hover_text("How solid the paint leaves the surface: below a half it's cut away, for leaves, fences, grilles and holes")
                             .on_disabled_hover_text("Turn on Alpha in the brush bar to paint it");
                         });
+                        ui.add_enabled_ui(b.paint_coat, |ui| {
+                            labelled_slider(ui, "Coat", &mut b.coat, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                                .on_hover_text("How much glossy varnish lies over the surface: car paint, lacquered wood, wet plastic")
+                                .on_disabled_hover_text("Turn on Coat in the brush bar to paint it");
+                        });
                     }
                 });
             });
@@ -6953,6 +6968,7 @@ impl UmberApp {
         widgets::chip(ui, "Height", &mut self.brush.paint_height).on_hover_text("This brush paints height (bumps)");
         widgets::chip(ui, "Glow", &mut self.brush.paint_glow).on_hover_text(self.tip(Cmd::PaintGlow));
         widgets::chip(ui, "Alpha", &mut self.brush.paint_alpha).on_hover_text(self.tip(Cmd::PaintAlpha));
+        widgets::chip(ui, "Coat", &mut self.brush.paint_coat).on_hover_text(self.tip(Cmd::PaintCoat));
     }
 
     /// Pressure curve settings, opened from the curve thumbnail in the brush bar.

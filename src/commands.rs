@@ -54,6 +54,7 @@ pub enum Cmd {
     PaintHeight,
     PaintGlow,
     PaintAlpha,
+    PaintCoat,
     NewPaintLayer,
     NewFillLayer,
     FillNewLayer,
@@ -300,6 +301,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::PaintMetal, "Paint metalness", G::Brush, &[], "channel metal metallic", "Whether the brush and fill paint metalness"),
     c(Cmd::PaintGlow, "Paint glow", G::Brush, &[], "channel emission emissive glow glowing light luminous luminescence lamp neon screen lava fire led self illumination", "Whether the brush paints glow: light of the paint's own colour, for lamps, screens and lava"),
     c(Cmd::PaintAlpha, "Paint alpha", G::Brush, &[], "channel alpha opacity transparency transparent see through cutout cut out hole holes leaves foliage fence grille clip mask", "Whether the brush paints alpha: how solid the surface is, so parts can be cut away"),
+    c(Cmd::PaintCoat, "Paint clear coat", G::Brush, &[], "channel clearcoat clear coat varnish lacquer gloss glossy car paint polish shine wet", "Whether the brush paints clear coat: a glossy varnish over the surface"),
     c(Cmd::PaintHeight, "Paint height", G::Brush, &[], "channel bump bumps displacement normal", "Whether the brush and fill paint height (bumps)"),
     // Layers
     c(Cmd::NewPaintLayer, "New paint layer", G::Layers, &[], "add create blank empty", "Add an empty layer above the selected one, for the brush"),
@@ -721,6 +723,7 @@ mod tests {
         ("make it glow", Cmd::PaintGlow),
         ("see through", Cmd::PaintAlpha),
         ("cut a hole", Cmd::PaintAlpha),
+        ("varnish", Cmd::PaintCoat),
         ("new layer", Cmd::NewPaintLayer),
         ("add layer", Cmd::NewPaintLayer),
         ("solid colour layer", Cmd::NewFillLayer),

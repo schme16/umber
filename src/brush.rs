@@ -110,6 +110,9 @@ pub struct Paint {
     /// Alpha: how solid the paint leaves the surface, 0 (see-through) to 1, when the brush
     /// paints alpha (`None` leaves it as it is).
     pub alpha: Option<f32>,
+    /// Clear coat: how much glossy varnish the paint lays over the surface, 0 to 1, when the
+    /// brush paints coat (`None` leaves it as it is).
+    pub coat: Option<f32>,
     pub hardness: f32,
     /// Fill mode only: the coverage the fill lays down.
     pub fill_opacity: f32,
@@ -203,6 +206,8 @@ struct Uniforms {
     shift: [f32; 4],
     /// The mirror's centre, then its axes as a mask (0 for none).
     mirror: [f32; 4],
+    /// 1 when the brush paints clear coat, then how much; unused.
+    coat: [f32; 4],
 }
 
 struct Active {
@@ -611,6 +616,7 @@ impl BrushEngine {
                 [x, y, paint.glow.is_some() as u32 as f32, paint.alpha.is_some() as u32 as f32]
             },
             mirror: paint.mirror.map_or([0.0; 4], |(mask, c)| [c[0], c[1], c[2], mask as f32]),
+            coat: [paint.coat.is_some() as u32 as f32, paint.coat.unwrap_or(0.0), 0.0, 0.0],
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
@@ -812,7 +818,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
     }
 
     #[test]

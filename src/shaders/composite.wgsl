@@ -118,10 +118,15 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Alpha: value and coverage (fill layers paint none).
     var sx = 1.0;
     var xcov = 0.0;
+    // Clear coat: amount and coverage.
+    var sk = 0.0;
+    var kcov = 0.0;
     if (p.kind == 1u) {
         let lx = textureLoad(layer_extra, c, 0);
         sx = lx.r;
         xcov = lx.g;
+        sk = lx.b;
+        kcov = lx.a;
         let lc = textureLoad(layer_color, c, 0);
         let lm = textureLoad(layer_mat, c, 0);
         let lv = textureLoad(layer_cov, c, 0);
@@ -154,6 +159,7 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = clamp(cov * p.opacity * m, vec4<f32>(0.0), vec4<f32>(1.0));
     let ga = clamp(gcov * p.opacity * m, 0.0, 1.0);
     let xa = clamp(xcov * p.opacity * m, 0.0, 1.0);
+    let ka = clamp(kcov * p.opacity * m, 0.0, 1.0);
     let bx = textureLoad(src_extra, c, 0);
 
     if (p.group != 0u) {
@@ -176,7 +182,9 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(dst_color, c, vec4<f32>(rgb, over.x));
         textureStore(dst_mat, c, vec4<f32>(mat, glow));
         textureStore(dst_cov, c, vec4<f32>(over.yzw, over_g));
-        textureStore(dst_extra, c, vec4<f32>(select(1.0, alpha, over_x > 0.0), over_x, 0.0, 0.0));
+        let over_k = ka + bx.a * (1.0 - ka);
+        let coat = (sk * ka + bx.b * bx.a * (1.0 - ka)) / max(over_k, 1e-5);
+        textureStore(dst_extra, c, vec4<f32>(select(1.0, alpha, over_x > 0.0), over_x, coat, over_k));
         return;
     }
 
@@ -184,7 +192,8 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mat = mix(bm.xyz, blend(p.mode, bm.xyz, sm), a.yzw);
     textureStore(dst_color, c, vec4<f32>(rgb, mix(bc.a, sg, ga)));
     textureStore(dst_mat, c, vec4<f32>(mat, bm.w));
-    textureStore(dst_extra, c, vec4<f32>(mix(bx.r, sx, xa), 0.0, 0.0, 0.0));
+    // The stack keeps alpha in red and the coat in green.
+    textureStore(dst_extra, c, vec4<f32>(mix(bx.r, sx, xa), mix(bx.g, sk, ka), 0.0, 0.0));
 }
 
 struct ResolveParams {
@@ -252,7 +261,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Alpha carries the glow: the viewport and exports read it as emission of this colour.
     textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(col.a, 0.0, 1.0)));
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
-    textureStore(out_extra, c, vec4<f32>(clamp(textureLoad(final_extra, src_px, 0).r, 0.0, 1.0), 0.0, 0.0, 1.0));
+    let fx = textureLoad(final_extra, src_px, 0);
+    textureStore(out_extra, c, vec4<f32>(clamp(fx.r, 0.0, 1.0), clamp(fx.g, 0.0, 1.0), 0.0, 1.0));
 
     // Tangent-space normal, OpenGL convention (+Y points to the top of the image, as Godot
     // and Blender expect). Image rows run down, so the Y gradient flips sign.

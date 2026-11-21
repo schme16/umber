@@ -35,6 +35,8 @@ struct Stroke {
     shift: vec4<f32>,
     // Mirroring: the centre, then which axes as a mask (x 1, y 2, z 4).
     mirror: vec4<f32>,
+    // 1 when the brush paints clear coat, then how much.
+    coat: vec4<f32>,
 };
 
 struct Dab {
@@ -459,7 +461,7 @@ fn fs_layer(i: UvOut) -> LayerOut {
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
         o.mat = bm;
         o.cov = vec4<f32>(bv.xyz * (vec3<f32>(1.0) - a.yzw), bv.w * (1.0 - clamp(m * glow_on, 0.0, 1.0)));
-        o.extra = vec4<f32>(bx.r, bx.g * (1.0 - clamp(m * alpha_on, 0.0, 1.0)), bx.ba);
+        o.extra = vec4<f32>(bx.r, bx.g * (1.0 - clamp(m * alpha_on, 0.0, 1.0)), bx.b, bx.a * (1.0 - clamp(m * s.coat.x, 0.0, 1.0)));
         return o;
     }
     // Where the texture is see-through, the brush lays nothing down.
@@ -484,7 +486,11 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let xa = clamp(m * k.colour.a * alpha_on, 0.0, 1.0);
     let xc = xa + bx.g * (1.0 - xa);
     let xv = (s.colour.a * xa + bx.r * bx.g * (1.0 - xa)) / max(xc, 1e-5);
-    o.extra = vec4<f32>(select(bx.r, xv, xc > 0.0), xc, bx.ba);
+    // Clear coat: its amount in blue, its coverage in alpha.
+    let ka = clamp(m * k.colour.a * s.coat.x, 0.0, 1.0);
+    let kc = ka + bx.a * (1.0 - ka);
+    let kv = (s.coat.y * ka + bx.b * bx.a * (1.0 - ka)) / max(kc, 1e-5);
+    o.extra = vec4<f32>(select(bx.r, xv, xc > 0.0), xc, select(bx.b, kv, kc > 0.0), kc);
     return o;
 }
 

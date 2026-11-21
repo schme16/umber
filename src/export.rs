@@ -32,6 +32,9 @@ pub struct SetMaps {
     /// Parts are painted see-through: the albedo carries alpha, and engines cut away below a
     /// half.
     pub cutout: bool,
+    /// RGB clear coat: how much in red, its gloss in green (as Godot reads it); `None` when
+    /// nothing is coated.
+    pub coat: Option<Vec<u8>>,
     /// R occlusion, G roughness, B metalness: the order glTF and Godot's ORM textures use.
     pub orm: Vec<u8>,
     /// RGB tangent-space normal, +Y up (the OpenGL convention glTF and Godot both use).
@@ -58,6 +61,7 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
     let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
     let cutout = extra.chunks_exact(4).any(|p| p[0] < 250);
+    let coat = extra.chunks_exact(4).any(|p| p[1] > 2).then(|| extra.chunks_exact(4).flat_map(|p| [p[1], 242, 0]).collect());
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut uses_ao = false;
     let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
@@ -95,6 +99,7 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
             color.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
         },
         cutout,
+        coat,
         orm,
         normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
         uses_ao,
@@ -136,6 +141,9 @@ pub struct MaterialFiles {
     /// The emission map PNG (black where nothing glows), and what the GLB calls it.
     pub emission: String,
     pub emission_image: String,
+    /// The clear coat map PNG (none where nothing's coated), and what the GLB calls it.
+    pub coat: String,
+    pub coat_image: String,
     pub tres: String,
 }
 
@@ -183,6 +191,8 @@ impl Plan {
                     height: format!("{stem}_{}.png", joined("height")),
                     emission: format!("{stem}_{}.png", joined("emission")),
                     emission_image: joined("emission"),
+                    coat: format!("{stem}_{}.png", joined("clearcoat")),
+                    coat_image: joined("clearcoat"),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
@@ -198,6 +208,7 @@ impl Plan {
             out.extend(m.maps.iter().map(String::as_str));
             out.push(&m.height);
             out.push(&m.emission);
+            out.push(&m.coat);
         }
         out
     }
@@ -313,7 +324,16 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
             }
         };
         write_file(&plan.dir.join(&files.emission), &encode_png(emission, maps[i].size)?)?;
-        let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some());
+        let no_coat;
+        let coat = match &maps[i].coat {
+            Some(c) => c,
+            None => {
+                no_coat = [0u8, 242, 0].repeat((maps[i].size * maps[i].size) as usize);
+                &no_coat
+            }
+        };
+        write_file(&plan.dir.join(&files.coat), &encode_png(coat, maps[i].size)?)?;
+        let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some(), maps[i].coat.is_some());
         if maps[i].cutout {
             // Cut away below a half, both sides drawn so holes show what's behind.
             tres += "transparency = 2\nalpha_scissor_threshold = 0.5\ncull_mode = 2\n";
@@ -388,9 +408,9 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// An `ORMMaterial3D`: Godot's StandardMaterial3D that reads occlusion, roughness and
 /// metalness from one packed texture.
-fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Option<f32>, glows: bool) -> String {
+fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Option<f32>, glows: bool, coated: bool) -> String {
     let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let steps = 4 + relief.is_some() as usize + glows as usize;
+    let steps = 4 + relief.is_some() as usize + glows as usize + coated as usize;
     let mut out = format!("[gd_resource type=\"ORMMaterial3D\" load_steps={steps} format=3]\n\n");
     for (k, map) in files.maps.iter().enumerate() {
         out += &format!(
@@ -405,6 +425,9 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Opt
     }
     if glows {
         out += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"5_emission\"]\n", quoted(&plan.resource_path(&files.emission)));
+    }
+    if coated {
+        out += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"6_coat\"]\n", quoted(&plan.resource_path(&files.coat)));
     }
     out += "\n[resource]\n";
     out += &format!("resource_name = \"{}\"\n", quoted(&files.name));
@@ -430,6 +453,10 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Opt
         out += "emission = Color(0, 0, 0, 1)\n";
         out += &format!("emission_energy_multiplier = {GLOW_STRENGTH:.1}\n");
         out += "emission_texture = ExtResource(\"5_emission\")\n";
+    }
+    if coated {
+        // A glossy varnish where it was painted: amount in red, gloss in green.
+        out += "clearcoat_enabled = true\nclearcoat = 1.0\nclearcoat_roughness = 0.05\nclearcoat_texture = ExtResource(\"6_coat\")\n";
     }
     out
 }
@@ -529,6 +556,15 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             emission_index[i] = Some(images.len() - 1);
         }
     }
+    let mut coat_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(c) = &maps[i].coat {
+            let png = encode_png(c, maps[i].size)?;
+            let view = push_view(&mut bin, &png, None);
+            images.push(json!({ "name": files.coat_image, "bufferView": view, "mimeType": "image/png" }));
+            coat_index[i] = Some(images.len() - 1);
+        }
+    }
     let textures: Vec<_> = (0..images.len()).map(|i| json!({ "sampler": 0, "source": i })).collect();
     let materials: Vec<_> = plan
         .materials
@@ -552,10 +588,17 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
                 m["alphaCutoff"] = json!(0.5);
                 m["doubleSided"] = json!(true);
             }
+            let mut ext = serde_json::Map::new();
             if let Some(e) = emission_index[i] {
                 m["emissiveTexture"] = json!({ "index": e });
                 m["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
-                m["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": GLOW_STRENGTH } });
+                ext.insert("KHR_materials_emissive_strength".into(), json!({ "emissiveStrength": GLOW_STRENGTH }));
+            }
+            if let Some(c) = coat_index[i] {
+                ext.insert("KHR_materials_clearcoat".into(), json!({ "clearcoatFactor": 1.0, "clearcoatTexture": { "index": c }, "clearcoatRoughnessFactor": 0.05 }));
+            }
+            if !ext.is_empty() {
+                m["extensions"] = serde_json::Value::Object(ext);
             }
             m
         })
@@ -581,8 +624,15 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
         "buffers": [{ "byteLength": bin.len() }],
     });
     let mut doc = doc;
+    let mut used = Vec::new();
     if emission_index.iter().any(Option::is_some) {
-        doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+        used.push("KHR_materials_emissive_strength");
+    }
+    if coat_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_clearcoat");
+    }
+    if !used.is_empty() {
+        doc["extensionsUsed"] = json!(used);
     }
     let mut json = serde_json::to_vec(&doc)?;
     while !json.len().is_multiple_of(4) {
@@ -618,6 +668,7 @@ mod tests {
             height: None,
             emission: None,
             cutout: false,
+            coat: None,
         }
     }
 
@@ -641,7 +692,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png"]);
     }
 
     #[test]
@@ -653,17 +704,17 @@ mod tests {
         let plan = Plan::new(&dir, "crate.glb", &["Wood"]);
         assert_eq!(plan.godot.as_ref().unwrap().name, "Sewer Shift");
         assert_eq!(plan.res_dir().as_deref(), Some("res://models/props"));
-        let tres = godot_material(&plan, &plan.materials[0], false, None, false);
+        let tres = godot_material(&plan, &plan.materials[0], false, None, false, false);
         assert!(tres.contains("path=\"res://models/props/crate_albedo.png\""), "{tres}");
         assert!(!tres.contains("ao_enabled"));
 
         let at_root = Plan::new(&root, "crate.glb", &["Wood"]);
         assert_eq!(at_root.res_dir().as_deref(), Some("res://"));
-        assert!(godot_material(&at_root, &at_root.materials[0], true, None, false).contains("path=\"res://crate_orm.png\""));
+        assert!(godot_material(&at_root, &at_root.materials[0], true, None, false, false).contains("path=\"res://crate_orm.png\""));
 
         let outside = Plan::new(&std::env::temp_dir(), "crate.glb", &["Wood"]);
         if outside.godot.is_none() {
-            assert!(godot_material(&outside, &outside.materials[0], false, None, false).contains("path=\"crate_normal.png\""));
+            assert!(godot_material(&outside, &outside.materials[0], false, None, false, false).contains("path=\"crate_normal.png\""));
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
