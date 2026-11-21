@@ -140,6 +140,17 @@ with the pen, see it lit, export to Godot.
   panels in the Parchment palette (warm paper, umber ink, a mid-grey viewport) for bright rooms;
   **Interface: dark** goes back. Kept between sessions; Show tips again no longer resets it, the
   interface size, folded panels or changed keys.
+- **Baking from a high-poly model.** Done 2026-11-21. **From a high-poly model…** in Mesh maps
+  (UV workspace), or **Bake from a high-poly model…** in the command palette, takes a detailed
+  version of the model (any format Umber opens) and bakes its normal map, occlusion, curvature
+  and thickness onto the game model. A ray leaves each texel along the surface normal from
+  **Reach** outside to Reach inside (2% of the model's size to start) and takes the first
+  high-poly surface it meets; the rays run on every core through a bounding-volume tree, so
+  4.3 million triangles read in 2.4 s (on a worker thread) and trace at 2K in 0.2 s. The
+  normal map is in the game model's tangent space and lies under painted height (the slopes
+  add), so the view, the Godot export and texture maps all carry it. The high-poly file and
+  Reach are kept in the project and baked again on opening; Mesh maps says when too much of
+  the model found nothing within reach.
 
 ## Later milestones
 

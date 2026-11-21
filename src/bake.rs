@@ -29,6 +29,25 @@ pub struct Bakes {
     pub normal: Vec<u8>,
     /// The occlusion on the GPU, for lighting the material.
     pub ao_view: wgpu::TextureView,
+    /// Baked from a high-poly model: its name, the tangent-space normal map (RGBA, on the
+    /// GPU too, laid under the painted height's normals), and the share of texels whose rays
+    /// found nothing within reach.
+    pub high: Option<HighBake>,
+}
+
+pub struct HighBake {
+    pub normal_map: Vec<u8>,
+    pub normal_view: wgpu::TextureView,
+    pub missed: f32,
+}
+
+/// A high-poly model to bake from: the model, its triangles on the GPU, and how far the rays
+/// reach either side of the game model's surface, in model units.
+pub struct FromHigh<'a> {
+    pub model: &'a crate::highpoly::HighPoly,
+    pub vertices: &'a wgpu::Buffer,
+    pub indices: &'a wgpu::Buffer,
+    pub reach: f32,
 }
 
 /// Which bake a mask is made from, and how.
@@ -107,9 +126,15 @@ pub fn bake(
     ranges: &[std::ops::Range<u32>],
     padding: Option<&[u32]>,
     size: u32,
+    high: Option<FromHigh<'_>>,
 ) -> Bakes {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bake.wgsl").into()) });
-    let (lo, hi) = mesh.bounds();
+    let (mut lo, mut hi) = mesh.bounds();
+    if let Some(h) = &high {
+        // The views take in the high-poly model too, in case it reaches past the game one.
+        let (hlo, hhi) = h.model.mesh.bounds();
+        (lo, hi) = (lo.min(hlo), hi.max(hhi));
+    }
     let centre = (lo + hi) * 0.5;
     let diameter = (hi - lo).length().max(1e-4);
     let radius = diameter * 0.5;
@@ -127,8 +152,8 @@ pub fn bake(
         })
     };
     let attach = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let layout_pos = tex("bake positions", size, wgpu::TextureFormat::Rgba32Float, attach);
-    let layout_normal = tex("bake normals", size, wgpu::TextureFormat::Rgba16Float, attach);
+    let layout_pos = tex("bake positions", size, wgpu::TextureFormat::Rgba32Float, attach | wgpu::TextureUsages::COPY_DST);
+    let layout_normal = tex("bake normals", size, wgpu::TextureFormat::Rgba32Float, attach | wgpu::TextureUsages::COPY_DST);
     let view_normal = tex("view normal", VIEW_RES, wgpu::TextureFormat::Rgba16Float, attach);
     let view_near = tex("view near", VIEW_RES, wgpu::TextureFormat::Depth32Float, attach);
     let view_far = tex("view far", VIEW_RES, wgpu::TextureFormat::Depth32Float, attach);
@@ -171,7 +196,7 @@ pub fn bake(
         })
     };
     let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-    let layout_pipe = render("bake layout", "vs_layout", "fs_layout", &[target(wgpu::TextureFormat::Rgba32Float), target(wgpu::TextureFormat::Rgba16Float)], None);
+    let layout_pipe = render("bake layout", "vs_layout", "fs_layout", &[target(wgpu::TextureFormat::Rgba32Float), target(wgpu::TextureFormat::Rgba32Float)], None);
     let near_pipe = render("bake view", "vs_view", "fs_view", &[target(wgpu::TextureFormat::Rgba16Float)], Some(wgpu::CompareFunction::Less));
     let far_pipe = render("bake far", "vs_view", "fs_far", &[], Some(wgpu::CompareFunction::Greater));
     let compute = |entry: &str| {
@@ -186,10 +211,38 @@ pub fn bake(
             pass.draw_indexed(r.clone(), 0, 0..1);
         }
     };
+    // What the views see: the high-poly model when there is one, so its detail shades and
+    // shadows the bakes.
+    let draw_occluder = |pass: &mut wgpu::RenderPass<'_>| match &high {
+        Some(h) => {
+            pass.set_vertex_buffer(0, h.vertices.slice(..));
+            pass.set_index_buffer(h.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..h.model.mesh.indices.len() as u32, 0, 0..1);
+        }
+        None => draw_all(pass),
+    };
 
-    // The UV layout's positions and normals.
+    // The UV layout's positions and normals: on the game model, or where its rays meet the
+    // high-poly one.
+    let mut traced = None;
+    if let Some(h) = &high {
+        let write = |tex: &wgpu::Texture, y: u32, rows: u32, data: &[[f32; 4]]| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                bytemuck::cast_slice(data),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 16), rows_per_image: Some(rows) },
+                wgpu::Extent3d { width: size, height: rows, depth_or_array_layers: 1 },
+            );
+        };
+        let started = std::time::Instant::now();
+        traced = Some(crate::highpoly::trace(mesh, ranges, h.model, size, h.reach, |y, rows, points, normals| {
+            write(&layout_pos, y, rows, points);
+            write(&layout_normal, y, rows, normals);
+        }));
+        log::info!("traced {size}x{size} texels against {} triangles in {:.2}s", h.model.mesh.triangle_count(), started.elapsed().as_secs_f32());
+    }
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake layout") });
-    {
+    if high.is_none() {
         let (pv, nv) = (view(&layout_pos), view(&layout_normal));
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("bake layout"),
@@ -237,7 +290,7 @@ pub fn bake(
             pass.set_pipeline(pipe);
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &[entry(0, uniforms.as_entire_binding())] });
             pass.set_bind_group(0, &bg, &[]);
-            draw_all(&mut pass);
+            draw_occluder(&mut pass);
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -323,7 +376,45 @@ pub fn bake(
         &ao,
     );
     let ao_view = ao_texture.create_view(&Default::default());
-    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view }
+    let high = traced.map(|mut t| {
+        if let Some(padding) = padding {
+            pad_rgba(&mut t.normal_map, padding, size as usize);
+        }
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("baked normal map"),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &t.normal_map,
+        );
+        HighBake {
+            normal_view: texture.create_view(&Default::default()),
+            normal_map: t.normal_map,
+            missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
+        }
+    });
+    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view, high }
+}
+
+/// Carry RGBA texels past UV island edges, as [`crate::selection::pad`] does for one channel.
+fn pad_rgba(px: &mut [u8], padding: &[u32], size: usize) {
+    for (t, &p) in padding.iter().enumerate() {
+        if p == u32::MAX {
+            continue;
+        }
+        let from = (p >> 16) as usize * size + (p & 0xffff) as usize;
+        if from != t && from * 4 + 4 <= px.len() {
+            px.copy_within(from * 4..from * 4 + 4, t * 4);
+        }
+    }
 }
 
 fn colour_attach(v: &wgpu::TextureView, clear: wgpu::Color) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -346,7 +437,7 @@ mod tests {
         let mesh = crate::mesh::cube();
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.vertices), usage: wgpu::BufferUsages::VERTEX });
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.indices), usage: wgpu::BufferUsages::INDEX });
-        let b = bake(&device, &queue, &mesh, &vertices, &indices, &[0..mesh.indices.len() as u32], None, crate::texset::size());
+        let b = bake(&device, &queue, &mesh, &vertices, &indices, &[0..mesh.indices.len() as u32], None, crate::texset::size(), None);
         // The middle of the first face's UVs, and a point just inside its edge.
         let size = b.size as usize;
         let tri = &mesh.indices[0..3];

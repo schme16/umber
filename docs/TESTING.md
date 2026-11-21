@@ -49,6 +49,15 @@ An HDR panorama for lighting (Load HDRI) is preset with `UMBER_ENV_FILE`:
 UMBER_ENV_FILE=$PWD/target/env/sky.hdr scripts/capture.sh scripts/captures/lighting.sh
 ```
 
+Baking from a high-poly model takes `UMBER_HIGHPOLY_FILE`. `make-highpoly-test.py` writes a
+detailed version of the built-in Cube (rounded edges, rivets, a panel groove; pass a second
+number for more triangles, 600 gives 4.3 million):
+
+```bash
+python3 scripts/make-highpoly-test.py target/models
+UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/highpoly.sh
+```
+
 Add images as layers takes `UMBER_IMPORT_FILES` (paths joined with `:`):
 
 ```bash

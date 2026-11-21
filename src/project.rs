@@ -226,6 +226,12 @@ pub struct Settings {
     pub shadow: Option<f32>,
     /// It had mesh bakes: they're baked again on opening (in about a second) rather than saved.
     pub baked: Option<bool>,
+    /// The high-poly model the bakes came from, and how far its rays reached (a share of the
+    /// model's size).
+    #[serde(default)]
+    pub high_poly: Option<PathBuf>,
+    #[serde(default)]
+    pub high_reach: Option<f32>,
     /// Edges marked as seams, by their ends.
     pub seams: Vec<[[f32; 3]; 2]>,
     /// Triangles whose UV islands are pinned, so repacking leaves them be.

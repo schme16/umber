@@ -1,0 +1,410 @@
+//! Baking from a high-poly model. For every texel of the game model's UV layout, a ray leaves
+//! its surface from `reach` outside, heading in along the normal to `reach` inside, and the
+//! first surface of the detailed model it meets gives that texel its normal (turned into the
+//! game model's tangent space, for the normal map) and a point to work occlusion, curvature
+//! and thickness out from (see [`crate::bake`]).
+//!
+//! The rays run on every core through a bounding-volume tree of the high-poly triangles.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::Result;
+use glam::{Vec2, Vec3, Vec4};
+
+use crate::mesh::Mesh;
+
+/// The detailed model, ready to be traced against.
+pub struct HighPoly {
+    pub path: PathBuf,
+    pub mesh: Mesh,
+    bvh: Bvh,
+}
+
+impl HighPoly {
+    pub fn load(path: &Path) -> Result<Self> {
+        let mesh = crate::mesh::load(path)?;
+        Ok(Self::from_mesh(path.to_path_buf(), mesh))
+    }
+
+    pub fn from_mesh(path: PathBuf, mesh: Mesh) -> Self {
+        let bvh = Bvh::build(&mesh);
+        Self { path, mesh, bvh }
+    }
+
+    pub fn name(&self) -> String {
+        self.path.file_name().map_or_else(|| self.mesh.name.clone(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// The smoothed normal at a point on a triangle.
+    fn normal(&self, tri: u32, u: f32, v: f32) -> Vec3 {
+        let i = tri as usize * 3;
+        let idx = &self.mesh.indices[i..i + 3];
+        let vert = |k: usize| &self.mesh.vertices[idx[k] as usize];
+        let n = Vec3::from(vert(0).normal) * (1.0 - u - v) + Vec3::from(vert(1).normal) * u + Vec3::from(vert(2).normal) * v;
+        if n.length_squared() > 1e-12 {
+            return n.normalize();
+        }
+        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(vert(k).pos));
+        (b - a).cross(c - a).normalize_or(Vec3::Z)
+    }
+}
+
+// ---------------------------------------------------------------- the tree
+
+#[derive(Clone, Copy)]
+struct Node {
+    lo: Vec3,
+    hi: Vec3,
+    /// A leaf's first triangle, or an inner node's left child (the right one follows it).
+    start: u32,
+    /// Triangles in a leaf; 0 for an inner node.
+    count: u32,
+}
+
+struct Bvh {
+    nodes: Vec<Node>,
+    /// Corners of each triangle, in the tree's order.
+    tris: Vec<[Vec3; 3]>,
+    /// Each of those triangles' number in the mesh.
+    ids: Vec<u32>,
+}
+
+const LEAF: usize = 4;
+
+impl Bvh {
+    fn build(mesh: &Mesh) -> Self {
+        let corners: Vec<[Vec3; 3]> =
+            mesh.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].pos))).collect();
+        let centre: Vec<Vec3> = corners.iter().map(|c| (c[0] + c[1] + c[2]) / 3.0).collect();
+        let mut ids: Vec<u32> = (0..corners.len() as u32).collect();
+        let bounds = |ids: &[u32]| {
+            ids.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &i| {
+                let c = &corners[i as usize];
+                (lo.min(c[0]).min(c[1]).min(c[2]), hi.max(c[0]).max(c[1]).max(c[2]))
+            })
+        };
+        let (lo, hi) = bounds(&ids);
+        let mut nodes = vec![Node { lo, hi, start: 0, count: ids.len() as u32 }];
+        let mut todo = vec![0usize];
+        while let Some(n) = todo.pop() {
+            let Node { start, count, .. } = nodes[n];
+            if (count as usize) <= LEAF {
+                continue;
+            }
+            let span = &mut ids[start as usize..(start + count) as usize];
+            // Split at the middle triangle along the axis the centres spread furthest.
+            let (clo, chi) = span.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &i| {
+                (lo.min(centre[i as usize]), hi.max(centre[i as usize]))
+            });
+            let ext = chi - clo;
+            let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+            let mid = span.len() / 2;
+            span.select_nth_unstable_by(mid, |&a, &b| centre[a as usize][axis].total_cmp(&centre[b as usize][axis]));
+            let left = nodes.len() as u32;
+            for (s, c) in [(start, mid as u32), (start + mid as u32, count - mid as u32)] {
+                let (lo, hi) = bounds(&ids[s as usize..(s + c) as usize]);
+                nodes.push(Node { lo, hi, start: s, count: c });
+            }
+            nodes[n].start = left;
+            nodes[n].count = 0;
+            todo.push(left as usize);
+            todo.push(left as usize + 1);
+        }
+        let tris = ids.iter().map(|&i| corners[i as usize]).collect();
+        Self { nodes, tris, ids }
+    }
+
+    /// The nearest triangle the ray meets between 0 and `tmax`, either side counted: its
+    /// number in the mesh, the distance and the barycentric u and v.
+    fn nearest(&self, o: Vec3, d: Vec3, tmax: f32) -> Option<(u32, f32, f32, f32)> {
+        // A ray straight along an axis would give 0 x infinity in the box test; nudge it.
+        let tiny = |x: f32| if x.abs() < 1e-12 { 1e-12f32.copysign(x) } else { x };
+        let inv = Vec3::new(tiny(d.x), tiny(d.y), tiny(d.z)).recip();
+        let mut best: Option<(u32, f32, f32, f32)> = None;
+        let mut far = tmax;
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let node = &self.nodes[stack[top] as usize];
+            if slab(node, o, inv) > far {
+                continue;
+            }
+            if node.count == 0 {
+                let (a, b) = (&self.nodes[node.start as usize], &self.nodes[node.start as usize + 1]);
+                let (ta, tb) = (slab(a, o, inv), slab(b, o, inv));
+                // Nearer child on top, so it's looked at first.
+                let (first, second, tf, ts) = if ta <= tb { (node.start, node.start + 1, ta, tb) } else { (node.start + 1, node.start, tb, ta) };
+                if ts <= far && top < 64 {
+                    stack[top] = second;
+                    top += 1;
+                }
+                if tf <= far && top < 64 {
+                    stack[top] = first;
+                    top += 1;
+                }
+                continue;
+            }
+            for k in node.start..node.start + node.count {
+                let [a, b, c] = self.tris[k as usize];
+                let (e1, e2) = (b - a, c - a);
+                let p = d.cross(e2);
+                let det = e1.dot(p);
+                if det.abs() < 1e-20 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let s = o - a;
+                // A little slack, so a ray down an edge two triangles share can't slip
+                // between them.
+                const SLACK: f32 = 1e-5;
+                let u = s.dot(p) * inv_det;
+                if !(-SLACK..=1.0 + SLACK).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let v = d.dot(q) * inv_det;
+                if v < -SLACK || u + v > 1.0 + SLACK {
+                    continue;
+                }
+                let t = e2.dot(q) * inv_det;
+                if t >= 0.0 && t <= far {
+                    far = t;
+                    best = Some((self.ids[k as usize], t, u, v));
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Where the ray enters the node's box, or infinity if it misses.
+fn slab(n: &Node, o: Vec3, inv: Vec3) -> f32 {
+    let t1 = (n.lo - o) * inv;
+    let t2 = (n.hi - o) * inv;
+    let near = t1.min(t2).max_element().max(0.0);
+    let far = t1.max(t2).min_element();
+    if near <= far { near } else { f32::INFINITY }
+}
+
+// ---------------------------------------------------------------- tracing the layout
+
+/// What came back from the rays, besides the rows handed over as they finished.
+pub struct Traced {
+    /// RGBA tangent-space normal, OpenGL convention (+Y towards the top of the image), alpha
+    /// 255 where the game model covers the texel.
+    pub normal_map: Vec<u8>,
+    /// Texels the game model covers, and how many of those found nothing within reach.
+    pub covered: usize,
+    pub missed: usize,
+}
+
+/// Rows traced at once. Each band's points are handed over and dropped before the next, so
+/// an 8K map never holds more than this many rows of floats.
+const CHUNK_ROWS: u32 = 256;
+/// Rows each thread takes at a time.
+const BAND_ROWS: u32 = 8;
+
+/// Trace the triangles in `ranges` of `low` (one texture set) at `size` texels a side.
+/// `rows(y, count, points, normals)` gets each finished band: per texel, the point on the
+/// high-poly model and its normal (w is 1 where the game model covers the texel).
+pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reach: f32, mut rows: impl FnMut(u32, u32, &[[f32; 4]], &[[f32; 4]])) -> Traced {
+    let s = size as usize;
+    let fsize = size as f32;
+    // Each triangle of the layout, listed under every band of rows it touches.
+    let bands = size.div_ceil(BAND_ROWS) as usize;
+    let mut in_band: Vec<Vec<u32>> = vec![Vec::new(); bands];
+    for r in ranges {
+        for tri in (r.start / 3)..(r.end / 3) {
+            let idx = &low.indices[tri as usize * 3..tri as usize * 3 + 3];
+            let ys = idx.iter().map(|&i| low.vertices[i as usize].uv[1] * fsize);
+            let (y0, y1) = ys.fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
+            if !(y1 >= 0.0 && y0 < fsize) {
+                continue;
+            }
+            let first = (y0.max(0.0) as u32 / BAND_ROWS) as usize;
+            let last = ((y1.min(fsize - 1.0)) as u32 / BAND_ROWS) as usize;
+            for b in in_band.iter_mut().take(last.min(bands - 1) + 1).skip(first) {
+                b.push(tri);
+            }
+        }
+    }
+
+    let mut normal_map = [128u8, 128, 255, 0].repeat(s * s);
+    let (mut covered, mut missed) = (0usize, 0usize);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut points = vec![[0f32; 4]; CHUNK_ROWS as usize * s];
+    let mut normals = vec![[0f32; 4]; CHUNK_ROWS as usize * s];
+    for y0 in (0..size).step_by(CHUNK_ROWS as usize) {
+        let count = CHUNK_ROWS.min(size - y0);
+        let n = count as usize * s;
+        points[..n].fill([0.0; 4]);
+        normals[..n].fill([0.0; 4]);
+        let band_len = BAND_ROWS as usize * s;
+        let nm = &mut normal_map[y0 as usize * s * 4..(y0 as usize * s + n) * 4];
+        let work: Vec<_> = points[..n]
+            .chunks_mut(band_len)
+            .zip(normals[..n].chunks_mut(band_len))
+            .zip(nm.chunks_mut(band_len * 4))
+            .enumerate()
+            .map(|(k, ((p, nrm), m))| (y0 / BAND_ROWS + k as u32, p, nrm, m))
+            .collect();
+        let work = Mutex::new(work);
+        let totals = Mutex::new((0usize, 0usize));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let (mut cov, mut miss) = (0, 0);
+                    loop {
+                        let Some((band, p, nrm, m)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
+                        let (c, mi) = trace_band(low, high, size, reach, band, &in_band[band as usize], p, nrm, m);
+                        cov += c;
+                        miss += mi;
+                    }
+                    let mut t = totals.lock().unwrap_or_else(|e| e.into_inner());
+                    t.0 += cov;
+                    t.1 += miss;
+                });
+            }
+        });
+        let (c, m) = totals.into_inner().unwrap_or_else(|e| e.into_inner());
+        covered += c;
+        missed += m;
+        rows(y0, count, &points[..n], &normals[..n]);
+    }
+    Traced { normal_map, covered, missed }
+}
+
+/// One band of rows: every texel the band's triangles cover, traced.
+#[allow(clippy::too_many_arguments)]
+fn trace_band(
+    low: &Mesh,
+    high: &HighPoly,
+    size: u32,
+    reach: f32,
+    band: u32,
+    tris: &[u32],
+    points: &mut [[f32; 4]],
+    normals: &mut [[f32; 4]],
+    normal_map: &mut [u8],
+) -> (usize, usize) {
+    let s = size as usize;
+    let fsize = size as f32;
+    let row0 = band * BAND_ROWS;
+    let rows = (points.len() / s) as u32;
+    let (mut covered, mut missed) = (0, 0);
+    for &tri in tris {
+        let idx = &low.indices[tri as usize * 3..tri as usize * 3 + 3];
+        let v = [0, 1, 2].map(|k| &low.vertices[idx[k] as usize]);
+        let uv = v.map(|v| Vec2::from(v.uv) * fsize);
+        let area = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]);
+        if area.abs() < 1e-12 {
+            continue;
+        }
+        let (lo, hi) = (uv[0].min(uv[1]).min(uv[2]), uv[0].max(uv[1]).max(uv[2]));
+        let x0 = (lo.x - 0.5).ceil().max(0.0) as u32;
+        let x1 = ((hi.x - 0.5).floor() as i64).min(size as i64 - 1);
+        let y0 = ((lo.y - 0.5).ceil().max(row0 as f32)) as u32;
+        let y1 = ((hi.y - 0.5).floor() as i64).min((row0 + rows) as i64 - 1);
+        if x1 < x0 as i64 || y1 < y0 as i64 {
+            continue;
+        }
+        for y in y0..=y1 as u32 {
+            for x in x0..=x1 as u32 {
+                let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                // Each corner's weight is the share of the triangle on the far side of it.
+                let l0 = (uv[2] - uv[1]).perp_dot(c - uv[1]) / area;
+                let l1 = (uv[0] - uv[2]).perp_dot(c - uv[2]) / area;
+                let l2 = 1.0 - l0 - l1;
+                const EPS: f32 = -1e-5;
+                if l0 < EPS || l1 < EPS || l2 < EPS {
+                    continue;
+                }
+                let w = [l0, l1, l2];
+                let pick = |f: &dyn Fn(usize) -> Vec3| -> Vec3 { f(0) * w[0] + f(1) * w[1] + f(2) * w[2] };
+                let p = pick(&|k| Vec3::from(v[k].pos));
+                let n = pick(&|k| Vec3::from(v[k].normal)).normalize_or(Vec3::Z);
+                let t4: Vec4 = (0..3).map(|k| Vec4::from(v[k].tangent) * w[k]).sum();
+                let sign = if v[0].tangent[3] < 0.0 { -1.0 } else { 1.0 };
+
+                let i = (y - row0) as usize * s + x as usize;
+                covered += 1;
+                let (hp, mut hn) = match high.bvh.nearest(p + n * reach, -n, reach * 2.0) {
+                    Some((ht, t, u, vv)) => (p + n * reach - n * t, high.normal(ht, u, vv)),
+                    None => {
+                        missed += 1;
+                        (p, n)
+                    }
+                };
+                // Detail modelled with its normals inside out still faces the way the game
+                // model does.
+                if hn.dot(n) < 0.0 {
+                    hn = -hn;
+                }
+                points[i] = [hp.x, hp.y, hp.z, 1.0];
+                normals[i] = [hn.x, hn.y, hn.z, 1.0];
+                let t = (t4.truncate() - n * n.dot(t4.truncate())).normalize_or(n.any_orthonormal_vector());
+                let b_up = -n.cross(t) * sign;
+                let nt = Vec3::new(hn.dot(t), hn.dot(b_up), hn.dot(n)).normalize_or(Vec3::Z);
+                let px = &mut normal_map[i * 4..i * 4 + 4];
+                px[0] = ((nt.x * 0.5 + 0.5) * 255.0).round() as u8;
+                px[1] = ((nt.y * 0.5 + 0.5) * 255.0).round() as u8;
+                px[2] = ((nt.z * 0.5 + 0.5) * 255.0).round() as u8;
+                px[3] = 255;
+            }
+        }
+    }
+    (covered, missed)
+}
+
+/// How far the rays reach by default: a share of the game model's size.
+pub const DEFAULT_REACH: f32 = 0.02;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sphere with bumps pushed out of it, as a stand-in for a sculpt.
+    fn bumpy(segments: u32, rings: u32) -> Mesh {
+        let mut m = crate::mesh::sphere(segments, rings);
+        for v in &mut m.vertices {
+            let p = Vec3::from(v.pos);
+            let bump = 1.0 + 0.08 * ((p.x * 9.0).sin() * (p.y * 9.0).sin() * (p.z * 9.0).sin()).abs();
+            v.pos = (p * bump).to_array();
+        }
+        crate::mesh::compute_normals(&mut m.vertices, &m.indices);
+        m
+    }
+
+    #[test]
+    fn rays_find_the_nearest_triangle() {
+        let high = HighPoly::from_mesh(PathBuf::from("sphere"), crate::mesh::sphere(64, 32));
+        let hit = high.bvh.nearest(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, -1.0), 10.0).expect("hits the sphere");
+        assert!((hit.1 - 2.0).abs() < 0.01, "front of the unit sphere is 2 away, got {}", hit.1);
+        assert!(high.bvh.nearest(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, -1.0), 1.5).is_none(), "out of reach");
+        assert!(high.bvh.nearest(Vec3::new(0.0, 3.0, 3.0), Vec3::new(0.0, 0.0, -1.0), 10.0).is_none(), "passes above");
+    }
+
+    #[test]
+    fn a_smooth_copy_bakes_flat_and_bumps_do_not() {
+        let mut low = crate::mesh::sphere(32, 16);
+        crate::mesh::compute_tangents(&mut low.vertices, &low.indices);
+        let ranges = [0..low.indices.len() as u32];
+        let flat_of = |high: &HighPoly| {
+            let mut rows_seen = 0;
+            let t = trace(&low, &ranges, high, 128, 0.1, |_, n, _, _| rows_seen += n);
+            assert_eq!(rows_seen, 128);
+            let px: Vec<&[u8]> = t.normal_map.chunks_exact(4).filter(|p| p[3] == 255).collect();
+            assert!(px.len() > 128 * 128 / 2, "the sphere covers most of its layout");
+            assert_eq!(t.missed, 0, "everything within reach");
+            px.iter().filter(|p| p[2] > 250).count() as f32 / px.len() as f32
+        };
+        let smooth = HighPoly::from_mesh(PathBuf::from("smooth"), crate::mesh::sphere(128, 64));
+        let bumps = HighPoly::from_mesh(PathBuf::from("bumps"), bumpy(256, 128));
+        let (a, b) = (flat_of(&smooth), flat_of(&bumps));
+        assert!(a > 0.95, "a finer sphere is all but flat in tangent space: {a}");
+        assert!(b < a - 0.2, "the bumps tilt the normals: {b} vs {a}");
+    }
+}

@@ -128,6 +128,9 @@ struct ResolveParams {
 @group(0) @binding(13) var padding: texture_2d<u32>;
 // Baked ambient occlusion, multiplied into the material's; one white texel when there's none.
 @group(0) @binding(14) var baked_ao: texture_2d<f32>;
+// A normal map baked from a high-poly model, which the painted height's normals are laid
+// over; one flat texel when there's none.
+@group(0) @binding(15) var baked_normal: texture_2d<f32>;
 
 fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
     let cc = clamp(c, vec2<i32>(0), dims - vec2<i32>(1));
@@ -166,6 +169,11 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // and Blender expect). Image rows run down, so the Y gradient flips sign.
     let dx = (height_at(c + vec2<i32>(1, 0), dims) - height_at(c - vec2<i32>(1, 0), dims)) * 0.5;
     let dy = (height_at(c + vec2<i32>(0, 1), dims) - height_at(c - vec2<i32>(0, 1), dims)) * 0.5;
-    let n = normalize(vec3<f32>(-dx * r.normal_strength, dy * r.normal_strength, 1.0));
+    var n = normalize(vec3<f32>(-dx * r.normal_strength, dy * r.normal_strength, 1.0));
+    if (all(vec2<i32>(textureDimensions(baked_normal)) == dims)) {
+        // Whiteout blend: the slopes add, so painted detail sits on the baked shape.
+        let b = textureLoad(baked_normal, c, 0).xyz * 2.0 - vec3<f32>(1.0);
+        n = normalize(vec3<f32>(b.xy + n.xy, b.z * n.z));
+    }
     textureStore(out_normal, c, vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0));
 }

@@ -17,6 +17,7 @@ use crate::commands::{self, Cmd};
 use crate::decal;
 use crate::decal_library;
 use crate::bake;
+use crate::highpoly::{self, HighPoly};
 use crate::export;
 use crate::fbx;
 use crate::maps;
@@ -686,6 +687,12 @@ pub struct UmberApp {
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
     /// A project that had bakes was opened: bake again once its mesh is drawn.
     bake_pending: bool,
+    /// The detailed model bakes come from, with its triangles on the GPU.
+    high_poly: Option<Rc<HighGpu>>,
+    /// One being read on a worker thread, and whether to bake once it's in.
+    high_loading: Option<(PathBuf, mpsc::Receiver<Result<HighPoly, String>>, bool)>,
+    /// How far the rays reach either side of the game model's surface, as a share of its size.
+    high_reach: f32,
     /// The selected layer's colour adjustments are showing.
     adjust_open: bool,
     /// The tool wheel, open round this point.
@@ -840,6 +847,13 @@ pub struct UmberApp {
     stats: Stats,
 }
 
+/// A high-poly model and its triangles on the GPU, for the bakes' views.
+struct HighGpu {
+    model: HighPoly,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+}
+
 impl UmberApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         let tips = help::Tips::load();
@@ -925,6 +939,9 @@ impl UmberApp {
             light_open: false,
             bake_thumbs: None,
             bake_pending: false,
+            high_poly: None,
+            high_loading: None,
+            high_reach: highpoly::DEFAULT_REACH,
             adjust_open: false,
             generator: None,
             generator_preview: None,
@@ -1141,6 +1158,8 @@ impl UmberApp {
         }
         self.no_uv_offer_dismissed = false;
         self.uv_trouble = uv_trouble(&mesh);
+        self.high_poly = None;
+        self.high_loading = None;
         self.mesh = Some(mesh);
         self.mesh_to_gpu();
     }
@@ -1827,6 +1846,11 @@ impl UmberApp {
         self.env_background = s.env_background.unwrap_or(self.env_background);
         self.shadow = s.shadow.unwrap_or(self.shadow);
         self.bake_pending = s.baked.unwrap_or(false);
+        self.high_reach = s.high_reach.unwrap_or(highpoly::DEFAULT_REACH);
+        if let Some(path) = s.high_poly.filter(|p| p.is_file()) {
+            // Baked again once it's read, by bake_pending.
+            self.load_high_poly(path, false);
+        }
         self.seams = s.seams.iter().map(|[a, b]| unwrap::edge_key(*a, *b)).collect();
         self.pinned = s.pinned.iter().copied().collect();
         if let Some(g) = s.graph.filter(|g| g.output().is_some()) {
@@ -1875,6 +1899,8 @@ impl UmberApp {
             env_background: Some(self.env_background),
             shadow: Some(self.shadow),
             baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
+            high_poly: self.high_poly.as_ref().map(|h| h.model.path.clone()).or_else(|| self.high_loading.as_ref().map(|l| l.0.clone())),
+            high_reach: Some(self.high_reach),
             seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
             pinned: {
                 let mut p: Vec<usize> = self.pinned.iter().copied().collect();
@@ -2408,6 +2434,7 @@ impl UmberApp {
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
             Cmd::Bake => self.bake_maps(),
+            Cmd::BakeHighPoly => self.choose_high_poly(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
             Cmd::ImportMaterial => self.import_material(),
             Cmd::MaterialMakerLibrary => {
@@ -4664,13 +4691,99 @@ impl UmberApp {
                 continue;
             }
             let padding = self.sets[i].padding_map(device, queue);
-            let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()), self.sets[i].size);
+            let (lo, hi) = mesh.bounds();
+            let high = self.high_poly.as_deref().map(|h| bake::FromHigh {
+                model: &h.model,
+                vertices: &h.vertices,
+                indices: &h.indices,
+                reach: (hi - lo).length() * self.high_reach,
+            });
+            let bakes = bake::bake(device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, padding.as_deref().map(|p| p.as_slice()), self.sets[i].size, high);
             let set = &mut self.sets[i];
             set.bakes = Some(Rc::new(bakes));
             set.dirty = true;
         }
         log::info!("baked mesh maps in {:.2}s", started.elapsed().as_secs_f32());
-        self.toast = Some(("Baked occlusion, curvature and thickness. A layer's mask can come from them: From… beside Mask.".into(), self.now));
+        let missed = self.sets.iter().filter_map(|s| s.bakes.as_ref()?.high.as_ref().map(|h| h.missed)).fold(0.0f32, f32::max);
+        let text = match &self.high_poly {
+            Some(_) if missed > 0.02 => format!(
+                "Baked from {}, but {:.0}% of the model found nothing of it within reach: raise Reach in Mesh maps, or check the two line up.",
+                self.high_poly.as_ref().map(|h| h.model.name()).unwrap_or_default(),
+                missed * 100.0
+            ),
+            Some(h) => format!("Baked the normal map, occlusion, curvature and thickness from {}.", h.model.name()),
+            None => "Baked occlusion, curvature and thickness. A layer's mask can come from them: From… beside Mask.".into(),
+        };
+        self.toast = Some((text, self.now));
+    }
+
+    /// Ask for a high-poly model, then read it on a worker thread and bake from it.
+    fn choose_high_poly(&mut self) {
+        let start = self.high_poly.as_ref().and_then(|h| h.model.path.parent().map(Path::to_owned)).or_else(|| self.tips.last_folder().map(Path::to_owned));
+        let mut dialog = self.dialog().set_title("Bake from which high-poly model?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        // Captures preset the file, since the dialog would open on the real desktop.
+        let path = std::env::var_os("UMBER_HIGHPOLY_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
+        if let Some(path) = path {
+            self.load_high_poly(path, true);
+        }
+    }
+
+    fn load_high_poly(&mut self, path: PathBuf, then_bake: bool) {
+        let (tx, rx) = mpsc::channel();
+        let p = path.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let r = HighPoly::load(&p).map_err(|e| format!("{e:#}"));
+            if let Ok(h) = &r {
+                log::info!("read high-poly {} ({} triangles) in {:.2}s", p.display(), h.mesh.triangle_count(), started.elapsed().as_secs_f32());
+            }
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.high_loading = Some((path, rx, then_bake));
+    }
+
+    /// A high-poly model finished reading: put it on the GPU, and bake if that was asked for.
+    fn poll_high_poly(&mut self, ctx: &egui::Context) {
+        let Some((path, rx, then_bake)) = &self.high_loading else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("the reader stopped".into()),
+        };
+        let (path, then_bake) = (path.clone(), *then_bake);
+        self.high_loading = None;
+        match result {
+            Ok(model) => {
+                let device = &self.rs.device;
+                use wgpu::util::DeviceExt;
+                let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("high-poly vertices"),
+                    contents: bytemuck::cast_slice(&model.mesh.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("high-poly indices"),
+                    contents: bytemuck::cast_slice(&model.mesh.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                self.high_poly = Some(Rc::new(HighGpu { model, vertices, indices }));
+                if then_bake {
+                    self.bake_maps();
+                }
+            }
+            Err(e) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast = Some((format!("Couldn't read {name} as a high-poly model: {e}"), self.now));
+            }
+        }
     }
 
     /// The selected layer gets a mask from the model's shape: its edges, crevices or thin
@@ -7086,7 +7199,10 @@ impl UmberApp {
                         ("Occlusion", thumb(&|i| [b.ao[i]; 3])),
                         ("Curvature", thumb(&|i| [b.curvature[i]; 3])),
                         ("Thickness", thumb(&|i| [b.thickness[i]; 3])),
-                        ("Normals", thumb(&|i| [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]])),
+                        match &b.high {
+                            Some(h) => ("Normal map", thumb(&|i| [h.normal_map[i * 4], h.normal_map[i * 4 + 1], h.normal_map[i * 4 + 2]])),
+                            None => ("Normals", thumb(&|i| [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]])),
+                        },
                     ];
                     self.bake_thumbs = Some((key, thumbs));
                 }
@@ -7109,11 +7225,64 @@ impl UmberApp {
                 }
             }
         }
+        ui.add_space(8.0);
+        self.high_poly_rows(ui, bakes.as_deref());
         ui.add_space(6.0);
         let label = if bakes.is_some() { "Bake again" } else { "Bake" };
         let tip = commands::get(Cmd::Bake).about;
         if ui.add_enabled_ui(!unusable, |ui| widgets::button(ui, label, bakes.is_none(), 34.0)).inner.on_hover_text(tip).clicked() {
             self.bake_maps();
+        }
+    }
+
+    /// The high-poly model bakes come from: choose one, see which, set how far the rays reach.
+    fn high_poly_rows(&mut self, ui: &mut egui::Ui, bakes: Option<&bake::Bakes>) {
+        if let Some((path, ..)) = &self.high_loading {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.spinner();
+                hint(ui, &format!("Reading {name}…"));
+            });
+            return;
+        }
+        let Some(h) = self.high_poly.clone() else {
+            let tip = commands::get(Cmd::BakeHighPoly).about;
+            if widgets::button(ui, "From a high-poly model…", false, 30.0).on_hover_text(tip).clicked() {
+                self.choose_high_poly();
+            }
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(h.model.name()).color(pal().text)).truncate())
+                .on_hover_text(h.model.path.display().to_string());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::icon_action(ui, icons::X, true, 24.0, "Bake from this model alone").clicked() {
+                    self.high_poly = None;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            hint(ui, &format!("High-poly · {} triangles", fmt_count(h.model.mesh.triangle_count())));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, "Change…", false, 24.0).on_hover_text("Bake from another high-poly model").clicked() {
+                    self.choose_high_poly();
+                }
+            });
+        });
+        // Reach runs from 0.2% to 10% of the model's size, evenly by ratio.
+        let (lo, hi) = (0.002f32, 0.1f32);
+        let mut t = (self.high_reach / lo).ln() / (hi / lo).ln();
+        let width = ui.available_width();
+        let r = labelled_slider(ui, "Reach", &mut t, 0.0..=1.0, width, |t| {
+            let v = lo * (hi / lo).powf(t) * 100.0;
+            if v < 1.0 { format!("{v:.1}%") } else { format!("{v:.0}%") }
+        })
+        .on_hover_text("How far either side of this model's surface the rays look for the high-poly one, as a share of its size. Too little leaves gaps; too much catches nearby parts");
+        if r.changed() {
+            self.high_reach = lo * (hi / lo).powf(t);
+        }
+        if let Some(m) = bakes.and_then(|b| b.high.as_ref()).map(|h| h.missed).filter(|&m| m > 0.02) {
+            ui.label(egui::RichText::new(format!("{:.0}% of the model found nothing within reach.", m * 100.0)).color(pal().warn).size(12.0));
         }
     }
 
@@ -8940,7 +9109,8 @@ impl eframe::App for UmberApp {
         self.pen.feed_touches(&ctx);
         self.settle_mask_mode();
         self.settle_decal();
-        if self.bake_pending && self.mesh.as_ref().is_some_and(|m| m.has_uvs) && self.renderer.mesh_draw(0).is_some() {
+        self.poll_high_poly(&ctx);
+        if self.bake_pending && self.high_loading.is_none() && self.mesh.as_ref().is_some_and(|m| m.has_uvs) && self.renderer.mesh_draw(0).is_some() {
             self.bake_pending = false;
             self.bake_maps();
         }
