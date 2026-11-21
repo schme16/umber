@@ -280,6 +280,13 @@ with the pen, see it lit, export to Godot.
   across it, Gold a warm tint in the low spots, Aluminium a satin grain and oxide bloom, Chrome
   only smudges and wipes, Galvanised feathered spangle and white rust, Corrugated rust streaking
   down from the top and chipped paint on the ridges.
+- **Starter materials, fourth rebuild.** Done 2026-11-21. Leather (pebbled grain, flex
+  wrinkles, pores, hand-worn patches), Moss (domed cushions, bright tips, dried patches), Granite
+  (grains at two sizes, four minerals, pits in the polish), Sandstone (bedding and cross-bedding,
+  iron staining, weathered pits), Asphalt (two sizes of stone, cracks, oil stains), Cobblestone
+  (varied stones, chipped edges, moss and damp dirt in the joints), Sand (darker grains in the
+  ripple troughs, shell fragments), Ice (bubble streams, frost, skate scratches), Plastic (mould
+  stipple, scuffs, scratches) and Carbon fibre (filaments along each tow) redrawn.
 
 ## Later milestones
 
