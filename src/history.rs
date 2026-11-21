@@ -216,6 +216,8 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
     let n = &a.name;
     if b.name != a.name {
         format!("Renamed {} to {}", b.name, a.name)
+    } else if b.in_folder != a.in_folder {
+        format!("Moved {n} {}", if a.in_folder { "into a folder" } else { "out of its folder" })
     } else if b.visible != a.visible {
         format!("{} {n}", if a.visible { "Showed" } else { "Hid" })
     } else if b.opacity != a.opacity {
@@ -320,8 +322,11 @@ mod label_tests {
         let mut hidden = b.clone();
         hidden.visible = false;
         assert_eq!(describe_stack(&two, &[a.clone(), hidden]), "Hid Rust");
-        let mut renamed = b;
+        let mut renamed = b.clone();
         renamed.name = "Grime".into();
-        assert_eq!(describe_stack(&two, &[a, renamed]), "Renamed Rust to Grime");
+        assert_eq!(describe_stack(&two, &[a.clone(), renamed]), "Renamed Rust to Grime");
+        let mut inside = b.clone();
+        inside.in_folder = true;
+        assert_eq!(describe_stack(&two, &[a, inside]), "Moved Rust into a folder");
     }
 }

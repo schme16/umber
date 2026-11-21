@@ -106,6 +106,14 @@ struct LayerInfo {
     /// What filled it and how it was laid, so it can be changed and laid again.
     #[serde(default)]
     placed: Option<PlacedInfo>,
+    /// A folder's heading, and whether it's shown closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    folder: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collapsed: bool,
+    /// One of the layers of the folder heading above it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    in_folder: bool,
 }
 
 /// A layer's [`crate::texset::Placement`], without its texture (drawn again on opening).
@@ -473,7 +481,7 @@ fn temp_path(path: &Path) -> PathBuf {
 
 fn layer_info(layer: &Layer) -> LayerInfo {
     let fill = match &layer.kind {
-        LayerKind::Paint => None,
+        LayerKind::Paint | LayerKind::Folder => None,
         LayerKind::Fill(f) => Some(FillInfo {
             colour: f.colour.to_array(),
             rough: f.rough,
@@ -493,6 +501,9 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         mask_invert: layer.mask_invert,
         adjust: layer.adjust,
         placed: layer.placed.as_ref().and_then(PlacedInfo::of),
+        folder: layer.is_folder(),
+        collapsed: layer.collapsed,
+        in_folder: layer.in_folder,
     }
 }
 
@@ -584,7 +595,7 @@ pub fn read(path: &Path) -> Result<Loaded> {
         let mut layers = Vec::new();
         for (l, info) in set.layers.into_iter().enumerate() {
             let dir = format!("sets/{s}/{l}");
-            let pixels = if info.fill.is_none() {
+            let pixels = if info.fill.is_none() && !info.folder {
                 let colour = png_entry(&mut zip, &format!("{dir}/colour.png"), false, set_size)?;
                 let material = entry_bytes(&mut zip, &format!("{dir}/material.rgba16f"))?;
                 let coverage = png_entry(&mut zip, &format!("{dir}/coverage.png"), false, set_size)?;
@@ -628,6 +639,7 @@ impl Loaded {
 fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, size: u32) -> Layer {
     let info = l.info;
     let mut layer = match (info.fill, l.pixels) {
+        _ if info.folder => Layer::folder(info.name),
         (Some(f), _) => Layer::fill(
             info.name,
             Fill {
@@ -653,6 +665,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, siz
     layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, size, &rgba)));
     layer.mask_invert = info.mask_invert;
     layer.adjust = info.adjust;
+    layer.in_folder = info.in_folder;
+    layer.collapsed = info.collapsed;
     layer
 }
 
@@ -794,6 +808,12 @@ mod tests {
             f.channels.metal = false;
         }
         set.layers[0].visible = false;
+        // Rust goes in a closed folder at half opacity.
+        set.layers[1].in_folder = true;
+        let mut folder = Layer::folder("Wear");
+        folder.opacity = 0.5;
+        folder.collapsed = true;
+        set.layers.push(folder);
 
         let settings = Settings { active_set: 0, export_size: Some(1024), view_mode: "Normals".into(), ..Default::default() };
         let dir = std::env::temp_dir().join(format!("umber-test-{}", std::process::id()));
@@ -815,7 +835,10 @@ mod tests {
         let set2 = &sets2[0];
         assert_eq!(set2.size, n);
         assert_eq!(set2.selected, 1);
-        assert_eq!(set2.layers.len(), 2);
+        assert_eq!(set2.layers.len(), 3);
+        let f = &set2.layers[2];
+        assert!(f.is_folder() && f.collapsed && f.opacity == 0.5 && f.pixels.is_none(), "folder came back");
+        assert!(set2.layers[1].in_folder && !set2.layers[0].in_folder);
         assert!(!set2.layers[0].visible);
         assert_eq!(set2.layers[0].kind, set.layers[0].kind);
         let l = &set2.layers[1];

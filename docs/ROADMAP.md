@@ -161,6 +161,14 @@ with the pen, see it lit, export to Godot.
   it; undone steps stay, dimmed, until something new is done, and the saved state is marked.
   Layer changes are named by comparing the stack before and after, so new kinds of change get a
   sensible name without anyone writing one.
+- **Layer folders.** Done 2026-11-21. **New folder** (Ctrl+G, or Folder under + in Layers) puts
+  the selected layer in a folder. The folder's eye, opacity and mask work on everything in it;
+  its layers blend with what's under the folder as they would loose (pass through), so the
+  folder shows "Pass through" where a layer has its blend. Up and Down take a layer into a
+  folder at its edge and out again; a folder moves, copies and deletes with its layers. Its
+  picture opens and closes it. **Take out of the folder** (Ctrl+Shift+G) lifts a layer out, or
+  empties a folder. Painting with a folder selected adds a paint layer inside it. Folders don't
+  hold folders. Kept in projects.
 
 ## Later milestones
 

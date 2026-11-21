@@ -16,6 +16,10 @@ struct LayerParams {
     mask_invert: u32,
     adjust: vec4<f32>,     // hue (turns), saturation, brightness, contrast
     levels: vec4<f32>,     // shadows, highlights, midtones (gamma), unused
+    folder_mask_invert: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 /// A layer's colour adjusted: hue turned round the grey axis, saturation and contrast scaled
@@ -46,6 +50,8 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(6) var layer_mat: texture_2d<f32>;
 @group(0) @binding(7) var layer_cov: texture_2d<f32>;
 @group(0) @binding(8) var mask: texture_2d<f32>;
+// The mask of the folder the layer is in; 1x1 white when it has none or isn't in one.
+@group(0) @binding(16) var folder_mask: texture_2d<f32>;
 
 fn blend(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     switch mode {
@@ -102,6 +108,12 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.mask_invert != 0u) {
         m = 1.0 - m;
     }
+    let fd = textureDimensions(folder_mask);
+    var fm = textureLoad(folder_mask, vec2<i32>(gid.xy * fd / dims), 0).r;
+    if (p.folder_mask_invert != 0u) {
+        fm = 1.0 - fm;
+    }
+    m *= fm;
     sc = adjusted(sc);
     let a = clamp(cov * p.opacity * m, vec4<f32>(0.0), vec4<f32>(1.0));
 

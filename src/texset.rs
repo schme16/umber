@@ -132,6 +132,10 @@ pub struct Fill {
 pub enum LayerKind {
     Paint,
     Fill(Fill),
+    /// A folder's heading. Its layers are the ones directly below it marked `in_folder`; its
+    /// visibility, opacity and mask apply to all of them, and they blend with what's under
+    /// the folder as they would loose (a pass-through folder).
+    Folder,
 }
 
 /// The textures a paint layer owns, all at its set's size.
@@ -245,6 +249,10 @@ pub struct Layer {
     /// How a texture filled this layer, so it can be moved, sized and turned again. Gone once
     /// the layer is painted on, since laying it again would wipe that paint.
     pub placed: Option<Placement>,
+    /// One of the layers of the folder heading above it.
+    pub in_folder: bool,
+    /// A folder shown closed in the list. Not part of the work, so not an undo step.
+    pub collapsed: bool,
 }
 
 /// A picture or material laid over a whole paint layer, and how.
@@ -314,7 +322,18 @@ impl Layer {
             mask_invert: false,
             adjust: Adjust::default(),
             placed: None,
+            in_folder: false,
+            collapsed: false,
         }
+    }
+
+    /// An empty folder.
+    pub fn folder(name: impl Into<String>) -> Self {
+        Self { kind: LayerKind::Folder, ..Self::fill(name, Fill { colour: Color32::WHITE, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL }) }
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.kind == LayerKind::Folder
     }
 
     pub fn fill(name: impl Into<String>, fill: Fill) -> Self {
@@ -330,6 +349,8 @@ impl Layer {
             mask_invert: false,
             adjust: Adjust::default(),
             placed: None,
+            in_folder: false,
+            collapsed: false,
         }
     }
 
@@ -349,6 +370,7 @@ impl Layer {
             && self.visible == o.visible
             && self.mask_invert == o.mask_invert
             && self.adjust == o.adjust
+            && self.in_folder == o.in_folder
             && same_rc(&self.pixels, &o.pixels)
             && same_rc(&self.mask, &o.mask)
     }
@@ -358,6 +380,7 @@ impl Layer {
         let kind = match self.kind {
             LayerKind::Paint => "Paint",
             LayerKind::Fill(_) => "Fill",
+            LayerKind::Folder => return "Folder".into(),
         };
         format!("{kind} · {}", self.blend.name())
     }
@@ -367,6 +390,7 @@ impl Layer {
             LayerKind::Fill(f) if f.channels.colour => Some(f.colour),
             LayerKind::Fill(_) => Some(Color32::from_gray(0x80)),
             LayerKind::Paint => self.swatch,
+            LayerKind::Folder => None,
         }
     }
 
@@ -384,6 +408,105 @@ impl Layer {
             copy.pixels = Some(Rc::new(dst));
         }
         copy
+    }
+}
+
+/// The folder heading `i` belongs to, if it's in one.
+pub fn folder_of(layers: &[Layer], i: usize) -> Option<usize> {
+    if !layers.get(i)?.in_folder || layers[i].is_folder() {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < layers.len() && layers[j].in_folder && !layers[j].is_folder() {
+        j += 1;
+    }
+    layers.get(j).filter(|l| l.is_folder()).map(|_| j)
+}
+
+/// The layers of the folder heading at `h`: the run marked `in_folder` directly below it.
+pub fn folder_members(layers: &[Layer], h: usize) -> std::ops::Range<usize> {
+    let mut lo = h;
+    while lo > 0 && layers[lo - 1].in_folder && !layers[lo - 1].is_folder() {
+        lo -= 1;
+    }
+    lo..h
+}
+
+/// The stack in units, bottom first: a folder with its layers, or one loose layer.
+pub fn stack_units(layers: &[Layer]) -> Vec<std::ops::Range<usize>> {
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < layers.len() {
+        // A run of folder members ends at its heading.
+        let mut j = i;
+        while j < layers.len() && layers[j].in_folder && !layers[j].is_folder() {
+            j += 1;
+        }
+        if j < layers.len() && layers[j].is_folder() {
+            units.push(i..j + 1);
+            i = j + 1;
+        } else {
+            // Members with no heading above them count as loose.
+            units.push(i..i + 1);
+            i += 1;
+        }
+    }
+    units
+}
+
+/// Move the layer or folder at `i` one place up (towards the top) or down, and say where it
+/// ended up. A layer at a folder's edge goes in or out of it rather than past it; a folder
+/// moves with its layers, past the whole of the next folder or layer.
+pub fn move_in_stack(layers: &mut [Layer], i: usize, up: bool) -> Option<usize> {
+    let n = layers.len();
+    if i >= n {
+        return None;
+    }
+    if layers[i].is_folder() {
+        let units = stack_units(layers);
+        let k = units.iter().position(|u| u.contains(&i))?;
+        let block = units[k].clone();
+        return if up {
+            let above = units.get(k + 1)?.clone();
+            layers[block.start..above.end].rotate_left(block.len());
+            Some(block.start + above.len() + block.len() - 1)
+        } else {
+            let below = units.get(k.checked_sub(1)?)?.clone();
+            layers[below.start..block.end].rotate_right(block.len());
+            Some(below.start + block.len() - 1)
+        };
+    }
+    let member = |l: &Layer| l.in_folder && !l.is_folder();
+    if up {
+        let above = layers.get(i + 1)?;
+        if layers[i].in_folder {
+            if above.is_folder() {
+                // Out of the top of its folder.
+                layers.swap(i, i + 1);
+                layers[i + 1].in_folder = false;
+                return Some(i + 1);
+            }
+        } else if member(above) || above.is_folder() {
+            // Into the folder above, at its bottom.
+            layers[i].in_folder = true;
+            return Some(i);
+        }
+        layers.swap(i, i + 1);
+        Some(i + 1)
+    } else if layers[i].in_folder {
+        if i == 0 || !member(&layers[i - 1]) {
+            // Out of the bottom of its folder.
+            layers[i].in_folder = false;
+            return Some(i);
+        }
+        layers.swap(i, i - 1);
+        Some(i - 1)
+    } else {
+        let below_is_folder = layers.get(i.checked_sub(1)?)?.is_folder();
+        layers.swap(i, i - 1);
+        // Into the folder below, at its top.
+        layers[i - 1].in_folder = below_is_folder;
+        Some(i - 1)
     }
 }
 
@@ -497,6 +620,9 @@ struct LayerParams {
     adjust: [f32; 4],
     /// Shadows, highlights, midtones (gamma), unused.
     levels: [f32; 4],
+    /// The folder's mask is inverted.
+    folder_mask_invert: u32,
+    _pad: [u32; 3],
 }
 
 const PARAM_STRIDE: u64 = 256;
@@ -945,15 +1071,25 @@ impl Compositor {
         if !set.needs_composite() {
             return false;
         }
-        let visible: Vec<&Layer> = set.layers.iter().filter(|l| l.visible && l.opacity > 0.0).collect();
+        // Each layer that shows, with the folder it's in (whose visibility, opacity and mask
+        // apply to it as well).
+        let visible: Vec<(&Layer, Option<&Layer>)> = set
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_folder())
+            .map(|(i, l)| (l, folder_of(&set.layers, i).map(|h| &set.layers[h])))
+            .filter(|(l, f)| l.visible && l.opacity > 0.0 && f.is_none_or(|f| f.visible && f.opacity > 0.0))
+            .collect();
 
         let mut params = vec![LayerParams::default()]; // kind 0: clear
-        for layer in &visible {
+        for (layer, folder) in &visible {
             let mut p = LayerParams {
                 mode: layer.blend as u32,
                 kind: 1,
-                opacity: layer.opacity.clamp(0.0, 1.0),
+                opacity: (layer.opacity * folder.map_or(1.0, |f| f.opacity)).clamp(0.0, 1.0),
                 mask_invert: layer.mask_invert as u32,
+                folder_mask_invert: folder.is_some_and(|f| f.mask_invert) as u32,
                 adjust: [layer.adjust.hue, layer.adjust.saturation, layer.adjust.brightness, layer.adjust.contrast],
                 levels: [layer.adjust.shadows, layer.adjust.highlights.max(layer.adjust.shadows + 0.01), layer.adjust.midtones, 0.0],
                 ..Default::default()
@@ -988,9 +1124,10 @@ impl Compositor {
         let groups: Vec<wgpu::BindGroup> = (0..params.len())
             .map(|i| {
                 let (src, dst) = (&accum[(i + 1) % 2], &accum[i % 2]);
-                let layer = i.checked_sub(1).map(|j| visible[j]);
+                let (layer, folder) = i.checked_sub(1).map_or((None, None), |j| (Some(visible[j].0), visible[j].1));
                 let pixels = layer.and_then(|l| l.pixels.as_deref());
                 let mask = layer.and_then(|l| l.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white);
+                let folder_mask = folder.and_then(|l| l.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white);
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("blend layer"),
                     layout: &layout,
@@ -1011,6 +1148,7 @@ impl Compositor {
                         wgpu::BindGroupEntry { binding: 6, resource: view(pixels.map(|p| &p.mat_view).unwrap_or(&self.empty_mat)) },
                         wgpu::BindGroupEntry { binding: 7, resource: view(pixels.map(|p| &p.cov_view).unwrap_or(&self.empty_color)) },
                         wgpu::BindGroupEntry { binding: 8, resource: view(mask) },
+                        wgpu::BindGroupEntry { binding: 16, resource: view(folder_mask) },
                     ],
                 })
             })
@@ -1565,4 +1703,67 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
         pass.draw(0..3, 0..1);
     }
     queue.submit([enc.finish()]);
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    fn stack(spec: &str) -> Vec<Layer> {
+        // Bottom first: "F" a folder, "a" a loose layer, "A" one in a folder.
+        spec.chars()
+            .map(|c| {
+                let mut l = if c == 'F' { Layer::folder("F") } else { Layer::fill(c.to_ascii_lowercase().to_string(), Fill { colour: Color32::WHITE, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL }) };
+                l.in_folder = c.is_ascii_uppercase() && c != 'F';
+                if c.is_ascii_uppercase() && c != 'F' {
+                    l.name = c.to_ascii_lowercase().to_string();
+                }
+                l
+            })
+            .collect()
+    }
+
+    fn spell(layers: &[Layer]) -> String {
+        layers.iter().map(|l| if l.is_folder() { 'F' } else if l.in_folder { l.name.to_ascii_uppercase().chars().next().unwrap() } else { l.name.chars().next().unwrap() }).collect()
+    }
+
+    #[test]
+    fn folders_know_their_layers() {
+        let s = stack("aBCFd");
+        assert_eq!(folder_of(&s, 1), Some(3));
+        assert_eq!(folder_of(&s, 0), None);
+        assert_eq!(folder_members(&s, 3), 1..3);
+        assert_eq!(stack_units(&s), vec![0..1, 1..4, 4..5]);
+    }
+
+    #[test]
+    fn layers_go_in_and_out_of_folders_at_the_edges() {
+        let mut s = stack("aBFc");
+        // a, below the folder, goes in at its bottom, then up past B, then out of the top.
+        assert_eq!(move_in_stack(&mut s, 0, true), Some(0));
+        assert_eq!(spell(&s), "ABFc");
+        assert_eq!(move_in_stack(&mut s, 0, true), Some(1));
+        assert_eq!(spell(&s), "BAFc");
+        assert_eq!(move_in_stack(&mut s, 1, true), Some(2));
+        assert_eq!(spell(&s), "BFac");
+        // c, above the folder, goes in at its top on the way down.
+        assert_eq!(move_in_stack(&mut s, 3, false), Some(2));
+        assert_eq!(spell(&s), "BFca");
+        assert_eq!(move_in_stack(&mut s, 2, false), Some(1));
+        assert_eq!(spell(&s), "BCFa");
+        // And out of its bottom.
+        assert_eq!(move_in_stack(&mut s, 0, false), Some(0));
+        assert_eq!(spell(&s), "bCFa");
+    }
+
+    #[test]
+    fn folders_move_as_a_block() {
+        let mut s = stack("aBCFd");
+        assert_eq!(move_in_stack(&mut s, 3, true), Some(4));
+        assert_eq!(spell(&s), "adBCF");
+        assert_eq!(move_in_stack(&mut s, 4, false), Some(3));
+        assert_eq!(move_in_stack(&mut s, 3, false), Some(2));
+        assert_eq!(spell(&s), "BCFad");
+        assert_eq!(move_in_stack(&mut s, 2, false), None);
+    }
 }

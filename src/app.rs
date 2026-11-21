@@ -494,6 +494,8 @@ enum SeamWay {
 
 enum LayerAction {
     AddMask,
+    NewFolder,
+    LeaveFolder,
     Up,
     Down,
     Duplicate,
@@ -2339,8 +2341,12 @@ impl UmberApp {
             Cmd::FlatView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to lay the texture out. Unwrap makes them".into()),
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
-            Cmd::LayerUp if set.is_some_and(|s| s.selected + 1 >= s.layers.len()) => Some("It's the top layer already".into()),
-            Cmd::LayerDown if set.is_some_and(|s| s.selected == 0) => Some("It's the bottom layer already".into()),
+            Cmd::NewFolder if set.is_none() => no_model(),
+            Cmd::LeaveFolder if set.is_none() => no_model(),
+            Cmd::LeaveFolder if !layer.is_some_and(|l| l.is_folder() || l.in_folder) => Some("The selected layer isn't in a folder".into()),
+            Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
+                Some(if cmd == Cmd::LayerUp { "It's at the top already".into() } else { "It's at the bottom already".into() })
+            }
             Cmd::StraightenIslands | Cmd::PinIslands if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one in the texture view".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
             Cmd::Unwrap(_) | Cmd::Repack if self.unwrap_job.is_some() => Some("Already working on it".into()),
@@ -2634,6 +2640,8 @@ impl UmberApp {
             Cmd::DeleteLayer => self.layer_action(LayerAction::Delete),
             Cmd::LayerUp => self.layer_action(LayerAction::Up),
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
+            Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
+            Cmd::LeaveFolder => self.layer_action(LayerAction::LeaveFolder),
             Cmd::Frame => {
                 if let Some(m) = &self.mesh {
                     let (c, r) = m.bounding_sphere();
@@ -2699,23 +2707,54 @@ impl UmberApp {
         if i >= n {
             return;
         }
+        // A folder's actions take its layers along.
+        let block = if set.layers[i].is_folder() { texset::folder_members(&set.layers, i).start..i + 1 } else { i..i + 1 };
         match action {
-            LayerAction::Up if i + 1 < n => {
-                set.layers.swap(i, i + 1);
-                set.selected = i + 1;
-            }
-            LayerAction::Down if i > 0 => {
-                set.layers.swap(i, i - 1);
-                set.selected = i - 1;
+            LayerAction::Up | LayerAction::Down => {
+                if let Some(to) = texset::move_in_stack(&mut set.layers, i, matches!(action, LayerAction::Up)) {
+                    set.selected = to;
+                }
             }
             LayerAction::Duplicate => {
-                let copy = set.layers[i].duplicate(device, queue);
-                set.layers.insert(i + 1, copy);
-                set.selected = i + 1;
+                let copies: Vec<Layer> = set.layers[block.clone()].iter().map(|l| l.duplicate(device, queue)).collect();
+                let at = block.end;
+                set.layers.splice(at..at, copies);
+                set.selected = at + block.len() - 1;
             }
             LayerAction::Delete => {
-                set.layers.remove(i);
-                set.selected = i.saturating_sub(1).min(set.layers.len().saturating_sub(1));
+                set.layers.drain(block.clone());
+                set.selected = block.start.saturating_sub(1).min(set.layers.len().saturating_sub(1));
+            }
+            LayerAction::NewFolder => {
+                let count = set.layers.iter().filter(|l| l.is_folder()).count() + 1;
+                let folder = Layer::folder(format!("Folder {count}"));
+                match texset::folder_of(&set.layers, i).or(set.layers[i].is_folder().then_some(i)) {
+                    // Folders don't hold folders: a new one goes above the folder it's asked from.
+                    Some(h) => {
+                        set.layers.insert(h + 1, folder);
+                        set.selected = h + 1;
+                    }
+                    None => {
+                        set.layers[i].in_folder = true;
+                        set.layers.insert(i + 1, folder);
+                        set.selected = i + 1;
+                    }
+                }
+            }
+            LayerAction::LeaveFolder => {
+                if set.layers[i].is_folder() {
+                    for l in &mut set.layers[block.clone()] {
+                        l.in_folder = false;
+                    }
+                    set.layers.remove(i);
+                    set.selected = i.saturating_sub(1);
+                } else if let Some(h) = texset::folder_of(&set.layers, i) {
+                    let mut l = set.layers.remove(i);
+                    l.in_folder = false;
+                    // Just above the folder, which moved down one.
+                    set.layers.insert(h, l);
+                    set.selected = h;
+                }
             }
             LayerAction::AddMask => {
                 let size = set.size;
@@ -2728,7 +2767,6 @@ impl UmberApp {
                     self.tool = Tool::Brush;
                 }
             }
-            _ => {}
         }
     }
 
@@ -4295,6 +4333,8 @@ impl UmberApp {
         let base = self.paint_values();
         let set = self.sets.get_mut(self.active_set)?;
         let is_paint = set.selected_layer().is_some_and(|l| l.pixels.is_some());
+        let was_folder = set.selected_layer().is_some_and(Layer::is_folder);
+        let folder_name = set.selected_layer().map(|l| l.name.clone()).unwrap_or_default();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let ensure_mask = |set: &mut TextureSet| {
             let size = set.size;
@@ -4327,14 +4367,16 @@ impl UmberApp {
             Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal if !is_paint => {
                 self.add_layer(false);
                 let name = self.sets[self.active_set].selected_layer().map(|l| l.name.clone()).unwrap_or_default();
-                self.toast = Some((format!("Added {name} to paint on, so the fill layer below stays as it is."), now));
+                let why = if was_folder { format!("in {}, since a folder holds layers rather than paint", folder_name) } else { "so the fill layer below stays as it is".into() };
+                self.toast = Some((format!("Added {name} to paint on, {why}."), now));
                 Some((false, base))
             }
             Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal => Some((false, base)),
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
             Tool::Eraser => {
                 ensure_mask(set)?;
-                self.toast = Some((format!("Erasing a fill layer paints its mask, so Mask mode ({}) can bring it back.", commands::key_label(Cmd::MaskMode).unwrap_or_default()), now));
+                let what = if was_folder { "a folder" } else { "a fill layer" };
+                self.toast = Some((format!("Erasing {what} paints its mask, so Mask mode ({}) can bring it back.", commands::key_label(Cmd::MaskMode).unwrap_or_default()), now));
                 Some((true, brush::Paint { colour: [0.0; 3], texture: None, ..base }))
             }
             _ => None,
@@ -6623,8 +6665,9 @@ impl UmberApp {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let resp = widgets::icon_action(ui, icons::PLUS, !self.sets.is_empty(), 34.0, "Add a layer");
+                let resp = widgets::icon_action(ui, icons::PLUS, !self.sets.is_empty(), 34.0, "Add a layer or folder");
                 let mut add = None;
+                let mut add_folder = false;
                 egui::Popup::menu(&resp).show(|ui| {
                     if menu_item(ui, "Paint layer", "Empty, for the brush to paint on").clicked() {
                         add = Some(false);
@@ -6632,9 +6675,16 @@ impl UmberApp {
                     if menu_item(ui, "Fill layer", "One colour and material everywhere").clicked() {
                         add = Some(true);
                     }
+                    let key = commands::key_label(Cmd::NewFolder).unwrap_or_default();
+                    if menu_item(ui, "Folder", &format!("Holds the selected layer; its eye, opacity and mask work on all it holds · {key}")).clicked() {
+                        add_folder = true;
+                    }
                 });
                 if let Some(fill) = add {
                     self.add_layer(fill);
+                }
+                if add_folder {
+                    self.run(Cmd::NewFolder);
                 }
             });
         });
@@ -6818,7 +6868,7 @@ impl UmberApp {
 
     fn add_layer(&mut self, fill: bool) {
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
-        let count = set.layers.iter().filter(|l| matches!(l.kind, LayerKind::Fill(_)) == fill).count() + 1;
+        let count = set.layers.iter().filter(|l| if fill { matches!(l.kind, LayerKind::Fill(_)) } else { l.kind == LayerKind::Paint }).count() + 1;
         let layer = if fill {
             Layer::fill(
                 format!("Fill layer {count}"),
@@ -6833,7 +6883,20 @@ impl UmberApp {
         } else {
             Layer::paint(&self.rs.device, format!("Paint layer {count}"), set.size)
         };
-        let at = (set.selected + 1).min(set.layers.len());
+        let mut layer = layer;
+        let sel = set.selected.min(set.layers.len());
+        let at = match set.layers.get(sel) {
+            // On a folder: inside it, at the top.
+            Some(l) if l.is_folder() => {
+                layer.in_folder = true;
+                sel
+            }
+            Some(l) => {
+                layer.in_folder = l.in_folder;
+                sel + 1
+            }
+            None => 0,
+        };
         set.layers.insert(at, layer);
         set.selected = at;
     }
@@ -6849,8 +6912,21 @@ impl UmberApp {
         egui::ScrollArea::vertical().max_height(54.0 * 6.0 + 10.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for i in (0..set.layers.len()).rev() {
+                let folder = texset::folder_of(&set.layers, i);
+                if folder.is_some_and(|h| set.layers[h].collapsed) {
+                    continue;
+                }
                 let selected = i == set.selected;
-                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode) {
+                let sub = if set.layers[i].is_folder() {
+                    match texset::folder_members(&set.layers, i).len() {
+                        0 => "Folder · empty".to_owned(),
+                        1 => "Folder · 1 layer".to_owned(),
+                        n => format!("Folder · {n} layers"),
+                    }
+                } else {
+                    set.layers[i].kind_label()
+                };
+                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub) {
                     RowClick::Row => select = Some((i, false)),
                     RowClick::Mask => select = Some((i, true)),
                     RowClick::None => {}
@@ -6875,12 +6951,19 @@ impl UmberApp {
             widgets::caps_label(ui, "Selected layer");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                // Out of a folder, only offered where there's a folder to come out of.
+                let in_folder = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).is_some_and(|l| l.in_folder || l.is_folder());
+                let out = in_folder.then_some((icons::FOLDER_OUT, Cmd::LeaveFolder));
                 for (icon, cmd) in [
-                    (icons::TRASH, Cmd::DeleteLayer),
-                    (icons::COPY, Cmd::DuplicateLayer),
-                    (icons::ARROW_DOWN, Cmd::LayerDown),
-                    (icons::ARROW_UP, Cmd::LayerUp),
-                ] {
+                    Some((icons::TRASH, Cmd::DeleteLayer)),
+                    Some((icons::COPY, Cmd::DuplicateLayer)),
+                    out,
+                    Some((icons::ARROW_DOWN, Cmd::LayerDown)),
+                    Some((icons::ARROW_UP, Cmd::LayerUp)),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     let ok = self.unavailable(cmd).is_none();
                     if widgets::icon_action(ui, icon, ok, 30.0, &self.tip(cmd)).clicked() {
                         action = Some(cmd);
@@ -6899,9 +6982,16 @@ impl UmberApp {
         ui.add_space(2.0);
         let w = ui.available_width();
         let Some(layer) = set.layers.get_mut(i) else { return };
+        let folder = layer.is_folder();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Blend").color(pal().text_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if folder {
+                    ui.label(egui::RichText::new("Pass through").color(pal().text_2)).on_hover_text(
+                        "A folder's layers blend with what's under it just as they would outside it. Set the blend on each layer",
+                    );
+                    return;
+                }
                 egui::ComboBox::from_id_salt("blend_mode").selected_text(layer.blend.name()).width(150.0).show_ui(ui, |ui| {
                     for mode in BlendMode::ALL {
                         ui.selectable_value(&mut layer.blend, mode, mode.name());
@@ -6911,41 +7001,44 @@ impl UmberApp {
         });
         ui.add_space(4.0);
         labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
-        // Colour adjustments, folded away until wanted; open by themselves when in use.
-        let adjusting = self.adjust_open || !layer.adjust.is_identity();
-        ui.horizontal(|ui| {
-            let mut open = adjusting;
-            if widgets::chip(ui, "Adjust colour", &mut open).on_hover_text("Hue, saturation, brightness, contrast and levels of what this layer paints").clicked() {
-                self.adjust_open = open;
-                if !open {
-                    layer.adjust = texset::Adjust::default();
-                }
-            }
-            if !layer.adjust.is_identity() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::button(ui, "Reset", false, 26.0).on_hover_text("Back to the colours as painted").clicked() {
+        // Colour adjustments, folded away until wanted; open by themselves when in use. Not
+        // on folders, which hold layers rather than colour.
+        let adjusting = !folder && (self.adjust_open || !layer.adjust.is_identity());
+        if !folder {
+            ui.horizontal(|ui| {
+                let mut open = adjusting;
+                if widgets::chip(ui, "Adjust colour", &mut open).on_hover_text("Hue, saturation, brightness, contrast and levels of what this layer paints").clicked() {
+                    self.adjust_open = open;
+                    if !open {
                         layer.adjust = texset::Adjust::default();
                     }
-                });
+                }
+                if !layer.adjust.is_identity() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::button(ui, "Reset", false, 26.0).on_hover_text("Back to the colours as painted").clicked() {
+                            layer.adjust = texset::Adjust::default();
+                        }
+                    });
+                }
+            });
+            if adjusting {
+                let a = &mut layer.adjust;
+                row_slider(ui, "Hue", &mut a.hue, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
+                row_slider(ui, "Saturation", &mut a.saturation, 0.0..=2.0, w, pct);
+                row_slider(ui, "Brightness", &mut a.brightness, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
+                row_slider(ui, "Contrast", &mut a.contrast, 0.0..=2.0, w, pct);
+                row_slider(ui, "Shadows", &mut a.shadows, 0.0..=0.95, w, pct).on_hover_text("This and darker becomes black");
+                // On a doubling scale, so 1 sits in the middle.
+                let mut t = a.midtones.max(0.25).log2() * 0.5;
+                if row_slider(ui, "Midtones", &mut t, -1.0..=1.0, w, |t| format!("{:.2}", 4f32.powf(t)))
+                    .on_hover_text("Lift (above 1) or deepen (below 1) the tones between")
+                    .changed()
+                {
+                    a.midtones = 4f32.powf(t);
+                }
+                row_slider(ui, "Highlights", &mut a.highlights, 0.05..=1.0, w, pct).on_hover_text("This and lighter becomes white");
+                ui.add_space(4.0);
             }
-        });
-        if adjusting {
-            let a = &mut layer.adjust;
-            row_slider(ui, "Hue", &mut a.hue, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
-            row_slider(ui, "Saturation", &mut a.saturation, 0.0..=2.0, w, pct);
-            row_slider(ui, "Brightness", &mut a.brightness, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
-            row_slider(ui, "Contrast", &mut a.contrast, 0.0..=2.0, w, pct);
-            row_slider(ui, "Shadows", &mut a.shadows, 0.0..=0.95, w, pct).on_hover_text("This and darker becomes black");
-            // On a doubling scale, so 1 sits in the middle.
-            let mut t = a.midtones.max(0.25).log2() * 0.5;
-            if row_slider(ui, "Midtones", &mut t, -1.0..=1.0, w, |t| format!("{:.2}", 4f32.powf(t)))
-                .on_hover_text("Lift (above 1) or deepen (below 1) the tones between")
-                .changed()
-            {
-                a.midtones = 4f32.powf(t);
-            }
-            row_slider(ui, "Highlights", &mut a.highlights, 0.05..=1.0, w, pct).on_hover_text("This and lighter becomes white");
-            ui.add_space(4.0);
         }
         // A layer filled with a picture or material: move, size and turn it again.
         let mut relay = false;
@@ -9594,8 +9687,14 @@ enum RowClick {
 }
 
 /// One layer in the list. `masking` is set while its mask is being painted.
-fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool) -> RowClick {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
+fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str) -> RowClick {
+    let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
+    if indent {
+        // A folder's layers sit in from its heading, with a line down to show what's inside.
+        let line_x = rect.left() + 9.0;
+        ui.painter().vline(line_x, rect.y_range().shrink(2.0), Stroke::new(2.0, pal().panel_line));
+        rect.min.x += 18.0;
+    }
     let p = ui.painter_at(rect.expand(1.0));
     if selected {
         p.rect(rect, CornerRadius::same(10), pal().raised, Stroke::new(1.0, pal().selected_line), egui::StrokeKind::Inside);
@@ -9603,11 +9702,24 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         p.rect_filled(rect, CornerRadius::same(10), pal().hover);
     }
     let thumb = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), Vec2::splat(38.0));
-    match layer.thumb_colour() {
-        Some(c) => {
-            p.rect_filled(thumb, CornerRadius::same(7), c);
+    let mut toggled = false;
+    if layer.is_folder() {
+        // The folder's picture opens and closes it.
+        let t = ui.interact(thumb, ui.scope_id().with(("layer_folder", index)), Sense::click());
+        p.rect_filled(thumb, CornerRadius::same(7), if t.hovered() { pal().seg_on } else { pal().seg_bg });
+        let icon = if layer.collapsed { icons::FOLDER } else { icons::FOLDER_OPEN };
+        p.text(thumb.center(), Align2::CENTER_CENTER, icon, theme::icon_font(18.0), if t.hovered() { pal().text } else { pal().icon });
+        if t.on_hover_text(if layer.collapsed { "Open the folder" } else { "Close the folder" }).clicked() {
+            layer.collapsed = !layer.collapsed;
+            toggled = true;
         }
-        None => empty_thumb(&p, thumb),
+    } else {
+        match layer.thumb_colour() {
+            Some(c) => {
+                p.rect_filled(thumb, CornerRadius::same(7), c);
+            }
+            None => empty_thumb(&p, thumb),
+        }
     }
     if let LayerKind::Fill(_) = layer.kind {
         let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
@@ -9643,7 +9755,7 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         }
     });
     p.galley(egui::pos2(x, rect.top() + 18.0 - name.size().y * 0.5), name, name_color);
-    p.text(egui::pos2(x, rect.top() + 36.0), Align2::LEFT_CENTER, layer.kind_label(), egui::FontId::proportional(12.0), pal().text_3);
+    p.text(egui::pos2(x, rect.top() + 36.0), Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), pal().text_3);
 
     let eye_rect = Rect::from_center_size(egui::pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(32.0));
     let eye = ui.interact(eye_rect, ui.scope_id().with(("layer_eye", index)), Sense::click());
@@ -9661,7 +9773,7 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
     );
     if mask_clicked {
         RowClick::Mask
-    } else if resp.clicked() {
+    } else if resp.clicked() && !toggled {
         RowClick::Row
     } else {
         RowClick::None
