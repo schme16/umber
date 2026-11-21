@@ -1151,16 +1151,9 @@ impl Compositor {
             .map(|st| match st {
                 Step::Clear(group) => LayerParams { group: *group as u32, ..Default::default() },
                 Step::Layer(l, f, group) => layer_params(l, *f, *group),
-                // The folder's own colour isn't adjusted: identity.
-                Step::Folder(f) => LayerParams {
-                    mode: f.blend as u32,
-                    kind: 1,
-                    opacity: f.opacity.clamp(0.0, 1.0),
-                    mask_invert: f.mask_invert as u32,
-                    adjust: [0.0, 1.0, 0.0, 1.0],
-                    levels: [0.0, 1.0, 1.0, 0.0],
-                    ..Default::default()
-                },
+                // The folder built, laid on like one layer, with the folder's own colour
+                // adjustments over all of it.
+                Step::Folder(f) => layer_params(f, None, false),
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -1687,6 +1680,14 @@ pub(crate) mod tests {
         comp.update(&device, &queue, &mut set);
         let px = read_texel(&device, &queue, &color, 10, 10, 4);
         assert!((px[0] as i32 - 100).abs() <= 1 && (px[1] as i32 - 50).abs() <= 1, "{px:?}");
+
+        // Its colour adjustments work on what it holds, before it's laid on, as a layer's do on
+        // its own colour: the grey down a fifth (0.5 to 0.3), then multiplied, 200 * 0.3 = 60.
+        set.layers[2].adjust.brightness = -0.2;
+        comp.update(&device, &queue, &mut set);
+        let dimmer = read_texel(&device, &queue, &color, 10, 10, 4);
+        assert!((dimmer[0] as i32 - 60).abs() <= 2, "{dimmer:?}");
+        set.layers[2].adjust = Adjust::default();
 
         // Its opacity and visibility still work on the whole folder.
         set.layers[2].opacity = 0.0;

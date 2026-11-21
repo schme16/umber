@@ -7231,10 +7231,11 @@ impl UmberApp {
         });
         ui.add_space(4.0);
         labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
-        // Colour adjustments, folded away until wanted; open by themselves when in use. Not
-        // on folders, which hold layers rather than colour.
-        let adjusting = !folder && (self.adjust_open || !layer.adjust.is_identity());
-        if !folder {
+        // Colour adjustments, folded away until wanted; open by themselves when in use. A
+        // folder has them only when it blends as one, over all it holds.
+        let adjustable = !folder || layer.blends_alone;
+        let adjusting = adjustable && (self.adjust_open || !layer.adjust.is_identity());
+        if adjustable {
             ui.horizontal(|ui| {
                 let mut open = adjusting;
                 if widgets::chip(ui, "Adjust colour", &mut open).on_hover_text("Hue, saturation, brightness, contrast and levels of what this layer paints").clicked() {
