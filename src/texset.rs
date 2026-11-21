@@ -1314,7 +1314,8 @@ fn mip_shader(format: &str, mode: &str) -> String {
             "vec4<f32>(select(pow((c.rgb + 0.055) / 1.055, vec3<f32>(2.4)), c.rgb / 12.92, c.rgb <= vec3<f32>(0.04045)), c.a)",
             "vec4<f32>(select(1.055 * pow(s.rgb, vec3<f32>(1.0 / 2.4)) - 0.055, s.rgb * 12.92, s.rgb <= vec3<f32>(0.0031308)), s.a)",
         ),
-        "normal" => ("c", "vec4<f32>(normalize(s.xyz * 2.0 - vec3<f32>(1.0)) * 0.5 + vec3<f32>(0.5), 1.0)"),
+        // Alpha is island coverage (see the resolve pass), averaged like the rest.
+        "normal" => ("c", "vec4<f32>(normalize(s.xyz * 2.0 - vec3<f32>(1.0)) * 0.5 + vec3<f32>(0.5), s.a)"),
         _ => ("c", "s"),
     };
     format!(

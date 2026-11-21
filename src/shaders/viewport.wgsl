@@ -8,7 +8,7 @@ struct Globals {
     key_dir: vec4<f32>,
     fill_dir: vec4<f32>,
     params: vec4<f32>, // mask overlay (0 off, 1 tint, 2 alone), mask inverted, view mode, unused
-    misc: vec4<f32>,   // exposure
+    misc: vec4<f32>,   // exposure, relief (model units the height range runs; 0 off)
     key_col: vec4<f32>,
     fill_col: vec4<f32>,
     rim_col: vec4<f32>,
@@ -193,6 +193,73 @@ fn with_selection(c: vec4<f32>, uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, 1.0);
 }
 
+/// Parallax occlusion: where the view ray really meets the height field, taking level height
+/// (0.5) as the surface the mesh draws, so flat areas stay put and raised or sunken detail
+/// shifts and hides what's behind it as the view turns.
+fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: vec3<f32>, world_per_uv: f32, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+    let relief = g.misc.y;
+    if (relief <= 0.0 || g.params.z > 0.5) {
+        return uv;
+    }
+    // The view in texture space: +u along t, +v down the image (against b_up).
+    let vt = vec3<f32>(dot(v, t), -dot(v, b_up), dot(v, ng));
+    if (vt.z < 0.05) {
+        return uv;
+    }
+    // How far across the texture the ray moves per unit of height, at full relief. It fades
+    // out towards grazing angles, where the ray would run long past the UV island's edge
+    // into padding.
+    // And near a UV island's edge, read from the island coverage blurred across about 32
+    // texels, so the depth eases off before the seam instead of stopping dead at it.
+    let near_edge = textureSampleLevel(normal_tex, samp, uv, 5.0).a;
+    let fade = smoothstep(0.3, 0.7, vt.z) * smoothstep(0.55, 0.95, near_edge);
+    var shift = vt.xy / vt.z * (relief / max(world_per_uv, 1e-6)) * fade;
+    // At most a twentieth of the texture across the whole height range.
+    let len = length(shift);
+    if (len > 0.05) {
+        shift *= 0.05 / len;
+    }
+    // From the top of the range (height 1) down to the bottom (0); the uv at height h is
+    // uv + shift * (h - 0.5).
+    let steps = mix(64.0, 16.0, vt.z);
+    let n = i32(steps);
+    var prev_h = 1.0;
+    var prev_d = 1.0 - textureSampleGrad(mat_tex, samp, uv + shift * 0.5, dx, dy).b;
+    for (var k = 1; k <= n; k++) {
+        let h = 1.0 - f32(k) / steps;
+        let here = uv + shift * (h - 0.5);
+        // Off the island (into padding, which belongs to no surface): stop where it was.
+        if (textureSampleGrad(normal_tex, samp, here, dx, dy).a < 0.5) {
+            return uv + shift * (prev_h - 0.5);
+        }
+        let d = h - textureSampleGrad(mat_tex, samp, here, dx, dy).b;
+        if (d <= 0.0) {
+            // Between the last step and this one: halve in on where the ray crossed the
+            // surface, then settle between the last two guesses.
+            var hi = prev_h;
+            var lo = h;
+            var d_hi = prev_d;
+            var d_lo = d;
+            for (var j = 0; j < 5; j++) {
+                let mid = (hi + lo) * 0.5;
+                let dm = mid - textureSampleGrad(mat_tex, samp, uv + shift * (mid - 0.5), dx, dy).b;
+                if (dm <= 0.0) {
+                    lo = mid;
+                    d_lo = dm;
+                } else {
+                    hi = mid;
+                    d_hi = dm;
+                }
+            }
+            let w = d_hi / max(d_hi - d_lo, 1e-5);
+            return uv + shift * (mix(hi, lo, w) - 0.5);
+        }
+        prev_h = h;
+        prev_d = d;
+    }
+    return uv + shift * (-0.5);
+}
+
 @fragment
 fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var ng = normalize(i.normal);
@@ -202,22 +269,29 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // Normal map: +X along the tangent (+u), +Y towards the top of the image (-v).
     let t = normalize(i.tangent.xyz - ng * dot(ng, i.tangent.xyz));
     let b_up = -cross(ng, t) * i.tangent.w;
-    let nt = textureSample(normal_tex, samp, i.uv).xyz * 2.0 - vec3<f32>(1.0);
-    var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
-
     let v = normalize(g.cam_pos.xyz - i.world);
-    var albedo = textureSample(color_tex, samp, i.uv).rgb;
-    let mat = textureSample(mat_tex, samp, i.uv);
+
+    // Derivatives first, while every pixel of the quad is still here.
+    let duv_dx = dpdx(i.uv);
+    let duv_dy = dpdy(i.uv);
+    let world_per_uv = sqrt(dot(dpdx(i.world), dpdx(i.world)) + dot(dpdy(i.world), dpdy(i.world)))
+        / max(sqrt(dot(duv_dx, duv_dx) + dot(duv_dy, duv_dy)), 1e-8);
+    let uv = parallax_uv(i.uv, v, t, b_up, ng, world_per_uv, duv_dx, duv_dy);
+
+    let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
+    var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
+    var albedo = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy).rgb;
+    let mat = textureSampleGrad(mat_tex, samp, uv, duv_dx, duv_dy);
 
     let mode = u32(g.params.z + 0.5);
     if (mode == 2u) {
         albedo = uv_checker(i.uv);
     }
     if (mode == 1u) {
-        return with_selection(with_mask(albedo, i.uv), i.uv, i.clip.xy);
+        return with_selection(with_mask(albedo, uv), uv, i.clip.xy);
     }
     if (mode == 3u) {
-        return with_selection(with_mask(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), i.uv), i.uv, i.clip.xy);
+        return with_selection(with_mask(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), uv), uv, i.clip.xy);
     }
 
     if (mode == 2u) {
@@ -262,7 +336,7 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
     }
 
-    return with_selection(with_mask(aces(color * g.misc.x), i.uv), i.uv, i.clip.xy);
+    return with_selection(with_mask(aces(color * g.misc.x), uv), uv, i.clip.xy);
 }
 
 // ---------------------------------------------------------------- where each pixel lands

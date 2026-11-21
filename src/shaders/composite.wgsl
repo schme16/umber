@@ -223,5 +223,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         let b = textureLoad(baked_normal, c, 0).xyz * 2.0 - vec3<f32>(1.0);
         n = normalize(vec3<f32>(b.xy + n.xy, b.z * n.z));
     }
-    textureStore(out_normal, c, vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0));
+    // Alpha says whether the texel is inside a UV island (1) or padding past its edge (0), for
+    // the viewport's parallax to stop at. Exports take only the normal's colour.
+    let inside = select(0.0, 1.0, all(src_px == c) || any(vec2<i32>(textureDimensions(padding)) != dims));
+    textureStore(out_normal, c, vec4<f32>(n * 0.5 + vec3<f32>(0.5), inside));
 }

@@ -760,6 +760,8 @@ pub struct UmberApp {
     placing: bool,
     /// The next tap on the model sets where the mirrors cross.
     picking_mirror_centre: bool,
+    /// Height shown as depth in the view (parallax), not only through the normal map.
+    parallax: bool,
     /// Waiting for a click on the model to make a mask from the colour ID there.
     picking_id: bool,
     /// While picking: the ID under the pointer and a mask of it, shown tinted on the model.
@@ -1006,6 +1008,7 @@ impl UmberApp {
             placing: false,
             picking_mirror_centre: false,
             picking_id: false,
+            parallax: true,
             id_preview: None,
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
@@ -1067,6 +1070,14 @@ impl UmberApp {
         project::sweep_recovery_dir();
         // The last session's brush may paint with a texture; load it, or fall back to colour.
         app.sync_brush_texture();
+        // Lit by the Studio HDRI that comes with Umber to start with; the light rigs are a tap
+        // away in Lighting, and a project brings its own lighting.
+        if let Some(studio) = bundled_environments().map(|d| d.join("studio.hdr")).filter(|p| p.is_file()) {
+            app.load_environment(&studio);
+            // Lit by it, but with the plain grey behind the model, so colours are judged
+            // against neutral.
+            app.env_background = false;
+        }
         if let Some(path) = initial_file {
             // A shared material opened with Umber is offered to your materials over the cube.
             if library::is_material_file(&path) || material_maker::is_ptex(&path) {
@@ -2407,6 +2418,7 @@ impl UmberApp {
             Cmd::MaterialSize(i) => self.sets.get(self.active_set).is_some_and(|s| s.size == texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
+            Cmd::Parallax => self.parallax,
             Cmd::LightTheme(light) => theme::is_light() == light,
             Cmd::Generator => self.generator.is_some(),
             Cmd::Mirror(axis) => self.mirror_mask() & axis.bit() != 0,
@@ -2669,6 +2681,7 @@ impl UmberApp {
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
             Cmd::MaskFrom(from) => self.mask_from_bake(from),
+            Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Smart(i) => self.apply_smart(i as usize),
             Cmd::MaskFromId => {
                 if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
@@ -3476,6 +3489,7 @@ impl UmberApp {
                 (true, false) => Overlay::Tint,
                 (true, true) => Overlay::Alone,
             },
+            relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
         };
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
         let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
@@ -4177,6 +4191,7 @@ impl UmberApp {
             view_mode: ViewMode::Colour,
             flat: self.flat_params(rect),
             overlay: Overlay::Off,
+            relief: 0.0,
         };
         for set in &mut self.sets {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
@@ -5346,6 +5361,7 @@ impl UmberApp {
             view_mode: ViewMode::Lit,
             flat: None,
             overlay: Overlay::Off,
+            relief: 0.0,
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
         let (device, queue) = (&self.rs.device, &self.rs.queue);

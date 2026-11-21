@@ -202,6 +202,14 @@ with the pen, see it lit, export to Godot.
   13 ms), diffuse light comes from nine spherical harmonics, and a split-sum table with
   multi-scatter compensation keeps rough metal from going dark; ambient occlusion dims
   reflections as well as diffuse, more on rough surfaces.
+  Umber now starts lit by the Studio HDRI that ships with it (the light rigs are in Lighting),
+  with the plain grey behind the model.
+- **Height you can see.** Done 2026-11-21 (stage 2). Parallax occlusion mapping from the height
+  channel, with level height as the surface the mesh draws, so flat areas stay put while bricks,
+  cobbles and rivets stand up and hide what's behind them as the view turns. Up to 64 steps
+  and a binary search where the ray meets the surface; it eases off at grazing angles and near
+  UV island edges (the normal map's alpha now marks island coverage), and the ray never reads
+  padding. **Show height as depth** in the palette turns it off.
 
 ## Later milestones
 

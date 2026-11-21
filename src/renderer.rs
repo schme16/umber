@@ -137,6 +137,9 @@ pub struct FrameParams {
     pub flat: Option<(usize, [f32; 4])>,
     /// How the mask bound with [`ViewportRenderer::sync`] shows.
     pub overlay: Overlay,
+    /// How deep the height channel's whole range runs, in model units, for parallax: 0 shows
+    /// height only through the normal map.
+    pub relief: f32,
 }
 
 /// How a layer's mask shows on the model while it's being painted.
@@ -676,7 +679,7 @@ impl ViewportRenderer {
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
             params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, self.source_pass as u32 as f32],
-            misc: [l.exposure, 0.0, 0.0, 0.0],
+            misc: [l.exposure, p.relief, 0.0, 0.0],
             key_col: four(key_col),
             fill_col: four(fill_col),
             rim_col: four(rim_col),
@@ -759,6 +762,8 @@ impl ViewportRenderer {
             view_mode: ViewMode::Colour,
             flat: p.flat,
             overlay: Overlay::Off,
+            // What's painted where it lies on the texture, so clone and smudge line up.
+            relief: 0.0,
         };
         std::mem::swap(&mut self.targets, &mut self.source_targets);
         self.source_pass = true;
