@@ -3237,6 +3237,21 @@ impl UmberApp {
             (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.press_origin(), moves)
         });
         if self.stroke.is_some() && (!primary_down || !in_paint) {
+            // With Steady, the brush catches up with where the pen lifted, so the stroke ends
+            // where it was meant to.
+            if in_paint && self.brush.steady > 0.005 {
+                let cam = self.brush_view(rect, size);
+                if !moves.is_empty() {
+                    self.stroke_frame(&moves, rect, ppp, &cam);
+                }
+                if let Some(st) = self.stroke.as_mut()
+                    && st.pointer != st.lazy
+                {
+                    let to = st.pointer;
+                    st.lazy = to;
+                    self.stroke_frame(&[to], rect, ppp, &cam);
+                }
+            }
             self.end_stroke();
         }
         let cam = self.brush_view(rect, size);
