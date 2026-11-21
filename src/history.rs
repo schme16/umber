@@ -20,8 +20,21 @@ use crate::texset::{same_stack, Layer, TextureSet, TileSnapshot};
 
 /// Oldest steps drop off past this many...
 const LIMIT: usize = 200;
-/// ...or once the saved pixels pass this many bytes of GPU memory.
-const PIXEL_BUDGET: u64 = 1536 << 20;
+/// ...or once the steps hold this much video memory (old stacks kept by an unwrap, selections)...
+const GPU_BUDGET: u64 = 1 << 30;
+
+/// ...or once the painted tiles they keep, packed in main memory, pass an eighth of the
+/// machine's memory (from 512 MB to 4 GB).
+fn ram_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+            .map_or(8 << 30, |kb| kb << 10);
+        (total / 8).clamp(512 << 20, 4 << 30)
+    })
+}
 
 pub enum Change {
     Stack { set: usize, layers: Vec<Layer>, selected: usize },
@@ -37,19 +50,36 @@ pub enum Change {
 }
 
 impl Change {
-    /// GPU memory this step keeps alive that nothing else does (roughly).
-    fn bytes(&self) -> u64 {
+    /// Video memory this step keeps alive that nothing else does (roughly).
+    fn gpu_bytes(&self) -> u64 {
         match self {
-            Change::Pixels { tiles, .. } => tiles.bytes(),
-            Change::Stack { .. } | Change::Placed { .. } => 0,
+            Change::Pixels { .. } | Change::Stack { .. } | Change::Placed { .. } => 0,
             Change::Selection { before, .. } => before.as_ref().map_or(0, Selection::bytes_used),
-            Change::Group(steps) => steps.iter().map(Change::bytes).sum(),
+            Change::Group(steps) => steps.iter().map(Change::gpu_bytes).sum(),
             Change::Mesh { stacks, .. } => {
                 let layer = |l: &Layer| {
                     l.pixels.as_ref().map_or(0, |p| p.bytes()) + l.mask.as_ref().map_or(0, |m| m.size() as u64 * m.size() as u64 * 4)
                 };
                 stacks.iter().flat_map(|(layers, _)| layers).map(layer).sum()
             }
+        }
+    }
+
+    /// Main memory its saved tiles take.
+    fn ram_bytes(&self) -> u64 {
+        match self {
+            Change::Pixels { tiles, .. } => tiles.bytes(),
+            Change::Group(steps) => steps.iter().map(Change::ram_bytes).sum(),
+            _ => 0,
+        }
+    }
+
+    /// Move saved tiles along to main memory (see [`TileSnapshot::settle`]).
+    fn settle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        match self {
+            Change::Pixels { tiles, .. } => tiles.settle(device, queue),
+            Change::Group(steps) => steps.iter_mut().for_each(|c| c.settle(device, queue)),
+            _ => {}
         }
     }
 }
@@ -94,9 +124,23 @@ impl History {
         self.undo.last().map_or(self.base, |(id, ..)| *id)
     }
 
-    /// GPU memory the undo and redo steps keep alive, roughly.
-    pub fn bytes(&self) -> u64 {
-        self.undo.iter().chain(&self.redo).map(|(_, c, _)| c.bytes()).sum()
+    /// Video memory the undo and redo steps keep alive, roughly.
+    pub fn gpu_bytes(&self) -> u64 {
+        self.undo.iter().chain(&self.redo).map(|(_, c, _)| c.gpu_bytes()).sum()
+    }
+
+    /// Main memory their saved tiles take.
+    pub fn ram_bytes(&self) -> u64 {
+        self.undo.iter().chain(&self.redo).map(|(_, c, _)| c.ram_bytes()).sum()
+    }
+
+    /// Move painted tiles on their way out of video memory along, and let the oldest steps go
+    /// once they're packed and still over the budget. Call once a frame.
+    pub fn settle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for (_, c, _) in self.undo.iter_mut().chain(&mut self.redo) {
+            c.settle(device, queue);
+        }
+        self.trim();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -118,11 +162,18 @@ impl History {
         let id = self.fresh_id();
         self.undo.push((id, change, label.into()));
         self.redo.clear();
-        let mut total: u64 = self.undo.iter().map(|(_, c, _)| c.bytes()).sum();
-        while self.undo.len() > 1 && (self.undo.len() > LIMIT || total > PIXEL_BUDGET) {
+        self.trim();
+    }
+
+    /// Let the oldest steps go while there are too many or they keep too much.
+    fn trim(&mut self) {
+        let mut gpu: u64 = self.undo.iter().map(|(_, c, _)| c.gpu_bytes()).sum();
+        let mut ram: u64 = self.undo.iter().map(|(_, c, _)| c.ram_bytes()).sum();
+        while self.undo.len() > 1 && (self.undo.len() > LIMIT || gpu > GPU_BUDGET || ram > ram_budget()) {
             let (id, dropped, _) = self.undo.remove(0);
             self.dropped = true;
-            total -= dropped.bytes();
+            gpu -= dropped.gpu_bytes();
+            ram -= dropped.ram_bytes();
             self.base = id;
         }
     }

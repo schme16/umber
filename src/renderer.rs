@@ -218,7 +218,7 @@ pub struct ViewportRenderer {
     overlay_inverted: bool,
     /// Per texture set, what its bind group shows: the mask and the selection (as pointers,
     /// 0 for none).
-    bound: Vec<(usize, usize)>,
+    bound: Vec<(usize, usize, u64)>,
 }
 
 impl ViewportRenderer {
@@ -626,11 +626,11 @@ impl ViewportRenderer {
     pub fn sync(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlay: Option<(usize, &Rc<Mask>, bool)>) {
         self.overlay_inverted = overlay.is_some_and(|(.., i)| i);
         let Some(count) = self.mesh.as_ref().map(|m| m.materials.len()) else { return };
-        self.bound.resize(count, (0, 0));
+        self.bound.resize(count, (0, 0, 0));
         for (i, set) in sets.iter().enumerate().take(count) {
             let mask = overlay.filter(|(s, ..)| *s == i).map(|(_, m, _)| m);
             let selection = set.selection.as_ref().map(|s| &s.mask);
-            let key = (mask.map_or(0, |m| Rc::as_ptr(m) as usize), selection.map_or(0, |m| Rc::as_ptr(m) as usize));
+            let key = (mask.map_or(0, |m| Rc::as_ptr(m) as usize), selection.map_or(0, |m| Rc::as_ptr(m) as usize), set.outputs_id());
             if self.bound[i] == key {
                 continue;
             }
@@ -665,7 +665,7 @@ impl ViewportRenderer {
         let (lo, hi) = mesh.bounds();
         self.mesh_sphere = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
         self.mesh_generation += 1;
-        self.bound = vec![(0, 0); sets.len()];
+        self.bound = sets.iter().map(|s| (0, 0, s.outputs_id())).collect();
     }
 
     /// The mesh's vertex and index buffers, and the index ranges each texture set draws.

@@ -29,8 +29,12 @@ struct Sized {
     tiles_read: wgpu::Buffer,
     stroke_view: wgpu::TextureView,
     /// The painted textures as they were when the stroke started: colour (or mask), material,
-    /// coverage.
-    base: [(wgpu::Texture, wgpu::TextureView); 6],
+    /// coverage...
+    base: [(wgpu::Texture, wgpu::TextureView); 3],
+    /// ...and alpha, effects and anisotropy, made when a stroke first paints a layer with them.
+    base_extras: Option<[(wgpu::Texture, wgpu::TextureView); 3]>,
+    /// A mask as it was, made when a stroke first paints a mask.
+    base_mask: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl Sized {
@@ -53,14 +57,42 @@ impl Sized {
             })
         };
         let stroke = texture("stroke", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let [cf, mf, vf, xf, ef, af] = texset::PAINT_FORMATS;
-        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf), ("stroke base alpha", xf), ("stroke base effects", ef), ("stroke base anisotropy", af)].map(|(label, format)| {
-            let t = texture(label, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
-            let v = t.create_view(&Default::default());
-            (t, v)
-        });
-        Self { size, tiles, tiles_read, stroke_view: stroke.create_view(&Default::default()), base }
+        let [cf, mf, vf, ..] = texset::PAINT_FORMATS;
+        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf)].map(|(label, format)| base_texture(device, size, label, format));
+        Self { size, tiles, tiles_read, stroke_view: stroke.create_view(&Default::default()), base, base_extras: None, base_mask: None }
     }
+
+    /// The stroke's copy of alpha, effects and anisotropy, made the first time it's needed.
+    fn ensure_extras(&mut self, device: &wgpu::Device) {
+        if self.base_extras.is_none() {
+            let [.., xf, ef, af] = texset::PAINT_FORMATS;
+            let size = self.size;
+            self.base_extras = Some([("stroke base alpha", xf), ("stroke base effects", ef), ("stroke base anisotropy", af)].map(|(label, format)| base_texture(device, size, label, format)));
+        }
+    }
+
+    /// The copies, as many as `n` targets need (a mask's own when `mask`).
+    fn bases(&self, n: usize, mask: bool) -> Vec<&wgpu::Texture> {
+        if mask {
+            return self.base_mask.iter().map(|(t, _)| t).collect();
+        }
+        self.base.iter().chain(self.base_extras.iter().flatten()).take(n).map(|(t, _)| t).collect()
+    }
+}
+
+fn base_texture(device: &wgpu::Device, size: u32, label: &str, format: wgpu::TextureFormat) -> (wgpu::Texture, wgpu::TextureView) {
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let v = t.create_view(&Default::default());
+    (t, v)
 }
 const DIST_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -222,6 +254,9 @@ struct Uniforms {
 
 struct Active {
     mask: bool,
+    /// The painted layer's alpha, effects and anisotropy, which the stroke makes if it paints
+    /// them and the layer has none yet.
+    extras: Option<texset::ExtrasCell>,
     /// The textures being painted, with bytes per texel.
     targets: Vec<(wgpu::Texture, u32)>,
     views: Vec<wgpu::TextureView>,
@@ -237,6 +272,8 @@ struct DistTarget {
 pub struct BrushEngine {
     layout: wgpu::BindGroupLayout,
     layer_pipeline: wgpu::RenderPipeline,
+    /// For layers with only colour, material and coverage.
+    layer3_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     dist_pipeline: wgpu::RenderPipeline,
     dist_bg: wgpu::BindGroup,
@@ -406,6 +443,7 @@ impl BrushEngine {
         let out = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
         let [cf, mf, vf, xf, ef, af] = texset::PAINT_FORMATS;
         let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf), out(ef), out(af)], false);
+        let layer3_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer3", &[out(cf), out(mf), out(vf)], false);
         let mask_pipeline = pipeline("brush mask", &layout, "vs_uv", "fs_mask", &[out(texset::MASK_FORMAT)], false);
         let dist_pipeline = pipeline("brush distance", &dist_layout, "vs_dist", "fs_dist", &[out(DIST_FORMAT)], true);
 
@@ -464,6 +502,7 @@ impl BrushEngine {
         Self {
             layout,
             layer_pipeline,
+            layer3_pipeline,
             mask_pipeline,
             dist_pipeline,
             dist_bg,
@@ -539,16 +578,22 @@ impl BrushEngine {
 
     /// Start a stroke on `target`: remember how it looks now and clear the stroke buffer.
     pub fn begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: Target<'_>) {
-        let (mask, targets) = match target {
-            Target::Layer(p) => (false, p.targets()),
-            Target::Mask(m) => (true, vec![(m.texture.clone(), 4)]),
+        let (mask, targets, extras) = match target {
+            Target::Layer(p) => (false, p.targets(), Some(p.extras_cell())),
+            Target::Mask(m) => (true, vec![(m.texture.clone(), 1)], None),
         };
         let size = targets[0].0.width();
         if self.sized.size != size {
             self.sized = Sized::new(device, size);
         }
+        if targets.len() > 3 {
+            self.sized.ensure_extras(device);
+        }
+        if mask && self.sized.base_mask.is_none() {
+            self.sized.base_mask = Some(base_texture(device, size, "stroke base mask", texset::MASK_FORMAT));
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke begin") });
-        for ((tex, _), (base, _)) in targets.iter().zip(&self.sized.base) {
+        for ((tex, _), base) in targets.iter().zip(self.sized.bases(targets.len(), mask)) {
             enc.copy_texture_to_texture(tex.as_image_copy(), base.as_image_copy(), tex.size());
         }
         enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -564,7 +609,7 @@ impl BrushEngine {
         queue.write_buffer(&self.sized.tiles, 0, &vec![0u8; tile_count(size) * 4]);
         queue.submit([enc.finish()]);
         let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
-        self.active = Some(Active { mask, targets, views });
+        self.active = Some(Active { mask, extras, targets, views });
         self.stroke_way = [0.0; 2];
         self.stroke_from = None;
     }
@@ -575,7 +620,7 @@ impl BrushEngine {
     pub fn restart(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let Some(active) = &self.active else { return };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke restart") });
-        for ((tex, _), (base, _)) in active.targets.iter().zip(&self.sized.base) {
+        for ((tex, _), base) in active.targets.iter().zip(self.sized.bases(active.targets.len(), active.mask)) {
             enc.copy_texture_to_texture(base.as_image_copy(), tex.as_image_copy(), tex.size());
         }
         enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -597,10 +642,37 @@ impl BrushEngine {
         self.active = None;
     }
 
+    /// Give the layer being painted its alpha, effects and anisotropy textures, if it hasn't
+    /// got them, and paint them from here on.
+    fn add_extras(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(active) = &mut self.active else { return };
+        if active.mask || active.targets.len() > 3 {
+            return;
+        }
+        let Some(cell) = &active.extras else { return };
+        let size = active.targets[0].0.width();
+        let extras = cell.get_or_init(|| texset::Extras::new(device, size));
+        self.sized.ensure_extras(device);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke extras") });
+        for ((tex, bpp), (base, _)) in extras.textures().into_iter().zip(self.sized.base_extras.iter().flatten()) {
+            // New, so empty: that's how the layer was before the stroke.
+            enc.copy_texture_to_texture(tex.as_image_copy(), base.as_image_copy(), tex.size());
+            active.targets.push((tex.clone(), bpp));
+            active.views.push(tex.create_view(&Default::default()));
+        }
+        queue.submit([enc.finish()]);
+    }
+
     /// Lay `dabs` (or, in fill mode, the whole of `mesh`) into the active stroke.
     pub fn paint(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshDraw<'_>, view: &View, paint: &Paint, dabs: &[Dab]) {
         if self.active.is_none() {
             return;
+        }
+        // Painting alpha, coat, sheen, subsurface or anisotropy for the first time on this
+        // layer: make its textures for them now, empty, and the stroke's copy of them.
+        let paints_extras = paint.alpha.is_some() || paint.coat.is_some() || paint.sheen.is_some() || paint.subsurface.is_some() || paint.aniso.is_some();
+        if paints_extras && !matches!(paint.mode, Mode::Erase | Mode::Clear) {
+            self.add_extras(device, queue);
         }
         let size = [view.size[0].max(1), view.size[1].max(1)];
         let mut u = Uniforms {
@@ -670,6 +742,7 @@ impl BrushEngine {
         // A fill never reads the distance buffer, but the bind group still needs a texture there.
         let dist = self.dist.as_ref().map(|d| &d.color).unwrap_or(&self.no_dist);
         let active = self.active.as_ref().expect("checked above");
+        let base_extra = |i: usize| self.sized.base_extras.as_ref().map(|b| &b[i].1).unwrap_or(&self.white);
         let ink = if paint.decal { (&self.decal.0, &self.decal.1) } else { (&self.texture.0, &self.texture.1) };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("brush"),
@@ -679,12 +752,18 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 1, resource: self.dabs.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(dist) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sized.stroke_view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.sized.base[0].1) },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(match (&self.sized.base_mask, active.mask) {
+                        (Some((_, v)), true) => v,
+                        _ => &self.sized.base[0].1,
+                    }),
+                },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.sized.base[1].1) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.sized.base[2].1) },
-                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.sized.base[3].1) },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&self.sized.base[4].1) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&self.sized.base[5].1) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(base_extra(0)) },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(base_extra(1)) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(base_extra(2)) },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
@@ -725,7 +804,13 @@ impl BrushEngine {
                     timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                     ..Default::default()
                 });
-                pass.set_pipeline(if active.mask { &self.mask_pipeline } else { &self.layer_pipeline });
+                pass.set_pipeline(if active.mask {
+                    &self.mask_pipeline
+                } else if active.targets.len() > 3 {
+                    &self.layer_pipeline
+                } else {
+                    &self.layer3_pipeline
+                });
                 pass.set_bind_group(0, &bg, &[]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 match mesh.only {
@@ -772,7 +857,7 @@ impl BrushEngine {
         if touched.is_empty() {
             return None;
         }
-        let sources: Vec<&wgpu::Texture> = sized.base.iter().take(active.targets.len()).map(|(t, _)| t).collect();
+        let sources = sized.bases(active.targets.len(), active.mask);
         Some(TileSnapshot::capture_from(device, queue, &sources, active.targets, touched))
     }
 
@@ -886,6 +971,62 @@ mod tests {
         assert!(undo.bytes() > 0);
         undo.restore(&device, &queue);
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "undo clears the dab");
+    }
+
+    /// A layer has no alpha, effects or anisotropy textures until a stroke paints one; the
+    /// stroke that makes them paints them, and undo leaves them empty again.
+    #[test]
+    fn alpha_textures_are_made_when_first_painted() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        let mid = size() / 2;
+
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
+        brush.end(&device, &queue).expect("painted");
+        assert!(pixels.extras().is_none(), "colour alone makes no alpha texture");
+        assert_eq!(pixels.textures().len(), 3);
+
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &Paint { alpha: Some(0.25), ..paint() }, &[dab]);
+        let extras = pixels.extras().expect("painting alpha makes the textures");
+        let alpha = read_texel(&device, &queue, &extras.extra, mid, mid, 4);
+        assert_eq!((alpha[0], alpha[1]), (64, 255), "alpha a quarter, fully covered");
+        assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4), vec![255, 0, 0, 255], "colour kept");
+        let undo = brush.end(&device, &queue).expect("painted");
+        undo.restore(&device, &queue);
+        assert_eq!(read_texel(&device, &queue, &extras.extra, mid, mid, 4)[1], 0, "undo takes the alpha away");
+        assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4), vec![255, 0, 0, 255], "and leaves the colour from before");
+    }
+
+    /// Masks are one channel: painting black hides, undo shows again, and painting a layer
+    /// after a mask (one stroke copy each) still works.
+    #[test]
+    fn paints_masks_and_undo_restores_them() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None };
+        let mask = texset::Mask::white(&device, &queue, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        let mid = size() / 2;
+        brush.begin(&device, &queue, Target::Mask(&mask));
+        brush.paint(&device, &queue, &mesh, &view, &Paint { colour: [0.0; 3], ..paint() }, &[dab]);
+        assert_eq!(read_texel(&device, &queue, &mask.texture, mid, mid, 1)[0], 0, "painted black");
+        assert_eq!(read_texel(&device, &queue, &mask.texture, 10, 10, 1)[0], 255, "corner still white");
+        let undo = brush.end(&device, &queue).expect("painted");
+        undo.restore(&device, &queue);
+        assert_eq!(read_texel(&device, &queue, &mask.texture, mid, mid, 1)[0], 255, "undo shows it again");
+
+        let pixels = texset::PaintPixels::new(&device, size());
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
+        assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4), vec![255, 0, 0, 255]);
+        brush.end(&device, &queue);
     }
 
     /// One engine paints layers of different sizes in turn (materials with sizes of their

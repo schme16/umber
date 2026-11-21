@@ -1189,7 +1189,7 @@ impl UmberApp {
             .map(|l| {
                 let mut nl = l.clone();
                 if let Some(px) = &l.pixels {
-                    let fresh = texset::PaintPixels::new(device, n);
+                    let fresh = px.like(device, n);
                     for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
                         texset::resample(device, queue, from, to);
                     }
@@ -2062,7 +2062,7 @@ impl UmberApp {
                 }
             }
         }
-        stats::Memory { layers, maps: self.sets.iter().map(TextureSet::map_bytes).sum(), undo: self.history.bytes() }
+        stats::Memory { layers, maps: self.sets.iter().map(TextureSet::map_bytes).sum(), undo: self.history.gpu_bytes(), undo_ram: self.history.ram_bytes() }
     }
 
     fn unsaved(&self) -> bool {
@@ -3597,6 +3597,7 @@ impl UmberApp {
         for set in &mut self.sets {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
         }
+        self.compositor.keep_sizes(self.sets.iter().map(|s| s.size));
         self.stats.cpu("Compositing layers", compositing.elapsed());
         self.update_id_preview(hover.filter(|p| rect.contains(*p)), rect);
         let params = FrameParams {
@@ -5058,7 +5059,7 @@ impl UmberApp {
         if self.mask_mode
             && let Some(mask) = set.selected_layer().and_then(|l| l.mask.as_ref())
         {
-            let g = texset::read_texel(device, queue, &mask.texture, x, y, 4)[0];
+            let g = texset::read_texel(device, queue, &mask.texture, x, y, 1)[0];
             self.primary = Color32::from_gray(g);
             self.brush.use_texture = false;
             return;
@@ -5157,7 +5158,7 @@ impl UmberApp {
             self.brush_engine.begin(device, queue, brush::Target::Mask(&scratch));
             self.brush_engine.paint(device, queue, &draw, cam, &paint, &[dab]);
             self.brush_engine.end(device, queue);
-            let (_, px) = texset::read_level(device, queue, &scratch.texture, 0, 4);
+            let (_, px) = scratch.read_rgba(device, queue);
             shapes.push((i, px.chunks_exact(4).map(|c| c[0]).collect()));
         }
         self.commit_selection(shapes, combine);
@@ -5206,7 +5207,7 @@ impl UmberApp {
     /// Grow a finished quick select stroke out over the colours like the ones it covered.
     fn finish_quick(&mut self, set: usize, scratch: &Mask, combine: Combine) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let (size, px) = texset::read_level(device, queue, &scratch.texture, 0, 4);
+        let (size, px) = scratch.read_rgba(device, queue);
         let seeds: Vec<usize> = px.chunks_exact(4).enumerate().filter(|(_, c)| c[0] > 20).map(|(i, _)| i).collect();
         let Some(s) = self.sets.get(set) else { return };
         if seeds.is_empty() {
@@ -10385,6 +10386,7 @@ impl eframe::App for UmberApp {
         if !ctx.input(|i| i.pointer.any_down()) {
             self.history.record_stack_changes(&mut self.sets);
         }
+        self.history.settle(&self.rs.device, &self.rs.queue);
         self.autosave(&ctx);
         self.remember_brush(&ctx);
         self.update_title(&ctx);

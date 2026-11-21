@@ -460,9 +460,27 @@ struct LayerOut {
     @location(5) aniso: vec4<f32>,
 };
 
-/// Paint layers: colour with its coverage in alpha, material values, material coverage.
+/// Paint layers: colour with its coverage in alpha, material values, material coverage, and
+/// alpha, effects and anisotropy once the layer has them.
 @fragment
 fn fs_layer(i: UvOut) -> LayerOut {
+    return layer_out(i);
+}
+
+struct LayerOut3 {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+    @location(2) cov: vec4<f32>,
+};
+
+/// A layer without alpha, effects or anisotropy (most of them): only the first three.
+@fragment
+fn fs_layer3(i: UvOut) -> LayerOut3 {
+    let o = layer_out(i);
+    return LayerOut3(o.color, o.mat, o.cov);
+}
+
+fn layer_out(i: UvOut) -> LayerOut {
     let k = ink(i);
     let fp = footprint(i);
     let g = grain(i);

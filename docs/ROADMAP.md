@@ -82,7 +82,8 @@ with the pen, see it lit, export to Godot.
    (M: brush, eraser, fill, decals and the picker all work on the layer's mask, shown as a red
    tint or alone) and **Add mask**, fill (a UV island, or Shift for the whole material), colour and material
    picker. Each stroke is one undo step; the shader marks the 256 px tiles it touches, so only
-   those are saved, and the history drops its oldest steps past 1.5 GB. Maps are padded past
+   those are saved, packed into main memory (none of it stays in video memory), and the
+   history drops its oldest steps past an eighth of the machine's memory. Maps are padded past
    UV island edges (a jump flood finds each texel's nearest island texel), so filtering
    doesn't show seam lines. A stroke paints the material it starts on.
 5. **Auto-unwrap.** Done. xatlas unwraps each material into its own UV square on a worker

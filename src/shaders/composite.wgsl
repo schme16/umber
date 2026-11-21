@@ -20,9 +20,20 @@ struct LayerParams {
     // 1 while building a folder that blends as one: the accumulators then start empty and keep
     // how much of each channel is covered, like a paint layer's own textures.
     group: u32,
-    _pad1: u32,
+    // Bit 1: the layer has alpha, effects and anisotropy textures (most never paint them).
+    // Bit 2: some layer in the stack has, so the stack keeps them; otherwise the textures for
+    // them are 1x1 stand-ins, never read or written.
+    extras: u32,
     _pad2: u32,
 };
+
+fn layer_extras() -> bool {
+    return (p.extras & 1u) != 0u;
+}
+
+fn stack_extras() -> bool {
+    return (p.extras & 2u) != 0u;
+}
 
 /// A layer's colour adjusted: hue turned round the grey axis, saturation and contrast scaled
 /// about grey, brightness added.
@@ -62,17 +73,17 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 // a folder being built keeps its coverage in green).
 @group(0) @binding(20) var layer_extra: texture_2d<f32>;
 @group(0) @binding(21) var src_extra: texture_2d<f32>;
-@group(0) @binding(22) var dst_extra: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(22) var dst_extra: texture_storage_2d<rgba8unorm, write>;
 // Sheen and subsurface: the layer's (each value then coverage), and the stack's so far (values
 // in red and green; a folder being built keeps sheen, its coverage, subsurface, its coverage).
 @group(0) @binding(25) var layer_effects: texture_2d<f32>;
 @group(0) @binding(26) var src_effects: texture_2d<f32>;
-@group(0) @binding(27) var dst_effects: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(27) var dst_effects: texture_storage_2d<rgba8unorm, write>;
 // Anisotropy: how much, its grain's direction as a doubled angle (cosine and sine, 0.5 for
 // zero), and its coverage; the layer's, and the stack's so far (the same four).
 @group(0) @binding(30) var layer_aniso: texture_2d<f32>;
 @group(0) @binding(31) var src_aniso: texture_2d<f32>;
-@group(0) @binding(32) var dst_aniso: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(32) var dst_aniso: texture_storage_2d<rgba8unorm, write>;
 
 fn blend(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     switch mode {
@@ -106,15 +117,19 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(dst_color, c, vec4<f32>(0.0));
             textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 0.0));
             textureStore(dst_cov, c, vec4<f32>(0.0));
-            textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
-            textureStore(dst_effects, c, vec4<f32>(0.0));
-            textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
+            if (stack_extras()) {
+                textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+                textureStore(dst_effects, c, vec4<f32>(0.0));
+                textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
+            }
             return;
         }
         // Solid to start with, and no sheen or subsurface.
-        textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
-        textureStore(dst_effects, c, vec4<f32>(0.0));
-        textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
+        if (stack_extras()) {
+            textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+            textureStore(dst_effects, c, vec4<f32>(0.0));
+            textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
+        }
         // Alpha is the glow so far: none to start with.
         textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 0.0));
         textureStore(dst_mat, c, vec4<f32>(0.5, 0.0, 0.5, 1.0));
@@ -138,13 +153,15 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     var le = vec4<f32>(0.0);
     var lan = vec4<f32>(0.0, 0.5, 0.5, 0.0);
     if (p.kind == 1u) {
-        lan = textureLoad(layer_aniso, c, 0);
-        le = textureLoad(layer_effects, c, 0);
-        let lx = textureLoad(layer_extra, c, 0);
-        sx = lx.r;
-        xcov = lx.g;
-        sk = lx.b;
-        kcov = lx.a;
+        if (layer_extras()) {
+            lan = textureLoad(layer_aniso, c, 0);
+            le = textureLoad(layer_effects, c, 0);
+            let lx = textureLoad(layer_extra, c, 0);
+            sx = lx.r;
+            xcov = lx.g;
+            sk = lx.b;
+            kcov = lx.a;
+        }
         let lc = textureLoad(layer_color, c, 0);
         let lm = textureLoad(layer_mat, c, 0);
         let lv = textureLoad(layer_cov, c, 0);
@@ -180,10 +197,15 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ka = clamp(kcov * p.opacity * m, 0.0, 1.0);
     let sha = clamp(le.g * p.opacity * m, 0.0, 1.0);
     let ssa = clamp(le.a * p.opacity * m, 0.0, 1.0);
-    let bfx = textureLoad(src_effects, c, 0);
-    let bx = textureLoad(src_extra, c, 0);
+    var bfx = vec4<f32>(0.0);
+    var bx = vec4<f32>(0.0);
+    var ban = vec4<f32>(0.0);
     let ana = clamp(lan.a * p.opacity * m, 0.0, 1.0);
-    let ban = textureLoad(src_aniso, c, 0);
+    if (stack_extras()) {
+        bfx = textureLoad(src_effects, c, 0);
+        bx = textureLoad(src_extra, c, 0);
+        ban = textureLoad(src_aniso, c, 0);
+    }
 
     if (p.group != 0u) {
         // Into an empty folder: where nothing's under the layer yet it lays down as it is;
@@ -205,6 +227,9 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(dst_color, c, vec4<f32>(rgb, over.x));
         textureStore(dst_mat, c, vec4<f32>(mat, glow));
         textureStore(dst_cov, c, vec4<f32>(over.yzw, over_g));
+        if (!stack_extras()) {
+            return;
+        }
         let over_k = ka + bx.a * (1.0 - ka);
         let coat = (sk * ka + bx.b * bx.a * (1.0 - ka)) / max(over_k, 1e-5);
         textureStore(dst_extra, c, vec4<f32>(select(1.0, alpha, over_x > 0.0), over_x, coat, over_k));
@@ -223,6 +248,9 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mat = mix(bm.xyz, blend(p.mode, bm.xyz, sm), a.yzw);
     textureStore(dst_color, c, vec4<f32>(rgb, mix(bc.a, sg, ga)));
     textureStore(dst_mat, c, vec4<f32>(mat, bm.w));
+    if (!stack_extras()) {
+        return;
+    }
     // The stack keeps alpha in red and the coat in green.
     textureStore(dst_extra, c, vec4<f32>(mix(bx.r, sx, xa), mix(bx.g, sk, ka), 0.0, 0.0));
     // The stack keeps sheen in red and subsurface in green.
@@ -233,7 +261,9 @@ fn blend_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct ResolveParams {
     // How steep a height change reads in the normal map, per texel.
     normal_strength: f32,
-    _pad0: f32,
+    // 1 when the stack keeps alpha, effects and anisotropy; otherwise the maps for them are
+    // 1x1 and already hold "solid, none, none".
+    extras: f32,
     _pad1: f32,
     _pad2: f32,
 };
@@ -301,12 +331,14 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Alpha carries the glow: the viewport and exports read it as emission of this colour.
     textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(col.a, 0.0, 1.0)));
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
-    let fx = textureLoad(final_extra, src_px, 0);
-    textureStore(out_extra, c, vec4<f32>(clamp(fx.r, 0.0, 1.0), clamp(fx.g, 0.0, 1.0), 0.0, 1.0));
-    let fe = textureLoad(final_effects, src_px, 0);
-    textureStore(out_effects, c, vec4<f32>(clamp(fe.r, 0.0, 1.0), clamp(fe.g, 0.0, 1.0), 0.0, 1.0));
-    let fa = textureLoad(final_aniso, src_px, 0);
-    textureStore(out_aniso, c, vec4<f32>(clamp(fa.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    if (r.extras > 0.5) {
+        let fx = textureLoad(final_extra, src_px, 0);
+        textureStore(out_extra, c, vec4<f32>(clamp(fx.r, 0.0, 1.0), clamp(fx.g, 0.0, 1.0), 0.0, 1.0));
+        let fe = textureLoad(final_effects, src_px, 0);
+        textureStore(out_effects, c, vec4<f32>(clamp(fe.r, 0.0, 1.0), clamp(fe.g, 0.0, 1.0), 0.0, 1.0));
+        let fa = textureLoad(final_aniso, src_px, 0);
+        textureStore(out_aniso, c, vec4<f32>(clamp(fa.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    }
 
     // Tangent-space normal, OpenGL convention (+Y points to the top of the image, as Godot
     // and Blender expect). Image rows run down, so the Y gradient flips sign.

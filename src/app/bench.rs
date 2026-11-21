@@ -43,6 +43,8 @@ enum Step {
     Save,
     Export,
     Memory,
+    /// New paint layers on the set being painted until it has this many.
+    PaintLayers(usize),
 }
 
 impl Step {
@@ -57,6 +59,7 @@ impl Step {
             Step::Save => "save_project",
             Step::Export => "export_godot",
             Step::Memory => "memory_mb",
+            Step::PaintLayers(_) => "paint_layers",
         }
     }
 }
@@ -109,6 +112,7 @@ impl Bench {
             Run { name: "material_age_old", cmd: Cmd::MaterialAge(2) },
             Run { name: "material_wear_worn", cmd: Cmd::MaterialWear(2) },
             Run { name: "texture_size_4k", cmd: Cmd::TextureSize(3) },
+            PaintLayers(8),
             Paint { name: "paint_4k", size: 64.0 },
             Paint { name: "paint_4k_big_brush", size: 400.0 },
             View { name: "view_turning_4k_layers", orbit: true },
@@ -171,6 +175,10 @@ impl Bench {
         self.last_tick = Instant::now();
         if self.frames > 0 {
             self.longest = self.longest.max(gap);
+            // A frame past 60 fps's budget: say where, so a hitch can be found.
+            if gap > 16.7 {
+                log::info!("bench: slow frame in {} at frame {}: {gap:.1} ms ({})", self.steps.front().map_or("", |s| s.name()), self.frames, app.stats.last_parts());
+            }
         }
         if self.first_frame {
             self.first_frame = false;
@@ -392,14 +400,41 @@ impl Bench {
                     self.next(app);
                 }
             }
+            Step::PaintLayers(n) => {
+                let n = *n;
+                let paint_layers = |app: &UmberApp| app.sets.get(app.active_set).map_or(0, |s| s.layers.iter().filter(|l| l.pixels.is_some()).count());
+                if paint_layers(app) < n && self.frames < 100 {
+                    app.run(Cmd::NewPaintLayer);
+                    return true;
+                }
+                self.report.insert("paint_layers".into(), json!({ "paint_layers": paint_layers(app) }));
+                self.next(app);
+            }
             Step::Memory => {
                 let m = app.memory();
                 let mb = |b: u64| (b as f64 / 1048576.0).round();
                 self.report.insert(
                     "memory_mb".into(),
-                    json!({ "layers": mb(m.layers), "maps": mb(m.maps), "undo": mb(m.undo), "process_rss": rss_mb(), "process_peak_rss": peak_rss_mb(), "vram": vram(app).0 }),
+                    json!({ "layers": mb(m.layers), "maps": mb(m.maps), "undo": mb(m.undo), "undo_ram": mb(m.undo_ram), "process_rss": rss_mb(), "process_peak_rss": peak_rss_mb(), "vram": vram(app).0 }),
                 );
                 self.report.insert("vram_by_label_mb".into(), vram(app).1);
+                if let Some(r) = app.rs.device.generate_allocator_report() {
+                    self.report.insert("vram_reserved_mb".into(), json!((r.total_reserved_bytes >> 20) as f64));
+                    // Blocks with room to spare: what's reserved but not used, and what's in them.
+                    let mut slack: Vec<(u64, String)> = r
+                        .blocks
+                        .iter()
+                        .map(|b| {
+                            let used: u64 = r.allocations[b.allocations.clone()].iter().map(|a| a.size).sum();
+                            let names: std::collections::BTreeSet<&str> = r.allocations[b.allocations.clone()].iter().map(|a| a.name.as_str()).collect();
+                            (b.size - used, format!("{} MB block: {}", b.size >> 20, names.into_iter().collect::<Vec<_>>().join(", ")))
+                        })
+                        .filter(|(free, _)| *free > 4 << 20)
+                        .collect();
+                    slack.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
+                    let slack: Map<String, Value> = slack.into_iter().take(12).enumerate().map(|(i, (f, what))| (format!("{i:02} {what}"), json!((f >> 20) as f64))).collect();
+                    self.report.insert("vram_slack_mb".into(), Value::Object(slack));
+                }
                 self.next(app);
             }
         }

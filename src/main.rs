@@ -56,6 +56,11 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
             let mut desc = base(adapter);
             desc.required_features |= stats::wanted_features(adapter);
             texset::raise_limits(adapter, &mut desc.required_limits);
+            // Small memory blocks. Layers (64 to 128 MB each at 4K) get memory of their own,
+            // and the many small things (egui's buffers, brush textures, SSAO) share blocks
+            // that big ones would leave mostly empty: 4 to 16 MB blocks waste about 600 MB less
+            // than wgpu's default 128 to 256 MB.
+            desc.memory_hints = eframe::wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) };
             desc
         });
     }

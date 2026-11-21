@@ -204,7 +204,9 @@ pub struct DrawCounts {
 pub struct Memory {
     pub layers: u64,
     pub maps: u64,
+    /// Undo steps: what they hold in video memory, and their painted tiles in main memory.
     pub undo: u64,
+    pub undo_ram: u64,
 }
 
 /// GPU memory a texture takes, with every mip level (block-compressed and depth formats
@@ -303,6 +305,14 @@ impl Stats {
 
     /// The frames since [`Stats::clear`] (up to the last few hundred) as numbers: wall time
     /// between frames (mean, 95th percentile, worst), CPU, and each named CPU and GPU part.
+    /// The latest frame's CPU and GPU time by part, in one line (for the benchmark's log).
+    pub fn last_parts(&self) -> String {
+        let mut out: Vec<String> = self.cpu.iter().map(|(n, q)| format!("{n} {:.1}", q.back().copied().unwrap_or(0.0))).collect();
+        out.push(format!("whole {:.1}", self.whole_cpu.back().copied().unwrap_or(0.0)));
+        out.extend(self.gpu.iter().map(|(n, q)| format!("gpu {n} {:.1}", q.back().copied().unwrap_or(0.0))));
+        out.join(", ")
+    }
+
     pub fn summary(&self) -> serde_json::Value {
         let mut sorted: Vec<f32> = self.frames.iter().copied().collect();
         sorted.sort_by(f32::total_cmp);
@@ -432,6 +442,7 @@ impl Stats {
         row(ui, "Layers", &bytes(self.memory.layers));
         row(ui, "Material maps", &bytes(self.memory.maps));
         row(ui, "Undo history", &bytes(self.memory.undo));
+        row(ui, "Undo tiles (main memory)", &bytes(self.memory.undo_ram));
 
         ui.add_space(6.0);
         ui.label(egui::RichText::new(&self.adapter).font(theme::mono(11.0)).color(pal().text_3));

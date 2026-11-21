@@ -219,9 +219,7 @@ pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: 
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
-    let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
-    let (_, effects) = texset::read_level(device, queue, set.effects_texture(), level, 4);
-    let (_, aniso) = texset::read_level(device, queue, set.aniso_texture(), level, 4);
+    let [extra, effects, aniso] = set.read_extras(device, queue, level);
     Raw { size, color, mat, normal, extra, effects, aniso }
 }
 

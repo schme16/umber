@@ -380,7 +380,7 @@ impl Readback {
         match self.encoding {
             Encoding::Rgba8Png => png(&mut out, &data, self.size, image::ExtendedColorType::Rgba8)?,
             Encoding::RedPng => {
-                let red: Vec<u8> = data.chunks_exact(4).map(|p| p[0]).collect();
+                let red: Vec<u8> = if self.bpp == 1 { data } else { data.chunks_exact(4).map(|p| p[0]).collect() };
                 png(&mut out, &red, self.size, image::ExtendedColorType::L8)?;
             }
             Encoding::Raw => {
@@ -418,16 +418,14 @@ impl Snapshot {
             for (l, layer) in set.layers.iter().enumerate() {
                 let dir = format!("sets/{s}/{l}");
                 if let Some(px) = &layer.pixels {
-                    let [(colour, cb), (mat, mb), (cov, vb), (extra, xb), (effects, eb), (aniso, ab)] = px.textures();
-                    textures.push(Readback::start(device, &mut enc, colour, cb, format!("{dir}/colour.png"), Encoding::Rgba8Png));
-                    textures.push(Readback::start(device, &mut enc, mat, mb, format!("{dir}/material.rgba16f"), Encoding::Raw));
-                    textures.push(Readback::start(device, &mut enc, cov, vb, format!("{dir}/coverage.png"), Encoding::Rgba8Png));
-                    textures.push(Readback::start(device, &mut enc, extra, xb, format!("{dir}/alpha.png"), Encoding::Rgba8Png));
-                    textures.push(Readback::start(device, &mut enc, effects, eb, format!("{dir}/effects.png"), Encoding::Rgba8Png));
-                    textures.push(Readback::start(device, &mut enc, aniso, ab, format!("{dir}/anisotropy.png"), Encoding::Rgba8Png));
+                    let names = ["colour.png", "material.rgba16f", "coverage.png", "alpha.png", "effects.png", "anisotropy.png"];
+                    for ((tex, bpp), name) in px.textures().into_iter().zip(names) {
+                        let encoding = if bpp == 8 { Encoding::Raw } else { Encoding::Rgba8Png };
+                        textures.push(Readback::start(device, &mut enc, tex, bpp, format!("{dir}/{name}"), encoding));
+                    }
                 }
                 if let Some(mask) = &layer.mask {
-                    textures.push(Readback::start(device, &mut enc, &mask.texture, 4, format!("{dir}/mask.png"), Encoding::RedPng));
+                    textures.push(Readback::start(device, &mut enc, &mask.texture, 1, format!("{dir}/mask.png"), Encoding::RedPng));
                 }
                 layers.push(layer_info(layer));
             }
@@ -936,8 +934,8 @@ mod tests {
         assert!(mat_back == material, "material changed");
         assert_eq!(f16_to_f32(mat_back[8 * 500], mat_back[8 * 500 + 1]), half::f16::from_f32(500.0 / 999.0).to_f32());
         assert!(read_level(&device, &queue, &px.cov, 0, 4).1 == coverage, "coverage changed");
-        assert!(read_level(&device, &queue, &px.extra, 0, 4).1 == alpha, "alpha changed");
-        let mask_back = read_level(&device, &queue, &l.mask.as_ref().unwrap().texture, 0, 4).1;
+        assert!(read_level(&device, &queue, &px.extras().expect("alpha was painted").extra, 0, 4).1 == alpha, "alpha changed");
+        let mask_back = l.mask.as_ref().unwrap().read_rgba(&device, &queue).1;
         assert!(mask_back.chunks_exact(4).zip(mask.chunks_exact(4)).all(|(a, b)| a[0] == b[0]), "mask changed");
     }
 

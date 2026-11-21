@@ -66,13 +66,11 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
-    let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
+    let [extra, effects, aniso_raw] = set.read_extras(device, queue, level);
     let cutout = extra.chunks_exact(4).any(|p| p[0] < 250);
     let coat = extra.chunks_exact(4).any(|p| p[1] > 2).then(|| extra.chunks_exact(4).flat_map(|p| [p[1], 242, 0]).collect());
-    let (_, effects) = texset::read_level(device, queue, set.effects_texture(), level, 4);
     let sheen = effects.chunks_exact(4).any(|p| p[0] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[0], 128, 0]).collect());
     let subsurface = effects.chunks_exact(4).any(|p| p[1] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[1]; 3]).collect());
-    let (_, aniso_raw) = texset::read_level(device, queue, set.aniso_texture(), level, 4);
     let aniso = aniso_raw.chunks_exact(4).any(|p| p[0] > 2).then(|| {
         aniso_raw
             .chunks_exact(4)

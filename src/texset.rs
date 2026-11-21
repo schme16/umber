@@ -42,6 +42,9 @@ pub const SIZES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
 pub const TILE: u32 = 256;
 
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Alpha, effects and anisotropy build up in 8 bits: the layers and maps they come from and
+/// go to are 8 bits too.
+const ACCUM_EXTRAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const COV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -70,7 +73,8 @@ pub fn raise_limits(adapter: &wgpu::Adapter, limits: &mut wgpu::Limits) {
     limits.max_color_attachment_bytes_per_sample = limits.max_color_attachment_bytes_per_sample.max(has.max_color_attachment_bytes_per_sample);
     limits.max_storage_textures_per_shader_stage = limits.max_storage_textures_per_shader_stage.max(has.max_storage_textures_per_shader_stage);
 }
-pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Layer masks and selections: one channel, grey.
+pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// "No island texel near here" in the padding map.
 const NO_SEED: u32 = u32::MAX;
 /// A full 0 to 1 height step across one texel, scaled so a ramp over ~1 % of a 2048 map
@@ -166,6 +170,17 @@ pub struct PaintPixels {
     pub color: wgpu::Texture,
     pub mat: wgpu::Texture,
     pub cov: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    mat_view: wgpu::TextureView,
+    cov_view: wgpu::TextureView,
+    /// Alpha, clear coat, sheen, subsurface and anisotropy: made the first time a stroke
+    /// paints one of them, since most layers never do (and they'd take 192 MB a layer at 4K).
+    /// Shared with the stroke painting the layer, which may be the one to make them.
+    extras: Rc<std::cell::OnceCell<Extras>>,
+}
+
+/// A paint layer's further channels (see [`PaintPixels::extras`]).
+pub struct Extras {
     /// Alpha in red (0 see-through, 1 solid), its coverage in green; clear coat and its
     /// coverage in blue and alpha.
     pub extra: wgpu::Texture,
@@ -173,18 +188,40 @@ pub struct PaintPixels {
     pub effects: wgpu::Texture,
     /// Anisotropy, its grain's direction (doubled angle, cosine and sine), its coverage.
     pub aniso: wgpu::Texture,
-    color_view: wgpu::TextureView,
-    mat_view: wgpu::TextureView,
-    cov_view: wgpu::TextureView,
     extra_view: wgpu::TextureView,
     effects_view: wgpu::TextureView,
     aniso_view: wgpu::TextureView,
 }
 
+impl Extras {
+    /// Empty: nothing painted, so nothing covered.
+    pub fn new(device: &wgpu::Device, size: u32) -> Self {
+        let extra = layer_texture(device, "layer alpha", EXTRA_FORMAT, size);
+        let effects = layer_texture(device, "layer effects", EFFECTS_FORMAT, size);
+        let aniso = layer_texture(device, "layer anisotropy", ANISO_FORMAT, size);
+        Self {
+            extra_view: extra.create_view(&Default::default()),
+            effects_view: effects.create_view(&Default::default()),
+            aniso_view: aniso.create_view(&Default::default()),
+            extra,
+            effects,
+            aniso,
+        }
+    }
+
+    /// The textures with their bytes per texel.
+    pub fn textures(&self) -> [(&wgpu::Texture, u32); 3] {
+        [(&self.extra, 4), (&self.effects, 4), (&self.aniso, 4)]
+    }
+}
+
+/// A paint layer's further channels, made when first painted (see [`PaintPixels::extras`]).
+pub type ExtrasCell = Rc<std::cell::OnceCell<Extras>>;
+
 impl PaintPixels {
     /// GPU memory the layer's textures take.
     pub fn bytes(&self) -> u64 {
-        [&self.color, &self.mat, &self.cov, &self.extra, &self.effects, &self.aniso].into_iter().map(crate::stats::texture_bytes).sum()
+        self.textures().into_iter().map(|(t, _)| crate::stats::texture_bytes(t)).sum()
     }
 
     /// A fully transparent layer.
@@ -193,23 +230,25 @@ impl PaintPixels {
         let color = make("layer colour", COLOR_FORMAT);
         let mat = make("layer material", MAT_FORMAT);
         let cov = make("layer coverage", COV_FORMAT);
-        let extra = make("layer alpha", EXTRA_FORMAT);
-        let effects = make("layer effects", EFFECTS_FORMAT);
-        let aniso = make("layer anisotropy", ANISO_FORMAT);
         Self {
             color_view: color.create_view(&Default::default()),
             mat_view: mat.create_view(&Default::default()),
             cov_view: cov.create_view(&Default::default()),
-            extra_view: extra.create_view(&Default::default()),
-            effects_view: effects.create_view(&Default::default()),
-            aniso_view: aniso.create_view(&Default::default()),
             color,
             mat,
             cov,
-            extra,
-            effects,
-            aniso,
+            extras: Default::default(),
         }
+    }
+
+    /// An empty layer at `size` with the same textures as this one (so its pixels can be
+    /// copied or resampled across, texture for texture).
+    pub fn like(&self, device: &wgpu::Device, size: u32) -> Self {
+        let out = Self::new(device, size);
+        if self.extras().is_some() {
+            out.ensure_extras(device);
+        }
+        out
     }
 
     /// Texels along each side.
@@ -217,19 +256,42 @@ impl PaintPixels {
         self.color.width()
     }
 
-    /// A layer with these pixels: colour, material, coverage and alpha, tightly packed at
-    /// `size`.
+    /// The further channels, if anything has painted them.
+    pub fn extras(&self) -> Option<&Extras> {
+        self.extras.get()
+    }
+
+    /// The further channels, made (empty) if they weren't yet.
+    pub fn ensure_extras(&self, device: &wgpu::Device) -> &Extras {
+        self.extras.get_or_init(|| Extras::new(device, self.size()))
+    }
+
+    /// The cell holding the further channels, for a stroke that may make them.
+    pub fn extras_cell(&self) -> ExtrasCell {
+        self.extras.clone()
+    }
+
+    /// A layer with these pixels: colour, material, coverage, alpha, effects and anisotropy,
+    /// tightly packed at `size`. The last three are only made when something's painted there.
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 6]) -> Self {
         let pixels = Self::new(device, size);
+        if data[3..].iter().any(|d| d.iter().any(|&b| b != 0)) {
+            pixels.ensure_extras(device);
+        }
         for ((tex, bpp), bytes) in pixels.textures().into_iter().zip(data) {
             write_full(queue, tex, bytes, bpp);
         }
         pixels
     }
 
-    /// The textures with their bytes per texel, in a fixed order.
-    pub fn textures(&self) -> [(&wgpu::Texture, u32); 6] {
-        [(&self.color, 4), (&self.mat, 8), (&self.cov, 4), (&self.extra, 4), (&self.effects, 4), (&self.aniso, 4)]
+    /// The textures with their bytes per texel, in a fixed order: colour, material and
+    /// coverage, then alpha, effects and anisotropy if the layer has them.
+    pub fn textures(&self) -> Vec<(&wgpu::Texture, u32)> {
+        let mut out = vec![(&self.color, 4), (&self.mat, 8), (&self.cov, 4)];
+        if let Some(x) = self.extras() {
+            out.extend(x.textures());
+        }
+        out
     }
 
     /// The same, as owned handles (for undo snapshots and strokes).
@@ -251,14 +313,14 @@ impl Mask {
 
     pub fn white(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> Self {
         let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
-        write_full(queue, &texture, &vec![255u8; (size * size * 4) as usize], 4);
+        write_full(queue, &texture, &vec![255u8; (size * size) as usize], 1);
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
     /// All black: for a selection being drawn, which starts with nothing.
     pub fn black(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> Self {
         let texture = layer_texture(device, "selection shape", MASK_FORMAT, size);
-        write_full(queue, &texture, &[0, 0, 0, 255].repeat((size * size) as usize), 4);
+        write_full(queue, &texture, &vec![0u8; (size * size) as usize], 1);
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
@@ -270,8 +332,15 @@ impl Mask {
     /// A mask from RGBA8 texels, `size` square (only red counts).
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, rgba: &[u8]) -> Self {
         let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
-        write_full(queue, &texture, rgba, 4);
+        let red: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+        write_full(queue, &texture, &red, 1);
         Self { view: texture.create_view(&Default::default()), texture }
+    }
+
+    /// The grey read back, as RGBA8 texels (grey, grey, grey, opaque). Returns the width.
+    pub fn read_rgba(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> (u32, Vec<u8>) {
+        let (size, red) = read_level(device, queue, &self.texture, 0, 1);
+        (size, red.into_iter().flat_map(|r| [r, r, r, 255]).collect())
     }
 }
 
@@ -449,7 +518,7 @@ impl Layer {
         let mut copy = self.clone();
         copy.name = format!("{} copy", self.name);
         if let Some(src) = &self.pixels {
-            let dst = PaintPixels::new(device, src.size());
+            let dst = src.like(device, src.size());
             let mut enc = device.create_command_encoder(&Default::default());
             for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                 enc.copy_texture_to_texture(s.as_image_copy(), d.as_image_copy(), s.size());
@@ -589,6 +658,8 @@ pub struct TextureSet {
     pub baked_ao: bool,
     composited: Option<Vec<Layer>>,
     outputs: Outputs,
+    /// Changes whenever the maps are made again (see [`TextureSet::outputs_id`]).
+    outputs_id: u64,
     /// For every texel, the nearest texel the mesh's UVs cover (packed x | y << 16), so the
     /// maps can be padded past island edges. `None` until [`Compositor::set_islands`] runs.
     padding: Option<wgpu::TextureView>,
@@ -622,13 +693,42 @@ struct Outputs {
     aniso_level0: wgpu::TextureView,
     /// Downsample passes: pipeline index, bind group, destination size.
     mip_passes: Vec<(usize, wgpu::BindGroup, u32)>,
+    /// Alpha, effects and anisotropy are maps of their own, not the 1x1 stand-ins.
+    extras: bool,
+}
+
+/// Names each set of maps made, so what binds them knows when they've been made again.
+fn next_outputs_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl TextureSet {
     /// GPU memory the composited maps take, with their mips.
     pub fn map_bytes(&self) -> u64 {
         let o = &self.outputs;
-        [&o.color, &o.mat, &o.normal, &o.extra, &o.effects, &o.aniso].into_iter().map(crate::stats::texture_bytes).sum()
+        let extras = if o.extras { [&o.extra, &o.effects, &o.aniso].into_iter().map(crate::stats::texture_bytes).sum() } else { 0 };
+        [&o.color, &o.mat, &o.normal].into_iter().map(crate::stats::texture_bytes).sum::<u64>() + extras
+    }
+
+    /// Changes whenever the set's maps are made again (when alpha, effects or anisotropy are
+    /// first painted, or the last layer with them goes), so bind groups know to follow.
+    pub fn outputs_id(&self) -> u64 {
+        self.outputs_id
+    }
+
+    /// The alpha, effects and anisotropy maps' texels at mip `level`, RGBA8: read back, or
+    /// filled with "solid, none, none" when nothing paints them.
+    pub fn read_extras(&self, device: &wgpu::Device, queue: &wgpu::Queue, level: u32) -> [Vec<u8>; 3] {
+        let o = &self.outputs;
+        [&o.extra, &o.effects, &o.aniso].map(|t| {
+            if o.extras {
+                read_level(device, queue, t, level, 4).1
+            } else {
+                let n = (self.size >> level).max(1) as usize;
+                read_level(device, queue, t, 0, 4).1.repeat(n * n)
+            }
+        })
     }
 
     pub fn selected_layer(&self) -> Option<&Layer> {
@@ -653,27 +753,14 @@ impl TextureSet {
         &self.outputs.extra_view
     }
 
-    /// The alpha map, for reading back.
-    pub fn extra_texture(&self) -> &wgpu::Texture {
-        &self.outputs.extra
-    }
-
     /// Sheen (red) and subsurface (green), all mips.
     pub fn effects_view(&self) -> &wgpu::TextureView {
         &self.outputs.effects_view
     }
 
-    pub fn effects_texture(&self) -> &wgpu::Texture {
-        &self.outputs.effects
-    }
-
     /// Anisotropy (red) and its grain's direction as a doubled angle (green, blue), all mips.
     pub fn aniso_view(&self) -> &wgpu::TextureView {
         &self.outputs.aniso_view
-    }
-
-    pub fn aniso_texture(&self) -> &wgpu::Texture {
-        &self.outputs.aniso
     }
 
     /// Colour (sRGB bytes), material (rough, metal, height, AO as half floats) and normal.
@@ -734,7 +821,9 @@ struct LayerParams {
     folder_mask_invert: u32,
     /// Building a folder that blends as one.
     group: u32,
-    _pad: [u32; 2],
+    /// 1: the layer has alpha, effects and anisotropy textures; 2: the stack keeps them.
+    extras: u32,
+    _pad: u32,
 }
 
 const PARAM_STRIDE: u64 = 256;
@@ -746,21 +835,31 @@ struct Kept {
     set: usize,
     steps: usize,
     layer: Option<usize>,
+    /// Whether the stack kept alpha, effects and anisotropy.
+    extras: bool,
 }
+
+type View = wgpu::TextureView;
 
 pub struct Compositor {
     blend: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
     /// sRGB colour, linear float, normal.
     mips: [wgpu::ComputePipeline; 4],
-    /// Ping-pong targets for flattening, one pair for each set size in use.
-    accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
+    /// Ping-pong targets for flattening, one pair for each set size in use: colour and material.
+    accum: std::collections::HashMap<u32, [(View, View); 2]>,
+    /// And alpha, effects and anisotropy, only while a stack at that size has a layer with them.
+    accum_extras: std::collections::HashMap<u32, [(View, View, View); 2]>,
+    /// Stand-ins written instead when no layer has them.
+    no_extras_write: [View; 3],
+    /// Alpha, effects and anisotropy maps for a set with none painted: 1x1, solid and none.
+    neutral: [wgpu::Texture; 3],
     /// For each size, what the accumulators hold from the last composite (see `only_top`).
     kept: std::collections::HashMap<u32, Kept>,
     /// Whether the last composite blended only the top layer.
     pub only_top: bool,
     /// For folders that blend as one: colour, material and coverage, a pair per set size.
-    group_accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
+    group_accum: std::collections::HashMap<u32, [(View, View, View, View, View, View); 2]>,
     /// Stand-ins for the coverage a folder being built reads and writes.
     no_cov_read: wgpu::TextureView,
     no_cov_write: wgpu::TextureView,
@@ -776,8 +875,8 @@ pub struct Compositor {
     no_height: wgpu::TextureView,
     islands: wgpu::RenderPipeline,
     jump: wgpu::ComputePipeline,
-    /// Paint transfer to new UVs: 8-bit targets, then float.
-    transfer: [wgpu::RenderPipeline; 2],
+    /// Paint transfer to new UVs: 8-bit targets, float, then masks.
+    transfer: [wgpu::RenderPipeline; 3],
 }
 
 impl Compositor {
@@ -812,13 +911,19 @@ impl Compositor {
             write_full(queue, &t, bytes, bytes.len() as u32);
             t.create_view(&Default::default())
         };
-        let white = tiny("white mask", MASK_FORMAT, &[255; 4]);
+        let white = tiny("white mask", MASK_FORMAT, &[255]);
         let empty_color = tiny("empty colour", COLOR_FORMAT, &[0; 4]);
         let empty_mat = tiny("empty mat", MAT_FORMAT, &[0; 8]);
         let no_padding = tiny("no padding", wgpu::TextureFormat::R32Uint, &NO_SEED.to_le_bytes());
-        let no_ao = tiny("no baked occlusion", MASK_FORMAT, &[255; 4]);
+        let no_ao = tiny("no baked occlusion", MASK_FORMAT, &[255]);
         let no_normal = tiny("no baked normal", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
-        let no_height = tiny("no baked height", MASK_FORMAT, &[128; 4]);
+        let no_height = tiny("no baked height", MASK_FORMAT, &[128]);
+        let no_extras_write = ["no alpha", "no effects", "no anisotropy"].map(|l| layer_texture(device, l, ACCUM_EXTRAS_FORMAT, 1).create_view(&Default::default()));
+        let neutral = [("set alpha", [255, 0, 0, 255]), ("set effects", [0, 0, 0, 255]), ("set anisotropy", [0, 128, 128, 255])].map(|(l, texel)| {
+            let t = layer_texture(device, l, EXTRA_FORMAT, 1);
+            write_full(queue, &t, &texel, 4);
+            t
+        });
 
         let padding = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("padding"),
@@ -863,7 +968,7 @@ impl Compositor {
             label: Some("transfer"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transfer.wgsl").into()),
         });
-        let transfer = [COLOR_FORMAT, MAT_FORMAT].map(|format| {
+        let transfer = [COLOR_FORMAT, MAT_FORMAT, MASK_FORMAT].map(|format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("paint transfer"),
                 layout: None,
@@ -906,6 +1011,9 @@ impl Compositor {
             resolve,
             mips,
             accum: Default::default(),
+            accum_extras: Default::default(),
+            no_extras_write,
+            neutral,
             kept: Default::default(),
             only_top: false,
             group_accum: Default::default(),
@@ -973,14 +1081,17 @@ impl Compositor {
             bakes: None,
             baked_ao: true,
             composited: None,
-            outputs: self.outputs(device, size),
+            outputs: self.outputs(device, size, false),
+            outputs_id: next_outputs_id(),
             padding: None,
             padding_texture: None,
             padding_cpu: Default::default(),
         }
     }
 
-    fn outputs(&self, device: &wgpu::Device, size: u32) -> Outputs {
+    /// A set's maps. Without `extras` (no layer paints alpha, effects or anisotropy) those
+    /// three are the shared 1x1 stand-ins.
+    fn outputs(&self, device: &wgpu::Device, size: u32, extras: bool) -> Outputs {
         let levels = 32 - size.leading_zeros();
         let make = |label, format, view_formats: &'static [wgpu::TextureFormat]| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -999,16 +1110,18 @@ impl Compositor {
         let color = make("set colour", COLOR_FORMAT, &[wgpu::TextureFormat::Rgba8UnormSrgb]);
         let mat = make("set material", MAT_FORMAT, &[]);
         let normal = make("set normal", COLOR_FORMAT, &[]);
-        let extra = make("set alpha", EXTRA_FORMAT, &[]);
-        let effects = make("set effects", EFFECTS_FORMAT, &[]);
-        let aniso = make("set anisotropy", ANISO_FORMAT, &[]);
+        let [extra, effects, aniso] = if extras {
+            [make("set alpha", EXTRA_FORMAT, &[]), make("set effects", EFFECTS_FORMAT, &[]), make("set anisotropy", ANISO_FORMAT, &[])]
+        } else {
+            self.neutral.clone()
+        };
         let level = |t: &wgpu::Texture, l: u32| {
             t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() })
         };
 
         let mut mip_passes = Vec::new();
         for (kind, tex) in [(0usize, &color), (1, &mat), (2, &normal), (3, &extra), (3, &effects), (3, &aniso)] {
-            for l in 1..levels {
+            for l in 1..tex.mip_level_count() {
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("mip"),
                     layout: &self.mips[kind].get_bind_group_layout(0),
@@ -1040,6 +1153,7 @@ impl Compositor {
             effects_level0: level(&effects, 0),
             aniso_level0: level(&aniso, 0),
             mip_passes,
+            extras,
             color,
             mat,
             normal,
@@ -1162,7 +1276,11 @@ impl Compositor {
     ) -> Vec<Layer> {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("paint transfer") });
         let mut copy = |src: &wgpu::Texture, dst: &wgpu::Texture| {
-            let pipeline = &self.transfer[usize::from(src.format() == MAT_FORMAT)];
+            let pipeline = &self.transfer[match src.format() {
+                MAT_FORMAT => 1,
+                MASK_FORMAT => 2,
+                _ => 0,
+            }];
             let src_view = src.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("transfer source"),
@@ -1197,7 +1315,7 @@ impl Compositor {
             .map(|layer| {
                 let mut out = layer.clone();
                 if let Some(src) = &layer.pixels {
-                    let dst = PaintPixels::new(device, set.size);
+                    let dst = src.like(device, set.size);
                     for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                         copy(s, d);
                     }
@@ -1213,6 +1331,19 @@ impl Compositor {
             .collect();
         queue.submit([enc.finish()]);
         moved
+    }
+
+    /// Let go of the accumulators for set sizes no longer in use (after changing the texture
+    /// size, the old size's are 640 MB at 4K).
+    pub fn keep_sizes(&mut self, sizes: impl Iterator<Item = u32>) {
+        let sizes: Vec<u32> = sizes.collect();
+        if self.accum.keys().chain(self.group_accum.keys()).all(|k| sizes.contains(k)) {
+            return;
+        }
+        self.accum.retain(|k, _| sizes.contains(k));
+        self.accum_extras.retain(|k, _| sizes.contains(k));
+        self.group_accum.retain(|k, _| sizes.contains(k));
+        self.kept.retain(|k, _| sizes.contains(k));
     }
 
     /// Flatten the set's stack into its maps if anything changed since last time.
@@ -1262,16 +1393,26 @@ impl Compositor {
             Some(Step::Layer(l, _, false)) => set.layers.iter().position(|x| std::ptr::eq(x, *l)),
             _ => None,
         };
+        // Whether any layer shown has alpha, effects or anisotropy: if not, the stack doesn't
+        // keep them, and the set's maps for them are 1x1 stand-ins.
+        let stack_extras = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.pixels.as_ref().is_some_and(|p| p.extras().is_some())));
+        if set.outputs.extras != stack_extras {
+            set.outputs = self.outputs(device, set.size, stack_extras);
+            set.outputs_id = next_outputs_id();
+        }
         // While a stroke paints that layer and nothing else changed, the stack under it is
         // still whole in the other accumulator from last time, so only the top is blended again.
         let only_top = set.dirty
             && set.painted.is_some()
             && set.painted == top_layer
             && set.composited.as_ref().is_some_and(|c| same_stack(c, &set.layers))
-            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.layer == top_layer);
+            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.layer == top_layer && k.extras == stack_extras);
         self.only_top = only_top;
+        let stack_bit = if stack_extras { 2 } else { 0 };
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool| {
+            let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
             let mut p = LayerParams {
+                extras: stack_bit | has as u32,
                 mode: layer.blend as u32,
                 kind: 1,
                 opacity: (layer.opacity * folder.map_or(1.0, |f| f.opacity)).clamp(0.0, 1.0),
@@ -1294,11 +1435,11 @@ impl Compositor {
         let params: Vec<LayerParams> = steps
             .iter()
             .map(|st| match st {
-                Step::Clear(group) => LayerParams { group: *group as u32, ..Default::default() },
+                Step::Clear(group) => LayerParams { group: *group as u32, extras: stack_bit, ..Default::default() },
                 Step::Layer(l, f, group) => layer_params(l, *f, *group),
                 // The folder built, laid on like one layer, with the folder's own colour
-                // adjustments over all of it.
-                Step::Folder(f) => layer_params(f, None, false),
+                // adjustments over all of it (and its alpha, effects and anisotropy, if kept).
+                Step::Folder(f) => LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false) },
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -1311,24 +1452,34 @@ impl Compositor {
             bytes[at..at + size_of::<LayerParams>()].copy_from_slice(bytemuck::bytes_of(p));
         }
         queue.write_buffer(&self.params, 0, &bytes);
-        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), 0.0, 0.0, 0.0]));
+        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), stack_extras as u32 as f32, 0.0, 0.0]));
         let size = set.size;
         let accum = self.accum.entry(size).or_insert_with(|| {
             let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
-            [
-                (make("accum colour a"), make("accum mat a"), make("accum alpha a"), make("accum effects a"), make("accum aniso a")),
-                (make("accum colour b"), make("accum mat b"), make("accum alpha b"), make("accum effects b"), make("accum aniso b")),
-            ]
+            [(make("accum colour a"), make("accum mat a")), (make("accum colour b"), make("accum mat b"))]
         });
         let accum = &*accum;
+        if stack_extras {
+            self.accum_extras.entry(size).or_insert_with(|| {
+                let make = |label| layer_texture(device, label, ACCUM_EXTRAS_FORMAT, size).create_view(&Default::default());
+                [
+                    (make("accum alpha a"), make("accum effects a"), make("accum aniso a")),
+                    (make("accum alpha b"), make("accum effects b"), make("accum aniso b")),
+                ]
+            });
+        } else {
+            self.accum_extras.remove(&size);
+        }
+        let accum_extras = self.accum_extras.get(&size);
         // A folder's own accumulators, only made once a folder blends as one.
         let needs_group = steps.iter().any(|s| matches!(s, Step::Folder(_)));
         if needs_group {
             self.group_accum.entry(size).or_insert_with(|| {
                 let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
+                let make8 = |label| layer_texture(device, label, ACCUM_EXTRAS_FORMAT, size).create_view(&Default::default());
                 [
-                    (make("folder colour a"), make("folder mat a"), make("folder cov a"), make("folder alpha a"), make("folder effects a"), make("folder aniso a")),
-                    (make("folder colour b"), make("folder mat b"), make("folder cov b"), make("folder alpha b"), make("folder effects b"), make("folder aniso b")),
+                    (make("folder colour a"), make("folder mat a"), make("folder cov a"), make8("folder alpha a"), make8("folder effects a"), make8("folder aniso a")),
+                    (make("folder colour b"), make("folder mat b"), make("folder cov b"), make8("folder alpha b"), make8("folder effects b"), make8("folder aniso b")),
                 ]
             });
         }
@@ -1350,8 +1501,15 @@ impl Compositor {
                 ((&src.0, &src.1, &src.3, &src.4, &src.5), (&dst.0, &dst.1, &dst.3, &dst.4, &dst.5), &src.2, &dst.2)
             } else {
                 let (src, dst) = (&accum[(main_i + 1) % 2], &accum[main_i % 2]);
+                let (sx, dx) = match accum_extras {
+                    Some(x) => {
+                        let (s, d) = (&x[(main_i + 1) % 2], &x[main_i % 2]);
+                        ((&s.0, &s.1, &s.2), (&d.0, &d.1, &d.2))
+                    }
+                    None => ((&self.empty_color, &self.empty_color, &self.empty_color), (&self.no_extras_write[0], &self.no_extras_write[1], &self.no_extras_write[2])),
+                };
                 main_i += 1;
-                ((&src.0, &src.1, &src.2, &src.3, &src.4), (&dst.0, &dst.1, &dst.2, &dst.3, &dst.4), &self.no_cov_read, &self.no_cov_write)
+                ((&src.0, &src.1, sx.0, sx.1, sx.2), (&dst.0, &dst.1, dx.0, dx.1, dx.2), &self.no_cov_read, &self.no_cov_write)
             };
             // What's laid on: a layer's own textures, or the folder just built.
             let (colour, mat, cov, extra, effects, aniso, mask, folder_mask) = match st {
@@ -1362,9 +1520,9 @@ impl Compositor {
                         px.map(|p| &p.color_view).unwrap_or(&self.empty_color),
                         px.map(|p| &p.mat_view).unwrap_or(&self.empty_mat),
                         px.map(|p| &p.cov_view).unwrap_or(&self.empty_color),
-                        px.map(|p| &p.extra_view).unwrap_or(&self.empty_color),
-                        px.map(|p| &p.effects_view).unwrap_or(&self.empty_color),
-                        px.map(|p| &p.aniso_view).unwrap_or(&self.empty_color),
+                        px.and_then(|p| p.extras()).map(|x| &x.extra_view).unwrap_or(&self.empty_color),
+                        px.and_then(|p| p.extras()).map(|x| &x.effects_view).unwrap_or(&self.empty_color),
+                        px.and_then(|p| p.extras()).map(|x| &x.aniso_view).unwrap_or(&self.empty_color),
                         l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
                         f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
                     )
@@ -1412,6 +1570,13 @@ impl Compositor {
         }
 
         let last = &accum[(main_i - 1) % 2];
+        let last_extras = match accum_extras {
+            Some(x) => {
+                let l = &x[(main_i - 1) % 2];
+                (&l.0, &l.1, &l.2)
+            }
+            None => (&self.empty_color, &self.empty_color, &self.empty_color),
+        };
         let out = &set.outputs;
         let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("resolve"),
@@ -1419,11 +1584,11 @@ impl Compositor {
             entries: &[
                 wgpu::BindGroupEntry { binding: 1, resource: view(&last.0) },
                 wgpu::BindGroupEntry { binding: 2, resource: view(&last.1) },
-                wgpu::BindGroupEntry { binding: 23, resource: view(&last.2) },
+                wgpu::BindGroupEntry { binding: 23, resource: view(last_extras.0) },
                 wgpu::BindGroupEntry { binding: 24, resource: view(&out.extra_level0) },
-                wgpu::BindGroupEntry { binding: 28, resource: view(&last.3) },
+                wgpu::BindGroupEntry { binding: 28, resource: view(last_extras.1) },
                 wgpu::BindGroupEntry { binding: 29, resource: view(&out.effects_level0) },
-                wgpu::BindGroupEntry { binding: 33, resource: view(&last.4) },
+                wgpu::BindGroupEntry { binding: 33, resource: view(last_extras.2) },
                 wgpu::BindGroupEntry { binding: 34, resource: view(&out.aniso_level0) },
                 wgpu::BindGroupEntry { binding: 9, resource: self.resolve_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: view(&out.color_level0) },
@@ -1472,7 +1637,7 @@ impl Compositor {
         queue.submit([enc.finish()]);
 
         // The stack under the top step is still whole in the other accumulator: note whose.
-        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer };
+        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras };
         drop(steps);
         self.kept.insert(size, kept);
         set.composited = Some(set.layers.clone());
@@ -1526,8 +1691,27 @@ pub struct TileSnapshot {
     /// The textures the tiles belong to, with bytes per texel.
     targets: Vec<(wgpu::Texture, u32)>,
     tiles: Vec<[u32; 2]>,
-    /// One buffer per target texture, tiles packed one after another.
-    buffers: Vec<wgpu::Buffer>,
+    /// Where the saved texels are: in video memory for a frame or two, on their way out, then
+    /// in main memory.
+    saved: Saved,
+    /// Bytes of texels saved, before packing (each target's tiles one after another).
+    raw: u64,
+}
+
+/// Undo keeps its tiles in main memory, packed, so a long session's history takes no video
+/// memory. A stroke's tiles are first copied into video memory (quick to make room for), then,
+/// once there's a buffer the CPU can read (slow to make, about 0.1 ms a megabyte, so made on a
+/// worker and kept for the next stroke), into that, and read and packed on a worker. Until
+/// they're packed the step can still be undone, straight from whichever buffer they're in.
+enum Saved {
+    /// In video memory, waiting for buffers the CPU can read (coming from a worker).
+    Gpu { buffer: wgpu::Buffer, host: Option<std::sync::mpsc::Receiver<Vec<wgpu::Buffer>>> },
+    /// Copied into `chunks` (one after another), waiting for the GPU to finish: how many have.
+    Reading { pool: Pool, chunks: Vec<wgpu::Buffer>, ready: std::sync::Arc<std::sync::atomic::AtomicUsize> },
+    /// Being packed on a worker.
+    Packing(std::sync::mpsc::Receiver<Vec<Vec<u8>>>),
+    /// Each target's tiles, packed.
+    Packed(Vec<Vec<u8>>),
 }
 
 impl TileSnapshot {
@@ -1560,44 +1744,247 @@ impl TileSnapshot {
         targets: Vec<(wgpu::Texture, u32)>,
         tiles: Vec<[u32; 2]>,
     ) -> Self {
-        let buffers = sources
-            .iter()
-            .zip(&targets)
-            .map(|(tex, (_, bpp))| {
-                let (tex, bpp) = (*tex, *bpp);
-                let tile_bytes = (TILE * TILE * bpp) as u64;
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("undo tiles"),
-                    size: tile_bytes * tiles.len() as u64,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                for (k, t) in tiles.iter().enumerate() {
-                    enc.copy_texture_to_buffer(tile_copy(tex, *t), tile_buffer(&buffer, k as u64 * tile_bytes, bpp), tile_extent());
+        let raw: u64 = targets.iter().map(|(_, bpp)| (TILE * TILE * bpp) as u64 * tiles.len() as u64).sum();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("undo tiles"),
+            size: raw.max(4),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut at = 0;
+        for (tex, (_, bpp)) in sources.iter().zip(&targets) {
+            let tile_bytes = (TILE * TILE * bpp) as u64;
+            for t in &tiles {
+                enc.copy_texture_to_buffer(tile_copy(tex, *t), tile_buffer(&buffer, at, *bpp), tile_extent());
+                at += tile_bytes;
+            }
+        }
+        Self { targets, tiles, saved: Saved::Gpu { buffer, host: None }, raw }
+    }
+
+    /// Move along: get a buffer the CPU can read (kept, or made on a worker), copy the tiles
+    /// into it, hand them to a worker to pack once the GPU's done, and take them packed.
+    /// Cheap; call it every frame.
+    pub fn settle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let raw = self.raw.max(4);
+        match &mut self.saved {
+            Saved::Gpu { buffer, host } => {
+                let n = raw.div_ceil(READBACK_CHUNK) as usize;
+                let pool = READBACK_POOL.with(Pool::clone);
+                let chunks = match host {
+                    Some(rx) => match rx.try_recv() {
+                        Ok(chunks) => chunks,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            *host = None;
+                            return;
+                        }
+                    },
+                    None => {
+                        // Kept ones, and a worker makes the rest a chunk at a time (making one
+                        // holds up the GPU's queue for the moment it takes).
+                        let mut chunks = pool.lock().map(|mut kept| {
+                            let k = kept.len().saturating_sub(n);
+                            kept.split_off(k)
+                        }).unwrap_or_default();
+                        if chunks.len() < n {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let device = device.clone();
+                            std::thread::spawn(move || {
+                                while chunks.len() < n {
+                                    chunks.push(new_readback_chunk(&device));
+                                }
+                                let _ = tx.send(chunks);
+                            });
+                            *host = Some(rx);
+                            return;
+                        }
+                        chunks
+                    }
+                };
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("undo tiles out") });
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let at = i as u64 * READBACK_CHUNK;
+                    enc.copy_buffer_to_buffer(buffer, at, chunk, 0, (raw - at).min(READBACK_CHUNK));
                 }
-                buffer
-            })
-            .collect();
-        Self { targets, tiles, buffers }
+                queue.submit([enc.finish()]);
+                let ready = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let at = i as u64 * READBACK_CHUNK;
+                    let ready = ready.clone();
+                    chunk.slice(..(raw - at).min(READBACK_CHUNK)).map_async(wgpu::MapMode::Read, move |r| match r {
+                        Ok(()) => {
+                            ready.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        Err(e) => log::error!("reading undo tiles back failed: {e}"),
+                    });
+                }
+                self.saved = Saved::Reading { pool, chunks, ready };
+            }
+            Saved::Reading { pool, chunks, ready } if ready.load(std::sync::atomic::Ordering::Acquire) == chunks.len() => {
+                let (pool, chunks) = (pool.clone(), chunks.clone());
+                let lengths = self.target_lengths();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let data = read_chunks(&pool, chunks, raw);
+                    let mut at = 0;
+                    let packed = lengths
+                        .iter()
+                        .map(|n| {
+                            let part = lz4_flex::compress_prepend_size(&data[at..at + n]);
+                            at += n;
+                            part
+                        })
+                        .collect();
+                    let _ = tx.send(packed);
+                });
+                self.saved = Saved::Packing(rx);
+            }
+            Saved::Packing(rx) => {
+                if let Ok(packed) = rx.try_recv() {
+                    self.saved = Saved::Packed(packed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Bytes of each target's tiles, unpacked.
+    fn target_lengths(&self) -> Vec<usize> {
+        self.targets.iter().map(|(_, bpp)| (TILE * TILE * bpp) as usize * self.tiles.len()).collect()
+    }
+
+    /// Where the tiles are now, to copy back from: a buffer on the GPU (`Ok`), or their texels
+    /// (waiting for the GPU or the worker if they're on their way).
+    fn take(self, device: &wgpu::Device) -> Result<wgpu::Buffer, Vec<u8>> {
+        let lengths = self.target_lengths();
+        let raw = self.raw.max(4);
+        let packed = match self.saved {
+            Saved::Gpu { buffer, .. } => return Ok(buffer),
+            Saved::Reading { pool, chunks, ready } => {
+                while ready.load(std::sync::atomic::Ordering::Acquire) < chunks.len() {
+                    if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
+                        log::error!("waiting for undo tiles failed: {e}");
+                        return Err(vec![0; self.raw as usize]);
+                    }
+                }
+                let mut out = read_chunks(&pool, chunks, raw);
+                out.truncate(self.raw as usize);
+                return Err(out);
+            }
+            Saved::Packing(rx) => rx.recv().unwrap_or_default(),
+            Saved::Packed(p) => p,
+        };
+        let mut out = Vec::with_capacity(self.raw as usize);
+        for (i, n) in lengths.iter().enumerate() {
+            match packed.get(i).map(|p| lz4_flex::decompress_size_prepended(p)) {
+                Some(Ok(d)) if d.len() == *n => out.extend_from_slice(&d),
+                _ => {
+                    log::error!("unpacking undo tiles failed");
+                    out.resize(out.len() + n, 0);
+                }
+            }
+        }
+        Err(out)
     }
 
     /// Put the saved tiles back, and return a snapshot of what they replaced (for redo).
     pub fn restore(self, device: &wgpu::Device, queue: &wgpu::Queue) -> TileSnapshot {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tile restore") });
-        let sources: Vec<wgpu::Texture> = self.targets.iter().map(|(t, _)| t.clone()).collect();
-        let current = Self::encode_capture(device, &mut enc, &sources.iter().collect::<Vec<_>>(), self.targets.clone(), self.tiles.clone());
-        for ((tex, bpp), buffer) in self.targets.iter().zip(&self.buffers) {
+        let targets = self.targets.clone();
+        let tiles = self.tiles.clone();
+        let sources: Vec<wgpu::Texture> = targets.iter().map(|(t, _)| t.clone()).collect();
+        let current = Self::encode_capture(device, &mut enc, &sources.iter().collect::<Vec<_>>(), targets.clone(), tiles.clone());
+        let raw = self.raw.max(4);
+        // Copied in after the capture above, in the same submit.
+        let from = match self.take(device) {
+            Ok(buffer) => buffer,
+            Err(texels) => {
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("undo tiles back"),
+                    size: raw,
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                });
+                if let Ok(mut view) = staging.slice(..).get_mapped_range_mut() {
+                    view.slice(..texels.len()).copy_from_slice(&texels);
+                }
+                staging.unmap();
+                staging
+            }
+        };
+        let mut at = 0;
+        for (tex, bpp) in &targets {
             let tile_bytes = (TILE * TILE * bpp) as u64;
-            for (k, t) in self.tiles.iter().enumerate() {
-                enc.copy_buffer_to_texture(tile_buffer(buffer, k as u64 * tile_bytes, *bpp), tile_copy(tex, *t), tile_extent());
+            for t in &tiles {
+                enc.copy_buffer_to_texture(tile_buffer(&from, at, *bpp), tile_copy(tex, *t), tile_extent());
+                at += tile_bytes;
             }
         }
         queue.submit([enc.finish()]);
         current
     }
 
+    /// Main memory the step keeps (or will, once packed: until then, its full size).
     pub fn bytes(&self) -> u64 {
-        self.buffers.iter().map(|b| b.size()).sum()
+        match &self.saved {
+            Saved::Packed(p) => p.iter().map(|b| b.len() as u64).sum(),
+            _ => self.raw,
+        }
+    }
+}
+
+/// Buffers the CPU can read undo tiles back through, kept for the next stroke: making one
+/// costs about 0.1 ms a megabyte (15 ms for a big stroke at 4K), reusing one nothing. They
+/// live in main memory. One pool for the thread that paints (and so for its device); the
+/// workers that pack the tiles hand the buffers back to it.
+type Pool = std::sync::Arc<std::sync::Mutex<Vec<wgpu::Buffer>>>;
+
+thread_local! {
+    static READBACK_POOL: Pool = Pool::default();
+}
+
+/// The most the pool keeps.
+const READBACK_POOL_BYTES: u64 = 128 << 20;
+
+/// Readback buffers come in chunks this big, so making one never holds the GPU's queue up for
+/// long, and any kept one does for any stroke.
+const READBACK_CHUNK: u64 = 8 << 20;
+
+/// A new readback chunk. Slow: made on a worker.
+fn new_readback_chunk(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("undo tiles"),
+        size: READBACK_CHUNK,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// The first `raw` bytes of mapped `chunks`, which then go back to the pool.
+fn read_chunks(pool: &Pool, chunks: Vec<wgpu::Buffer>, raw: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw as usize);
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let n = (raw - i as u64 * READBACK_CHUNK).min(READBACK_CHUNK);
+        match chunk.slice(..n).get_mapped_range() {
+            Ok(data) => out.extend_from_slice(&data),
+            Err(e) => {
+                log::error!("reading undo tiles back failed: {e}");
+                out.resize(out.len() + n as usize, 0);
+            }
+        }
+        chunk.unmap();
+        give_back(pool, chunk);
+    }
+    out
+}
+
+/// Keep an unmapped readback chunk for another stroke, unless the pool is full.
+fn give_back(pool: &Pool, chunk: wgpu::Buffer) {
+    if let Ok(mut kept) = pool.lock()
+        && (kept.len() as u64) * READBACK_CHUNK < READBACK_POOL_BYTES
+    {
+        kept.push(chunk);
     }
 }
 
@@ -1637,6 +2024,9 @@ fn view(v: &wgpu::TextureView) -> wgpu::BindingResource<'_> {
 }
 
 fn layer_texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, size: u32) -> wgpu::Texture {
+    // One-channel masks are only drawn into and read, never stored to from a compute pass
+    // (which 8-bit red can't be).
+    let storage = if format == MASK_FORMAT { wgpu::TextureUsages::empty() } else { wgpu::TextureUsages::STORAGE_BINDING };
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
@@ -1644,11 +2034,7 @@ fn layer_texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | storage | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
@@ -1924,6 +2310,74 @@ pub(crate) mod tests {
         assert_eq!((f(0), f(1), f(2)), (1.0, 1.0, 0.5), "roughness painted, metal and height untouched");
     }
 
+    /// A set keeps alpha, effects and anisotropy maps only while a layer has them: before,
+    /// and once that layer goes, they read as solid with none, and take no memory.
+    #[test]
+    fn alpha_maps_come_and_go_with_the_layers_that_paint_them() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        let plain = Layer::paint(&device, "plain", size());
+        set.layers = vec![Layer::fill("base", fill(Color32::from_gray(10))), plain.clone()];
+        comp.update(&device, &queue, &mut set);
+        let small = set.map_bytes();
+        let id = set.outputs_id();
+        assert_eq!(set.read_extras(&device, &queue, 0)[0][..4], [255, 0, 0, 255], "solid, no coat");
+
+        let see_through = Layer::paint(&device, "glass", size());
+        let px = see_through.pixels.clone().unwrap();
+        let x = px.ensure_extras(&device);
+        // Alpha 0.5, fully covered; halfway up the anisotropy, covered.
+        write_full(&queue, &x.extra, &[128u8, 255, 0, 0].repeat((size() * size()) as usize), 4);
+        write_full(&queue, &x.aniso, &[255u8, 128, 128, 255].repeat((size() * size()) as usize), 4);
+        set.layers.push(see_through);
+        comp.update(&device, &queue, &mut set);
+        assert_ne!(set.outputs_id(), id, "maps made again");
+        assert!(set.map_bytes() > small);
+        let [extra, _, aniso] = set.read_extras(&device, &queue, 0);
+        assert_eq!(extra[..2], [128, 0], "alpha laid down");
+        assert_eq!(aniso[0], 255, "anisotropy laid down");
+        let [extra, ..] = set.read_extras(&device, &queue, 2);
+        assert_eq!(extra.len() as u32, (size() >> 2) * (size() >> 2) * 4, "smaller mips read back too");
+
+        set.layers.pop();
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(set.map_bytes(), small, "gone with the layer");
+        let [extra, ..] = set.read_extras(&device, &queue, 1);
+        assert_eq!(extra.len() as u32, (size() >> 1) * (size() >> 1) * 4);
+        assert_eq!(extra[..4], [255, 0, 0, 255]);
+    }
+
+    /// Alpha, effects and anisotropy build up in 8 bits: many layers at low opacity still land
+    /// within a step or two of the exact blend.
+    #[test]
+    fn eight_bit_extras_blend_cleanly() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        set.layers = vec![Layer::fill("base", fill(Color32::from_gray(10)))];
+        let n = 8;
+        for i in 0..n {
+            let mut layer = Layer::paint(&device, format!("glass {i}"), size());
+            layer.opacity = 0.3;
+            let x = layer.pixels.as_ref().unwrap().ensure_extras(&device);
+            let texels = (size() * size()) as usize;
+            // See-through (alpha 0), fully covered; sheen 0.8 covered; anisotropy 0.6 covered.
+            write_full(&queue, &x.extra, &[0u8, 255, 0, 0].repeat(texels), 4);
+            write_full(&queue, &x.effects, &[204u8, 255, 0, 0].repeat(texels), 4);
+            write_full(&queue, &x.aniso, &[153u8, 128, 128, 255].repeat(texels), 4);
+            set.layers.push(layer);
+        }
+        comp.update(&device, &queue, &mut set);
+        let [extra, effects, aniso] = set.read_extras(&device, &queue, 0);
+        let keep = 0.7f32.powi(n);
+        let exact = |from: f32, to: f32| ((from * keep + to * (1.0 - keep)) * 255.0).round() as i32;
+        let near = |got: u8, want: i32, what: &str| assert!((got as i32 - want).abs() <= 2, "{what}: {got} for {want}");
+        near(extra[0], exact(1.0, 0.0), "alpha");
+        near(effects[0], exact(0.0, 0.8), "sheen");
+        near(aniso[0], exact(0.0, 0.6), "anisotropy");
+    }
+
     /// Painting the top layer blends only that layer over what the stack below left, and gets
     /// what compositing everything again would.
     #[test]
@@ -1955,6 +2409,44 @@ pub(crate) mod tests {
             assert_eq!(quick, full, "stroke {k}");
             assert_ne!(quick[0], quick[1], "the paint shows");
         }
+    }
+
+    /// Undo tiles leave video memory, packed small in main memory, and still undo once packed;
+    /// the buffer they left through is used again.
+    #[test]
+    fn tile_snapshots_pack_into_main_memory() {
+        let (device, queue) = gpu();
+        let pixels = Rc::new(PaintPixels::new(&device, size()));
+        let tile = [1u32, 2u32];
+        let at = |x, y| read_texel(&device, &queue, &pixels.color, x, y, 4)[0];
+        let mut before = TileSnapshot::capture(&device, &queue, pixels.targets(), vec![tile]);
+        let raw = before.bytes();
+        assert_eq!(raw, (TILE * TILE * (4 + 8 + 4)) as u64, "colour, material and coverage");
+        let started = std::time::Instant::now();
+        while !matches!(before.saved, Saved::Packed(_)) {
+            device.poll(wgpu::PollType::Poll).unwrap();
+            before.settle(&device, &queue);
+            assert!(started.elapsed().as_secs() < 10, "packed in time");
+        }
+        assert!(before.bytes() < raw / 50, "empty tiles pack small: {} of {raw}", before.bytes());
+        assert_eq!(READBACK_POOL.with(|p| p.lock().unwrap().len()), 1, "buffer kept for the next stroke");
+        let mut again = TileSnapshot::capture(&device, &queue, pixels.targets(), vec![tile]);
+        again.settle(&device, &queue);
+        assert!(matches!(again.saved, Saved::Reading { .. }), "straight on its way out");
+        assert_eq!(READBACK_POOL.with(|p| p.lock().unwrap().len()), 0, "through the kept buffer");
+        drop(again);
+
+        queue.write_texture(
+            tile_copy(&pixels.color, tile),
+            &vec![200u8; (TILE * TILE * 4) as usize],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE * 4), rows_per_image: Some(TILE) },
+            tile_extent(),
+        );
+        assert_eq!(at(TILE + 5, 2 * TILE + 5), 200);
+        let redo = before.restore(&device, &queue);
+        assert_eq!(at(TILE + 5, 2 * TILE + 5), 0, "undo from packed tiles");
+        redo.restore(&device, &queue);
+        assert_eq!(at(TILE + 5, 2 * TILE + 5), 200, "redo");
     }
 
     #[test]
