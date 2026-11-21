@@ -178,6 +178,72 @@ pub fn track_slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusiv
     response
 }
 
+/// Brush size in whole pixels, `lo..=hi`: the track is logarithmic, so small sizes get as much
+/// of it as big ones (1 to 10 px is a third of it), and the number beside it drags a pixel at a
+/// time (four points of pen travel each) or, tapped, takes a typed size.
+pub fn size_slider(ui: &mut Ui, value: &mut f32, lo: f32, hi: f32, width: f32) -> Response {
+    let (llo, lhi) = (lo.ln(), hi.ln());
+    let mut t = ((value.max(lo).ln() - llo) / (lhi - llo)).clamp(0.0, 1.0);
+    let mut response = track_slider(ui, &mut t, 0.0..=1.0, width);
+    if response.changed() {
+        *value = (llo + t * (lhi - llo)).exp().round().clamp(lo, hi);
+    }
+    // The number: drag for a pixel at a time, tap to type one.
+    let id = response.id.with("size value");
+    let editing = ui.data(|d| d.get_temp::<String>(id));
+    match editing {
+        Some(mut text) => {
+            let edit = ui.add_sized(
+                [44.0, 22.0],
+                egui::TextEdit::singleline(&mut text).font(theme::mono(12.0)).align(egui::Align2::CENTER_CENTER).margin(egui::Margin::symmetric(2, 2)),
+            );
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            if edit.lost_focus() {
+                ui.data_mut(|d| d.remove::<String>(id));
+                let enter = ui.input(|i| !i.key_pressed(egui::Key::Escape));
+                if let Some(n) = text.trim().trim_end_matches("px").trim().parse::<f32>().ok().filter(|n| n.is_finite() && enter) {
+                    *value = n.round().clamp(lo, hi);
+                    response.mark_changed();
+                }
+            } else {
+                ui.data_mut(|d| d.insert_temp(id, text));
+            }
+        }
+        None => {
+            let (rect, num) = ui.allocate_exact_size(egui::vec2(44.0, 22.0), Sense::click_and_drag());
+            let mut acc = ui.data(|d| d.get_temp::<f32>(id.with("drag"))).unwrap_or(0.0);
+            if num.drag_started() {
+                acc = 0.0;
+            }
+            if num.dragged() {
+                acc += num.drag_delta().x / 4.0;
+                let step = acc.trunc();
+                if step != 0.0 {
+                    acc -= step;
+                    let new = (*value + step).round().clamp(lo, hi);
+                    if new != *value {
+                        *value = new;
+                        response.mark_changed();
+                    }
+                }
+                ui.data_mut(|d| d.insert_temp(id.with("drag"), acc));
+            }
+            if num.hovered() || num.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().rect(rect, CornerRadius::same(5), pal().raised, Stroke::new(1.0, pal().panel_line), egui::StrokeKind::Inside);
+            }
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("{:.0}px", value), theme::mono(12.0), pal().text);
+            if num.clicked() {
+                ui.data_mut(|d| d.insert_temp(id, format!("{:.0}", value)));
+            }
+            num.on_hover_text("Drag for a pixel at a time, or tap to type a size");
+        }
+    }
+    response
+}
+
 /// Thin vertical divider for toolbars.
 pub fn vdivider(ui: &mut Ui, height: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, height), Sense::hover());

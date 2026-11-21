@@ -172,7 +172,8 @@ with the pen, see it lit, export to Godot.
   then laid on like one layer. Up and Down take a layer into a
   folder at its edge and out again; a folder moves, copies and deletes with its layers. Its
   picture opens and closes it. **Take out of the folder** (Ctrl+Shift+G) lifts a layer out, or
-  empties a folder. Painting with a folder selected adds a paint layer inside it. Folders don't
+  empties a folder. Painting with a folder or fill layer selected doesn't paint: a toast says so, with a
+  **New paint layer** button (2026-11-22). Folders don't
   hold folders. Kept in projects.
 - **Steadier strokes.** Done 2026-11-21. **Steady** in Pen pressure… makes the brush trail the
   pen on a string up to 60 points long, so a wobble shorter than the string never reaches the

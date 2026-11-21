@@ -672,6 +672,8 @@ pub struct UmberApp {
     history_open: bool,
     mesh: Option<Mesh>,
     toast: Option<(String, f64)>,
+    /// A button on the toast that went up at this time: the way out of what it warns of.
+    toast_button: Option<(&'static str, Cmd, f64)>,
     /// Seconds since start, as of this frame.
     now: f64,
 
@@ -779,6 +781,8 @@ pub struct UmberApp {
     shadow: f32,
     /// The camera swings slowly round the model.
     turntable: bool,
+    /// The middle of the model the turntable swings round, found the first time it turns.
+    turntable_centre: Option<Vec3>,
     light_open: bool,
     /// Thumbnails of the active material's bakes, and which bake they show.
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
@@ -1029,6 +1033,7 @@ impl UmberApp {
             history_open: false,
             mesh: None,
             toast: None,
+            toast_button: None,
             now: 0.0,
             workspace: Workspace::Paint,
             tool: Tool::Brush,
@@ -1091,6 +1096,7 @@ impl UmberApp {
             env_background: true,
             shadow: 0.5,
             turntable: false,
+            turntable_centre: None,
             light_open: false,
             bake_thumbs: None,
             bake_pending: false,
@@ -1383,6 +1389,7 @@ impl UmberApp {
         self.model_path = None;
         self.last_export = None;
         let (center, radius) = mesh.bounding_sphere();
+        self.turntable_centre = None;
         self.camera = OrbitCamera::default();
         self.camera.frame(center, radius);
         self.nav = Nav::default();
@@ -2906,8 +2913,9 @@ impl UmberApp {
             Cmd::Paste => self.paste(),
             Cmd::BrushSmaller if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size / 1.15).max(0.002),
             Cmd::BrushBigger if self.tool == Tool::Decal => self.brush.decal_size = (self.brush.decal_size * 1.15).min(2.0),
-            Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).max(1.0),
-            Cmd::BrushBigger => self.brush.size = (self.brush.size * 1.15).min(1000.0),
+            // A seventh smaller or bigger, and at least a whole pixel, so small brushes step 1, 2, 3.
+            Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).round().min(self.brush.size.round() - 1.0).max(1.0),
+            Cmd::BrushBigger => self.brush.size = (self.brush.size * 1.15).round().max(self.brush.size.round() + 1.0).min(1000.0),
             Cmd::SwapColours => std::mem::swap(&mut self.primary, &mut self.secondary),
             Cmd::ColourPanel => {
                 self.workspace = Workspace::Paint;
@@ -3530,8 +3538,12 @@ impl UmberApp {
             self.nav.recent.clear();
         }
         if self.turntable && !self.nav.dragging && self.flat.is_none() {
-            // One turn every twelve seconds.
-            self.camera.orbit(dt * std::f32::consts::TAU / 12.0);
+            // One turn every twelve seconds, round the model's middle (not wherever the view
+            // was moved or turned to).
+            let mesh = &self.mesh;
+            let target = self.camera.target;
+            let centre = *self.turntable_centre.get_or_insert_with(|| mesh.as_ref().map_or(target, |m| m.bounding_sphere().0));
+            self.camera.orbit(dt * std::f32::consts::TAU / 12.0, centre);
             self.nav.zoom_at = None;
             ui.ctx().request_repaint();
         }
@@ -4850,8 +4862,8 @@ impl UmberApp {
         Some(t)
     }
 
-    /// Get the selected layer ready for the current tool, adding a paint layer or a mask when
-    /// it needs one. Returns whether the stroke paints the mask, and what it lays down.
+    /// Get the selected layer ready for the current tool, adding a mask when it needs one (a
+    /// fill layer or folder can't be painted on: that's a toast offering a paint layer). Returns whether the stroke paints the mask, and what it lays down.
     fn prepare_layer(&mut self) -> Option<(bool, brush::Paint)> {
         let now = self.now;
         let base = self.paint_values();
@@ -4888,12 +4900,17 @@ impl UmberApp {
             layer.placed = None;
         }
         match self.tool {
+            // A fill layer or a folder has no paint of its own: say so and offer a paint layer,
+            // rather than making one the person didn't ask for.
             Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal if !is_paint => {
-                self.add_layer(false);
-                let name = self.sets[self.active_set].selected_layer().map(|l| l.name.clone()).unwrap_or_default();
-                let why = if was_folder { format!("in {}, since a folder holds layers rather than paint", folder_name) } else { "so the fill layer below stays as it is".into() };
-                self.toast = Some((format!("Added {name} to paint on, {why}."), now));
-                Some((false, base))
+                let msg = if was_folder {
+                    format!("{folder_name} is a folder, which holds layers rather than paint. Pick a paint layer, or add one.")
+                } else {
+                    "You can't paint on a fill layer. Pick a paint layer, or add one above it.".to_owned()
+                };
+                self.toast = Some((msg, now));
+                self.toast_button = Some(("New paint layer", Cmd::NewPaintLayer, now));
+                None
             }
             Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal => Some((false, base)),
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
@@ -6845,7 +6862,8 @@ impl UmberApp {
                     match self.tool {
                         t if t.strokes() => {
                             self.tip_button(ui);
-                            slider_with_value(ui, "Size", &mut self.brush.size, 1.0..=500.0, 110.0, |v| format!("{v:.0}px"));
+                            widgets::caps_label(ui, "Size");
+                            widgets::size_slider(ui, &mut self.brush.size, 1.0, 500.0, 110.0);
                             slider_with_value(ui, "Opacity", &mut self.brush.opacity, 0.0..=1.0, 80.0, pct);
                             slider_with_value(ui, "Flow", &mut self.brush.flow, 0.0..=1.0, 64.0, pct);
                             let round = self.brush.tip == brush_tip::Tip::Round;
@@ -6924,7 +6942,8 @@ impl UmberApp {
             widgets::chip(ui, "Contiguous", &mut b.contiguous).on_hover_text("Only the area joined to where you click; off takes that colour everywhere on the material");
         }
         if b.select_shape == Shape::Quick {
-            slider_with_value(ui, "Size", &mut b.size, 1.0..=500.0, 80.0, |v| format!("{v:.0}px"));
+            widgets::caps_label(ui, "Size");
+            widgets::size_slider(ui, &mut b.size, 1.0, 500.0, 80.0);
         }
         widgets::vdivider(ui, 24.0);
         let key = |c| commands::key_label(c).unwrap_or_default();
@@ -10344,6 +10363,10 @@ impl UmberApp {
         let Some(centre) = self.radial else { return };
         let radius = 92.0;
         let item = 26.0;
+        // Opened near an edge, the wheel moves in so all of it is on the window.
+        let half = radius + item + 8.0;
+        let room = ctx.content_rect().shrink(half);
+        let centre = if room.is_positive() { room.clamp(centre) } else { ctx.content_rect().center() };
         let tools = Tool::ALL;
         let mut picked = None;
         let mut act = None;
@@ -10508,10 +10531,14 @@ impl UmberApp {
 
     fn toast(&mut self, ctx: &egui::Context, vp: Rect, now: f64) {
         let Some((msg, at)) = &self.toast else { return };
-        if now - at > 6.0 {
+        let button = self.toast_button.filter(|b| b.2 == *at);
+        // One with a button stays long enough to reach for it.
+        if now - at > if button.is_some() { 9.0 } else { 6.0 } {
             self.toast = None;
+            self.toast_button = None;
             return;
         }
+        let mut pressed = None;
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         egui::Area::new(egui::Id::unique("toast"))
             .order(Order::Tooltip)
@@ -10521,9 +10548,28 @@ impl UmberApp {
             .show(ctx, |ui| {
                 theme::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                     ui.set_max_width(420.0);
-                    ui.label(egui::RichText::new(msg).color(pal().text));
+                    match button {
+                        Some((label, cmd, _)) => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.label(egui::RichText::new(icons::WARN).font(theme::icon_font(16.0)).color(pal().warn));
+                                ui.add(egui::Label::new(egui::RichText::new(msg).color(pal().text)).wrap());
+                                if widgets::button(ui, label, true, 30.0).clicked() {
+                                    pressed = Some(cmd);
+                                }
+                            });
+                        }
+                        None => {
+                            ui.label(egui::RichText::new(msg).color(pal().text));
+                        }
+                    }
                 });
             });
+        if let Some(cmd) = pressed {
+            self.toast = None;
+            self.toast_button = None;
+            self.run(cmd);
+        }
     }
 }
 
@@ -10644,7 +10690,10 @@ impl eframe::App for UmberApp {
         self.stats.show(&ctx, vp);
         self.tips(&ctx, vp);
         self.practice_card(&ctx, vp);
-        self.toast(&ctx, vp, now);
+        // Not over the shortcut sheet, where it would cover the bottom rows.
+        if !self.shortcuts_open {
+            self.toast(&ctx, vp, now);
+        }
         let chosen = {
             let (mut palette, mut sheet) = (std::mem::take(&mut self.palette), self.shortcuts_open);
             let state = |cmd| help::CmdState { reason: self.unavailable(cmd), on: self.cmd_on(cmd) };

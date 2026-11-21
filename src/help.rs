@@ -307,17 +307,27 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
             ui.label(egui::RichText::new("Click a key to change it, then press the new one: Backspace takes it away, Esc leaves it. Express keys and pen buttons that send keys work the same way.").color(pal().text_3).size(12.0));
             ui.add_space(14.0);
             let col_w = 290.0;
+            let gap = 28.0;
             let listed = |c: &&commands::Command| show_all || !commands::keys(c.cmd).is_empty();
             let groups: Vec<Group> = Group::ALL.into_iter().filter(|g| COMMANDS.iter().filter(listed).any(|c| c.group == *g)).collect();
-            // Three columns, groups flowing down each in turn.
-            let columns: [&[Group]; 3] = {
-                let n = groups.len();
-                let a = n.div_ceil(3);
-                let b = (n - a).div_ceil(2);
-                [&groups[..a], &groups[a..a + b], &groups[a + b..]]
+            // As many columns as the window has room for (three at most), groups flowing down
+            // each in turn, and a scroll when they're still taller than the window.
+            let screen = ctx.content_rect();
+            let ncols = (((screen.width() - 96.0 + gap) / (col_w + gap)).floor() as usize).clamp(1, 3);
+            let columns: Vec<&[Group]> = {
+                let mut out = Vec::new();
+                let mut rest = &groups[..];
+                for left in (1..=ncols).rev() {
+                    let (a, b) = rest.split_at(rest.len().div_ceil(left));
+                    out.push(a);
+                    rest = b;
+                }
+                out
             };
+            let last = ncols - 1;
+            egui::ScrollArea::vertical().max_height((screen.height() - 230.0).max(160.0)).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 28.0;
+                ui.spacing_mut().item_spacing.x = gap;
                 for (ci, col) in columns.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.set_width(col_w);
@@ -327,21 +337,33 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
                             for c in COMMANDS.iter().filter(listed).filter(|c| c.group == *g) {
                                 let keys = commands::keys(c.cmd);
                                 let (row, resp) = ui.allocate_exact_size(egui::vec2(col_w, 28.0), Sense::click());
-                                if resp.hovered() {
+                                // The key end of the row is a button that changes the key; the rest
+                                // runs the command.
+                                let choosing = capturing == Some(c.cmd);
+                                let inner_w = if choosing { 84.0 } else { keys.first().map_or(52.0, |k| keycaps_width(ui, *k)) };
+                                let caps = egui::Rect::from_min_max(egui::pos2(row.right() - inner_w - 34.0, row.top() + 1.0), egui::pos2(row.right(), row.bottom() - 1.0));
+                                let caps_resp = ui.interact(caps, ui.scope_id().with(("rebind", c.name)), Sense::click());
+                                if resp.hovered() && !caps_resp.hovered() {
                                     ui.painter().rect_filled(row, CornerRadius::same(6), pal().raised);
                                 }
                                 ui.painter().text(egui::pos2(row.left() + 6.0, row.center().y), Align2::LEFT_CENTER, c.name, egui::FontId::proportional(13.0), pal().text_2);
-                                // The key end of the row changes the key; the rest runs the command.
-                                let caps_w = keys.first().map_or(64.0, |k| keycaps_width(ui, *k)).max(if capturing == Some(c.cmd) { 84.0 } else { 0.0 });
-                                let caps = egui::Rect::from_min_max(egui::pos2(row.right() - 10.0 - caps_w, row.top()), row.max);
-                                let caps_resp = ui.interact(caps, ui.scope_id().with(("rebind", c.name)), Sense::click());
-                                if capturing == Some(c.cmd) {
-                                    ui.painter().rect(caps, CornerRadius::same(6), pal().accent_soft_bg, Stroke::new(1.0, pal().accent_soft_line), egui::StrokeKind::Inside);
+                                let (bg, line, pen) = if choosing || caps_resp.hovered() {
+                                    (pal().accent_soft_bg, pal().accent_soft_line, pal().accent_soft_text)
+                                } else {
+                                    (Color32::TRANSPARENT, pal().panel_line, pal().text_3)
+                                };
+                                ui.painter().rect(caps, CornerRadius::same(6), bg, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+                                ui.painter().text(egui::pos2(caps.left() + 13.0, row.center().y), Align2::CENTER_CENTER, crate::icons::PENCIL, theme::icon_font(12.0), pen);
+                                let at = egui::pos2(caps.right() - 4.0 - inner_w, row.center().y);
+                                if choosing {
                                     ui.painter().text(egui::pos2(caps.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "press a key", egui::FontId::proportional(12.0), pal().accent_soft_text);
                                 } else if let Some(k) = keys.first() {
-                                    keycaps(ui, egui::pos2(row.right() - 6.0 - keycaps_width(ui, *k), row.center().y), *k, true);
+                                    keycaps(ui, at, *k, true);
                                 } else {
-                                    ui.painter().text(egui::pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "set key", egui::FontId::proportional(12.0), pal().text_3);
+                                    ui.painter().text(egui::pos2(caps.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, "set key", egui::FontId::proportional(12.0), pen);
+                                }
+                                if caps_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
                                 if caps_resp.on_hover_text("Change this key").clicked() {
                                     ctx.data_mut(|d| d.insert_temp(capture_id(), c.cmd));
@@ -358,7 +380,7 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
                             }
                             ui.add_space(12.0);
                         }
-                        if ci == 2 {
+                        if ci == last {
                             widgets::caps_label(ui, "Mouse and pen");
                             ui.add_space(4.0);
                             for (what, how) in GESTURES {
@@ -375,6 +397,9 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
                         }
                     });
                 }
+                // Room for the scroll bar, clear of the keys.
+                ui.add_space(14.0 - gap);
+            });
             });
             ui.add_space(6.0);
             let palette = commands::key_label(Cmd::Palette).unwrap_or_default();
