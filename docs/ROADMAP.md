@@ -175,6 +175,11 @@ with the pen, see it lit, export to Godot.
   smudge or clone draws a straight line on from where the last stroke ended, found again on the
   model so it still works after the view turns. Both are on the shortcut sheet and found by
   "stabilizer" and "smoothing".
+- **Colour ID.** Done 2026-11-21. Baking Mesh maps also bakes a colour ID map: the high-poly
+  model's materials when it has several, otherwise its separate pieces, or the game model's own
+  pieces without a high-poly one. **Mask from colour ID** (also Colour ID… under From… beside
+  Mask) waits for a click on the model, then masks the selected layer to everything with that
+  ID, on every face at once.
 
 ## Later milestones
 

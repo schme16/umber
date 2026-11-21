@@ -29,6 +29,9 @@ pub struct Bakes {
     pub normal: Vec<u8>,
     /// The occlusion on the GPU, for lighting the material.
     pub ao_view: wgpu::TextureView,
+    /// Colour ID per texel: the part or material of the high-poly model there, or of this one
+    /// without one ([`crate::highpoly::NO_ID`] where nothing is).
+    pub ids: Vec<u16>,
     /// Baked from a high-poly model: its name, the tangent-space normal map (RGBA, on the
     /// GPU too, laid under the painted height's normals), and the share of texels whose rays
     /// found nothing within reach.
@@ -376,6 +379,18 @@ pub fn bake(
         &ao,
     );
     let ao_view = ao_texture.create_view(&Default::default());
+    let mut ids = match &mut traced {
+        Some(t) => std::mem::take(&mut t.ids),
+        None => crate::highpoly::layout_ids(mesh, ranges, size),
+    };
+    if let Some(padding) = padding {
+        for (t, &p) in padding.iter().enumerate() {
+            let from = (p >> 16) as usize * size as usize + (p & 0xffff) as usize;
+            if p != u32::MAX && from != t && from < ids.len() {
+                ids[t] = ids[from];
+            }
+        }
+    }
     let high = traced.map(|mut t| {
         if let Some(padding) = padding {
             pad_rgba(&mut t.normal_map, padding, size as usize);
@@ -401,7 +416,7 @@ pub fn bake(
             missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
         }
     });
-    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view, high }
+    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view, ids, high }
 }
 
 /// Carry RGBA texels past UV island edges, as [`crate::selection::pad`] does for one channel.

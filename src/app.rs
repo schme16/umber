@@ -757,6 +757,8 @@ pub struct UmberApp {
     placing: bool,
     /// The next tap on the model sets where the mirrors cross.
     picking_mirror_centre: bool,
+    /// Waiting for a click on the model to make a mask from the colour ID there.
+    picking_id: bool,
     /// Lettering typed in the decal popover, and how it's drawn.
     decal_text: String,
     decal_text_style: decal::TextStyle,
@@ -998,6 +1000,7 @@ impl UmberApp {
             save_name: None,
             placing: false,
             picking_mirror_centre: false,
+            picking_id: false,
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
             live_layer: false,
@@ -2356,6 +2359,8 @@ impl UmberApp {
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
+            Cmd::MaskFromId if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::MaskFromId if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::LeaveFolder if set.is_none() => no_model(),
             Cmd::LeaveFolder if !layer.is_some_and(|l| l.is_folder() || l.in_folder) => Some("The selected layer isn't in a folder".into()),
             Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
@@ -2655,6 +2660,13 @@ impl UmberApp {
             Cmd::LayerUp => self.layer_action(LayerAction::Up),
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
+            Cmd::MaskFromId => {
+                if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+                    self.bake_maps();
+                }
+                self.picking_id = true;
+                self.toast = Some(("Click the part of the model the layer should show on.".into(), self.now));
+            }
             Cmd::LeaveFolder => self.layer_action(LayerAction::LeaveFolder),
             Cmd::Frame => {
                 if let Some(m) = &self.mesh {
@@ -3236,6 +3248,10 @@ impl UmberApp {
             if let Some(origin) = origin {
                 let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
+                    _ if self.picking_id => {
+                        self.picking_id = false;
+                        self.mask_from_id_at(origin, rect);
+                    }
                     _ if self.picking_mirror_centre => {
                         match self.surface_at(origin, rect) {
                             Some((at, ..)) => {
@@ -5118,6 +5134,41 @@ impl UmberApp {
         layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
         layer.mask_invert = false;
         set.dirty = true;
+    }
+
+    /// The selected layer gets a mask that shows it wherever the colour ID is the same as at
+    /// `pos` on the model.
+    fn mask_from_id_at(&mut self, pos: Pos2, rect: Rect) {
+        let Some(hit) = self.pick(pos, rect) else {
+            self.toast = Some(("That missed the model. Colour ID… in From… to try again.".into(), self.now));
+            return;
+        };
+        let Some(mesh) = &self.mesh else { return };
+        if mesh.material_of(hit.triangle) != self.active_set {
+            self.toast = Some(("That's on another material. Pick it in Layers first, then try again.".into(), self.now));
+            return;
+        }
+        let uv = mesh.uv_at(&hit);
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(set) = self.sets.get_mut(self.active_set) else { return };
+        let Some(bakes) = set.bakes.clone() else { return };
+        let n = bakes.size as usize;
+        let (x, y) = ((uv.x.rem_euclid(1.0) * n as f32) as usize, (uv.y.rem_euclid(1.0) * n as f32) as usize);
+        let id = bakes.ids[y.min(n - 1) * n + x.min(n - 1)];
+        if id == highpoly::NO_ID {
+            self.toast = Some(("No colour ID there. Bake again from Mesh maps in the UV workspace.".into(), self.now));
+            return;
+        }
+        let size = set.size;
+        let Some(layer) = set.layers.get_mut(set.selected) else { return };
+        let rgba: Vec<u8> = bakes.ids.iter().flat_map(|&v| if v == id { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+        layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
+        layer.mask_invert = false;
+        set.dirty = true;
+        let [r, g, b] = highpoly::id_colour(id);
+        let share = bakes.ids.iter().filter(|&&v| v == id).count() as f32 / bakes.ids.iter().filter(|&&v| v != highpoly::NO_ID).count().max(1) as f32;
+        log::info!("mask from colour ID {id} (#{r:02x}{g:02x}{b:02x}), {:.0}% of the material", share * 100.0);
+        self.toast = Some((format!("Masked to that part ({} of the material).", pct(share)), self.now));
     }
 
     /// The selected layer gets a mask that shows it only where the selection is.
@@ -7179,6 +7230,7 @@ impl UmberApp {
         let selection = set.selection.as_ref().map(|s| s.bytes.clone());
         // A mask made from a bake (or from the selection, with None), once the layer is let go.
         let mut mask_from: Option<Option<bake::MaskFrom>> = None;
+        let mut pick_id = false;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mask").color(pal().text_2));
@@ -7210,6 +7262,10 @@ impl UmberApp {
                             mask_from = Some(Some(from));
                             ui.close();
                         }
+                    }
+                    if ui.button("Colour ID…").on_hover_text("Click a part of the model: the mask shows the layer on everything with the same colour ID (the high-poly model's materials or pieces, or this model's pieces)").clicked() {
+                        pick_id = true;
+                        ui.close();
                     }
                     if selection.is_some() && ui.button("Selection").on_hover_text(commands::get(Cmd::MaskFromSelection).about).clicked() {
                         mask_from = Some(None);
@@ -7263,6 +7319,9 @@ impl UmberApp {
             Some(None) => self.mask_from_selection(),
             Some(Some(from)) => self.mask_from_bake(from),
             None => {}
+        }
+        if pick_id {
+            self.run(Cmd::MaskFromId);
         }
         if relay {
             let first = !self.placing;
@@ -7573,6 +7632,7 @@ impl UmberApp {
                         ("Occlusion", thumb(&|i| [b.ao[i]; 3])),
                         ("Curvature", thumb(&|i| [b.curvature[i]; 3])),
                         ("Thickness", thumb(&|i| [b.thickness[i]; 3])),
+                        ("Colour ID", thumb(&|i| highpoly::id_colour(b.ids[i]))),
                         match &b.high {
                             Some(h) => ("Normal map", thumb(&|i| [h.normal_map[i * 4], h.normal_map[i * 4 + 1], h.normal_map[i * 4 + 2]])),
                             None => ("Normals", thumb(&|i| [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]])),
@@ -7581,7 +7641,7 @@ impl UmberApp {
                     self.bake_thumbs = Some((key, thumbs));
                 }
                 if let Some((_, thumbs)) = &self.bake_thumbs {
-                    let side = ((ui.available_width() - 18.0) / 4.0).floor();
+                    let side = ((ui.available_width() - 6.0 * (thumbs.len() - 1) as f32) / thumbs.len() as f32).floor();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         for (name, t) in thumbs {

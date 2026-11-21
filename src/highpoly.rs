@@ -20,6 +20,9 @@ pub struct HighPoly {
     pub path: PathBuf,
     pub mesh: Mesh,
     bvh: Bvh,
+    /// Each triangle's colour ID: its material when there are several, otherwise the
+    /// separate piece of the model it's part of.
+    ids: Vec<u16>,
 }
 
 impl HighPoly {
@@ -30,7 +33,8 @@ impl HighPoly {
 
     pub fn from_mesh(path: PathBuf, mesh: Mesh) -> Self {
         let bvh = Bvh::build(&mesh);
-        Self { path, mesh, bvh }
+        let ids = triangle_ids(&mesh);
+        Self { path, mesh, bvh, ids }
     }
 
     pub fn name(&self) -> String {
@@ -49,6 +53,114 @@ impl HighPoly {
         let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(vert(k).pos));
         (b - a).cross(c - a).normalize_or(Vec3::Z)
     }
+}
+
+// ---------------------------------------------------------------- colour IDs
+
+/// No ID: nothing of the model at that texel.
+pub const NO_ID: u16 = u16::MAX;
+
+/// Each triangle's colour ID: its material when the model has several, otherwise which
+/// separate piece (triangles joined through shared corners) it belongs to.
+pub fn triangle_ids(mesh: &Mesh) -> Vec<u16> {
+    let tris = mesh.triangle_count();
+    if mesh.materials.len() > 1 {
+        return (0..tris).map(|t| mesh.material_of(t).min(NO_ID as usize - 1) as u16).collect();
+    }
+    // Corners at the same place are one corner, whatever their normals and UVs say.
+    let (lo, hi) = mesh.bounds();
+    let scale = (1u32 << 20) as f32 / (hi - lo).max_element().max(1e-6);
+    let mut weld = std::collections::HashMap::with_capacity(mesh.vertices.len());
+    let corner: Vec<u32> = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let q = ((Vec3::from(v.pos) - lo) * scale).round().as_ivec3();
+            let next = weld.len() as u32;
+            *weld.entry([q.x, q.y, q.z]).or_insert(next)
+        })
+        .collect();
+    let mut parent: Vec<u32> = (0..weld.len() as u32).collect();
+    fn root(parent: &mut [u32], mut a: u32) -> u32 {
+        while parent[a as usize] != a {
+            parent[a as usize] = parent[parent[a as usize] as usize];
+            a = parent[a as usize];
+        }
+        a
+    }
+    for t in mesh.indices.chunks_exact(3) {
+        let a = root(&mut parent, corner[t[0] as usize]);
+        for &k in &t[1..] {
+            let b = root(&mut parent, corner[k as usize]);
+            if a != b {
+                parent[b as usize] = a;
+            }
+        }
+    }
+    // Pieces numbered in the order they first appear, so the same model gives the same IDs.
+    let mut number = std::collections::HashMap::new();
+    mesh.indices
+        .chunks_exact(3)
+        .map(|t| {
+            let r = root(&mut parent, corner[t[0] as usize]);
+            let next = number.len().min(NO_ID as usize - 1) as u16;
+            *number.entry(r).or_insert(next)
+        })
+        .collect()
+}
+
+/// A colour for an ID, spread round the colour wheel so neighbours differ.
+pub fn id_colour(id: u16) -> [u8; 3] {
+    if id == NO_ID {
+        return [0, 0, 0];
+    }
+    let h = (id as f32 * 0.618_034).fract() * 6.0;
+    let (s, v) = (0.65, 0.92);
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
+}
+
+/// The game model's own colour IDs per texel, for when there's no high-poly model: which
+/// separate piece of it covers each texel.
+pub fn layout_ids(low: &Mesh, ranges: &[Range<u32>], size: u32) -> Vec<u16> {
+    let ids = triangle_ids(low);
+    let s = size as usize;
+    let fsize = size as f32;
+    let mut out = vec![NO_ID; s * s];
+    for r in ranges {
+        for tri in (r.start / 3)..(r.end / 3) {
+            let idx = &low.indices[tri as usize * 3..tri as usize * 3 + 3];
+            let uv = [0, 1, 2].map(|k| Vec2::from(low.vertices[idx[k] as usize].uv) * fsize);
+            let area = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]);
+            if area.abs() < 1e-12 {
+                continue;
+            }
+            let (lo, hi) = (uv[0].min(uv[1]).min(uv[2]), uv[0].max(uv[1]).max(uv[2]));
+            let (x0, y0) = ((lo.x - 0.5).ceil().max(0.0) as i64, (lo.y - 0.5).ceil().max(0.0) as i64);
+            let (x1, y1) = (((hi.x - 0.5).floor() as i64).min(s as i64 - 1), ((hi.y - 0.5).floor() as i64).min(s as i64 - 1));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let l0 = (uv[2] - uv[1]).perp_dot(c - uv[1]) / area;
+                    let l1 = (uv[0] - uv[2]).perp_dot(c - uv[2]) / area;
+                    if l0 >= -1e-5 && l1 >= -1e-5 && 1.0 - l0 - l1 >= -1e-5 {
+                        out[y as usize * s + x as usize] = ids[tri as usize];
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- the tree
@@ -197,6 +309,8 @@ pub struct Traced {
     /// 255 where the game model covers the texel.
     pub normal_map: Vec<u8>,
     /// Texels the game model covers, and how many of those found nothing within reach.
+    /// The colour ID of the high-poly surface each texel's ray met ([`NO_ID`] for none).
+    pub ids: Vec<u16>,
     pub covered: usize,
     pub missed: usize,
 }
@@ -233,6 +347,7 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
     }
 
     let mut normal_map = [128u8, 128, 255, 0].repeat(s * s);
+    let mut ids = vec![NO_ID; s * s];
     let (mut covered, mut missed) = (0usize, 0usize);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut points = vec![[0f32; 4]; CHUNK_ROWS as usize * s];
@@ -244,12 +359,14 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
         normals[..n].fill([0.0; 4]);
         let band_len = BAND_ROWS as usize * s;
         let nm = &mut normal_map[y0 as usize * s * 4..(y0 as usize * s + n) * 4];
+        let id_rows = &mut ids[y0 as usize * s..y0 as usize * s + n];
         let work: Vec<_> = points[..n]
             .chunks_mut(band_len)
             .zip(normals[..n].chunks_mut(band_len))
             .zip(nm.chunks_mut(band_len * 4))
+            .zip(id_rows.chunks_mut(band_len))
             .enumerate()
-            .map(|(k, ((p, nrm), m))| (y0 / BAND_ROWS + k as u32, p, nrm, m))
+            .map(|(k, (((p, nrm), m), id))| (y0 / BAND_ROWS + k as u32, p, nrm, m, id))
             .collect();
         let work = Mutex::new(work);
         let totals = Mutex::new((0usize, 0usize));
@@ -258,8 +375,8 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
                 scope.spawn(|| {
                     let (mut cov, mut miss) = (0, 0);
                     loop {
-                        let Some((band, p, nrm, m)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
-                        let (c, mi) = trace_band(low, high, size, reach, band, &in_band[band as usize], p, nrm, m);
+                        let Some((band, p, nrm, m, id)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
+                        let (c, mi) = trace_band(low, high, size, reach, band, &in_band[band as usize], p, nrm, m, id);
                         cov += c;
                         miss += mi;
                     }
@@ -274,7 +391,7 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
         missed += m;
         rows(y0, count, &points[..n], &normals[..n]);
     }
-    Traced { normal_map, covered, missed }
+    Traced { normal_map, ids, covered, missed }
 }
 
 /// One band of rows: every texel the band's triangles cover, traced.
@@ -289,6 +406,7 @@ fn trace_band(
     points: &mut [[f32; 4]],
     normals: &mut [[f32; 4]],
     normal_map: &mut [u8],
+    ids: &mut [u16],
 ) -> (usize, usize) {
     let s = size as usize;
     let fsize = size as f32;
@@ -332,7 +450,10 @@ fn trace_band(
                 let i = (y - row0) as usize * s + x as usize;
                 covered += 1;
                 let (hp, mut hn) = match high.bvh.nearest(p + n * reach, -n, reach * 2.0) {
-                    Some((ht, t, u, vv)) => (p + n * reach - n * t, high.normal(ht, u, vv)),
+                    Some((ht, t, u, vv)) => {
+                        ids[i] = high.ids[ht as usize];
+                        (p + n * reach - n * t, high.normal(ht, u, vv))
+                    }
                     None => {
                         missed += 1;
                         (p, n)
@@ -376,6 +497,22 @@ mod tests {
         }
         crate::mesh::compute_normals(&mut m.vertices, &m.indices);
         m
+    }
+
+    #[test]
+    fn separate_pieces_get_their_own_ids() {
+        // Two cubes side by side, no materials: two pieces.
+        let mut m = crate::mesh::cube();
+        let n = m.vertices.len() as u32;
+        let more: Vec<_> = m.vertices.iter().map(|v| crate::mesh::Vertex { pos: [v.pos[0] + 5.0, v.pos[1], v.pos[2]], ..*v }).collect();
+        m.vertices.extend(more);
+        let idx: Vec<u32> = m.indices.iter().map(|i| i + n).collect();
+        m.indices.extend(idx);
+        let ids = triangle_ids(&m);
+        assert_eq!(ids[0], 0);
+        assert!(ids[..12].iter().all(|&i| i == 0), "the cube's faces are joined at the corners");
+        assert!(ids[12..].iter().all(|&i| i == 1));
+        assert_ne!(id_colour(0), id_colour(1));
     }
 
     #[test]

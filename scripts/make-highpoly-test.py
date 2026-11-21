@@ -1,7 +1,8 @@
 # Writes cube-high.obj into the directory given: a detailed version of Umber's built-in Cube
 # (side 1.6, centred), for baking from a high-poly model. Its edges are rounded, and each face has
 # a groove round an inset panel and a rivet in each corner. About 0.5 million triangles, shared
-# vertices so the normals come out smooth. Used by scripts/captures/highpoly.sh.
+# vertices so the normals come out smooth, in three materials (frame, panel, rivets, in
+# cube-high.mtl) for colour IDs. Used by scripts/captures/highpoly.sh.
 #   python3 scripts/make-highpoly-test.py target/models [cells along each face, 200]
 import math, os, sys
 
@@ -39,7 +40,14 @@ faces = [((1, 0, 0), (0, 0, -1), (0, 1, 0)), ((-1, 0, 0), (0, 0, 1), (0, 1, 0)),
          ((0, 0, 1), (1, 0, 0), (0, 1, 0)), ((0, 0, -1), (-1, 0, 0), (0, 1, 0))]
 index = {}
 verts = []
-tris = []
+tris = {"frame": [], "panel": [], "rivet": []}
+
+def material(a, b):
+    for ca in (-0.8, 0.8):
+        for cb in (-0.8, 0.8):
+            if math.hypot(a - ca, b - cb) < 0.07:
+                return "rivet"
+    return "panel" if max(abs(a), abs(b)) < 0.6 else "frame"
 
 def vertex(p):
     key = tuple(round(x, 6) for x in p)
@@ -69,12 +77,20 @@ for n, u, v in faces:
     for j in range(N):
         for i in range(N):
             a, b, c, d = ids[j][i], ids[j][i + 1], ids[j + 1][i + 1], ids[j + 1][i]
-            tris.append((a, b, c))
-            tris.append((a, c, d))
+            m = material(-1 + 2 * (i + 0.5) / N, -1 + 2 * (j + 0.5) / N)
+            tris[m].append((a, b, c))
+            tris[m].append((a, c, d))
 
+with open(f"{out}/cube-high.mtl", "w") as f:
+    for name, kd in (("frame", "0.5 0.5 0.55"), ("panel", "0.6 0.55 0.4"), ("rivet", "0.8 0.8 0.8")):
+        f.write(f"newmtl {name}\nKd {kd}\n\n")
 with open(f"{out}/cube-high.obj", "w") as f:
+    f.write("mtllib cube-high.mtl\n")
     for p in verts:
         f.write("v %.6f %.6f %.6f\n" % p)
-    for t in tris:
-        f.write("f %d %d %d\n" % (t[0] + 1, t[1] + 1, t[2] + 1))
-print(f"{out}/cube-high.obj: {len(verts)} vertices, {len(tris)} triangles")
+    for name, ts in tris.items():
+        f.write(f"usemtl {name}\n")
+        for t in ts:
+            f.write("f %d %d %d\n" % (t[0] + 1, t[1] + 1, t[2] + 1))
+count = sum(len(t) for t in tris.values())
+print(f"{out}/cube-high.obj: {len(verts)} vertices, {count} triangles")
