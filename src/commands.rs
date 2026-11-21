@@ -300,7 +300,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::AddMask, "Add mask", G::Layers, &[], "layer hide stencil", "Give the selected layer a mask and start painting it"),
     c(Cmd::MaskFromSelection, "Mask from selection", G::Layers, &[], "selection hide stencil layer mask", "Give the selected layer a mask that shows it only where the selection is"),
     c(Cmd::MaskMode, "Mask mode", G::Layers, &[key(Key::M)], "mask edit paint hide reveal stencil cut out", "Every tool paints the selected layer's mask instead: dark hides the layer, light shows it"),
-    c(Cmd::MaskFromId, "Mask from colour ID", G::Layers, &[], "id map color colour id material part piece pick mask select by", "Click a part of the model: the selected layer shows only on parts with the same colour ID"),
+    c(Cmd::MaskFromId, "Mask from colour ID", G::Layers, &[], "id map idmap material part piece pick mask", "Click a part of the model: the selected layer shows only on parts with the same colour ID"),
     c(Cmd::NewFolder, "New folder", G::Layers, &[ctrl(Key::G)], "group folder layers organise organize together set", "Put the selected layer in a new folder; the folder's eye, opacity and mask then work on everything in it"),
     c(Cmd::LeaveFolder, "Take out of the folder", G::Layers, &[ctrl_shift(Key::G)], "ungroup folder remove out unfolder", "Take the selected layer out of its folder, or a folder's layers out of it"),
     c(Cmd::DuplicateLayer, "Duplicate layer", G::Layers, &[], "copy clone", "Copy the selected layer"),
