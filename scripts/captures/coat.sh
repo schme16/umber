@@ -2,7 +2,7 @@
 # a wide stroke across the front: a varnished band over the matte paint. Run with
 # UMBER_HIGHPOLY_FILE set (and UMBER_EXPORT_DIR, for the export at the end). Stills:
 # coat-1-before, coat-2-band, coat-3-glancing.
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

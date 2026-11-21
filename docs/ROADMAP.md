@@ -297,6 +297,15 @@ with the pen, see it lit, export to Godot.
   view, never the painted maps.
   Under a light rig the key light also shadows the model itself: a 2048 shadow map drawn only
   when the light or the model changes, read through a soft ring of taps.
+- **Practice models, step by step.** Done 2026-11-21. Six CC0 models come with Umber (in
+  `assets/practice`, cut down to their meshes, credited in its README): a wooden crate, an
+  industrial barrel and a painted chair, a treasure chest from Poly Haven, and a lantern and an
+  avocado from Khronos's glTF samples. The start screen offers them under "or practise, step by
+  step", and the palette has Practise for each. Each opens with a short run of steps in a card
+  over the view: each step names a command and has a button for it, and moves on by itself once
+  that command runs or a stroke is painted. Together they teach base materials, layers, masks
+  from edges and colour IDs, smart materials, decals, folders, clear coat, glow, cut-outs,
+  anisotropy and subsurface.
 
 ## Later milestones
 

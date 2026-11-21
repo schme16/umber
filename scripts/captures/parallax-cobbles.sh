@@ -1,7 +1,7 @@
 # Height as depth on deep detail: the Cube filled with the Cobblestone starter under the
 # Studio HDRI, at a low angle, parallax on then off. Stills: cobbles-shelf, cobbles-on, cobbles-off.
 #   UMBER_ENV_FILE=$PWD/assets/environments/studio.hdr scripts/capture.sh scripts/captures/parallax-cobbles.sh
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

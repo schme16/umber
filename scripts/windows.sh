@@ -17,5 +17,6 @@ rm -rf target/windows && mkdir -p target/windows
 cp target/Umber-windows-x86_64.exe target/windows/Umber.exe
 cp -r assets/decals target/windows/decals
 cp -r assets/environments target/windows/environments
-(cd target/windows && python3 -m zipfile -c ../Umber-windows-x86_64.zip Umber.exe decals environments)
+cp -r assets/practice target/windows/practice
+(cd target/windows && python3 -m zipfile -c ../Umber-windows-x86_64.zip Umber.exe decals environments practice)
 echo "Built target/Umber-windows-x86_64.zip ($(du -h target/Umber-windows-x86_64.zip | cut -f1)), the .exe with its decals"

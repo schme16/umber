@@ -1,6 +1,6 @@
 # Bake the Cube from cube-high.obj, then write texture maps (UMBER_MAPS_DIR), to check the
 # height map carries the high-poly relief. Still: hpmaps-panel.
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

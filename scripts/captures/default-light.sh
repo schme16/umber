@@ -2,7 +2,7 @@
 # (lit by the Studio HDRI, grey behind), then with the HDRI shown behind, then the old rig.
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/default-light.sh
 # Stills: light-1-default, light-2-background, light-3-rig.
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

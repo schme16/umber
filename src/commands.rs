@@ -73,6 +73,8 @@ pub enum Cmd {
     MaskFromId,
     /// One of [`crate::smart::ALL`].
     Smart(u8),
+    /// Open a practice model and start its steps.
+    Practice(u8),
     /// A mask made from one of the mesh bakes.
     MaskFrom(crate::bake::MaskFrom),
     LeaveFolder,
@@ -326,6 +328,12 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::MaskFrom(MF::Thin), "Mask from thickness", G::Layers, &[], "thickness thin translucent subsurface smart mask", "Show the selected layer where the model is thin"),
     c(Cmd::MaskFrom(MF::FacingUp), "Mask from what faces up", G::Layers, &[], "snow dust moss top upward sky rain leaves bird smart mask", "Show the selected layer on surfaces facing the sky: dust, snow, moss"),
     c(Cmd::MaskFrom(MF::LowDown), "Mask from low down", G::Layers, &[], "dirt mud ground bottom splash floor low smart mask", "Show the selected layer on the lower part of the model, fading upwards: dirt and mud"),
+    c(Cmd::Practice(0), "Practise: Wooden crate", G::Help, &[], "practice practise tutorial learn lesson beginner first steps crate box", "Open a wooden crate and learn the basics step by step: a base material, layers, dirt and worn edges"),
+    c(Cmd::Practice(1), "Practise: Industrial barrel", G::Help, &[], "practice practise tutorial learn lesson barrel smart material rust decal", "Open a barrel and learn smart materials, rust and decals step by step"),
+    c(Cmd::Practice(2), "Practise: Painted chair", G::Help, &[], "practice practise tutorial learn lesson chair mask chipped paint folder", "Open a chair and learn painting over wood with masks, chipping and folders, step by step"),
+    c(Cmd::Practice(3), "Practise: Treasure chest", G::Help, &[], "practice practise tutorial learn lesson chest colour id metal varnish coat", "Open a treasure chest and learn masks from colour IDs and clear coat, step by step"),
+    c(Cmd::Practice(4), "Practise: Lantern", G::Help, &[], "practice practise tutorial learn lesson lantern glow emission cut out brushed", "Open a lantern and learn glow, cut-outs and brushed metal, step by step"),
+    c(Cmd::Practice(5), "Practise: Avocado", G::Help, &[], "practice practise tutorial learn lesson avocado fruit subsurface sheen organic", "Open an avocado and learn subsurface and sheen for organic surfaces, step by step"),
     c(Cmd::Smart(0), "Smart material: Worn painted metal", G::Layers, &[], "smart material worn paint chipped edges steel grime metal", "Steel under paint worn off the edges, with grime in the creases, in a folder"),
     c(Cmd::Smart(1), "Smart material: Rusty iron", G::Layers, &[], "smart material rust rusty iron corroded old dirt", "Iron with rust in the creases and dirt low down, in a folder"),
     c(Cmd::Smart(2), "Smart material: Mossy stone", G::Layers, &[], "smart material moss mossy stone rock granite overgrown", "Granite with moss on what faces up, in a folder"),

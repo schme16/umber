@@ -1,6 +1,6 @@
 # Sheen and subsurface. MODE=sheen: a dark fill, sheen over the top half. MODE=sss: a skin-tone
 # fill, subsurface over the right half under the Dramatic rig. Stills: effects-menu, $MODE.
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

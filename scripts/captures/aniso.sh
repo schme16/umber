@@ -1,7 +1,7 @@
 # Anisotropy on a metal sphere: the base layer made metal at roughness 0.35, then a paint layer
 # with only Anisotropy on, stroked across the top half and up and down the bottom half.
 # HALF picks the strokes (see below); MODE=rig switches to the Dramatic rig before the shot. Stills: aniso-$MODE (default: env).
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

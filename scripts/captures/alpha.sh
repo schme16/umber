@@ -1,6 +1,6 @@
 # Painting alpha: Alpha on (at 0, cut away), a stroke across the sphere cuts a hole through it.
 # Stills: alpha-1-popover, alpha-2-cut.
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

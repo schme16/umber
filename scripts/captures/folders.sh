@@ -1,7 +1,7 @@
 # Layer folders: a stroke put in a folder (Ctrl+G), a second layer added inside it, then the
 # folder's opacity turned down over both, and the folder closed.
 # Stills: folders-1-open, folders-1b-mask, folders-2-faded, folders-3-closed.
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

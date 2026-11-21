@@ -1,6 +1,6 @@
 # The Preferences popover under the gear in the top bar, dark then light.
 # Stills: prefs-1-dark, prefs-2-light, prefs-3-palette.
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 key ctrl+comma
 pause 0.6

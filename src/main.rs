@@ -26,6 +26,7 @@ mod materials;
 mod icons;
 mod mesh;
 mod pen;
+mod practice;
 mod project;
 mod renderer;
 mod selection;

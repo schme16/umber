@@ -22,6 +22,7 @@ use crate::export;
 use crate::fbx;
 use crate::maps;
 use crate::materials;
+use crate::practice::{self, Progress};
 use crate::generators;
 use crate::graph;
 use crate::library;
@@ -798,6 +799,8 @@ pub struct UmberApp {
     picking_mirror_centre: bool,
     /// Height shown as depth in the view (parallax), not only through the normal map.
     parallax: bool,
+    /// The practice model being worked through, and which of its steps is showing.
+    practice: Option<Progress>,
     /// Creases and where things touch shaded from the view (ambient occlusion and contact
     /// shadows), not only from baked occlusion.
     occlusion: bool,
@@ -1051,6 +1054,7 @@ impl UmberApp {
             picking_mirror_centre: false,
             picking_id: false,
             parallax: true,
+            practice: None,
             occlusion: true,
             id_preview: None,
             decal_text: String::new(),
@@ -1783,6 +1787,7 @@ impl UmberApp {
             self.offer_material(path);
             return;
         }
+        self.practice = None;
         self.tips.remember_folder(path);
         self.replace_work(Pending::Open(path.to_owned()));
     }
@@ -2416,6 +2421,7 @@ impl UmberApp {
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
+            Cmd::Practice(i) if practice::path(i as usize).is_none() => Some("Its file isn't beside Umber".into()),
             Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
@@ -2494,6 +2500,9 @@ impl UmberApp {
     }
 
     fn run(&mut self, cmd: Cmd) {
+        if let Some(p) = &mut self.practice {
+            p.saw(practice::Done::Cmd(cmd));
+        }
         // A decal being placed is set down before anything that changes the work, saves it or
         // sends it anywhere. Undo takes it away instead.
         let keeps_decal = matches!(
@@ -2743,6 +2752,7 @@ impl UmberApp {
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
+            Cmd::Practice(i) => self.start_practice(i as usize),
             Cmd::Wetness => self.add_wet_layer(),
             Cmd::MaskFromId => {
                 if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
@@ -4851,6 +4861,9 @@ impl UmberApp {
     /// Finish the stroke and keep it as one undo step.
     fn end_stroke(&mut self) {
         let Some(st) = self.stroke.take() else { return };
+        if let Some(p) = &mut self.practice {
+            p.saw(practice::Done::Stroke);
+        }
         // Where it ended on the model, for Shift+click to carry on from in a straight line.
         self.stroke_end = self.surface_at(st.last, self.view.0).map(|(at, ..)| at).filter(|_| self.flat.is_none());
         if let Some((set, scratch, combine)) = self.quick.take() {
@@ -8454,12 +8467,36 @@ impl UmberApp {
                     ui.scope_builder(UiBuilder::new().max_rect(centred).layout(Layout::left_to_right(Align::Center)), |ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         if widgets::button(ui, "Sphere", false, 34.0).clicked() {
+                            self.practice = None;
                             self.set_mesh(mesh::sphere(96, 48));
                         }
                         if widgets::button(ui, "Cube", false, 34.0).clicked() {
+                            self.practice = None;
                             self.set_mesh(mesh::cube());
                         }
                     });
+                    if practice::dir().is_some() {
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new("or practise, step by step").color(pal().text_3).size(12.0));
+                        ui.add_space(4.0);
+                        // Three to a row, each row centred, so it fits a small tablet's card.
+                        for row in practice::MODELS.chunks(3).enumerate() {
+                            let (r, models) = row;
+                            let gap = 8.0;
+                            let w = models.iter().map(|m| widgets::button_width(ui.ctx(), m.name)).sum::<f32>() + gap * (models.len() - 1) as f32;
+                            let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+                            let centred = Rect::from_center_size(line.center(), egui::vec2(w, 34.0));
+                            ui.scope_builder(UiBuilder::new().max_rect(centred).layout(Layout::left_to_right(Align::Center)), |ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (k, m) in models.iter().enumerate() {
+                                    if widgets::button(ui, m.name, false, 34.0).on_hover_text(m.teaches).clicked() {
+                                        self.start_practice(r * 3 + k);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
                     self.recovery_list(ui);
                 });
             });
@@ -9712,6 +9749,10 @@ impl UmberApp {
 
     /// The one tip that applies now and hasn't been seen, below the brush bar.
     fn tips(&mut self, ctx: &egui::Context, vp: Rect) {
+        // A practice model's steps take the tip's place.
+        if self.practice.is_some() {
+            return;
+        }
         let Some(mesh) = &self.mesh else { return };
         // The unwrap offer and modal surfaces come first.
         if self.unwrap_job.is_some() || ((!mesh.has_uvs || self.uv_trouble.is_some()) && !self.no_uv_offer_dismissed) || self.palette.open || self.shortcuts_open || self.pending.is_some() {
@@ -9737,6 +9778,84 @@ impl UmberApp {
         };
         let top = if self.workspace == Workspace::Paint { vp.top() + 120.0 } else { vp.top() + 16.0 };
         help::tip_card(ctx, egui::pos2(x, top), tip, &mut self.tips);
+    }
+
+    /// Open practice model `i` and start its steps.
+    fn start_practice(&mut self, i: usize) {
+        let Some(path) = practice::path(i) else { return };
+        self.replace_work(Pending::Open(path));
+        self.practice = Some(Progress::start(i));
+    }
+
+    /// The practice model's current step, over the view where tips show.
+    fn practice_card(&mut self, ctx: &egui::Context, vp: Rect) {
+        let Some(mut p) = self.practice else { return };
+        if self.mesh.is_none() || self.palette.open || self.pending.is_some() || self.workspace != Workspace::Paint {
+            return;
+        }
+        let model = &practice::MODELS[p.model];
+        let total = model.steps.len();
+        let mut run = None;
+        let mut leave = false;
+        let x = (vp.left() + 92.0 + vp.right() - 352.0) * 0.5;
+        egui::Area::new(egui::Id::unique("practice card"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(egui::pos2(x, vp.top() + 120.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin { left: 16, right: 12, top: 12, bottom: 10 }).show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.horizontal(|ui| {
+                        let heading = if p.finished() { format!("{}: done", model.name) } else { format!("{}: step {} of {}", model.name, p.step + 1, total) };
+                        ui.label(egui::RichText::new(heading).font(theme::medium(13.0)).color(pal().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new(crate::icons::X).font(theme::icon_font(14.0))).frame(false)).on_hover_text("Leave the steps (the model stays)").clicked() {
+                                leave = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let text = match p.current() {
+                        Some(s) => s.text,
+                        None => "Well done. Try another practice model from the start screen or the command palette, or keep painting this one.",
+                    };
+                    ui.label(egui::RichText::new(text).color(pal().text_2));
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(model.credit).color(pal().text_3).size(11.0));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            match p.current() {
+                                None => {
+                                    if widgets::button(ui, "Finish", true, 30.0).clicked() {
+                                        leave = true;
+                                    }
+                                }
+                                Some(s) => {
+                                    if let Some(cmd) = s.cmd {
+                                        let label = commands::get(cmd).name.trim_end_matches('…');
+                                        if widgets::button(ui, label, true, 30.0).on_hover_text(commands::get(cmd).about).clicked() {
+                                            run = Some(cmd);
+                                        }
+                                    }
+                                    let next = if s.done == practice::Done::Next { "Next" } else { "Skip" };
+                                    if widgets::button(ui, next, s.cmd.is_none(), 30.0).clicked() {
+                                        p.next();
+                                    }
+                                }
+                            }
+                            if p.step > 0 && widgets::button(ui, "Back", false, 30.0).clicked() {
+                                p.back();
+                            }
+                        });
+                    });
+                });
+            });
+        self.practice = (!leave).then_some(p);
+        if let Some(cmd) = run {
+            self.run(cmd);
+        }
     }
 
     /// While in mask mode: whose mask is being painted, how it shows, and a way out.
@@ -10052,6 +10171,7 @@ impl eframe::App for UmberApp {
         }
         self.stats.show(&ctx, vp);
         self.tips(&ctx, vp);
+        self.practice_card(&ctx, vp);
         self.toast(&ctx, vp, now);
         let chosen = {
             let (mut palette, mut sheet) = (std::mem::take(&mut self.palette), self.shortcuts_open);

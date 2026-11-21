@@ -2,7 +2,7 @@
 # material, then a fill of gold, under an HDRI (UMBER_ENV_FILE). Run with each binary to
 # compare. Stills: ibl-1-worn, ibl-2-turned, ibl-3-gold.
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj UMBER_ENV_FILE=$PWD/assets/environments/studio.hdr scripts/capture.sh scripts/captures/ibl.sh
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

@@ -25,6 +25,8 @@ rm -rf "$DEST/decals"
 cp -r assets/decals "$DEST/decals"
 rm -rf "$DEST/environments"
 cp -r assets/environments "$DEST/environments"
+rm -rf "$DEST/practice"
+cp -r assets/practice "$DEST/practice"
 
 cp assets/icon/umber.svg "$DEST/icons/umber.svg"
 mkdir -p "$THEME/scalable/apps"

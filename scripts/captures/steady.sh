@@ -3,7 +3,7 @@
 # Shift+click line on from its end. Stills: steady-$SHOT-1-wobble, steady-$SHOT-2-line;
 # video: steady-$SHOT-3-string.
 S=${SHOT:-off}
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

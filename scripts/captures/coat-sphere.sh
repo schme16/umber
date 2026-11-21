@@ -1,7 +1,7 @@
 # Clear coat on a sphere: a dark fill, then Colour and Rough off and Coat on, a wide stroke
 # over the top half; the coated half shows the studio's softboxes sharp, the rest stays matte.
 # Still: coat-sphere.
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

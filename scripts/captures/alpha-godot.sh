@@ -1,7 +1,7 @@
 # Alpha through to Godot: slots cut through the Cube with Alpha at 0, exported (Ctrl+E) into
 # UMBER_EXPORT_DIR, as cube.tscn for scripts/godot-scene-shot.gd. Still: alphagd-painted.
 #   UMBER_EXPORT_DIR=$PWD/target/godot-test/drop scripts/capture.sh scripts/captures/alpha-godot.sh
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

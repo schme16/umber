@@ -1,7 +1,7 @@
 # Painting glow: an orange stroke with Glow on and one without, on the sphere, under the
 # Studio HDRI and then the Night one (UMBER_ENV_FILE=.../night.hdr).
 # Stills: glow-1-popover, glow-2-studio, glow-3-night.
-click 774 640        # Sphere on the welcome card
+click 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3

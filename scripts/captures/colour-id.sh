@@ -2,7 +2,7 @@
 # fill layer masked to the panels by clicking one. Make the model first (make-highpoly-test.py).
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/colour-id.sh
 # Stills: id-1-maps, id-1b-hover, id-2-masked.
-click 838 640        # Cube on the welcome card
+click 842 574        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
 pause 0.3
