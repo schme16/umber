@@ -175,7 +175,7 @@ with the pen, see it lit, export to Godot.
   hold folders. Kept in projects.
 - **Steadier strokes.** Done 2026-11-21. **Steady** in Pen pressure… makes the brush trail the
   pen on a string up to 60 points long, so a wobble shorter than the string never reaches the
-  paint; a faint line shows the string while painting, and with **Catch up at the end** (off
+  paint; a faint line shows the string while painting, and with the **Catch up at the end** tickbox (off
   to start with) the brush finishes the stroke to where the pen lifted. **Shift+click** with the brush, eraser,
   smudge or clone draws a straight line on from where the last stroke ended, found again on the
   model so it still works after the view turns. Both are on the shortcut sheet and found by
@@ -184,7 +184,8 @@ with the pen, see it lit, export to Godot.
   model's materials when it has several, otherwise its separate pieces, or the game model's own
   pieces without a high-poly one. **Mask from colour ID** (also Colour ID… under From… beside
   Mask) waits for a click on the model, then masks the selected layer to everything with that
-  ID, on every face at once.
+  ID, on every face at once. While it waits, the part under the pointer shows clear and the
+  rest tinted, as the mask would leave them.
 - **Masks from what faces up and what's low down.** Done 2026-11-21. Beside Edges, Crevices and
   Thin parts under From…: **Facing up** (dust, snow, moss, from the baked normals, so a
   high-poly's rivet tops count) and **Low down** (dirt and mud, fading up the model). Every

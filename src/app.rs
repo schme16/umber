@@ -762,6 +762,8 @@ pub struct UmberApp {
     picking_mirror_centre: bool,
     /// Waiting for a click on the model to make a mask from the colour ID there.
     picking_id: bool,
+    /// While picking: the ID under the pointer and a mask of it, shown tinted on the model.
+    id_preview: Option<(u16, Rc<Mask>)>,
     /// Lettering typed in the decal popover, and how it's drawn.
     decal_text: String,
     decal_text_style: decal::TextStyle,
@@ -1004,6 +1006,7 @@ impl UmberApp {
             placing: false,
             picking_mirror_centre: false,
             picking_id: false,
+            id_preview: None,
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
             live_layer: false,
@@ -3458,6 +3461,7 @@ impl UmberApp {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
         }
         self.stats.cpu("Compositing layers", compositing.elapsed());
+        self.update_id_preview(hover.filter(|p| rect.contains(*p)), rect);
         let params = FrameParams {
             view,
             proj,
@@ -3466,6 +3470,7 @@ impl UmberApp {
             view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
             flat: self.flat_params(rect),
             overlay: match (self.mask_mode, self.mask_alone) {
+                _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
                 (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
                 (false, _) => Overlay::Off,
                 (true, false) => Overlay::Tint,
@@ -3473,7 +3478,9 @@ impl UmberApp {
             },
         };
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
-        let shown = if self.mask_mode {
+        let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
+            Some((self.active_set, m, false))
+        } else if self.mask_mode {
             self.sets.get(self.active_set).and_then(|s| s.selected_layer()).and_then(|l| l.mask.as_ref().map(|m| (self.active_set, m, l.mask_invert)))
         } else {
             stretch.as_ref().map(|m| (self.active_set, m, false))
@@ -5157,9 +5164,45 @@ impl UmberApp {
         set.dirty = true;
     }
 
+    /// The colour ID under `pos` on the model, in the selected material's bakes.
+    fn id_at(&self, pos: Pos2, rect: Rect) -> Option<u16> {
+        let hit = self.pick(pos, rect)?;
+        let mesh = self.mesh.as_ref()?;
+        if mesh.material_of(hit.triangle) != self.active_set {
+            return None;
+        }
+        let uv = mesh.uv_at(&hit);
+        let bakes = self.sets.get(self.active_set)?.bakes.as_ref()?;
+        let n = bakes.size as usize;
+        let (x, y) = ((uv.x.rem_euclid(1.0) * n as f32) as usize, (uv.y.rem_euclid(1.0) * n as f32) as usize);
+        Some(bakes.ids[y.min(n - 1) * n + x.min(n - 1)]).filter(|&id| id != highpoly::NO_ID)
+    }
+
+    /// While picking a colour ID: a mask of the part under the pointer, made again only when
+    /// the pointer moves onto another part.
+    fn update_id_preview(&mut self, hover: Option<Pos2>, rect: Rect) {
+        if !self.picking_id {
+            self.id_preview = None;
+            return;
+        }
+        let Some(id) = hover.and_then(|p| self.id_at(p, rect)) else {
+            self.id_preview = None;
+            return;
+        };
+        if self.id_preview.as_ref().is_some_and(|(i, _)| *i == id) {
+            return;
+        }
+        let Some(set) = self.sets.get(self.active_set) else { return };
+        let Some(bakes) = &set.bakes else { return };
+        let rgba: Vec<u8> = bakes.ids.iter().flat_map(|&v| if v == id { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+        let mask = Mask::upload(&self.rs.device, &self.rs.queue, set.size, &rgba);
+        self.id_preview = Some((id, Rc::new(mask)));
+    }
+
     /// The selected layer gets a mask that shows it wherever the colour ID is the same as at
     /// `pos` on the model.
     fn mask_from_id_at(&mut self, pos: Pos2, rect: Rect) {
+        self.id_preview = None;
         let Some(hit) = self.pick(pos, rect) else {
             self.toast = Some(("That missed the model. Colour ID… in From… to try again.".into(), self.now));
             return;
@@ -6816,7 +6859,7 @@ impl UmberApp {
                 labelled_slider(ui, "Steady", &mut self.brush.steady, 0.0..=1.0, 240.0, |v| if v < 0.005 { "Off".to_owned() } else { pct(v) })
                     .on_hover_text("The brush trails the pen on a string, so a shaky hand still draws a smooth line. More is steadier, and lags further behind");
                 if self.brush.steady > 0.005 {
-                    widgets::chip(ui, "Catch up at the end", &mut self.brush.catch_up)
+                    ui.checkbox(&mut self.brush.catch_up, "Catch up at the end")
                         .on_hover_text("When the pen lifts, finish the stroke to where the pen is, rather than where the string left the brush");
                 }
                 let status = match (&pen.device, &pen.problem) {

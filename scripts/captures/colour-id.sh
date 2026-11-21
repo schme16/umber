@@ -1,7 +1,7 @@
 # Colour IDs: bake the Cube from cube-high.obj (three materials: frame, panel, rivets), then a
 # fill layer masked to the panels by clicking one. Make the model first (make-highpoly-test.py).
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/colour-id.sh
-# Stills: id-1-maps, id-2-masked.
+# Stills: id-1-maps, id-1b-hover, id-2-masked.
 click 838 640        # Cube on the welcome card
 pause 1.5
 click 839 278        # Got it, on the first tip
@@ -26,6 +26,9 @@ shot id-1-maps
 cmd "Paint workspace"
 cmd "New fill layer"
 cmd "Mask from colour ID"
+move 640 560         # over a panel: it lights up before the click
+pause 0.6
+shot id-1b-hover
 click 640 560        # a panel
 pause 1
 move 1500 980
