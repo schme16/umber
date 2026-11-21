@@ -24,3 +24,4 @@ pause 0.6
 move 700 860
 pause 0.4
 shot fblend-3-multiply
+shot fblend-4-panel
