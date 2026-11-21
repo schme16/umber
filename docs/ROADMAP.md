@@ -252,6 +252,14 @@ with the pen, see it lit, export to Godot.
   Layers) adds a layer called Wet set to Multiply and readies the brush with a mid grey and a low
   roughness, painting colour and roughness only: wherever it goes is darker and glossier, as
   wet things are. The layer's opacity takes it from soaked to damp.
+- **Painting sheen and subsurface.** Done 2026-11-21. **Sheen** (the soft light along the edges
+  of cloth and velvet) and **Subsurface** (light passing into skin, wax and leaves, wrapping past
+  the shadow's edge and warmed) are painted like the other channels, in a fifth texture per paint
+  layer. Glow, Alpha, Coat, Sheen and Subsurface now share one **Effects** chip in the brush bar
+  that names those on and opens a list of all five, so the bar stays short on small tablets.
+  Exports: Godot's rim and subsurface scattering with their maps, glTF's KHR_materials_sheen, and
+  sheen and subsurface maps in the Godot and Separate presets. Umber asks the GPU for more colour
+  targets and storage textures than WebGPU's defaults, which desktop GPUs all allow.
 
 ## Later milestones
 

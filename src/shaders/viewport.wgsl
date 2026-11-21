@@ -78,6 +78,8 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(5) var selection_tex: texture_2d<f32>;
 // Alpha in red: below a half, the surface is cut away.
 @group(1) @binding(6) var extra_tex: texture_2d<f32>;
+// Sheen in red, subsurface in green.
+@group(1) @binding(7) var effects_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -288,6 +290,9 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         discard;
     }
     let coat = extra.g;
+    let fx = textureSampleGrad(effects_tex, samp, uv, duv_dx, duv_dy);
+    let sheen = fx.r;
+    let subsurface = fx.g;
     let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
     var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
     let col_glow = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy);
@@ -337,9 +342,18 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         let e = irradiance(n);
         let spec = spec_at(r, rough) * fss + fms * (1.0 - ess) * e / 3.14159265;
         let kd = (vec3<f32>(1.0) - fss - fms * (1.0 - ess)) * (1.0 - metal);
-        let diffuse = kd * albedo * e / 3.14159265;
+        // Subsurface: light wraps further round the form (as if from a softer normal), and
+        // some comes through from behind, warmed.
+        let e_soft = mix(e, irradiance(ng) * 0.6 + e * 0.4, subsurface * 0.6);
+        let through = irradiance(-n) * albedo * vec3<f32>(1.0, 0.55, 0.4) * subsurface * 0.35;
+        let diffuse = kd * albedo * e_soft / 3.14159265 + through / 3.14159265;
         let spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
         color = diffuse * ao + spec * spec_ao;
+        // Sheen: the soft light along cloth's edges, strongest at grazing angles.
+        if (sheen > 0.0) {
+            let rim = pow(1.0 - nv, 2.5);
+            color += sheen * rim * (e / 3.14159265) * mix(vec3<f32>(1.0), albedo, 0.4) * 1.8 * ao;
+        }
     } else {
         color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal);
         color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
@@ -347,6 +361,14 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         let hemi = mix(g.ground.rgb, g.sky.rgb, n.y * 0.5 + 0.5);
         let env_spec = mix(g.ground.rgb, g.sky.rgb * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
         color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
+        let nv = clamp(dot(n, v), 0.0, 1.0);
+        color += sheen * pow(1.0 - nv, 2.5) * (hemi + g.key_col.rgb * 0.3) * mix(vec3<f32>(1.0), albedo, 0.4) * 1.8 * ao;
+        // Subsurface under a rig: light wraps past the terminator, warmed, and a little comes
+        // through from behind.
+        let nl = dot(n, key);
+        let wrap = max((nl + 0.6) / 1.6, 0.0) - max(nl, 0.0);
+        color += subsurface * albedo * vec3<f32>(1.0, 0.45, 0.3) * wrap * g.key_col.rgb * 0.9;
+        color += subsurface * albedo * vec3<f32>(1.0, 0.55, 0.4) * max(-nl, 0.0) * g.key_col.rgb * 0.15;
     }
 
     if (mode != 2u) {

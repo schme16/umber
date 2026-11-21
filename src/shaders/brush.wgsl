@@ -35,7 +35,8 @@ struct Stroke {
     shift: vec4<f32>,
     // Mirroring: the centre, then which axes as a mask (x 1, y 2, z 4).
     mirror: vec4<f32>,
-    // 1 when the brush paints clear coat, then how much.
+    // 1 when the brush paints clear coat, then how much; then the sheen and the subsurface it
+    // paints, -1 for none.
     coat: vec4<f32>,
 };
 
@@ -64,6 +65,8 @@ const TILE: u32 = 256u;
 @group(0) @binding(6) var base_cov: texture_2d<f32>;
 // Alpha (red) and its coverage (green) as they were when the stroke began.
 @group(0) @binding(16) var base_extra: texture_2d<f32>;
+// Sheen and its coverage, subsurface and its coverage, likewise.
+@group(0) @binding(17) var base_effects: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> tiles: array<atomic<u32>>;
 @group(0) @binding(8) var brush_colour: texture_2d<f32>;
 @group(0) @binding(9) var brush_height: texture_2d<f32>;
@@ -430,6 +433,7 @@ struct LayerOut {
     @location(1) mat: vec4<f32>,
     @location(2) cov: vec4<f32>,
     @location(3) extra: vec4<f32>,
+    @location(4) effects: vec4<f32>,
 };
 
 /// Paint layers: colour with its coverage in alpha, material values, material coverage.
@@ -456,12 +460,16 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let glow_on = s.shift.z;
     let alpha_on = s.shift.w;
     let bx = textureLoad(base_extra, texel, 0);
+    let be = textureLoad(base_effects, texel, 0);
+    let sheen_on = select(0.0, 1.0, s.coat.z >= 0.0);
+    let sss_on = select(0.0, 1.0, s.coat.w >= 0.0);
     if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
         o.mat = bm;
         o.cov = vec4<f32>(bv.xyz * (vec3<f32>(1.0) - a.yzw), bv.w * (1.0 - clamp(m * glow_on, 0.0, 1.0)));
         o.extra = vec4<f32>(bx.r, bx.g * (1.0 - clamp(m * alpha_on, 0.0, 1.0)), bx.b, bx.a * (1.0 - clamp(m * s.coat.x, 0.0, 1.0)));
+        o.effects = vec4<f32>(be.r, be.g * (1.0 - clamp(m * sheen_on, 0.0, 1.0)), be.b, be.a * (1.0 - clamp(m * sss_on, 0.0, 1.0)));
         return o;
     }
     // Where the texture is see-through, the brush lays nothing down.
@@ -491,6 +499,14 @@ fn fs_layer(i: UvOut) -> LayerOut {
     let kc = ka + bx.a * (1.0 - ka);
     let kv = (s.coat.y * ka + bx.b * bx.a * (1.0 - ka)) / max(kc, 1e-5);
     o.extra = vec4<f32>(select(bx.r, xv, xc > 0.0), xc, select(bx.b, kv, kc > 0.0), kc);
+    // Sheen and subsurface, the same way.
+    let sa = clamp(m * k.colour.a * sheen_on, 0.0, 1.0);
+    let sc2 = sa + be.g * (1.0 - sa);
+    let sv = (max(s.coat.z, 0.0) * sa + be.r * be.g * (1.0 - sa)) / max(sc2, 1e-5);
+    let ua = clamp(m * k.colour.a * sss_on, 0.0, 1.0);
+    let uc = ua + be.a * (1.0 - ua);
+    let uv2 = (max(s.coat.w, 0.0) * ua + be.b * be.a * (1.0 - ua)) / max(uc, 1e-5);
+    o.effects = vec4<f32>(select(be.r, sv, sc2 > 0.0), sc2, select(be.b, uv2, uc > 0.0), uc);
     return o;
 }
 

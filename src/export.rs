@@ -35,6 +35,10 @@ pub struct SetMaps {
     /// RGB clear coat: how much in red, its gloss in green (as Godot reads it); `None` when
     /// nothing is coated.
     pub coat: Option<Vec<u8>>,
+    /// RGB sheen: how much in red, Godot's rim tint in green; `None` when there's none.
+    pub sheen: Option<Vec<u8>>,
+    /// RGB subsurface: how much, in all three; `None` when there's none.
+    pub subsurface: Option<Vec<u8>>,
     /// R occlusion, G roughness, B metalness: the order glTF and Godot's ORM textures use.
     pub orm: Vec<u8>,
     /// RGB tangent-space normal, +Y up (the OpenGL convention glTF and Godot both use).
@@ -62,6 +66,9 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
     let cutout = extra.chunks_exact(4).any(|p| p[0] < 250);
     let coat = extra.chunks_exact(4).any(|p| p[1] > 2).then(|| extra.chunks_exact(4).flat_map(|p| [p[1], 242, 0]).collect());
+    let (_, effects) = texset::read_level(device, queue, set.effects_texture(), level, 4);
+    let sheen = effects.chunks_exact(4).any(|p| p[0] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[0], 128, 0]).collect());
+    let subsurface = effects.chunks_exact(4).any(|p| p[1] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[1]; 3]).collect());
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut uses_ao = false;
     let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
@@ -100,6 +107,8 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
         },
         cutout,
         coat,
+        sheen,
+        subsurface,
         orm,
         normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
         uses_ao,
@@ -144,6 +153,10 @@ pub struct MaterialFiles {
     /// The clear coat map PNG (none where nothing's coated), and what the GLB calls it.
     pub coat: String,
     pub coat_image: String,
+    /// The sheen and subsurface map PNGs (none where there's none), and the sheen's GLB name.
+    pub sheen: String,
+    pub sheen_image: String,
+    pub subsurface: String,
     pub tres: String,
 }
 
@@ -193,6 +206,9 @@ impl Plan {
                     emission_image: joined("emission"),
                     coat: format!("{stem}_{}.png", joined("clearcoat")),
                     coat_image: joined("clearcoat"),
+                    sheen: format!("{stem}_{}.png", joined("sheen")),
+                    sheen_image: joined("sheen"),
+                    subsurface: format!("{stem}_{}.png", joined("subsurface")),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
@@ -209,6 +225,8 @@ impl Plan {
             out.push(&m.height);
             out.push(&m.emission);
             out.push(&m.coat);
+            out.push(&m.sheen);
+            out.push(&m.subsurface);
         }
         out
     }
@@ -333,7 +351,12 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
             }
         };
         write_file(&plan.dir.join(&files.coat), &encode_png(coat, maps[i].size)?)?;
+        let blank = [0u8, 128, 0].repeat((maps[i].size * maps[i].size) as usize);
+        write_file(&plan.dir.join(&files.sheen), &encode_png(maps[i].sheen.as_deref().unwrap_or(&blank), maps[i].size)?)?;
+        let none = vec![0u8; (maps[i].size * maps[i].size * 3) as usize];
+        write_file(&plan.dir.join(&files.subsurface), &encode_png(maps[i].subsurface.as_deref().unwrap_or(&none), maps[i].size)?)?;
         let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some(), maps[i].coat.is_some());
+        tres = godot_effects(plan, files, tres, maps[i].sheen.is_some(), maps[i].subsurface.is_some());
         if maps[i].cutout {
             // Cut away below a half, both sides drawn so holes show what's behind.
             tres += "transparency = 2\nalpha_scissor_threshold = 0.5\ncull_mode = 2\n";
@@ -404,6 +427,36 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(&tmp, bytes).with_context(|| format!("Couldn't write {}", path.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("Couldn't write {}", path.display()))?;
     Ok(())
+}
+
+/// Sheen (as Godot's rim: amount in red, tint in green) and subsurface scattering, added to a
+/// material when they were painted.
+fn godot_effects(plan: &Plan, files: &MaterialFiles, mut tres: String, sheen: bool, subsurface: bool) -> String {
+    let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut refs = String::new();
+    let mut extra = 0;
+    if sheen {
+        refs += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"7_sheen\"]\n", quoted(&plan.resource_path(&files.sheen)));
+        tres += "rim_enabled = true\nrim = 1.0\nrim_tint = 0.5\nrim_texture = ExtResource(\"7_sheen\")\n";
+        extra += 1;
+    }
+    if subsurface {
+        refs += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"8_subsurface\"]\n", quoted(&plan.resource_path(&files.subsurface)));
+        tres += "subsurf_scatter_enabled = true\nsubsurf_scatter_strength = 1.0\nsubsurf_scatter_texture = ExtResource(\"8_subsurface\")\n";
+        extra += 1;
+    }
+    if extra > 0 {
+        tres = tres.replacen("\n[resource]", &format!("{refs}\n[resource]"), 1);
+        // load_steps counts the resources; add these.
+        if let Some(at) = tres.find("load_steps=") {
+            let rest = &tres[at + 11..];
+            let end = rest.find(' ').unwrap_or(0);
+            if let Ok(n) = rest[..end].parse::<usize>() {
+                tres.replace_range(at + 11..at + 11 + end, &(n + extra).to_string());
+            }
+        }
+    }
+    tres
 }
 
 /// An `ORMMaterial3D`: Godot's StandardMaterial3D that reads occlusion, roughness and
@@ -565,6 +618,17 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             coat_index[i] = Some(images.len() - 1);
         }
     }
+    let mut sheen_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(sh) = &maps[i].sheen {
+            // glTF's sheen colour: the amount, grey.
+            let grey: Vec<u8> = sh.chunks_exact(3).flat_map(|p| [p[0]; 3]).collect();
+            let png = encode_png(&grey, maps[i].size)?;
+            let view = push_view(&mut bin, &png, None);
+            images.push(json!({ "name": files.sheen_image, "bufferView": view, "mimeType": "image/png" }));
+            sheen_index[i] = Some(images.len() - 1);
+        }
+    }
     let textures: Vec<_> = (0..images.len()).map(|i| json!({ "sampler": 0, "source": i })).collect();
     let materials: Vec<_> = plan
         .materials
@@ -596,6 +660,9 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             }
             if let Some(c) = coat_index[i] {
                 ext.insert("KHR_materials_clearcoat".into(), json!({ "clearcoatFactor": 1.0, "clearcoatTexture": { "index": c }, "clearcoatRoughnessFactor": 0.05 }));
+            }
+            if let Some(sh) = sheen_index[i] {
+                ext.insert("KHR_materials_sheen".into(), json!({ "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": { "index": sh }, "sheenRoughnessFactor": 0.5 }));
             }
             if !ext.is_empty() {
                 m["extensions"] = serde_json::Value::Object(ext);
@@ -630,6 +697,9 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
     }
     if coat_index.iter().any(Option::is_some) {
         used.push("KHR_materials_clearcoat");
+    }
+    if sheen_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_sheen");
     }
     if !used.is_empty() {
         doc["extensionsUsed"] = json!(used);
@@ -669,6 +739,8 @@ mod tests {
             emission: None,
             cutout: false,
             coat: None,
+            sheen: None,
+            subsurface: None,
         }
     }
 
@@ -692,7 +764,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png"]);
     }
 
     #[test]

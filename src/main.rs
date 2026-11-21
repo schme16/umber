@@ -47,6 +47,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut desc = base(adapter);
             desc.required_features |= stats::wanted_features(adapter);
+            texset::raise_limits(adapter, &mut desc.required_limits);
             desc
         });
     }

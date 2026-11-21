@@ -60,6 +60,8 @@ impl Preset {
                 MapSpec { name: "height", channels: &[Height], srgb: false },
                 MapSpec { name: "emission", channels: GLOW, srgb: true },
                 MapSpec { name: "clearcoat", channels: &[Coat], srgb: false },
+                MapSpec { name: "sheen", channels: &[Sheen], srgb: false },
+                MapSpec { name: "subsurface", channels: &[Subsurface], srgb: false },
             ],
             Preset::UnityUrp => &[
                 MapSpec { name: "BaseMap", channels: COLOUR, srgb: true },
@@ -94,6 +96,8 @@ impl Preset {
                 MapSpec { name: "Normal", channels: NORMAL, srgb: false },
                 MapSpec { name: "Emission", channels: GLOW, srgb: true },
                 MapSpec { name: "ClearCoat", channels: &[Coat], srgb: false },
+                MapSpec { name: "Sheen", channels: &[Sheen], srgb: false },
+                MapSpec { name: "Subsurface", channels: &[Subsurface], srgb: false },
             ],
         }
     }
@@ -150,6 +154,8 @@ pub enum Ch {
     Alpha,
     /// How much clear coat.
     Coat,
+    Sheen,
+    Subsurface,
     /// Emission: the colour times its glow, in linear light, sRGB-encoded again.
     GlowR,
     GlowG,
@@ -178,6 +184,8 @@ pub struct Raw {
     normal: Vec<u8>,
     /// RGBA8, alpha in red.
     extra: Vec<u8>,
+    /// RGBA8, sheen in red, subsurface in green.
+    effects: Vec<u8>,
 }
 
 /// Read `set`'s maps back at `size` (one of [`crate::export::SIZES`]).
@@ -188,7 +196,8 @@ pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: 
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
     let (_, extra) = texset::read_level(device, queue, set.extra_texture(), level, 4);
-    Raw { size, color, mat, normal, extra }
+    let (_, effects) = texset::read_level(device, queue, set.effects_texture(), level, 4);
+    Raw { size, color, mat, normal, extra, effects }
 }
 
 impl Raw {
@@ -212,6 +221,8 @@ impl Raw {
             Ch::Zero => 0.0,
             Ch::Alpha => byte(&self.extra, 0),
             Ch::Coat => byte(&self.extra, 1),
+            Ch::Sheen => byte(&self.effects, 0),
+            Ch::Subsurface => byte(&self.effects, 1),
             Ch::GlowR | Ch::GlowG | Ch::GlowB => {
                 let k = match c {
                     Ch::GlowR => 0,
@@ -339,7 +350,7 @@ mod tests {
         // UDIM tiles: the number where {udim} is, off the material's name.
         let plan = Plan::new(Path::new("/x"), "{model}_{material}_{map}.{udim}", "hero.fbx", &["Body 1001", "Body 1002"], Preset::Godot, Format::Png);
         assert_eq!(plan.files[0].2, "hero_albedo.1001.png");
-        assert_eq!(plan.files[6].2, "hero_albedo.1002.png");
+        assert_eq!(plan.files[8].2, "hero_albedo.1002.png");
         assert_eq!(file_name("{material}/{map}", "", "", "N"), "N", "no folders sneak in");
     }
 
@@ -361,7 +372,7 @@ mod tests {
         // One texel: colour (200, 100, 50), roughness 0.25, metal 1, height 0.5, AO 0.75, normal up.
         let f = |v: f32| half_bytes(v);
         let mat: Vec<u8> = [f(0.25), f(1.0), f(0.5), f(0.75)].concat();
-        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255] };
+        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255], effects: vec![0, 0, 0, 255] };
         assert!((raw.get(Ch::Smooth, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::Ao, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::NyFlipped, 0) - (1.0 - 200.0 / 255.0)).abs() < 1e-3);
@@ -373,7 +384,7 @@ mod tests {
     fn every_format_writes_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("umber-maps-{}", std::process::id()));
         let mat: Vec<u8> = [half_bytes(0.25), half_bytes(1.0), half_bytes(0.5), half_bytes(0.75)].concat().repeat(4);
-        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4) };
+        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4), effects: [0, 0, 0, 255].repeat(4) };
         for format in Format::ALL {
             for preset in Preset::ALL {
                 let plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], preset, format);

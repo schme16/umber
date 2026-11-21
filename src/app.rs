@@ -214,6 +214,12 @@ struct BrushSettings {
     /// The brush paints clear coat: a glossy varnish over the surface, `coat` of it.
     paint_coat: bool,
     coat: f32,
+    /// The brush paints sheen: the soft rim of cloth and velvet, `sheen` of it.
+    paint_sheen: bool,
+    sheen: f32,
+    /// The brush paints subsurface: light passing into skin, wax or leaves, `subsurface` of it.
+    paint_subsurface: bool,
+    subsurface: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -304,6 +310,10 @@ impl Default for BrushSettings {
             alpha: 0.0,
             paint_coat: false,
             coat: 1.0,
+            paint_sheen: false,
+            sheen: 1.0,
+            paint_subsurface: false,
+            subsurface: 1.0,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -2457,6 +2467,8 @@ impl UmberApp {
             Cmd::PaintGlow => b.paint_glow,
             Cmd::PaintAlpha => b.paint_alpha,
             Cmd::PaintCoat => b.paint_coat,
+            Cmd::PaintSheen => b.paint_sheen,
+            Cmd::PaintSubsurface => b.paint_subsurface,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -2488,6 +2500,8 @@ impl UmberApp {
                 | Cmd::PaintGlow
                 | Cmd::PaintAlpha
                 | Cmd::PaintCoat
+                | Cmd::PaintSheen
+                | Cmd::PaintSubsurface
                 | Cmd::DecalPicture
                 | Cmd::Frame
                 | Cmd::CameraSettings
@@ -2699,6 +2713,8 @@ impl UmberApp {
             Cmd::PaintGlow => self.brush.paint_glow = !self.brush.paint_glow,
             Cmd::PaintAlpha => self.brush.paint_alpha = !self.brush.paint_alpha,
             Cmd::PaintCoat => self.brush.paint_coat = !self.brush.paint_coat,
+            Cmd::PaintSheen => self.brush.paint_sheen = !self.brush.paint_sheen,
+            Cmd::PaintSubsurface => self.brush.paint_subsurface = !self.brush.paint_subsurface,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
@@ -3879,6 +3895,8 @@ impl UmberApp {
             glow: b.paint_glow.then_some(b.glow),
             alpha: b.paint_alpha.then_some(b.alpha),
             coat: b.paint_coat.then_some(b.coat),
+            sheen: b.paint_sheen.then_some(b.sheen),
+            subsurface: b.paint_subsurface.then_some(b.subsurface),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -4982,6 +5000,8 @@ impl UmberApp {
             glow: None,
             alpha: None,
             coat: None,
+            sheen: None,
+            subsurface: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -6259,7 +6279,7 @@ impl UmberApp {
                         ui.add_enabled_ui(b.paint_glow, |ui| {
                             labelled_slider(ui, "Glow", &mut b.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("How brightly the paint gives off light of its own colour")
-                                .on_disabled_hover_text("Turn on Glow in the brush bar to paint it");
+                                .on_disabled_hover_text("Turn on Glow under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_alpha, |ui| {
                             labelled_slider(ui, "Alpha", &mut b.alpha, 0.0..=1.0, w, |v| match v {
@@ -6267,12 +6287,22 @@ impl UmberApp {
                                 v => format!("{v:.2} solid"),
                             })
                             .on_hover_text("How solid the paint leaves the surface: below a half it's cut away, for leaves, fences, grilles and holes")
-                            .on_disabled_hover_text("Turn on Alpha in the brush bar to paint it");
+                            .on_disabled_hover_text("Turn on Alpha under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_coat, |ui| {
                             labelled_slider(ui, "Coat", &mut b.coat, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("How much glossy varnish lies over the surface: car paint, lacquered wood, wet plastic")
-                                .on_disabled_hover_text("Turn on Coat in the brush bar to paint it");
+                                .on_disabled_hover_text("Turn on Coat under Effects in the brush bar to paint it");
+                        });
+                        ui.add_enabled_ui(b.paint_sheen, |ui| {
+                            labelled_slider(ui, "Sheen", &mut b.sheen, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                                .on_hover_text("The soft light along the edges of cloth and velvet")
+                                .on_disabled_hover_text("Turn on Sheen under Effects in the brush bar to paint it");
+                        });
+                        ui.add_enabled_ui(b.paint_subsurface, |ui| {
+                            labelled_slider(ui, "Subsurface", &mut b.subsurface, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                                .on_hover_text("Light passing into the surface and out softened and warmed: skin, wax, leaves, marble")
+                                .on_disabled_hover_text("Turn on Subsurface under Effects in the brush bar to paint it");
                         });
                     }
                 });
@@ -6989,9 +7019,36 @@ impl UmberApp {
         widgets::chip(ui, "Rough", &mut self.brush.paint_rough).on_hover_text("This brush paints roughness");
         widgets::chip(ui, "Metal", &mut self.brush.paint_metal).on_hover_text("This brush paints metalness");
         widgets::chip(ui, "Height", &mut self.brush.paint_height).on_hover_text("This brush paints height (bumps)");
-        widgets::chip(ui, "Glow", &mut self.brush.paint_glow).on_hover_text(self.tip(Cmd::PaintGlow));
-        widgets::chip(ui, "Alpha", &mut self.brush.paint_alpha).on_hover_text(self.tip(Cmd::PaintAlpha));
-        widgets::chip(ui, "Coat", &mut self.brush.paint_coat).on_hover_text(self.tip(Cmd::PaintCoat));
+        // The effects in one chip that names those on, so the bar stays short on a small tablet.
+        let b = &self.brush;
+        let on: Vec<&str> = [(b.paint_glow, "Glow"), (b.paint_alpha, "Alpha"), (b.paint_coat, "Coat"), (b.paint_sheen, "Sheen"), (b.paint_subsurface, "Subsurface")]
+            .into_iter()
+            .filter_map(|(o, n)| o.then_some(n))
+            .collect();
+        let label = if on.is_empty() { "Effects".to_owned() } else { format!("Effects: {}", on.join(", ")) };
+        let mut lit = !on.is_empty();
+        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen and subsurface: what else the brush paints");
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_min_width(300.0);
+            for (cmd, label) in [
+                (Cmd::PaintGlow, "Glow: light of its own colour"),
+                (Cmd::PaintAlpha, "Alpha: cut parts away"),
+                (Cmd::PaintCoat, "Coat: a glossy varnish"),
+                (Cmd::PaintSheen, "Sheen: the soft rim of cloth"),
+                (Cmd::PaintSubsurface, "Subsurface: light passing into skin, wax, leaves"),
+            ] {
+                let b = &mut self.brush;
+                let flag = match cmd {
+                    Cmd::PaintGlow => &mut b.paint_glow,
+                    Cmd::PaintAlpha => &mut b.paint_alpha,
+                    Cmd::PaintCoat => &mut b.paint_coat,
+                    Cmd::PaintSheen => &mut b.paint_sheen,
+                    _ => &mut b.paint_subsurface,
+                };
+                ui.checkbox(flag, label).on_hover_text(commands::get(cmd).about);
+            }
+            ui.label(egui::RichText::new("How much of each: Brush paints, beside the colour").color(pal().text_3).size(12.0));
+        });
     }
 
     /// Pressure curve settings, opened from the curve thumbnail in the brush bar.

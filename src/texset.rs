@@ -48,7 +48,25 @@ const COV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// A paint layer's colour, material and coverage textures, in that order.
 /// A paint layer's further channels: alpha (how see-through) and its coverage; two spare.
 const EXTRA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-pub const PAINT_FORMATS: [wgpu::TextureFormat; 4] = [COLOR_FORMAT, MAT_FORMAT, COV_FORMAT, EXTRA_FORMAT];
+/// More of them: sheen (red) and its coverage (green), subsurface (blue) and its coverage.
+const EFFECTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const PAINT_FORMATS: [wgpu::TextureFormat; 5] = [COLOR_FORMAT, MAT_FORMAT, COV_FORMAT, EXTRA_FORMAT, EFFECTS_FORMAT];
+
+/// The brush writes all of a paint layer's textures at once, which counts 40 bytes a pixel
+/// against WebGPU's default limit of 32, and compositing writes five storage textures a pass
+/// against its default of four. Desktop GPUs allow far more; ask for what the adapter has.
+pub fn raise_limits(adapter: &wgpu::Adapter, limits: &mut wgpu::Limits) {
+    let has = adapter.limits();
+    if has.max_color_attachment_bytes_per_sample < 40 || has.max_storage_textures_per_shader_stage < 5 {
+        log::warn!(
+            "this GPU allows {} bytes of colour targets a pixel and {} storage textures a pass; painting needs 40 and 5",
+            has.max_color_attachment_bytes_per_sample,
+            has.max_storage_textures_per_shader_stage
+        );
+    }
+    limits.max_color_attachment_bytes_per_sample = limits.max_color_attachment_bytes_per_sample.max(has.max_color_attachment_bytes_per_sample);
+    limits.max_storage_textures_per_shader_stage = limits.max_storage_textures_per_shader_stage.max(has.max_storage_textures_per_shader_stage);
+}
 pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// "No island texel near here" in the padding map.
 const NO_SEED: u32 = u32::MAX;
@@ -145,18 +163,22 @@ pub struct PaintPixels {
     pub color: wgpu::Texture,
     pub mat: wgpu::Texture,
     pub cov: wgpu::Texture,
-    /// Alpha in red (0 see-through, 1 solid), its coverage in green; blue and alpha spare.
+    /// Alpha in red (0 see-through, 1 solid), its coverage in green; clear coat and its
+    /// coverage in blue and alpha.
     pub extra: wgpu::Texture,
+    /// Sheen and its coverage, subsurface and its coverage.
+    pub effects: wgpu::Texture,
     color_view: wgpu::TextureView,
     mat_view: wgpu::TextureView,
     cov_view: wgpu::TextureView,
     extra_view: wgpu::TextureView,
+    effects_view: wgpu::TextureView,
 }
 
 impl PaintPixels {
     /// GPU memory the layer's textures take.
     pub fn bytes(&self) -> u64 {
-        [&self.color, &self.mat, &self.cov, &self.extra].into_iter().map(crate::stats::texture_bytes).sum()
+        [&self.color, &self.mat, &self.cov, &self.extra, &self.effects].into_iter().map(crate::stats::texture_bytes).sum()
     }
 
     /// A fully transparent layer.
@@ -166,15 +188,18 @@ impl PaintPixels {
         let mat = make("layer material", MAT_FORMAT);
         let cov = make("layer coverage", COV_FORMAT);
         let extra = make("layer alpha", EXTRA_FORMAT);
+        let effects = make("layer effects", EFFECTS_FORMAT);
         Self {
             color_view: color.create_view(&Default::default()),
             mat_view: mat.create_view(&Default::default()),
             cov_view: cov.create_view(&Default::default()),
             extra_view: extra.create_view(&Default::default()),
+            effects_view: effects.create_view(&Default::default()),
             color,
             mat,
             cov,
             extra,
+            effects,
         }
     }
 
@@ -185,7 +210,7 @@ impl PaintPixels {
 
     /// A layer with these pixels: colour, material, coverage and alpha, tightly packed at
     /// `size`.
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 4]) -> Self {
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 5]) -> Self {
         let pixels = Self::new(device, size);
         for ((tex, bpp), bytes) in pixels.textures().into_iter().zip(data) {
             write_full(queue, tex, bytes, bpp);
@@ -194,8 +219,8 @@ impl PaintPixels {
     }
 
     /// The textures with their bytes per texel, in a fixed order.
-    pub fn textures(&self) -> [(&wgpu::Texture, u32); 4] {
-        [(&self.color, 4), (&self.mat, 8), (&self.cov, 4), (&self.extra, 4)]
+    pub fn textures(&self) -> [(&wgpu::Texture, u32); 5] {
+        [(&self.color, 4), (&self.mat, 8), (&self.cov, 4), (&self.extra, 4), (&self.effects, 4)]
     }
 
     /// The same, as owned handles (for undo snapshots and strokes).
@@ -563,17 +588,21 @@ struct Outputs {
     color: wgpu::Texture,
     mat: wgpu::Texture,
     normal: wgpu::Texture,
-    /// Alpha in red (1 solid), the rest spare.
+    /// Alpha in red (1 solid), clear coat in green.
     extra: wgpu::Texture,
+    /// Sheen in red, subsurface in green.
+    effects: wgpu::Texture,
     color_srgb_view: wgpu::TextureView,
     mat_view: wgpu::TextureView,
     normal_view: wgpu::TextureView,
     extra_view: wgpu::TextureView,
+    effects_view: wgpu::TextureView,
     /// Single-level views (base level storage views for resolve).
     color_level0: wgpu::TextureView,
     mat_level0: wgpu::TextureView,
     normal_level0: wgpu::TextureView,
     extra_level0: wgpu::TextureView,
+    effects_level0: wgpu::TextureView,
     /// Downsample passes: pipeline index, bind group, destination size.
     mip_passes: Vec<(usize, wgpu::BindGroup, u32)>,
 }
@@ -582,7 +611,7 @@ impl TextureSet {
     /// GPU memory the composited maps take, with their mips.
     pub fn map_bytes(&self) -> u64 {
         let o = &self.outputs;
-        [&o.color, &o.mat, &o.normal, &o.extra].into_iter().map(crate::stats::texture_bytes).sum()
+        [&o.color, &o.mat, &o.normal, &o.extra, &o.effects].into_iter().map(crate::stats::texture_bytes).sum()
     }
 
     pub fn selected_layer(&self) -> Option<&Layer> {
@@ -610,6 +639,15 @@ impl TextureSet {
     /// The alpha map, for reading back.
     pub fn extra_texture(&self) -> &wgpu::Texture {
         &self.outputs.extra
+    }
+
+    /// Sheen (red) and subsurface (green), all mips.
+    pub fn effects_view(&self) -> &wgpu::TextureView {
+        &self.outputs.effects_view
+    }
+
+    pub fn effects_texture(&self) -> &wgpu::Texture {
+        &self.outputs.effects
     }
 
     /// Colour (sRGB bytes), material (rough, metal, height, AO as half floats) and normal.
@@ -666,9 +704,9 @@ pub struct Compositor {
     /// sRGB colour, linear float, normal.
     mips: [wgpu::ComputePipeline; 4],
     /// Ping-pong targets for flattening, one pair for each set size in use.
-    accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
+    accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
     /// For folders that blend as one: colour, material and coverage, a pair per set size.
-    group_accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
+    group_accum: std::collections::HashMap<u32, [(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView); 2]>,
     /// Stand-ins for the coverage a folder being built reads and writes.
     no_cov_read: wgpu::TextureView,
     no_cov_write: wgpu::TextureView,
@@ -905,12 +943,13 @@ impl Compositor {
         let mat = make("set material", MAT_FORMAT, &[]);
         let normal = make("set normal", COLOR_FORMAT, &[]);
         let extra = make("set alpha", EXTRA_FORMAT, &[]);
+        let effects = make("set effects", EFFECTS_FORMAT, &[]);
         let level = |t: &wgpu::Texture, l: u32| {
             t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() })
         };
 
         let mut mip_passes = Vec::new();
-        for (kind, tex) in [(0usize, &color), (1, &mat), (2, &normal), (3, &extra)] {
+        for (kind, tex) in [(0usize, &color), (1, &mat), (2, &normal), (3, &extra), (3, &effects)] {
             for l in 1..levels {
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("mip"),
@@ -934,15 +973,18 @@ impl Compositor {
             mat_view: mat.create_view(&Default::default()),
             normal_view: normal.create_view(&Default::default()),
             extra_view: extra.create_view(&Default::default()),
+            effects_view: effects.create_view(&Default::default()),
             color_level0: level(&color, 0),
             mat_level0: level(&mat, 0),
             normal_level0: level(&normal, 0),
             extra_level0: level(&extra, 0),
+            effects_level0: level(&effects, 0),
             mip_passes,
             color,
             mat,
             normal,
             extra,
+            effects,
         }
     }
 
@@ -1198,7 +1240,10 @@ impl Compositor {
         let size = set.size;
         let accum = self.accum.entry(size).or_insert_with(|| {
             let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
-            [(make("accum colour a"), make("accum mat a"), make("accum alpha a")), (make("accum colour b"), make("accum mat b"), make("accum alpha b"))]
+            [
+                (make("accum colour a"), make("accum mat a"), make("accum alpha a"), make("accum effects a")),
+                (make("accum colour b"), make("accum mat b"), make("accum alpha b"), make("accum effects b")),
+            ]
         });
         let accum = &*accum;
         // A folder's own accumulators, only made once a folder blends as one.
@@ -1207,8 +1252,8 @@ impl Compositor {
             self.group_accum.entry(size).or_insert_with(|| {
                 let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
                 [
-                    (make("folder colour a"), make("folder mat a"), make("folder cov a"), make("folder alpha a")),
-                    (make("folder colour b"), make("folder mat b"), make("folder cov b"), make("folder alpha b")),
+                    (make("folder colour a"), make("folder mat a"), make("folder cov a"), make("folder alpha a"), make("folder effects a")),
+                    (make("folder colour b"), make("folder mat b"), make("folder cov b"), make("folder alpha b"), make("folder effects b")),
                 ]
             });
         }
@@ -1227,15 +1272,15 @@ impl Compositor {
                 let g = group_accum.expect("made above");
                 let (src, dst) = (&g[(group_i + 1) % 2], &g[group_i % 2]);
                 group_i += 1;
-                ((&src.0, &src.1, &src.3), (&dst.0, &dst.1, &dst.3), &src.2, &dst.2)
+                ((&src.0, &src.1, &src.3, &src.4), (&dst.0, &dst.1, &dst.3, &dst.4), &src.2, &dst.2)
             } else {
                 let (src, dst) = (&accum[(main_i + 1) % 2], &accum[main_i % 2]);
                 main_i += 1;
-                ((&src.0, &src.1, &src.2), (&dst.0, &dst.1, &dst.2), &self.no_cov_read, &self.no_cov_write)
+                ((&src.0, &src.1, &src.2, &src.3), (&dst.0, &dst.1, &dst.2, &dst.3), &self.no_cov_read, &self.no_cov_write)
             };
             // What's laid on: a layer's own textures, or the folder just built.
-            let (colour, mat, cov, extra, mask, folder_mask) = match st {
-                Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.empty_color, &self.white, &self.white),
+            let (colour, mat, cov, extra, effects, mask, folder_mask) = match st {
+                Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.empty_color, &self.empty_color, &self.white, &self.white),
                 Step::Layer(l, f, _) => {
                     let px = l.pixels.as_deref();
                     (
@@ -1243,6 +1288,7 @@ impl Compositor {
                         px.map(|p| &p.mat_view).unwrap_or(&self.empty_mat),
                         px.map(|p| &p.cov_view).unwrap_or(&self.empty_color),
                         px.map(|p| &p.extra_view).unwrap_or(&self.empty_color),
+                        px.map(|p| &p.effects_view).unwrap_or(&self.empty_color),
                         l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
                         f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
                     )
@@ -1250,7 +1296,7 @@ impl Compositor {
                 Step::Folder(f) => {
                     let g = group_accum.expect("made above");
                     let built = &g[(group_i + 1) % 2];
-                    (&built.0, &built.1, &built.2, &built.3, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
+                    (&built.0, &built.1, &built.2, &built.3, &built.4, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
                 }
             };
             groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1279,6 +1325,9 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 20, resource: view(extra) },
                     wgpu::BindGroupEntry { binding: 21, resource: view(src.2) },
                     wgpu::BindGroupEntry { binding: 22, resource: view(dst.2) },
+                    wgpu::BindGroupEntry { binding: 25, resource: view(effects) },
+                    wgpu::BindGroupEntry { binding: 26, resource: view(src.3) },
+                    wgpu::BindGroupEntry { binding: 27, resource: view(dst.3) },
                 ],
             }));
         }
@@ -1293,6 +1342,8 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: view(&last.1) },
                 wgpu::BindGroupEntry { binding: 23, resource: view(&last.2) },
                 wgpu::BindGroupEntry { binding: 24, resource: view(&out.extra_level0) },
+                wgpu::BindGroupEntry { binding: 28, resource: view(&last.3) },
+                wgpu::BindGroupEntry { binding: 29, resource: view(&out.effects_level0) },
                 wgpu::BindGroupEntry { binding: 9, resource: self.resolve_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: view(&out.color_level0) },
                 wgpu::BindGroupEntry { binding: 11, resource: view(&out.mat_level0) },
@@ -1629,7 +1680,9 @@ pub(crate) mod tests {
     pub(crate) fn gpu() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("a GPU adapter");
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a GPU device")
+        let mut desc = wgpu::DeviceDescriptor::default();
+        raise_limits(&adapter, &mut desc.required_limits);
+        pollster::block_on(adapter.request_device(&desc)).expect("a GPU device")
     }
 
     fn fill(colour: Color32) -> Fill {
