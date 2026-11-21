@@ -64,11 +64,13 @@ pub struct Applied {
 /// top of the undo stack. Saving remembers it, and undoing back to it reads as saved again.
 #[derive(Default)]
 pub struct History {
-    undo: Vec<(u64, Change)>,
-    redo: Vec<(u64, Change)>,
+    undo: Vec<(u64, Change, String)>,
+    redo: Vec<(u64, Change, String)>,
     /// The state with nothing left to undo.
     base: u64,
     next_id: u64,
+    /// The oldest steps were let go to stay within the limits.
+    dropped: bool,
 }
 
 impl History {
@@ -76,6 +78,7 @@ impl History {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.dropped = false;
         self.base = self.fresh_id();
     }
 
@@ -86,12 +89,12 @@ impl History {
 
     /// Names the work as it is now. Equal states mean equal work.
     pub fn state(&self) -> u64 {
-        self.undo.last().map_or(self.base, |(id, _)| *id)
+        self.undo.last().map_or(self.base, |(id, ..)| *id)
     }
 
     /// GPU memory the undo and redo steps keep alive, roughly.
     pub fn bytes(&self) -> u64 {
-        self.undo.iter().chain(&self.redo).map(|(_, c)| c.bytes()).sum()
+        self.undo.iter().chain(&self.redo).map(|(_, c, _)| c.bytes()).sum()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -102,13 +105,21 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// Keep a step, named by what kind of change it is.
     pub fn push(&mut self, change: Change) {
+        let label = default_label(&change);
+        self.push_as(label, change);
+    }
+
+    /// Keep a step under a name of its own ("Brush on Rust"), for the history list.
+    pub fn push_as(&mut self, label: impl Into<String>, change: Change) {
         let id = self.fresh_id();
-        self.undo.push((id, change));
+        self.undo.push((id, change, label.into()));
         self.redo.clear();
-        let mut total: u64 = self.undo.iter().map(|(_, c)| c.bytes()).sum();
+        let mut total: u64 = self.undo.iter().map(|(_, c, _)| c.bytes()).sum();
         while self.undo.len() > 1 && (self.undo.len() > LIMIT || total > PIXEL_BUDGET) {
-            let (id, dropped) = self.undo.remove(0);
+            let (id, dropped, _) = self.undo.remove(0);
+            self.dropped = true;
             total -= dropped.bytes();
             self.base = id;
         }
@@ -120,24 +131,113 @@ impl History {
         for (i, set) in sets.iter_mut().enumerate() {
             if !same_stack(&set.layers, &set.committed) {
                 let before = std::mem::replace(&mut set.committed, set.layers.clone());
-                self.push(Change::Stack { set: i, layers: before, selected: set.selected });
+                let label = describe_stack(&before, &set.layers);
+                self.push_as(label, Change::Stack { set: i, layers: before, selected: set.selected });
             }
         }
     }
 
     /// Returns the texture set the step touched, so the caller can show it.
     pub fn undo(&mut self, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
-        let (id, change) = self.undo.pop()?;
+        let (id, change, label) = self.undo.pop()?;
         let (applied, back) = apply(change, sets, mesh, device, queue);
-        self.redo.push((id, back));
+        self.redo.push((id, back, label));
         Some(applied)
     }
 
     pub fn redo(&mut self, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
-        let (id, change) = self.redo.pop()?;
+        let (id, change, label) = self.redo.pop()?;
         let (applied, back) = apply(change, sets, mesh, device, queue);
-        self.undo.push((id, back));
+        self.undo.push((id, back, label));
         Some(applied)
+    }
+}
+
+impl History {
+    /// The steps that can be undone, oldest first, and those that can be redone, next first:
+    /// each with its state id and name.
+    pub fn steps(&self) -> (Vec<(u64, &str)>, Vec<(u64, &str)>) {
+        let done = self.undo.iter().map(|(id, _, l)| (*id, l.as_str())).collect();
+        let undone = self.redo.iter().rev().map(|(id, _, l)| (*id, l.as_str())).collect();
+        (done, undone)
+    }
+
+    /// The state with nothing left to undo: the work as opened, or as it was when the oldest
+    /// steps were let go.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Whether the oldest step kept is the first one, so the bottom of the list is the work
+    /// as opened rather than as it was some steps in.
+    pub fn trimmed(&self) -> bool {
+        self.dropped
+    }
+}
+
+/// A name for a step nobody named.
+fn default_label(change: &Change) -> String {
+    match change {
+        Change::Stack { .. } => "Layers".into(),
+        Change::Pixels { .. } => "Painting".into(),
+        Change::Selection { .. } => "Selection".into(),
+        Change::Group(steps) if steps.iter().all(|c| matches!(c, Change::Selection { .. })) => "Selection".into(),
+        Change::Group(steps) => steps.first().map_or_else(|| "Several changes".into(), default_label),
+        Change::Mesh { .. } => "New UV layout".into(),
+    }
+}
+
+/// What changed between two layer stacks, in a few words: "Added Rust", "Opacity of Rust".
+pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
+    use std::cmp::Ordering;
+    match after.len().cmp(&before.len()) {
+        Ordering::Greater => {
+            let new = after.iter().find(|a| !before.iter().any(|b| b.name == a.name)).or(after.last());
+            return new.map_or_else(|| "Added a layer".into(), |l| format!("Added {}", l.name));
+        }
+        Ordering::Less => {
+            let gone = before.iter().find(|b| !after.iter().any(|a| a.name == b.name)).or(before.last());
+            return gone.map_or_else(|| "Deleted a layer".into(), |l| format!("Deleted {}", l.name));
+        }
+        Ordering::Equal => {}
+    }
+    let mut names_b: Vec<&str> = before.iter().map(|l| l.name.as_str()).collect();
+    let mut names_a: Vec<&str> = after.iter().map(|l| l.name.as_str()).collect();
+    let reordered = names_b != names_a && {
+        names_b.sort();
+        names_a.sort();
+        names_a == names_b
+    };
+    if reordered {
+        let moved = before.iter().zip(after).find(|(b, a)| b.name != a.name).map(|(_, a)| a.name.as_str()).unwrap_or("a layer");
+        return format!("Moved {moved}");
+    }
+    let Some((b, a)) = before.iter().zip(after).find(|(b, a)| !b.same(a)) else { return "Layers".into() };
+    let n = &a.name;
+    if b.name != a.name {
+        format!("Renamed {} to {}", b.name, a.name)
+    } else if b.visible != a.visible {
+        format!("{} {n}", if a.visible { "Showed" } else { "Hid" })
+    } else if b.opacity != a.opacity {
+        format!("Opacity of {n}")
+    } else if b.blend != a.blend {
+        format!("Blend of {n}")
+    } else if b.mask.is_some() != a.mask.is_some() {
+        format!("{} mask on {n}", if a.mask.is_some() { "Added a" } else { "Took the" })
+    } else if b.mask_invert != a.mask_invert || !same_opt_rc(&b.mask, &a.mask) {
+        format!("Mask of {n}")
+    } else if b.adjust != a.adjust {
+        format!("Adjusted colour of {n}")
+    } else {
+        format!("Changed {n}")
+    }
+}
+
+fn same_opt_rc<T>(a: &Option<std::rc::Rc<T>>, b: &Option<std::rc::Rc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -195,5 +295,33 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
             }
             (set, Change::Group(back))
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    use crate::texset::{Channels, Fill};
+
+    fn layer(name: &str) -> Layer {
+        Layer::fill(name, Fill { colour: egui::Color32::WHITE, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL })
+    }
+
+    #[test]
+    fn stack_changes_are_named() {
+        let (a, b) = (layer("Base"), layer("Rust"));
+        let two = vec![a.clone(), b.clone()];
+        assert_eq!(describe_stack(&[a.clone()], &two), "Added Rust");
+        assert_eq!(describe_stack(&two, &[a.clone()]), "Deleted Rust");
+        assert_eq!(describe_stack(&two, &[b.clone(), a.clone()]), "Moved Rust");
+        let mut faded = b.clone();
+        faded.opacity = 0.5;
+        assert_eq!(describe_stack(&two, &[a.clone(), faded]), "Opacity of Rust");
+        let mut hidden = b.clone();
+        hidden.visible = false;
+        assert_eq!(describe_stack(&two, &[a.clone(), hidden]), "Hid Rust");
+        let mut renamed = b;
+        renamed.name = "Grime".into();
+        assert_eq!(describe_stack(&two, &[a, renamed]), "Renamed Rust to Grime");
     }
 }

@@ -155,6 +155,12 @@ with the pen, see it lit, export to Godot.
   or dark, interface size, folding the panels away, and the way into pen pressure, the camera,
   keys and tips. Each is an ordinary command, so the palette and the shortcut sheet have them
   too; Show tips again is greyed with its reason while every tip is still on.
+- **Undo history.** Done 2026-11-21. The clock beside Undo and Redo (or Undo history… in the
+  palette) lists every step by name, oldest at the top: "Brush on Rust", "Added Paint layer 2",
+  "Opacity of Rust", "Fill on the mask of Grime". Click one to undo (or redo) back to just after
+  it; undone steps stay, dimmed, until something new is done, and the saved state is marked.
+  Layer changes are named by comparing the stack before and after, so new kinds of change get a
+  sensible name without anyone writing one.
 
 ## Later milestones
 

@@ -583,6 +583,8 @@ pub struct UmberApp {
     /// The Preferences popover, under the gear in the top bar.
     prefs_open: bool,
     prefs_button: Option<Rect>,
+    /// The list of undo steps, under its button beside Undo and Redo.
+    history_open: bool,
     mesh: Option<Mesh>,
     toast: Option<(String, f64)>,
     /// Seconds since start, as of this frame.
@@ -881,6 +883,7 @@ impl UmberApp {
             camera_open: false,
             prefs_open: false,
             prefs_button: None,
+            history_open: false,
             mesh: None,
             toast: None,
             now: 0.0,
@@ -2346,6 +2349,7 @@ impl UmberApp {
                 Some("Needs UVs to repack. Unwrap makes them".into())
             }
             Cmd::ResetTips if !self.tips.any_hidden() => Some("Every tip is still on".into()),
+            Cmd::History if !self.history.can_undo() && !self.history.can_redo() => Some("Nothing done yet to go back to".into()),
             _ => None,
         }
     }
@@ -2639,6 +2643,7 @@ impl UmberApp {
             }
             Cmd::CameraSettings => self.camera_open = true,
             Cmd::Preferences => self.prefs_open = !self.prefs_open,
+            Cmd::History => self.history_open = !self.history_open,
             Cmd::TurnAbout(p) => self.set_cam_prefs(CameraPrefs { pivot: p, ..self.cam_prefs }),
             Cmd::Turning(t) => self.set_cam_prefs(CameraPrefs { turning: t, ..self.cam_prefs }),
             Cmd::ZoomToCursor => self.set_cam_prefs(CameraPrefs { zoom_to_cursor: !self.cam_prefs.zoom_to_cursor, ..self.cam_prefs }),
@@ -2743,6 +2748,16 @@ impl UmberApp {
         self.after_history(applied);
     }
 
+    /// "Brush on Rust", "Fill on the mask of Rust": a paint step's name in the history list.
+    fn step_label(&self, what: &str, set: usize, mask: bool) -> String {
+        let layer = self.sets.get(set).and_then(|s| s.layers.get(s.selected)).map(|l| l.name.as_str()).unwrap_or("the layer");
+        if mask {
+            format!("{what} on the mask of {layer}")
+        } else {
+            format!("{what} on {layer}")
+        }
+    }
+
     fn after_history(&mut self, applied: Option<Applied>) {
         match applied {
             Some(Applied { mesh: true, .. }) => self.mesh_to_gpu(),
@@ -2755,6 +2770,7 @@ impl UmberApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
+        let mut history_button = None;
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal().topbar_line));
 
         ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
@@ -2812,6 +2828,16 @@ impl UmberApp {
                 self.export_to_godot();
             }
             ui.add_space(4.0);
+            // Greyed with its reason when there's nothing to list.
+            let list = if self.unavailable(Cmd::History).is_some() {
+                widgets::icon_action(ui, icons::HISTORY, false, 36.0, &self.tip(Cmd::History))
+            } else {
+                widgets::icon_button(ui, icons::HISTORY, self.history_open, 36.0, &self.tip(Cmd::History))
+            };
+            if list.clicked() {
+                self.run(Cmd::History);
+            }
+            history_button = Some(list.rect);
             if widgets::icon_action(ui, icons::REDO, self.history.can_redo(), 36.0, &self.tip(Cmd::Redo)).clicked() {
                 self.redo();
             }
@@ -2860,6 +2886,103 @@ impl UmberApp {
         });
         if let (true, Some(button)) = (self.prefs_open, self.prefs_button) {
             self.preferences_popover(ui.ctx(), button);
+        }
+        match history_button {
+            Some(button) if self.history_open && self.unavailable(Cmd::History).is_none() => self.history_popover(ui.ctx(), button),
+            _ => self.history_open = false,
+        }
+    }
+
+    /// Every undo step by name, oldest at the top. Click one to go back (or forward) to just
+    /// after it; steps undone stay listed, dimmed, until something new is done.
+    fn history_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let mut go_to: Option<u64> = None;
+        let (done, undone) = self.history.steps();
+        let current = self.history.state();
+        let base = self.history.base();
+        let first = if self.history.trimmed() { "Older steps let go" } else { "Opened" };
+        let rows: Vec<(u64, String, bool)> = std::iter::once((base, first.to_owned(), false))
+            .chain(done.iter().map(|(id, l)| (*id, l.to_string(), false)))
+            .chain(undone.iter().map(|(id, l)| (*id, l.to_string(), true)))
+            .collect();
+        let saved = self.saved_state;
+        let popover = egui::Area::new(egui::Id::unique("history_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(button.center_bottom() + egui::vec2(0.0, 10.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(280.0);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "History");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.history_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(380.0).stick_to_bottom(true).show(ui, |ui| {
+                        for (id, label, is_undone) in &rows {
+                            let here = *id == current;
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+                            let p = ui.painter();
+                            if here {
+                                p.rect_filled(rect, CornerRadius::same(7), pal().accent_soft_bg);
+                            } else if resp.hovered() {
+                                p.rect_filled(rect, CornerRadius::same(7), pal().hover);
+                            }
+                            let colour = if here {
+                                pal().accent_soft_text
+                            } else if *is_undone {
+                                pal().text_3
+                            } else {
+                                pal().text
+                            };
+                            p.text(rect.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, label, theme::medium(13.0), colour);
+                            if *id == saved {
+                                p.text(rect.right_center() - egui::vec2(10.0, 0.0), Align2::RIGHT_CENTER, "saved", theme::mono(11.0), pal().text_3);
+                            }
+                            let tip = if here {
+                                "Where the work is now".to_owned()
+                            } else if *is_undone {
+                                "Redo up to here".to_owned()
+                            } else {
+                                "Undo back to here".to_owned()
+                            };
+                            if resp.on_hover_text(tip).clicked() && !here {
+                                go_to = Some(*id);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    hint(ui, "Doing something new clears the dimmed steps.");
+                });
+            });
+        if let Some(id) = go_to {
+            self.go_to_state(id);
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.history_open = false;
+        }
+    }
+
+    /// Undo or redo until the work is in state `id`.
+    fn go_to_state(&mut self, id: u64) {
+        let (done, undone) = self.history.steps();
+        let back = id == self.history.base() || done.iter().any(|(d, _)| *d == id);
+        let forward = undone.iter().any(|(d, _)| *d == id);
+        let limit = done.len() + undone.len() + 1;
+        for _ in 0..limit {
+            if self.history.state() == id {
+                break;
+            }
+            match (back, forward) {
+                (true, _) => self.undo(),
+                (_, true) => self.redo(),
+                _ => break,
+            }
         }
     }
 
@@ -4439,7 +4562,8 @@ impl UmberApp {
             return;
         }
         let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) else { return };
-        self.history.push(Change::Pixels { set: st.set, tiles });
+        let label = self.step_label(self.tool.name(), st.set, st.mask);
+        self.history.push_as(label, Change::Pixels { set: st.set, tiles });
         if !st.mask && st.paint.mode == brush::Mode::Paint && st.paint.channels[0] {
             let set = &mut self.sets[st.set];
             if let Some(layer) = set.layers.get_mut(set.selected) {
@@ -4500,7 +4624,8 @@ impl UmberApp {
         self.brush_engine.begin(device, queue, target);
         self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
-            self.history.push(Change::Pixels { set, tiles });
+            let label = self.step_label("Fill", set, self.mask_mode);
+            self.history.push_as(label, Change::Pixels { set, tiles });
         }
         self.sets[set].dirty = true;
         if !mask && paint.channels[0] {
@@ -5029,7 +5154,8 @@ impl UmberApp {
         let paint = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, ..self.paint_values() };
         self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
-            self.history.push(Change::Pixels { set, tiles });
+            let label = self.step_label("Deleted the selection", set, false);
+            self.history.push_as(label, Change::Pixels { set, tiles });
         }
         self.sets[set].dirty = true;
     }
@@ -5472,7 +5598,8 @@ impl UmberApp {
     fn set_down_decal(&mut self) {
         let Some(st) = self.decal.take() else { return };
         if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
-            self.history.push(Change::Pixels { set: st.set, tiles });
+            let label = self.step_label("Decal", st.set, self.mask_mode);
+            self.history.push_as(label, Change::Pixels { set: st.set, tiles });
         }
         if let Some(tool) = self.pasting.take() {
             self.tool = tool;
@@ -6591,7 +6718,8 @@ impl UmberApp {
         self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
         self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
-            self.history.push(Change::Pixels { set, tiles });
+            let label = self.step_label("Fill", set, false);
+            self.history.push_as(label, Change::Pixels { set, tiles });
         }
         self.sets[set].dirty = true;
         // Laid over everything (not inside a selection), it can be moved, sized and turned again.
@@ -6680,7 +6808,8 @@ impl UmberApp {
         self.brush_engine.paint(device, queue, &draw, &placed.view, &fill, &[]);
         self.brush_engine.end(device, queue);
         if first && let Some(tiles) = tiles {
-            self.history.push(Change::Pixels { set, tiles });
+            let label = self.step_label("Placed the picture", set, false);
+            self.history.push_as(label, Change::Pixels { set, tiles });
         }
         self.brush_engine.set_texture(&brush_texture);
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));

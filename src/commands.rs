@@ -104,6 +104,7 @@ pub enum Cmd {
     Stats,
     Palette,
     Preferences,
+    History,
     Shortcuts,
     ResetTips,
 }
@@ -366,6 +367,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Unwrap(UnwrapMethod::Cylinder), "Cylinder unwrap", G::Uv, &[], "uv tube wrap limb bottle projection", "Wrap the model around an axis and unroll it"),
     c(Cmd::Unwrap(UnwrapMethod::Sphere), "Sphere unwrap", G::Uv, &[], "uv globe ball head round projection", "Wrap the model like a globe"),
     // Help
+    c(Cmd::History, "Undo history…", G::Edit, &[], "history steps list undo redo go back revert past earlier actions timeline", "Every step you can undo, by name: click one to go back to it"),
     c(Cmd::Preferences, "Preferences…", G::Help, &[ctrl(Key::Comma)], "settings options preferences configure config setup theme appearance interface size scale gear", "Light or dark, how big the interface is, the pen, the camera, keys and tips, in one place"),
     c(Cmd::Palette, "Search commands", G::Help, &[ctrl(Key::K)], "find command palette actions everything menu", "Find any command by typing what you want"),
     c(Cmd::Shortcuts, "Keyboard shortcuts", G::Help, &[key(Key::Questionmark), key(Key::F1)], "keys hotkeys keybindings help cheat sheet rotate orbit turn pan navigate mouse pen", "Every key Umber knows, on one sheet"),
@@ -709,6 +711,7 @@ mod tests {
         ("tips", Cmd::ResetTips),
         ("settings", Cmd::Preferences),
         ("options", Cmd::Preferences),
+        ("go back several steps", Cmd::History),
         ("save my own material", Cmd::SaveMaterial),
         ("custom material preset", Cmd::SaveMaterial),
         ("share a material", Cmd::ExportMaterial),
