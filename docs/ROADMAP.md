@@ -187,6 +187,12 @@ with the pen, see it lit, export to Godot.
   high-poly's rivet tops count) and **Low down** (dirt and mud, fading up the model). Every
   From… mask is now a command too ("Mask from edges", "…what faces up", "…low down"), so typing
   "snow", "mud" or "worn edges" finds them.
+- **Smart materials.** Done 2026-11-21. A row at the top of the Materials workspace (and
+  "Smart material: …" in the palette): Worn painted metal, Rusty iron, Mossy stone, Snowy wood,
+  Muddy rubber and Weathered concrete. One click bakes the mesh maps if they aren't yet, fills
+  each part's starter material into a layer, masks it from the bakes (paint off the edges, rust
+  and grime in the creases, moss and snow on top, mud low down) and puts them in a folder
+  above the selected layer, as one undo step. They're ordinary layers afterwards.
 
 ## Later milestones
 

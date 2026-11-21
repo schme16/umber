@@ -162,6 +162,27 @@ impl History {
         (done, undone)
     }
 
+    /// Steps that can be undone, for [`History::merge_since`].
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Make the steps kept since there were `from` into one, under `label`, so one undo takes
+    /// them all back.
+    pub fn merge_since(&mut self, from: usize, label: impl Into<String>) {
+        if self.undo.len() <= from + 1 {
+            if self.undo.len() == from + 1
+                && let Some(last) = self.undo.last_mut()
+            {
+                last.2 = label.into();
+            }
+            return;
+        }
+        let steps: Vec<(u64, Change, String)> = self.undo.drain(from..).collect();
+        let id = steps.last().map(|s| s.0).unwrap_or_default();
+        self.undo.push((id, Change::Group(steps.into_iter().map(|s| s.1).collect()), label.into()));
+    }
+
     /// The state with nothing left to undo: the work as opened, or as it was when the oldest
     /// steps were let go.
     pub fn base(&self) -> u64 {

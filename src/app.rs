@@ -2362,6 +2362,8 @@ impl UmberApp {
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
+            Cmd::Smart(_) if model.is_none() => no_model(),
+            Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::LeaveFolder if set.is_none() => no_model(),
@@ -2664,6 +2666,7 @@ impl UmberApp {
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
             Cmd::MaskFrom(from) => self.mask_from_bake(from),
+            Cmd::Smart(i) => self.apply_smart(i as usize),
             Cmd::MaskFromId => {
                 if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
                     self.bake_maps();
@@ -5187,6 +5190,82 @@ impl UmberApp {
         let share = bakes.ids.iter().filter(|&&v| v == id).count() as f32 / bakes.ids.iter().filter(|&&v| v != highpoly::NO_ID).count().max(1) as f32;
         log::info!("mask from colour ID {id} (#{r:02x}{g:02x}{b:02x}), {:.0}% of the material", share * 100.0);
         self.toast = Some((format!("Masked to that part ({} of the material).", pct(share)), self.now));
+    }
+
+    /// A smart material: its materials filled into new layers, each masked from the bakes,
+    /// all in a folder above the selected layer (or its folder), as one undo step.
+    fn apply_smart(&mut self, index: usize) {
+        let Some(recipe) = crate::smart::ALL.get(index) else { return };
+        if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+            self.bake_maps();
+        }
+        self.set_down_decal();
+        self.end_stroke();
+        self.history.record_stack_changes(&mut self.sets);
+        let from = self.history.undo_len();
+        let set = self.active_set;
+        // Above the selected layer, or above the folder it's in.
+        let (start, folder_unit_end) = {
+            let Some(s) = self.sets.get(set) else { return };
+            let sel = s.selected.min(s.layers.len().saturating_sub(1));
+            let end = texset::stack_units(&s.layers).into_iter().find(|u| u.contains(&sel)).map_or(s.layers.len(), |u| u.end);
+            (s.layers.len(), end)
+        };
+        // Each part fills at full strength, every channel, whatever the brush is set to.
+        let b = &self.brush;
+        let kept = (b.texture.clone(), b.use_texture, b.opacity, [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height]);
+        self.brush.opacity = 1.0;
+        (self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height) = (true, true, true, true);
+        let mut made = Vec::new();
+        for part in recipe.parts {
+            // Loaded onto the GPU now, so the fill lays the material rather than plain colour.
+            self.choose_texture(Source::Material(part.material));
+            self.fill_new_layer();
+            // The layer's picture in the list: the material's average colour.
+            let swatch = self.texture_pixels(&Source::Material(part.material)).ok().map(|px| {
+                let n = (px.colour.rgba.len() / 4).max(1) as u64;
+                let sum = px.colour.rgba.chunks_exact(4).fold([0u64; 3], |a, c| [a[0] + c[0] as u64, a[1] + c[1] as u64, a[2] + c[2] as u64]);
+                Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
+            });
+            if let Some((mask, invert)) = part.mask {
+                self.mask_from_bake(mask);
+                let s = &mut self.sets[set];
+                if let Some(l) = s.layers.get_mut(s.selected) {
+                    l.mask_invert = invert;
+                }
+            }
+            let s = &mut self.sets[set];
+            if let Some(l) = s.layers.get_mut(s.selected) {
+                l.name = part.name.to_owned();
+                l.opacity = part.opacity;
+                l.swatch = swatch;
+                l.placed = None;
+                made.push(s.selected);
+            }
+        }
+        (self.brush.texture, self.brush.use_texture, self.brush.opacity) = (kept.0, kept.1, kept.2);
+        [self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height] = kept.3;
+        // Gather them into a folder, in the order made, just above where they started.
+        let s = &mut self.sets[set];
+        if made.len() != recipe.parts.len() || start == 0 && s.layers.is_empty() {
+            self.history.record_stack_changes(&mut self.sets);
+            return;
+        }
+        made.sort_unstable();
+        let mut layers: Vec<Layer> = made.iter().rev().map(|&i| s.layers.remove(i)).collect();
+        layers.reverse();
+        for l in &mut layers {
+            l.in_folder = true;
+        }
+        layers.push(Layer::folder(recipe.name));
+        let at = folder_unit_end.min(s.layers.len());
+        let n = layers.len();
+        s.layers.splice(at..at, layers);
+        s.selected = at + n - 1;
+        s.dirty = true;
+        self.history.record_stack_changes(&mut self.sets);
+        self.history.merge_since(from, format!("Smart material {}", recipe.name));
+        self.toast = Some((format!("Added {} as a folder of {} layers. Each can be changed, masks and all.", recipe.name, recipe.parts.len()), self.now));
     }
 
     /// The selected layer gets a mask that shows it only where the selection is.
@@ -9045,12 +9124,29 @@ impl UmberApp {
         let (mut edit, mut forget, mut share) = (None, None, None);
         // Tags or a folder to change: the material's name, the text, and whether it's the folder.
         let mut retag: Option<(String, String, bool)> = None;
+        let mut smart: Option<Cmd> = None;
         let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(width);
                 ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
                 ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(pal().text_2));
+                ui.add_space(10.0);
+                // Smart materials: a folder of these, masked from the model's shape.
+                widgets::caps_label(ui, "Smart materials");
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, recipe) in crate::smart::ALL.iter().enumerate() {
+                        let cmd = Cmd::Smart(i as u8);
+                        let ok = self.unavailable(cmd).is_none();
+                        let tip = format!("{}. Added as a folder of layers above the selected one, each masked from the model's shape", recipe.about);
+                        let r = ui.add_enabled_ui(ok, |ui| widgets::button(ui, recipe.name, false, 30.0)).inner;
+                        let r = if ok { r.on_hover_text(tip) } else { r.on_disabled_hover_text(self.tip(cmd)) };
+                        if r.clicked() {
+                            smart = Some(cmd);
+                        }
+                    }
+                });
                 ui.add_space(10.0);
                 // Find one: by name or tag, or narrowed to favourites or a tag.
                 let tags: Vec<String> = {
@@ -9279,6 +9375,9 @@ impl UmberApp {
         }
         if retag.is_some() {
             self.retagging = retag;
+        }
+        if let Some(cmd) = smart {
+            self.run(cmd);
         }
         if let Some(name) = forget {
             if let Err(e) = library::remove(&name) {
