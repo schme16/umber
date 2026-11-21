@@ -43,6 +43,16 @@ pub enum Node {
     Colourise { dark: [u8; 3], light: [u8; 3] },
     /// Copies of In dotted over the square, `count` across, each moved, turned and sized a little.
     Scatter { count: u32, size: f32, jitter: f32, seed: u32 },
+    /// Noise stretched one way, for grain, brushing and streaks. `angle` in degrees.
+    Streaks { scale: u32, stretch: f32, angle: f32, seed: u32 },
+    /// Fine scratches, mostly one way, `count` of them.
+    Scratches { count: u32, length: f32, seed: u32 },
+    /// A height lit from one side, as a grey value: its bumps made visible.
+    Emboss { strength: f32 },
+    /// A height turned into a normal map's colour (OpenGL, green up).
+    NormalMap { strength: f32 },
+    /// A and B mixed by which is higher, so one fills the other's low spots.
+    HeightBlend { contrast: f32 },
 }
 
 /// How Blend combines A and B.
@@ -120,6 +130,11 @@ impl Node {
             Node::Blur { radius: 0.01 },
             Node::Colourise { dark: [40, 30, 24], light: [220, 190, 140] },
             Node::Scatter { count: 6, size: 0.6, jitter: 0.5, seed: 1 },
+            Node::Streaks { scale: 6, stretch: 8.0, angle: 0.0, seed: 1 },
+            Node::Scratches { count: 60, length: 0.15, seed: 1 },
+            Node::Emboss { strength: 1.0 },
+            Node::NormalMap { strength: 1.0 },
+            Node::HeightBlend { contrast: 0.1 },
         ]
     }
 
@@ -127,9 +142,9 @@ impl Node {
     pub fn group(&self) -> &'static str {
         match self {
             Node::Colour(_) | Node::Value(_) | Node::Output => "Inputs",
-            Node::Noise { .. } | Node::Voronoi { .. } | Node::Pattern(_) | Node::Material(_) => "Generators",
-            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Blur { .. } | Node::Warp { .. } => "Adjust",
-            Node::Mix | Node::Blend(_) | Node::Scatter { .. } => "Combine",
+            Node::Noise { .. } | Node::Voronoi { .. } | Node::Streaks { .. } | Node::Scratches { .. } | Node::Pattern(_) | Node::Material(_) => "Generators",
+            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Blur { .. } | Node::Warp { .. } | Node::Emboss { .. } | Node::NormalMap { .. } => "Adjust",
+            Node::Mix | Node::Blend(_) | Node::Scatter { .. } | Node::HeightBlend { .. } => "Combine",
         }
     }
 
@@ -150,6 +165,11 @@ impl Node {
             Node::Blur { .. } => "Blur".into(),
             Node::Colourise { .. } => "Colourise".into(),
             Node::Scatter { .. } => "Scatter".into(),
+            Node::Streaks { .. } => "Streaks".into(),
+            Node::Scratches { .. } => "Scratches".into(),
+            Node::Emboss { .. } => "Emboss".into(),
+            Node::NormalMap { .. } => "Normal map".into(),
+            Node::HeightBlend { .. } => "Height blend".into(),
         }
     }
 
@@ -161,6 +181,8 @@ impl Node {
             Node::Blend(_) => &[("A", Kind::Colour), ("B", Kind::Colour), ("Amount", Kind::Value)],
             Node::Warp { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
             Node::Blur { .. } | Node::Scatter { .. } => &[("In", Kind::Colour)],
+            Node::Emboss { .. } | Node::NormalMap { .. } => &[("Height", Kind::Value)],
+            Node::HeightBlend { .. } => &[("A", Kind::Colour), ("A height", Kind::Value), ("B", Kind::Colour), ("B height", Kind::Value)],
             _ => &[],
         }
     }
@@ -170,6 +192,9 @@ impl Node {
             Node::Output => &[],
             Node::Colour(_) | Node::Mix | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::Colourise { .. } | Node::Scatter { .. } => &[("Colour", Kind::Colour)],
             Node::Voronoi { .. } => &[("Distance", Kind::Value), ("Edges", Kind::Value), ("Cells", Kind::Value)],
+            Node::Streaks { .. } | Node::Scratches { .. } | Node::Emboss { .. } => &[("Value", Kind::Value)],
+            Node::NormalMap { .. } => &[("Normal", Kind::Colour)],
+            Node::HeightBlend { .. } => &[("Colour", Kind::Colour), ("Height", Kind::Value)],
             Node::Value(_) | Node::Noise { .. } | Node::Levels { .. } | Node::Invert => &[("Value", Kind::Value)],
             Node::Pattern(_) => &[("Colour", Kind::Colour), ("Height", Kind::Value), ("Roughness", Kind::Value)],
             Node::Material(_) => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
@@ -187,6 +212,8 @@ impl Node {
             (Node::Mix, 1) => Val::C([1.0; 3]),
             (Node::Blend(_), 2) => Val::V(1.0),
             (Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. }, 0) => Val::C([0.5; 3]),
+            (Node::HeightBlend { .. }, 0) => Val::C([0.2; 3]),
+            (Node::HeightBlend { .. }, 2) => Val::C([0.8; 3]),
             _ => Val::V(0.5),
         }
     }
@@ -465,6 +492,69 @@ impl Graph {
                 }
                 Val::C(best.unwrap_or([0.0; 3]))
             }
+            Node::Streaks { scale, stretch, angle, seed } => {
+                // Noise with long cells along a direction and short ones across it. The
+                // direction is snapped to a small whole-number slope, so it still tiles.
+                let (dir, n) = streak_axis(*angle);
+                let along = p.dot(dir) * n;
+                let across = p.dot(Vec2::new(-dir.y, dir.x)) * n;
+                let (pa, pc) = ((*scale).max(1) as i32, ((*scale).max(1) as f32 * stretch.max(1.0)).round() as i32);
+                let mut v = 0.0;
+                let (mut amp, mut total) = (0.5, 0.0);
+                for o in 0..4u32 {
+                    let k = 1 << o;
+                    v += noise2(along.rem_euclid(1.0) * (pa * k) as f32, across.rem_euclid(1.0) * (pc * k) as f32, pa * k, pc * k, seed.wrapping_add(o)) * amp;
+                    total += amp;
+                    amp *= 0.5;
+                }
+                Val::V(v / total)
+            }
+            Node::Scratches { count, length, seed } => {
+                // Short straight lines, mostly one way, a few across; brightest where deepest.
+                let mut v = 0.0f32;
+                for k in 0..(*count).min(400) as i32 {
+                    let h = |j: u32| crate::brush_texture::hash(k, 7, seed.wrapping_add(j));
+                    let a = if h(0) < 0.85 { 0.25 + 0.3 * (h(1) - 0.5) } else { h(1) * std::f32::consts::PI };
+                    let half = length * (0.4 + 0.6 * h(2)) * 0.5;
+                    let c = Vec2::new(h(3), h(4));
+                    // The nearest copy round the tiling square.
+                    let mut d = Vec2::new((p.x - c.x + 0.5).rem_euclid(1.0) - 0.5, (p.y - c.y + 0.5).rem_euclid(1.0) - 0.5);
+                    let dir = Vec2::from_angle(a);
+                    let t = d.dot(dir).clamp(-half, half);
+                    d -= dir * t;
+                    let w = 0.0015 + 0.002 * h(5);
+                    let fade = 1.0 - (t / half.max(1e-4)).abs().powi(4);
+                    v = v.max((1.0 - d.length() / w).clamp(0.0, 1.0) * fade * (0.5 + 0.5 * h(6)));
+                }
+                Val::V(v)
+            }
+            Node::Emboss { strength } => {
+                let e = 1.0 / 512.0;
+                let h = |q: Vec2| input_at(0, q).value();
+                let slope = Vec2::new(h(p + Vec2::X * e) - h(p - Vec2::X * e), h(p + Vec2::Y * e) - h(p - Vec2::Y * e)) / (2.0 * e);
+                // Lit from the top left.
+                Val::V((0.5 - (slope.x + slope.y) * 0.004 * strength).clamp(0.0, 1.0))
+            }
+            Node::NormalMap { strength } => {
+                let e = 1.0 / 512.0;
+                let h = |q: Vec2| input_at(0, q).value();
+                let slope = Vec2::new(h(p + Vec2::X * e) - h(p - Vec2::X * e), h(p + Vec2::Y * e) - h(p - Vec2::Y * e)) / (2.0 * e);
+                // Umber's v runs down the picture; an OpenGL normal map's green runs up.
+                let n = glam::Vec3::new(-slope.x * 0.04 * strength, slope.y * 0.04 * strength, 1.0).normalize();
+                Val::C([n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5])
+            }
+            Node::HeightBlend { contrast } => {
+                let (ha, hb) = (input(1).value(), input(3).value());
+                let c = contrast.max(0.005);
+                let t = ((hb - ha) / c * 0.5 + 0.5).clamp(0.0, 1.0);
+                let t = t * t * (3.0 - 2.0 * t);
+                if out == 0 {
+                    let (a, b) = (input(0).colour(), input(2).colour());
+                    Val::C([0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t))
+                } else {
+                    Val::V(ha + (hb - ha) * t)
+                }
+            }
         }
     }
 }
@@ -633,7 +723,13 @@ impl Graph {
                     let _ = writeln!(uniforms, "uniform vec3 dark_{n} : source_color = {};\nuniform vec3 light_{n} : source_color = {};", f(dark), f(light));
                     let _ = writeln!(body, "\tvec3 n{n}_0 = mix(dark_{n}, light_{n}, clamp({}, 0.0, 1.0));", input(n, 0, Kind::Value));
                 }
-                Node::Voronoi { .. } | Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. } => {
+                Node::HeightBlend { contrast } => {
+                    let _ = writeln!(uniforms, "uniform float contrast_{n} : hint_range(0.0, 1.0) = {contrast:.3};");
+                    let (ha, hb) = (input(n, 1, Kind::Value), input(n, 3, Kind::Value));
+                    let _ = writeln!(body, "\tfloat t{n} = smoothstep(0.0, 1.0, clamp(({hb} - {ha}) / max(contrast_{n}, 0.005) * 0.5 + 0.5, 0.0, 1.0));");
+                    let _ = writeln!(body, "\tvec3 n{n}_0 = mix({}, {}, t{n});\n\tfloat n{n}_1 = mix({ha}, {hb}, t{n});", input(n, 0, Kind::Colour), input(n, 2, Kind::Colour));
+                }
+                Node::Voronoi { .. } | Node::Warp { .. } | Node::Blur { .. } | Node::Scatter { .. } | Node::Streaks { .. } | Node::Scratches { .. } | Node::Emboss { .. } | Node::NormalMap { .. } => {
                     // Everything feeding it drawn into a small tiling image with it, sampled in place.
                     let size = 512;
                     let mut sub = self.clone();
@@ -761,6 +857,11 @@ mod new_node_tests {
             ("Hexagons blurred", chain(vec![Node::Pattern(crate::generators::Kind::Hexagons.starter()), Node::Blur { radius: 0.02 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
             ("A dot scattered", chain(vec![Node::Pattern(crate::generators::Generator { count: 1, gap: 0.3, ..crate::generators::Kind::Dots.starter() }), Node::Scatter { count: 5, size: 0.7, jitter: 0.8, seed: 2 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
             ("Rust multiplied by Voronoi", chain(vec![Node::Material(crate::materials::Material::Rust), Node::Voronoi { scale: 6, seed: 9 }, Node::Blend(BlendMode::Multiply)], vec![((0, 0), (2, 0)), ((1, 0), (2, 1)), ((2, 0), (out(3), 0)), ((0, 1), (out(3), 1))])),
+            ("Streaks, colourised", chain(vec![Node::Streaks { scale: 4, stretch: 12.0, angle: 30.0, seed: 4 }, Node::Colourise { dark: [70, 72, 76], light: [190, 192, 196] }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("Scratches", chain(vec![Node::Scratches { count: 120, length: 0.2, seed: 3 }, Node::Colourise { dark: [40, 42, 46], light: [220, 222, 226] }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("Bricks embossed", chain(vec![Node::Pattern(crate::generators::Kind::Bricks.starter()), Node::Emboss { strength: 2.0 }], vec![((0, 1), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("Noise as a normal map", chain(vec![Node::Noise { scale: 4, detail: 5, seed: 2 }, Node::NormalMap { strength: 1.5 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
+            ("Moss in the cobbles' gaps", chain(vec![Node::Material(crate::materials::Material::Cobblestone), Node::Material(crate::materials::Material::Moss), Node::Invert, Node::HeightBlend { contrast: 0.08 }], vec![((0, 0), (3, 0)), ((0, 3), (3, 1)), ((1, 0), (3, 2)), ((0, 3), (2, 0)), ((2, 0), (3, 3)), ((3, 0), (out(4), 0)), ((3, 1), (out(4), 3))])),
         ]
     }
 
@@ -772,6 +873,22 @@ mod new_node_tests {
             let t = std::time::Instant::now();
             let _ = g.render(512);
             println!("{name}: {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+
+    /// Streaks and scratches tile: a point and the same point a whole square along match.
+    #[test]
+    fn new_generators_tile() {
+        for node in [Node::Streaks { scale: 5, stretch: 9.0, angle: 37.0, seed: 3 }, Node::Scratches { count: 50, length: 0.3, seed: 2 }] {
+            let g = chain(vec![node], vec![((0, 0), (1, 3))]);
+            for i in 0..50 {
+                let p = Vec2::new(crate::brush_texture::hash(i, 0, 9), crate::brush_texture::hash(i, 1, 9));
+                for step in [Vec2::X, Vec2::Y] {
+                    let a = g.eval(0, 0, p, &[None, None], 0).value();
+                    let b = g.eval(0, 0, p + step, &[None, None], 0).value();
+                    assert!((a - b).abs() < 1e-3, "{:?} at {p}: {a} vs {b}", g.nodes[0].node);
+                }
+            }
         }
     }
 
@@ -814,6 +931,41 @@ mod new_node_tests {
                 vec![((0, 1), (1, 0)), ((2, 0), (3, 0)), ((0, 0), (3, 1)), ((3, 0), (4, 0)), ((4, 0), (5, 0)), ((1, 0), (6, 0)), ((5, 0), (6, 1)), ((6, 0), (7, 0)), ((0, 2), (7, 1))],
             );
             g.write_godot_shader(std::path::Path::new(&dir), "new nodes").unwrap();
+            // And the second batch, through the moss-in-the-cobbles graph and a normal map.
+            for (name, g) in demos().into_iter().skip(5) {
+                g.write_godot_shader(std::path::Path::new(&dir), name).unwrap();
+            }
         }
     }
+}
+
+/// A direction for streaks near `degrees` that still tiles: its slope a ratio of small whole
+/// numbers (a, b), and how many times the line wraps across the square along it.
+fn streak_axis(degrees: f32) -> (Vec2, f32) {
+    let want = Vec2::from_angle(degrees.to_radians());
+    let mut best = (Vec2::X, 1.0f32, -2.0f32);
+    for a in -4i32..=4 {
+        for b in 0..=4i32 {
+            if (a == 0 && b == 0) || (b == 0 && a < 0) {
+                continue;
+            }
+            let v = Vec2::new(a as f32, b as f32);
+            let fit = v.normalize().dot(want).abs();
+            if fit > best.2 + 1e-4 {
+                best = (v.normalize(), v.length(), fit);
+            }
+        }
+    }
+    (best.0, best.1)
+}
+
+/// Smooth noise in 0..1 whose lattice wraps every `px` cells across and `py` down.
+fn noise2(x: f32, y: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - xi as f32, y - yi as f32);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let at = |i: i32, j: i32| crate::brush_texture::hash(i.rem_euclid(px.max(1)), j.rem_euclid(py.max(1)), seed);
+    let a = at(xi, yi) + (at(xi + 1, yi) - at(xi, yi)) * sx;
+    let b = at(xi, yi + 1) + (at(xi + 1, yi + 1) - at(xi, yi + 1)) * sx;
+    a + (b - a) * sy
 }

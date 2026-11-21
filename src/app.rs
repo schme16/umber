@@ -8112,6 +8112,27 @@ impl UmberApp {
                                         }
                                     });
                                 }
+                                graph::Node::Streaks { scale, stretch, angle, seed } => {
+                                    ui.add(egui::Slider::new(scale, 1..=32).text("size"));
+                                    ui.add(egui::Slider::new(stretch, 1.0..=24.0).text("stretch"));
+                                    ui.add(egui::Slider::new(angle, -90.0..=90.0).text("angle"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Scratches { count, length, seed } => {
+                                    ui.add(egui::Slider::new(count, 5..=400).text("count"));
+                                    ui.add(egui::Slider::new(length, 0.02..=0.5).text("length"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Emboss { strength } | graph::Node::NormalMap { strength } => {
+                                    ui.add(egui::Slider::new(strength, 0.0..=4.0).text("strength"));
+                                }
+                                graph::Node::HeightBlend { contrast } => {
+                                    ui.add(egui::Slider::new(contrast, 0.0..=0.5).text("softness"));
+                                }
                                 graph::Node::Scatter { count, size, jitter, seed } => {
                                     ui.add(egui::Slider::new(count, 1..=24).text("across"));
                                     ui.add(egui::Slider::new(size, 0.1..=1.0).text("size"));
