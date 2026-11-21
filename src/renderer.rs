@@ -820,6 +820,8 @@ impl ViewportRenderer {
         let mat_view = upload("preview material", wgpu::TextureFormat::Rgba16Float, &mat, 8);
         let normal_view = upload("preview normal", wgpu::TextureFormat::Rgba8Unorm, &normal, 4);
         let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &extra, 4);
+        // No sheen or subsurface on a preview.
+        let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &vec![0u8; texels * 4], 4);
         let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview material"),
             layout: &self.material_layout,
@@ -831,7 +833,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&extra_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&effects_view) },
             ],
         });
         // A sphere, the texture round it twice so its texels stay square at the equator.

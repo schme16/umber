@@ -260,6 +260,13 @@ with the pen, see it lit, export to Godot.
   Exports: Godot's rim and subsurface scattering with their maps, glTF's KHR_materials_sheen, and
   sheen and subsurface maps in the Godot and Separate presets. Umber asks the GPU for more colour
   targets and storage textures than WebGPU's defaults, which desktop GPUs all allow.
+- **Starter materials, second rebuild.** Done 2026-11-21. Painted metal (orange-peel paint,
+  small chips with a raised lip, scratches to the steel), Rust (crust, powdery blooms, lifting
+  flakes, pits), Grass (blades lying three ways in patches, dry tips, soil between), Bark (furrows
+  between ridged plates, lichen and moss), Skin (pores, creases, freckles, faint veins; pair it
+  with Subsurface), Bone (grain, porous patches, hairline cracks, staining), Snow (drifts, wind
+  ripples, crust, sparkle) and Ceramic (glaze pooling, iron flecks, craze) redrawn. Grass and Bark
+  now tile cleanly.
 
 ## Later milestones
 
