@@ -328,18 +328,29 @@ impl Graph {
             })
             .collect();
         let out = self.output();
-        let mut colour = Vec::with_capacity((size * size * 4) as usize);
-        let mut surface = Vec::with_capacity((size * size * 4) as usize);
-        for y in 0..size {
-            for x in 0..size {
-                let p = Vec2::new((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
-                let input = |i: usize| out.map_or(Node::Output.default_input(i), |o| self.input(o, i, p, &sources, 0));
-                let c = input(0).colour();
-                let (r, m, h) = (input(1).value(), input(2).value(), input(3).value());
-                colour.extend_from_slice(&[to8(c[0]), to8(c[1]), to8(c[2]), 255]);
-                surface.extend_from_slice(&[to8(h), to8(r), to8(m), 255]);
+        let n = (size * size * 4) as usize;
+        let (mut colour, mut surface) = (vec![0u8; n], vec![0u8; n]);
+        // Rows shared out over every core: each texel is worked out on its own.
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
+        let rows_each = (size as usize).div_ceil(threads);
+        let row_bytes = size as usize * 4;
+        std::thread::scope(|scope| {
+            for (k, (cs, ss)) in colour.chunks_mut(rows_each * row_bytes).zip(surface.chunks_mut(rows_each * row_bytes)).enumerate() {
+                let sources = &sources;
+                scope.spawn(move || {
+                    for (i, (c8, s8)) in cs.chunks_exact_mut(4).zip(ss.chunks_exact_mut(4)).enumerate() {
+                        let texel = k * rows_each * size as usize + i;
+                        let (x, y) = (texel % size as usize, texel / size as usize);
+                        let p = Vec2::new((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+                        let input = |i: usize| out.map_or(Node::Output.default_input(i), |o| self.input(o, i, p, sources, 0));
+                        let c = input(0).colour();
+                        let (r, m, h) = (input(1).value(), input(2).value(), input(3).value());
+                        c8.copy_from_slice(&[to8(c[0]), to8(c[1]), to8(c[2]), 255]);
+                        s8.copy_from_slice(&[to8(h), to8(r), to8(m), 255]);
+                    }
+                });
             }
-        }
+        });
         Pixels {
             colour: Image { width: size, height: size, rgba: colour },
             height: Image { width: size, height: size, rgba: surface },
@@ -751,6 +762,17 @@ mod new_node_tests {
             ("A dot scattered", chain(vec![Node::Pattern(crate::generators::Generator { count: 1, gap: 0.3, ..crate::generators::Kind::Dots.starter() }), Node::Scatter { count: 5, size: 0.7, jitter: 0.8, seed: 2 }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
             ("Rust multiplied by Voronoi", chain(vec![Node::Material(crate::materials::Material::Rust), Node::Voronoi { scale: 6, seed: 9 }, Node::Blend(BlendMode::Multiply)], vec![((0, 0), (2, 0)), ((1, 0), (2, 1)), ((2, 0), (out(3), 0)), ((0, 1), (out(3), 1))])),
         ]
+    }
+
+    /// How long the demo graphs take at 512 px (`--nocapture` to see).
+    #[test]
+    #[ignore]
+    fn render_timing() {
+        for (name, g) in demos() {
+            let t = std::time::Instant::now();
+            let _ = g.render(512);
+            println!("{name}: {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+        }
     }
 
     #[test]
