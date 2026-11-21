@@ -16,6 +16,7 @@ mod generators;
 mod graph;
 mod graph_gpu;
 mod help;
+mod ibl;
 mod highpoly;
 mod history;
 mod maps;

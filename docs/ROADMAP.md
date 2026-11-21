@@ -197,6 +197,11 @@ with the pen, see it lit, export to Godot.
   each part's starter material into a layer, masks it from the bakes (paint off the edges, rust
   and grime in the creases, moss and snow on top, mud low down) and puts them in a folder
   above the selected layer, as one undo step. They're ordinary layers afterwards.
+- **Image-based lighting done properly.** Done 2026-11-21 (stage 1 of the Substance plan, Docs:
+  substance-report). An HDRI is prefiltered with the GGX lobe on the GPU (six roughness mips,
+  13 ms), diffuse light comes from nine spherical harmonics, and a split-sum table with
+  multi-scatter compensation keeps rough metal from going dark; ambient occlusion dims
+  reflections as well as diffuse, more on rough surfaces.
 
 ## Later milestones
 

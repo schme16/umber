@@ -50,6 +50,10 @@ struct Globals {
     shadow: [f32; 4],
     /// The flat texture view: where UV (0, 0) lands in clip space, and how far UV (1, 1) is.
     flat: [f32; 4],
+    /// Diffuse light from the environment: nine spherical harmonics, cosine-convolved.
+    sh: [[f32; 4]; 9],
+    /// Image-based lighting: the prefiltered environment's last mip (its roughest), unused.
+    ibl: [f32; 4],
 }
 
 /// Ready-made light rigs.
@@ -178,6 +182,11 @@ pub struct ViewportRenderer {
     env_sampler: wgpu::Sampler,
     /// The environment image's mip count, 0 with none loaded.
     env_levels: u32,
+    /// The environment's diffuse light, and its GGX-prefiltered reflections with the split-sum
+    /// table that weighs them.
+    env_sh: [[f32; 4]; 9],
+    env_spec: wgpu::TextureView,
+    lut: wgpu::TextureView,
     /// Draws each pixel's UV and texture set, for reading back.
     uv_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -235,6 +244,27 @@ impl ViewportRenderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // The prefiltered environment and the split-sum table.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -300,7 +330,8 @@ impl ViewportRenderer {
                 &[0u8; 8],
             )
             .create_view(&Default::default());
-        let globals_bg = Self::globals_group(device, &globals_layout, &globals, &no_env, &env_sampler);
+        let lut = crate::ibl::lut_texture(device, &rs.queue).create_view(&Default::default());
+        let globals_bg = Self::globals_group(device, &globals_layout, &globals, &no_env, &env_sampler, &no_env, &lut);
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport layout"),
@@ -461,10 +492,18 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
-    fn globals_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, env: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+    fn globals_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        env: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        spec: &wgpu::TextureView,
+        lut: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals bg"),
             layout,
@@ -472,6 +511,8 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(env) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(spec) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(lut) },
             ],
         })
     }
@@ -497,6 +538,7 @@ impl ViewportRenderer {
             view_formats: &[],
         });
         let mut level: Vec<f32> = px.to_vec();
+        let mut sh_from = None;
         let (mut lw, mut lh) = (w, h);
         for l in 0..levels {
             let bytes: Vec<u8> = level.iter().flat_map(|&v| half::f16::from_f32(v.min(60000.0)).to_le_bytes()).collect();
@@ -519,9 +561,18 @@ impl ViewportRenderer {
             }
             level = next;
             (lw, lh) = (nw, nh);
+            // Diffuse light from a small level: plenty for nine harmonics.
+            if lw <= 128 && sh_from.is_none() {
+                sh_from = Some(crate::ibl::irradiance_sh(lw, lh, &level));
+            }
         }
+        self.env_sh = sh_from.unwrap_or_else(|| crate::ibl::irradiance_sh(w, h, px));
         let view = texture.create_view(&Default::default());
-        self.globals_bg = Self::globals_group(device, &self.globals_layout, &self.globals, &view, &self.env_sampler);
+        let started = std::time::Instant::now();
+        let spec = crate::ibl::prefilter(device, &rs.queue, &view, w, levels).create_view(&Default::default());
+        log::info!("prefiltered the environment in {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
+        self.globals_bg = Self::globals_group(device, &self.globals_layout, &self.globals, &view, &self.env_sampler, &spec, &self.lut);
+        self.env_spec = spec;
         self.env_levels = levels;
     }
 
@@ -635,6 +686,8 @@ impl ViewportRenderer {
             env_rot: [l.yaw.cos(), l.yaw.sin(), l.shadow, 0.0],
             shadow: [l.floor.0.x, l.floor.0.y, l.floor.0.z, l.floor.1],
             flat: p.flat.map_or([0.0; 4], |(_, f)| f),
+            sh: self.env_sh,
+            ibl: [(crate::ibl::LEVELS - 1) as f32, 0.0, 0.0, 0.0],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 

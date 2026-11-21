@@ -18,22 +18,51 @@ struct Globals {
     env_rot: vec4<f32>, // cos, sin of its turn; ground shadow strength
     shadow: vec4<f32>,  // floor centre x, height, centre z, radius
     flat: vec4<f32>,    // flat view: clip position of UV (0, 0), clip size of the square
+    sh: array<vec4<f32>, 9>, // the environment's diffuse light, cosine-convolved harmonics
+    ibl: vec4<f32>,          // the prefiltered environment's roughest mip
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
-// An equirectangular environment, linear; its mips stand in for blur.
+// An equirectangular environment, linear; its mips stand in for blur behind the model.
 @group(0) @binding(1) var env_tex: texture_2d<f32>;
 @group(0) @binding(2) var env_samp: sampler;
+// The same, prefiltered with the GGX lobe: roughness rises one step per mip.
+@group(0) @binding(3) var spec_tex: texture_2d<f32>;
+// The split-sum table: across N.V, down roughness; F0 scale in red, bias in green.
+@group(0) @binding(4) var brdf_lut: texture_2d<f32>;
 
 const TAU: f32 = 6.2831853;
 
-/// The environment seen along `d`, blurred to mip `lod`.
-fn env_at(d: vec3<f32>, lod: f32) -> vec3<f32> {
+/// A direction turned with the environment.
+fn env_dir(d: vec3<f32>) -> vec3<f32> {
     let c = g.env_rot.x;
     let s = g.env_rot.y;
-    let r = vec3<f32>(c * d.x - s * d.z, d.y, s * d.x + c * d.z);
-    let uv = vec2<f32>(atan2(r.z, r.x) / TAU + 0.5, acos(clamp(r.y, -1.0, 1.0)) / 3.14159265);
-    return textureSampleLevel(env_tex, env_samp, uv, lod).rgb;
+    return vec3<f32>(c * d.x - s * d.z, d.y, s * d.x + c * d.z);
+}
+
+fn env_uv(r: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(atan2(r.z, r.x) / TAU + 0.5, acos(clamp(r.y, -1.0, 1.0)) / 3.14159265);
+}
+
+/// The environment seen along `d`, blurred to mip `lod`.
+fn env_at(d: vec3<f32>, lod: f32) -> vec3<f32> {
+    return textureSampleLevel(env_tex, env_samp, env_uv(env_dir(d)), lod).rgb;
+}
+
+/// What a surface of `rough`ness reflects along `r`.
+fn spec_at(r: vec3<f32>, rough: f32) -> vec3<f32> {
+    return textureSampleLevel(spec_tex, env_samp, env_uv(env_dir(r)), rough * g.ibl.x).rgb;
+}
+
+/// The light arriving at a surface facing `n`, from the environment's harmonics.
+fn irradiance(n: vec3<f32>) -> vec3<f32> {
+    let d = env_dir(n);
+    var e = g.sh[0].rgb * 0.282095;
+    e += g.sh[1].rgb * 0.488603 * d.y + g.sh[2].rgb * 0.488603 * d.z + g.sh[3].rgb * 0.488603 * d.x;
+    e += g.sh[4].rgb * 1.092548 * d.x * d.y + g.sh[5].rgb * 1.092548 * d.y * d.z;
+    e += g.sh[6].rgb * 0.315392 * (3.0 * d.z * d.z - 1.0) + g.sh[7].rgb * 1.092548 * d.x * d.z;
+    e += g.sh[8].rgb * 0.546274 * (d.x * d.x - d.y * d.y);
+    return max(e, vec3<f32>(0.0));
 }
 // The texture set's maps: colour (sRGB view, so samples are linear), material
 // (roughness, metalness, height, AO) and a tangent-space normal map (OpenGL convention).
@@ -207,12 +236,23 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let r = reflect(-v, n);
     var color = vec3<f32>(0.0);
     if (g.env.x > 0.5 && mode != 2u) {
-        // Lit by the environment alone: blurred far down its mips for the diffuse, and down
-        // by roughness for reflections.
-        let top = g.env.y;
-        let diffuse = env_at(n, max(top - 1.0, 0.0)) * albedo * (1.0 - metal);
-        let spec = env_at(r, rough * top * 0.85) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.5);
-        color = (diffuse + spec) * ao;
+        // Lit by the environment, split-sum style: reflections from the GGX-prefiltered
+        // environment weighed by the table, the light rough surfaces lose to single scattering
+        // given back (multi-scatter), diffuse from the harmonics, and occlusion that dims
+        // reflections as well as diffuse, more so on rough surfaces.
+        let nv = clamp(dot(n, v), 1e-4, 1.0);
+        let lut_uv = vec2<f32>(nv, rough) * (f32(31) / 32.0) + vec2<f32>(0.5 / 32.0);
+        let ab = textureSampleLevel(brdf_lut, env_samp, lut_uv, 0.0).rg;
+        let fss = f0 * ab.x + vec3<f32>(ab.y);
+        let ess = ab.x + ab.y;
+        let favg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+        let fms = fss * favg / (vec3<f32>(1.0) - (1.0 - ess) * favg);
+        let e = irradiance(n);
+        let spec = spec_at(r, rough) * fss + fms * (1.0 - ess) * e / 3.14159265;
+        let kd = (vec3<f32>(1.0) - fss - fms * (1.0 - ess)) * (1.0 - metal);
+        let diffuse = kd * albedo * e / 3.14159265;
+        let spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        color = diffuse * ao + spec * spec_ao;
     } else {
         color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal);
         color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
