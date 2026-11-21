@@ -15,6 +15,17 @@ pub struct Saved {
     /// The folder it's shown in under Yours; empty for none.
     #[serde(default)]
     pub folder: String,
+    /// A material made of texture maps rather than a graph (one from Material Maker, say):
+    /// its colour map, in a folder of its own beside the saved materials.
+    #[serde(default)]
+    pub maps: Option<String>,
+}
+
+impl Saved {
+    /// Where its colour map is, for a material made of maps.
+    pub fn maps_path(&self) -> Option<PathBuf> {
+        Some(dir()?.join(self.maps.as_ref()?))
+    }
 }
 
 fn dir() -> Option<PathBuf> {
@@ -39,7 +50,7 @@ pub fn load() -> Vec<Saved> {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<Saved>(&std::fs::read(e.path()).ok()?).ok())
-        .filter(|s| s.graph.output().is_some())
+        .filter(|s: &Saved| s.graph.output().is_some() || s.maps_path().is_some_and(|p| p.exists()))
         .collect();
     all.sort_by_key(|s| s.name.to_lowercase());
     all
@@ -85,7 +96,7 @@ pub fn read_file(path: &std::path::Path) -> anyhow::Result<Saved> {
     let bytes = std::fs::read(path)?;
     let file: Shared = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("it isn't an Umber material"))?;
     anyhow::ensure!(file.graph.output().is_some(), "it has no material output");
-    Ok(Saved { name: file.name, graph: file.graph, tags: file.tags, folder: String::new() })
+    Ok(Saved { name: file.name, graph: file.graph, tags: file.tags, folder: String::new(), maps: None })
 }
 
 /// `name`, or "name 2", "name 3"... whichever isn't taken by one of `mine`.
@@ -106,25 +117,44 @@ fn shelf_file() -> Option<PathBuf> {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Shelf {
     favourites: Vec<String>,
+    /// Where Material Maker is, once you've shown Umber.
+    #[serde(default)]
+    material_maker: Option<PathBuf>,
 }
 
-pub fn favourites() -> std::collections::HashSet<String> {
-    shelf_file()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<Shelf>(&b).ok())
-        .map(|s| s.favourites.into_iter().collect())
-        .unwrap_or_default()
+fn shelf() -> Shelf {
+    shelf_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Shelf>(&b).ok()).unwrap_or_default()
 }
 
-pub fn set_favourites(all: &std::collections::HashSet<String>) -> anyhow::Result<()> {
+fn write_shelf(shelf: &Shelf) -> anyhow::Result<()> {
     let path = shelf_file().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    std::fs::write(path, serde_json::to_vec_pretty(shelf)?)?;
+    Ok(())
+}
+
+pub fn material_maker() -> Option<PathBuf> {
+    shelf().material_maker
+}
+
+pub fn set_material_maker(path: &std::path::Path) -> anyhow::Result<()> {
+    let mut s = shelf();
+    s.material_maker = Some(path.to_owned());
+    write_shelf(&s)
+}
+
+pub fn favourites() -> std::collections::HashSet<String> {
+    shelf().favourites.into_iter().collect()
+}
+
+pub fn set_favourites(all: &std::collections::HashSet<String>) -> anyhow::Result<()> {
     let mut favourites: Vec<String> = all.iter().cloned().collect();
     favourites.sort();
-    std::fs::write(path, serde_json::to_vec_pretty(&Shelf { favourites })?)?;
-    Ok(())
+    let mut s = shelf();
+    s.favourites = favourites;
+    write_shelf(&s)
 }
 
 /// Tags typed as "metal, worn , Rusty" kept as ["metal", "worn", "rusty"].
@@ -138,9 +168,35 @@ pub fn parse_tags(text: &str) -> Vec<String> {
     out
 }
 
+/// Keep a texture set's maps as one of your materials: they're copied into a folder of their
+/// own, so the material lasts even when the files it came from go.
+pub fn add_maps(name: &str, maps: &[PathBuf], colour: &std::path::Path, mine: &[Saved]) -> anyhow::Result<Saved> {
+    let dir = dir().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
+    let name = free_name(name, mine);
+    let folder = file_name(&name).trim_end_matches(".json").to_owned() + "-maps";
+    let into = dir.join(&folder);
+    std::fs::create_dir_all(&into)?;
+    for m in maps {
+        if let Some(f) = m.file_name() {
+            std::fs::copy(m, into.join(f))?;
+        }
+    }
+    let colour_name = colour.file_name().ok_or_else(|| anyhow::anyhow!("no colour map"))?.to_string_lossy().into_owned();
+    let saved = Saved { name, maps: Some(format!("{folder}/{colour_name}")), ..Default::default() };
+    save(&saved)?;
+    Ok(saved)
+}
+
 pub fn remove(name: &str) -> anyhow::Result<()> {
     let dir = dir().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
-    std::fs::remove_file(dir.join(file_name(name)))?;
+    let path = dir.join(file_name(name));
+    // A material of maps takes its folder of them with it.
+    if let Some(folder) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).and_then(|s| s.maps).and_then(|m| m.split('/').next().map(str::to_owned))
+        && !folder.is_empty()
+    {
+        let _ = std::fs::remove_dir_all(dir.join(folder));
+    }
+    std::fs::remove_file(path)?;
     Ok(())
 }
 

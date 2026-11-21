@@ -24,6 +24,7 @@ use crate::materials;
 use crate::generators;
 use crate::graph;
 use crate::library;
+use crate::material_maker;
 use crate::help::{self, Tip};
 use glam::Vec3;
 use crate::history::{Applied, Change, History};
@@ -690,6 +691,10 @@ pub struct UmberApp {
     my_materials: Vec<library::Saved>,
     /// Shared materials dropped or opened, waiting on "Add to your materials?".
     offered_materials: Vec<library::Saved>,
+    /// Material Maker materials dropped or opened, waiting on "Add to your materials?", and
+    /// one being drawn by Material Maker (its name and the worker).
+    offered_ptex: Vec<PathBuf>,
+    mm_job: Option<(String, std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>)>,
     thumb_for_offer: Option<(graph::Graph, egui::TextureHandle)>,
     /// The Materials shelf: what's typed in its search, the filter chosen ("★" for
     /// favourites, else a tag), and the favourites.
@@ -904,6 +909,8 @@ impl UmberApp {
             graph_preview: None,
             my_materials: library::load(),
             offered_materials: Vec::new(),
+            offered_ptex: Vec::new(),
+            mm_job: None,
             thumb_for_offer: None,
             shelf_search: String::new(),
             shelf_filter: String::new(),
@@ -971,7 +978,7 @@ impl UmberApp {
         app.sync_brush_texture();
         if let Some(path) = initial_file {
             // A shared material opened with Umber is offered to your materials over the cube.
-            if library::is_material_file(&path) {
+            if library::is_material_file(&path) || material_maker::is_ptex(&path) {
                 app.offer_material(&path);
             } else {
                 app.open_now(&path);
@@ -1582,7 +1589,7 @@ impl UmberApp {
 
     /// Open a model or a project, asking about unsaved changes first.
     fn open_path(&mut self, path: &Path) {
-        if library::is_material_file(path) {
+        if library::is_material_file(path) || material_maker::is_ptex(path) {
             self.offer_material(path);
             return;
         }
@@ -2076,7 +2083,7 @@ impl UmberApp {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| Some(f.path().to_path_buf())).collect());
         // Images dropped on a model become layers; anything else is opened.
         // Shared materials go to your materials (asked first), not into the work.
-        let (shared, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| library::is_material_file(p));
+        let (shared, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| library::is_material_file(p) || material_maker::is_ptex(p));
         for path in &shared {
             self.offer_material(path);
         }
@@ -3757,7 +3764,8 @@ impl UmberApp {
                 // Say what a texture set brought, when it's newly picked, and switch on the
                 // channels its maps paint.
                 if !px.found.is_empty() && self.brush.texture.as_ref() != Some(&source) {
-                    let name = source.name(&[]);
+                    // One of your map materials goes by its own name, not its colour map's file.
+                    let name = self.my_materials.iter().find(|m| m.maps_path().map(Source::File).as_ref() == Some(&source)).map_or_else(|| source.name(&[]), |m| m.name.clone());
                     let b = &mut self.brush;
                     let height = px.found.iter().any(|f| f.starts_with("height"));
                     let mut on = Vec::new();
@@ -7291,6 +7299,10 @@ impl UmberApp {
 
     /// Read a shared material and ask whether to add it to your materials.
     fn offer_material(&mut self, path: &Path) {
+        if material_maker::is_ptex(path) {
+            self.offered_ptex.push(path.to_owned());
+            return;
+        }
         match library::read_file(path) {
             Ok(m) => self.offered_materials.push(m),
             Err(e) => {
@@ -7303,7 +7315,7 @@ impl UmberApp {
     /// Add a shared material to your materials, under a name that isn't taken.
     fn add_material(&mut self, m: library::Saved) -> String {
         let name = library::free_name(&m.name, &self.my_materials);
-        let saved = library::Saved { name: name.clone(), graph: m.graph, tags: m.tags, folder: String::new() };
+        let saved = library::Saved { name: name.clone(), graph: m.graph, tags: m.tags, folder: String::new(), maps: None };
         let msg = match library::save(&saved) {
             Ok(()) => format!("Added {name} to your materials (Materials workspace, under Yours)."),
             Err(e) => format!("Couldn't add {name}: {e:#}"),
@@ -7315,7 +7327,10 @@ impl UmberApp {
     fn import_material(&mut self) {
         let preset = std::env::var_os("UMBER_MATERIAL_IMPORT").map(PathBuf::from);
         let picked = preset.or_else(|| {
-            let mut dialog = self.dialog().set_title("Import a material").add_filter("Umber materials", &[library::EXTENSION]);
+            let mut dialog = self
+                .dialog()
+                .set_title("Import a material")
+                .add_filter("Materials (Umber, Material Maker, or a texture set's colour map)", &[library::EXTENSION, material_maker::EXTENSION, "png", "jpg", "jpeg", "tga"]);
             if let Some(dir) = self.start_folder() {
                 dialog = dialog.set_directory(dir);
             }
@@ -7323,12 +7338,140 @@ impl UmberApp {
         });
         let Some(path) = picked else { return };
         // Picking it is the asking: it goes straight in.
+        if material_maker::is_ptex(&path) {
+            self.draw_ptex(&path);
+            return;
+        }
+        if is_image(&path) {
+            self.import_maps(&path);
+            return;
+        }
         match library::read_file(&path) {
             Ok(m) => {
                 let msg = self.add_material(m);
                 self.toast = Some((msg, self.now));
             }
             Err(e) => self.toast = Some((format!("Couldn't import it: {e:#}"), self.now)),
+        }
+    }
+
+    /// A texture set (Material Maker's exported maps, or any set) kept as one of your
+    /// materials, by any one of its maps.
+    fn import_maps(&mut self, picked: &Path) {
+        let set = crate::texture_set::find_set(picked);
+        let mut files: Vec<PathBuf> = match &set {
+            Some(s) => [&s.colour, &s.height, &s.rough, &s.gloss, &s.metal, &s.arm, &s.opacity].into_iter().flatten().cloned().chain(s.normal.iter().map(|(p, _)| p.clone())).collect(),
+            None => vec![picked.to_owned()],
+        };
+        files.dedup();
+        let colour = set.as_ref().and_then(|s| s.colour.clone()).unwrap_or_else(|| picked.to_owned());
+        let name = {
+            let stem = colour.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let base = crate::texture_set::classify(&colour).map(|(_, k)| k).unwrap_or(stem);
+            material_maker::tidy_name(Path::new(&base))
+        };
+        self.toast = Some((
+            match library::add_maps(&name, &files, &colour, &self.my_materials) {
+                Ok(m) => format!("Added {} to your materials ({} maps), under Yours in the Materials workspace.", m.name, files.len()),
+                Err(e) => format!("Couldn't add those maps: {e:#}"),
+            },
+            self.now,
+        ));
+        self.my_materials = library::load();
+    }
+
+    /// Have Material Maker draw a .ptex to maps, on a worker, then keep them as one of your
+    /// materials. Asks where Material Maker is the first time.
+    fn draw_ptex(&mut self, ptex: &Path) {
+        if self.mm_job.is_some() {
+            self.toast = Some(("Material Maker is still drawing the last one.".into(), self.now));
+            return;
+        }
+        let program = material_maker::find(library::material_maker().as_deref()).or_else(|| {
+            let picked = self.dialog().set_title("Where is Material Maker? (Umber asks it to draw .ptex materials)").pick_file()?;
+            let _ = library::set_material_maker(&picked);
+            Some(picked)
+        });
+        let Some(program) = program else {
+            self.toast = Some((
+                "Umber needs Material Maker to draw .ptex materials (free, from github.com/RodZill4/material-maker). Or export maps from it and import those.".into(),
+                self.now,
+            ));
+            return;
+        };
+        let name = material_maker::tidy_name(ptex);
+        let (ptex, ctx) = (ptex.to_owned(), self.ctx.clone());
+        let out = std::env::temp_dir().join(format!("umber-material-maker-{}-{}", std::process::id(), self.now as u64));
+        let size = texset::size().min(2048);
+        let job = std::thread::spawn(move || {
+            let r = material_maker::export(&program, &ptex, &out, size);
+            ctx.request_repaint();
+            r
+        });
+        self.toast = Some((format!("Material Maker is drawing {name}…"), self.now));
+        self.mm_job = Some((name, job));
+    }
+
+    fn poll_material_maker(&mut self) {
+        let Some((name, job)) = &self.mm_job else { return };
+        if !job.is_finished() {
+            self.toast = Some((format!("Material Maker is drawing {name}…"), self.now));
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        let Some((name, job)) = self.mm_job.take() else { return };
+        match job.join() {
+            Ok(Ok(maps)) => {
+                let colour = material_maker::colour_map(&maps).unwrap_or_else(|| maps[0].clone());
+                self.toast = Some((
+                    match library::add_maps(&name, &maps, &colour, &self.my_materials) {
+                        Ok(m) => format!("Added {} from Material Maker to your materials, under Yours in the Materials workspace.", m.name),
+                        Err(e) => format!("Couldn't keep {name}: {e:#}"),
+                    },
+                    self.now,
+                ));
+                if let Some(dir) = colour.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                self.my_materials = library::load();
+            }
+            Ok(Err(e)) => self.toast = Some((format!("Material Maker couldn't draw {name}: {e:#}"), self.now)),
+            Err(_) => self.toast = Some(("Drawing it stopped unexpectedly.".into(), self.now)),
+        }
+    }
+
+    /// "Add to your materials?" for each Material Maker material dropped or opened.
+    fn offered_ptex_modal(&mut self, ctx: &egui::Context) {
+        if !self.offered_materials.is_empty() {
+            return;
+        }
+        let Some(path) = self.offered_ptex.first().cloned() else { return };
+        let name = material_maker::tidy_name(&path);
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("offered-ptex")).frame(theme::panel_frame().inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new(format!("Add {name} to your materials?")).font(theme::semibold(17.0)));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("It's a Material Maker material: Material Maker draws its maps (a few seconds), then it goes on the Materials shelf under Yours, for every project. The work you have open doesn't change.").color(TEXT_2));
+            ui.add_space(20.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if widgets::button(ui, "Add to my materials", true, 36.0).clicked() {
+                    choice = Some(true);
+                }
+                if widgets::button(ui, "Cancel", false, 36.0).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false);
+        }
+        if let Some(add) = choice {
+            let p = self.offered_ptex.remove(0);
+            if add {
+                self.draw_ptex(&p);
+            }
         }
     }
 
@@ -7748,7 +7891,7 @@ impl UmberApp {
         }
         if save_now && let Some(name) = self.save_name.take() {
             let old = self.my_materials.iter().find(|m| m.name.trim() == name.trim()).cloned().unwrap_or_default();
-            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone(), tags: old.tags, folder: old.folder };
+            let saved = library::Saved { name: name.trim().to_owned(), graph: self.graph.clone(), tags: old.tags, folder: old.folder, maps: None };
             let msg = match library::save(&saved) {
                 Ok(()) => format!("Saved {} to your materials.", saved.name),
                 Err(e) => format!("Couldn't save the material: {e:#}"),
@@ -7832,7 +7975,7 @@ impl UmberApp {
                 tiles.extend(self.my_materials.iter().map(|m| Tile {
                     key: format!("mine:{}", m.name),
                     name: m.name.clone(),
-                    src: Source::Graph(m.graph.clone()),
+                    src: m.maps_path().map_or_else(|| Source::Graph(m.graph.clone()), Source::File),
                     tags: m.tags.clone(),
                     mine: Some(m.clone()),
                     starter: None,
@@ -7907,7 +8050,7 @@ impl UmberApp {
                                                 star = Some(t.key.clone());
                                                 ui.close();
                                             }
-                                            if ui.button("Export to share…").clicked() {
+                                            if t.mine.as_ref().is_none_or(|m| m.maps.is_none()) && ui.button("Export to share…").clicked() {
                                                 share = Some(match (&t.mine, t.starter) {
                                                     (Some(m), _) => m.clone(),
                                                     (None, Some(m)) => library::Saved {
@@ -7922,7 +8065,7 @@ impl UmberApp {
                                             }
                                             if let Some(m) = &t.mine {
                                                 ui.separator();
-                                                if ui.button("Edit in the graph").clicked() {
+                                                if m.maps.is_none() && ui.button("Edit in the graph").clicked() {
                                                     edit = Some(m.graph.clone());
                                                     ui.close();
                                                 }
@@ -7958,7 +8101,7 @@ impl UmberApp {
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let picked = self.brush.texture.clone().filter(|s| matches!(s, Source::Material(_) | Source::Graph(_)));
+                    let picked = self.brush.texture.clone().filter(|s| matches!(s, Source::Material(_) | Source::Graph(_)) || self.my_materials.iter().any(|m| m.maps_path().map(Source::File).as_ref() == Some(s)));
                     ui.add_enabled_ui(picked.is_some(), |ui| {
                         paint = widgets::button(ui, "Paint with it", false, 34.0).clicked();
                         fill = widgets::button(ui, "Fill a new layer", true, 34.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
@@ -8293,6 +8436,7 @@ impl eframe::App for UmberApp {
         }
         self.poll_unwrap(&ctx);
         self.poll_decal_import();
+        self.poll_material_maker();
         self.poll_export(&ctx);
         self.poll_maps(&ctx);
         self.poll_saves(&ctx);
@@ -8364,6 +8508,7 @@ impl eframe::App for UmberApp {
         }
         self.save_changes_modal(&ctx);
         self.offered_material_modal(&ctx);
+        self.offered_ptex_modal(&ctx);
         self.retag_modal(&ctx);
 
         // Anything the panels changed becomes one undo step once the pointer lets go.

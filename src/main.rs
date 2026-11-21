@@ -18,6 +18,7 @@ mod help;
 mod history;
 mod maps;
 mod library;
+mod material_maker;
 mod materials;
 mod icons;
 mod mesh;
