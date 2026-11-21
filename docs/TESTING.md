@@ -85,7 +85,19 @@ UMBER_NODE_SHEET=/tmp/nodes.png UMBER_SHADER_DIR=$PWD/target/godot-test/models \
 ```
 
 Godot's headless renderer doesn't compile shaders: to check a `.gdshader`, draw it under
-`xvfb-run` with `--gpu-index 1` and look for `SHADER ERROR`.
+`xvfb-run` with `--gpu-index 1` and look for `SHADER ERROR`. `scripts/godot-shader-check.gd`
+draws every material in a project's `models/` folder:
+
+```bash
+cp scripts/godot-shader-check.gd target/godot-test/check.gd && cd target/godot-test
+xvfb-run -a $GODOT --gpu-index 1 --path . --import
+xvfb-run -a $GODOT --gpu-index 1 --path . -s check.gd 2>&1 | grep ERROR
+```
+
+Graphs draw on the GPU for fills (`graph_gpu.rs`), checked against the CPU drawing by the
+`gpu_matches_cpu` test. `UMBER_GRAPH_CPU=1` makes the app use the CPU, to compare;
+`UMBER_GRAPH_GPU_SHEET=out.png cargo test --release graph_gpu_sheet -- --ignored` draws a
+corner of two graphs both ways, and `graph_gpu_timing` (with `--nocapture`) times them.
 
 Project files need the same for the save dialog, and a recovery folder of their own so a run
 never offers your real unsaved work back (or throws it away). `UMBER_SAVE_PATH` and
