@@ -32,6 +32,8 @@ pub struct Bakes {
     /// Colour ID per texel: the part or material of the high-poly model there, or of this one
     /// without one ([`crate::highpoly::NO_ID`] where nothing is).
     pub ids: Vec<u16>,
+    /// How far up the model each texel is: 0 at its lowest point, 255 at its highest.
+    pub up: Vec<u8>,
     /// Baked from a high-poly model: its name, the tangent-space normal map (RGBA, on the
     /// GPU too, laid under the painted height's normals), and the share of texels whose rays
     /// found nothing within reach.
@@ -62,16 +64,22 @@ pub enum MaskFrom {
     Crevices,
     /// Thin parts, for light shining through or worn-through paint.
     Thin,
+    /// Surfaces facing the sky, for dust, snow and moss.
+    FacingUp,
+    /// The lower part of the model, for dirt and mud splashed up from the ground.
+    LowDown,
 }
 
 impl MaskFrom {
-    pub const ALL: [MaskFrom; 3] = [MaskFrom::Edges, MaskFrom::Crevices, MaskFrom::Thin];
+    pub const ALL: [MaskFrom; 5] = [MaskFrom::Edges, MaskFrom::Crevices, MaskFrom::Thin, MaskFrom::FacingUp, MaskFrom::LowDown];
 
     pub fn name(self) -> &'static str {
         match self {
             MaskFrom::Edges => "Edges",
             MaskFrom::Crevices => "Crevices",
             MaskFrom::Thin => "Thin parts",
+            MaskFrom::FacingUp => "Facing up",
+            MaskFrom::LowDown => "Low down",
         }
     }
 
@@ -80,6 +88,8 @@ impl MaskFrom {
             MaskFrom::Edges => "Shows the layer on the model's outer edges, from its curvature: worn paint, chipped corners",
             MaskFrom::Crevices => "Shows the layer where light doesn't reach, from its occlusion: dirt and grime",
             MaskFrom::Thin => "Shows the layer where the model is thin, from its thickness",
+            MaskFrom::FacingUp => "Shows the layer on surfaces facing the sky: dust, snow, moss, bird mess",
+            MaskFrom::LowDown => "Shows the layer on the lower part of the model, fading upwards: dirt and mud from the ground",
         }
     }
 
@@ -90,6 +100,10 @@ impl MaskFrom {
             MaskFrom::Edges => b.curvature.iter().map(|&v| ramp(v, 0.53, 0.7)).collect(),
             MaskFrom::Crevices => b.ao.iter().map(|&v| ramp(255 - v, 0.15, 0.6)).collect(),
             MaskFrom::Thin => b.thickness.iter().map(|&v| ramp(v, 0.3, 0.9)).collect(),
+            // World normal Y, stored with 0.5 for level: fading in from about 65 degrees off
+            // straight up, full by about 35.
+            MaskFrom::FacingUp => b.normal.chunks_exact(3).map(|n| ramp(n[1], 0.72, 0.9)).collect(),
+            MaskFrom::LowDown => b.up.iter().map(|&v| ramp(255 - v, 0.6, 0.92)).collect(),
         }
     }
 }
@@ -379,15 +393,17 @@ pub fn bake(
         &ao,
     );
     let ao_view = ao_texture.create_view(&Default::default());
+    let (own_ids, mut up) = crate::highpoly::layout_ids(mesh, ranges, size);
     let mut ids = match &mut traced {
         Some(t) => std::mem::take(&mut t.ids),
-        None => crate::highpoly::layout_ids(mesh, ranges, size),
+        None => own_ids,
     };
     if let Some(padding) = padding {
         for (t, &p) in padding.iter().enumerate() {
             let from = (p >> 16) as usize * size as usize + (p & 0xffff) as usize;
             if p != u32::MAX && from != t && from < ids.len() {
                 ids[t] = ids[from];
+                up[t] = up[from];
             }
         }
     }
@@ -416,7 +432,11 @@ pub fn bake(
             missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
         }
     });
-    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view, ids, high }
+    let mut normal = normal;
+    if let Some(padding) = padding {
+        pad_rgba(&mut normal, padding, size as usize);
+    }
+    Bakes { size, curvature, thickness, normal: normal.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(), ao, ao_view, ids, up, high }
 }
 
 /// Carry RGBA texels past UV island edges, as [`crate::selection::pad`] does for one channel.

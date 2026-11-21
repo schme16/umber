@@ -130,17 +130,22 @@ pub fn id_colour(id: u16) -> [u8; 3] {
     [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
 }
 
-/// The game model's own colour IDs per texel, for when there's no high-poly model: which
-/// separate piece of it covers each texel.
-pub fn layout_ids(low: &Mesh, ranges: &[Range<u32>], size: u32) -> Vec<u16> {
+/// Per texel of the game model's layout: the colour ID of its own piece there (for when
+/// there's no high-poly model), and how far up the model the texel is (0 at its lowest point,
+/// 255 at its highest).
+pub fn layout_ids(low: &Mesh, ranges: &[Range<u32>], size: u32) -> (Vec<u16>, Vec<u8>) {
     let ids = triangle_ids(low);
     let s = size as usize;
     let fsize = size as f32;
     let mut out = vec![NO_ID; s * s];
+    let mut heights = vec![0u8; s * s];
+    let (blo, bhi) = low.bounds();
+    let span = (bhi.y - blo.y).max(1e-6);
     for r in ranges {
         for tri in (r.start / 3)..(r.end / 3) {
             let idx = &low.indices[tri as usize * 3..tri as usize * 3 + 3];
             let uv = [0, 1, 2].map(|k| Vec2::from(low.vertices[idx[k] as usize].uv) * fsize);
+            let ys = [0, 1, 2].map(|k| low.vertices[idx[k] as usize].pos[1]);
             let area = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]);
             if area.abs() < 1e-12 {
                 continue;
@@ -154,13 +159,16 @@ pub fn layout_ids(low: &Mesh, ranges: &[Range<u32>], size: u32) -> Vec<u16> {
                     let l0 = (uv[2] - uv[1]).perp_dot(c - uv[1]) / area;
                     let l1 = (uv[0] - uv[2]).perp_dot(c - uv[2]) / area;
                     if l0 >= -1e-5 && l1 >= -1e-5 && 1.0 - l0 - l1 >= -1e-5 {
-                        out[y as usize * s + x as usize] = ids[tri as usize];
+                        let i = y as usize * s + x as usize;
+                        out[i] = ids[tri as usize];
+                        let up = (ys[0] * l0 + ys[1] * l1 + ys[2] * (1.0 - l0 - l1) - blo.y) / span;
+                        heights[i] = (up.clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
             }
         }
     }
-    out
+    (out, heights)
 }
 
 // ---------------------------------------------------------------- the tree

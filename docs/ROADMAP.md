@@ -180,6 +180,11 @@ with the pen, see it lit, export to Godot.
   pieces without a high-poly one. **Mask from colour ID** (also Colour ID… under From… beside
   Mask) waits for a click on the model, then masks the selected layer to everything with that
   ID, on every face at once.
+- **Masks from what faces up and what's low down.** Done 2026-11-21. Beside Edges, Crevices and
+  Thin parts under From…: **Facing up** (dust, snow, moss, from the baked normals, so a
+  high-poly's rivet tops count) and **Low down** (dirt and mud, fading up the model). Every
+  From… mask is now a command too ("Mask from edges", "…what faces up", "…low down"), so typing
+  "snow", "mud" or "worn edges" finds them.
 
 ## Later milestones
 

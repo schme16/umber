@@ -64,6 +64,8 @@ pub enum Cmd {
     LayerDown,
     NewFolder,
     MaskFromId,
+    /// A mask made from one of the mesh bakes.
+    MaskFrom(crate::bake::MaskFrom),
     LeaveFolder,
     Frame,
     CameraSettings,
@@ -233,6 +235,7 @@ const fn c(cmd: Cmd, name: &'static str, group: Group, keys: &'static [Shortcut]
 }
 
 use Group as G;
+use crate::bake::MaskFrom as MF;
 
 pub const COMMANDS: &[Command] = &[
     // File
@@ -300,6 +303,11 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::AddMask, "Add mask", G::Layers, &[], "layer hide stencil", "Give the selected layer a mask and start painting it"),
     c(Cmd::MaskFromSelection, "Mask from selection", G::Layers, &[], "selection hide stencil layer mask", "Give the selected layer a mask that shows it only where the selection is"),
     c(Cmd::MaskMode, "Mask mode", G::Layers, &[key(Key::M)], "mask edit paint hide reveal stencil cut out", "Every tool paints the selected layer's mask instead: dark hides the layer, light shows it"),
+    c(Cmd::MaskFrom(MF::Edges), "Mask from edges", G::Layers, &[], "wear worn chipped chips edge edges scratched paint wear smart mask curvature", "Show the selected layer on the model's outer edges, as worn paint and chipped corners"),
+    c(Cmd::MaskFrom(MF::Crevices), "Mask from crevices", G::Layers, &[], "grime cavity occlusion ao corners gaps creases dirty smart mask", "Show the selected layer where light doesn't reach: grime in the creases"),
+    c(Cmd::MaskFrom(MF::Thin), "Mask from thickness", G::Layers, &[], "thickness thin translucent subsurface smart mask", "Show the selected layer where the model is thin"),
+    c(Cmd::MaskFrom(MF::FacingUp), "Mask from what faces up", G::Layers, &[], "snow dust moss top upward sky rain leaves bird smart mask", "Show the selected layer on surfaces facing the sky: dust, snow, moss"),
+    c(Cmd::MaskFrom(MF::LowDown), "Mask from low down", G::Layers, &[], "dirt mud ground bottom splash floor low smart mask", "Show the selected layer on the lower part of the model, fading upwards: dirt and mud"),
     c(Cmd::MaskFromId, "Mask from colour ID", G::Layers, &[], "id map idmap material part piece pick mask", "Click a part of the model: the selected layer shows only on parts with the same colour ID"),
     c(Cmd::NewFolder, "New folder", G::Layers, &[ctrl(Key::G)], "group folder layers organise organize together set", "Put the selected layer in a new folder; the folder's eye, opacity and mask then work on everything in it"),
     c(Cmd::LeaveFolder, "Take out of the folder", G::Layers, &[ctrl_shift(Key::G)], "ungroup folder remove out unfolder", "Take the selected layer out of its folder, or a folder's layers out of it"),
@@ -721,6 +729,9 @@ mod tests {
         ("group layers", Cmd::NewFolder),
         ("ungroup", Cmd::LeaveFolder),
         ("id map", Cmd::MaskFromId),
+        ("snow on top", Cmd::MaskFrom(MF::FacingUp)),
+        ("mud", Cmd::MaskFrom(MF::LowDown)),
+        ("worn edges", Cmd::MaskFrom(MF::Edges)),
         ("stabilizer", Cmd::PenSettings),
         ("smoothing", Cmd::PenSettings),
         ("save my own material", Cmd::SaveMaterial),

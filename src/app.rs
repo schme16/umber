@@ -2359,8 +2359,8 @@ impl UmberApp {
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
-            Cmd::MaskFromId if layer.is_none() => Some("Select a layer first".into()),
-            Cmd::MaskFromId if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
+            Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::MaskFromId | Cmd::MaskFrom(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::LeaveFolder if set.is_none() => no_model(),
             Cmd::LeaveFolder if !layer.is_some_and(|l| l.is_folder() || l.in_folder) => Some("The selected layer isn't in a folder".into()),
             Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
@@ -2660,6 +2660,7 @@ impl UmberApp {
             Cmd::LayerUp => self.layer_action(LayerAction::Up),
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
+            Cmd::MaskFrom(from) => self.mask_from_bake(from),
             Cmd::MaskFromId => {
                 if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
                     self.bake_maps();
@@ -7273,7 +7274,7 @@ impl UmberApp {
                     }
                 })
                 .response
-                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts) or from the selection");
+                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts, what faces up, what's low down), a colour ID, or the selection");
             });
         });
         if let Some(on) = mask_mode {
@@ -7317,7 +7318,7 @@ impl UmberApp {
         }
         match mask_from {
             Some(None) => self.mask_from_selection(),
-            Some(Some(from)) => self.mask_from_bake(from),
+            Some(Some(from)) => self.run(Cmd::MaskFrom(from)),
             None => {}
         }
         if pick_id {
