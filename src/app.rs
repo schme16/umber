@@ -472,6 +472,13 @@ enum Pending {
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SeamWay {
+    Edges,
+    Loops,
+    Trace,
+}
+
 enum LayerAction {
     AddMask,
     Up,
@@ -697,6 +704,12 @@ pub struct UmberApp {
     seam_drag: Option<(Pos2, bool, bool)>,
     /// The last edge a seam being drawn marked, so the next joins on.
     seam_last: Option<unwrap::Edge>,
+    /// How a tap or drag marks seams: one edge at a time, a whole loop, or a traced path.
+    seam_way: SeamWay,
+    /// A path being traced: the points on the model it passes, and whether it clears.
+    seam_trace: Option<(Vec<Vec3>, bool)>,
+    /// The model's edges as a graph, for loops and traces, built when first wanted.
+    edge_graph: Option<(u64, Rc<unwrap::EdgeGraph>)>,
     /// The UV stretch map shown by the Stretch view, and the mesh and material it's for.
     stretch_map: Option<((u64, usize), Rc<Mask>)>,
     /// The pattern generator's panel, with the settings being tried and a preview of them.
@@ -883,6 +896,9 @@ impl UmberApp {
             marking_seams: false,
             seam_drag: None,
             seam_last: None,
+            seam_way: SeamWay::Edges,
+            seam_trace: None,
+            edge_graph: None,
             flat: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -2162,7 +2178,9 @@ impl UmberApp {
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some(),
-            Cmd::MarkSeams => self.marking_seams,
+            Cmd::MarkSeams => self.marking_seams && self.seam_way == SeamWay::Edges,
+            Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
+            Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => texset::size() == texset::SIZES[i as usize % texset::SIZES.len()],
             Cmd::UiScale(i) => (self.tips.ui_scale() - UI_SCALES[i as usize % UI_SCALES.len()]).abs() < 0.01,
             Cmd::TogglePanels => self.tips.panels_hidden(),
@@ -2247,7 +2265,13 @@ impl UmberApp {
                 self.save_name = Some(name);
                 self.focus_save_name = true;
             }
+            Cmd::SeamLoops | Cmd::SeamTrace => {
+                self.seam_way = if cmd == Cmd::SeamLoops { SeamWay::Loops } else { SeamWay::Trace };
+                self.marking_seams = true;
+                self.workspace = Workspace::Uv;
+            }
             Cmd::MarkSeams => {
+                self.seam_way = SeamWay::Edges;
                 self.marking_seams = !self.marking_seams;
                 if self.marking_seams {
                     self.workspace = Workspace::Uv;
@@ -2787,7 +2811,54 @@ impl UmberApp {
             && let Some(o) = origin
         {
             let ctrl = ui.input(|i| i.modifiers.command);
-            self.seam_drag = Some((o, ctrl, false));
+            match self.seam_way {
+                SeamWay::Edges => self.seam_drag = Some((o, ctrl, false)),
+                SeamWay::Loops => {
+                    // The loop through the edge tapped, marked or cleared as one.
+                    let g = self.edge_graph();
+                    let not_diagonal = |e: &unwrap::Edge| g.as_ref().is_none_or(|g| !g.is_diagonal(*e));
+                    if let (Some(e), Some(g)) = (self.edge_near_where(o, rect, not_diagonal), g.clone()) {
+                        let ring = g.edge_loop(e);
+                        let clear = ctrl || self.seams.contains(&e);
+                        for e in ring {
+                            if clear {
+                                self.seams.remove(&e);
+                            } else {
+                                self.seams.insert(e);
+                            }
+                        }
+                    }
+                }
+                SeamWay::Trace => {
+                    if let Some((at, ..)) = self.surface_at(o, rect) {
+                        self.seam_trace = Some((vec![at], ctrl));
+                    }
+                }
+            }
+        }
+        // Tracing: a point every so often along the drag; let go and the edges between them,
+        // drawn to the model's creases, are marked.
+        if let Some((pts, clearing)) = self.seam_trace.take() {
+            let mut pts = pts;
+            if let Some(h) = hover
+                && let Some((at, ..)) = self.surface_at(h, rect)
+                && pts.last().is_none_or(|l| (*l - at).length() > self.model_size() * 0.04)
+            {
+                pts.push(at);
+            }
+            if primary_down && seam_mode {
+                self.seam_trace = Some((pts, clearing));
+            } else if let Some(g) = self.edge_graph() {
+                for w in pts.windows(2) {
+                    for e in g.trace(w[0], w[1]) {
+                        if clearing {
+                            self.seams.remove(&e);
+                        } else {
+                            self.seams.insert(e);
+                        }
+                    }
+                }
+            }
         }
         if let Some((last, clearing, moved)) = self.seam_drag {
             let mut prev = last;
@@ -2882,10 +2953,19 @@ impl UmberApp {
                 }
             }
             if seam_mode
+                && self.seam_trace.is_none()
                 && let Some((a, b)) = hover.filter(|_| response.hovered()).and_then(|h| self.edge_near(h, rect))
                 && let (Some(a), Some(b)) = line(a, b)
             {
                 p.line_segment([a, b], Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 220, 120, 200)));
+            }
+            // A trace being drawn, as a dashed guide until it's let go and snaps to the edges.
+            if let Some((pts, clearing)) = &self.seam_trace {
+                let shown: Vec<Pos2> = pts.iter().filter_map(|w| screen(*w)).chain(hover).collect();
+                let colour = if *clearing { Color32::from_rgba_unmultiplied(200, 200, 200, 200) } else { Color32::from_rgba_unmultiplied(255, 220, 120, 220) };
+                for w in shown.windows(2) {
+                    p.extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(2.5, colour), 8.0, 5.0));
+                }
             }
         }
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
@@ -3205,6 +3285,18 @@ impl UmberApp {
         self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
     }
 
+    /// The model's edges as a graph, made once per model.
+    fn edge_graph(&mut self) -> Option<Rc<unwrap::EdgeGraph>> {
+        if let Some((generation, g)) = &self.edge_graph
+            && *generation == self.mesh_generation
+        {
+            return Some(g.clone());
+        }
+        let g = Rc::new(unwrap::EdgeGraph::new(self.mesh.as_ref()?));
+        self.edge_graph = Some((self.mesh_generation, g.clone()));
+        Some(g)
+    }
+
     /// While drawing a seam from `from` to `to`: the edge under `to` that runs most nearly the
     /// same way, if it's close.
     fn edge_along(&self, from: Pos2, to: Pos2, rect: Rect, after: Option<unwrap::Edge>) -> Option<unwrap::Edge> {
@@ -3232,6 +3324,11 @@ impl UmberApp {
 
     /// The edge of the triangle under `pos` nearest it on screen, if within a short reach.
     fn edge_near(&self, pos: Pos2, rect: Rect) -> Option<unwrap::Edge> {
+        self.edge_near_where(pos, rect, |_| true)
+    }
+
+    /// [`Self::edge_near`], of the edges `keep` allows.
+    fn edge_near_where(&self, pos: Pos2, rect: Rect, keep: impl Fn(&unwrap::Edge) -> bool) -> Option<unwrap::Edge> {
         let hit = self.pick(pos, rect)?;
         let mesh = self.mesh.as_ref()?;
         let screen = self.to_screen(rect);
@@ -3244,7 +3341,7 @@ impl UmberApp {
                 let t = ((pos - sa).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
                 Some(((sa + ab * t - pos).length(), unwrap::edge_key(a, b)))
             })
-            .filter(|(d, _)| *d < 24.0)
+            .filter(|(d, e)| *d < 24.0 && keep(e))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, e)| e)
     }
@@ -6451,7 +6548,15 @@ impl UmberApp {
                         }
                     });
                     if self.marking_seams {
-                        hint(ui, "Click edges to mark a seam all the way round where a piece should come away, then Unwrap with Auto. Pinning and straightening come later.");
+                        widgets::segmented(ui, &mut self.seam_way, &[(SeamWay::Edges, "Edges"), (SeamWay::Loops, "Loops"), (SeamWay::Trace, "Trace")], 30.0);
+                        hint(
+                            ui,
+                            match self.seam_way {
+                                SeamWay::Edges => "Tap an edge, or draw along edges, to mark a seam where a piece should come away; Ctrl clears. Then Unwrap with Auto.",
+                                SeamWay::Loops => "Tap an edge to mark the whole loop it's part of, going round as straight as the model allows; tap a marked one (or Ctrl+tap) to clear it.",
+                                SeamWay::Trace => "Draw roughly where the seam goes: it follows the model's edges, keeping to creases. Ctrl+draw clears.",
+                            },
+                        );
                     }
                     if let Some(mode) = start {
                         self.start_unwrap(mode);

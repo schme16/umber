@@ -880,3 +880,187 @@ mod tests {
         assert!((squashed - 2.0).abs() < 1e-4);
     }
 }
+
+/// The model's edges as a graph of welded corners, for marking seams a loop or a path at a
+/// time.
+pub struct EdgeGraph {
+    points: Vec<Vec3>,
+    keys: Vec<[u32; 3]>,
+    index: HashMap<[u32; 3], usize>,
+    /// Neighbours of each point: (point, edge length, how sharply the surface bends there, 0..1).
+    adj: Vec<Vec<(usize, f32, f32)>>,
+    /// Edges that cut a four-sided face in two: the longest side of both their triangles.
+    /// Loops don't run along these.
+    diagonals: HashSet<(usize, usize)>,
+}
+
+impl EdgeGraph {
+    pub fn new(mesh: &Mesh) -> Self {
+        let mut points = Vec::new();
+        let mut keys = Vec::new();
+        let mut index: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut id = |p: [f32; 3], points: &mut Vec<Vec3>, keys: &mut Vec<[u32; 3]>| {
+            let k = p.map(f32::to_bits);
+            *index.entry(k).or_insert_with(|| {
+                points.push(Vec3::from(p));
+                keys.push(k);
+                points.len() - 1
+            })
+        };
+        // Each edge's two faces' normals, to tell creases from flat runs.
+        let mut faces: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
+        let mut longest: HashMap<(usize, usize), u32> = HashMap::new();
+        for t in mesh.indices.chunks_exact(3) {
+            let ids = [t[0], t[1], t[2]].map(|i| id(mesh.vertices[i as usize].pos, &mut points, &mut keys));
+            let n = (points[ids[1]] - points[ids[0]]).cross(points[ids[2]] - points[ids[0]]).normalize_or_zero();
+            let mut long = (0.0f32, (0, 0));
+            for k in 0..3 {
+                let (a, b) = (ids[k], ids[(k + 1) % 3]);
+                let key = (a.min(b), a.max(b));
+                faces.entry(key).or_default().push(n);
+                let len = (points[a] - points[b]).length();
+                if len > long.0 {
+                    long = (len, key);
+                }
+            }
+            *longest.entry(long.1).or_default() += 1;
+        }
+        let diagonals = longest.into_iter().filter(|(e, count)| *count == 2 && faces.get(e).is_some_and(|f| f.len() == 2)).map(|(e, _)| e).collect();
+        let mut adj = vec![Vec::new(); points.len()];
+        for ((a, b), ns) in faces {
+            let crease = if ns.len() >= 2 { ((1.0 - ns[0].dot(ns[1])) * 2.0).clamp(0.0, 1.0) } else { 1.0 };
+            let len = (points[a] - points[b]).length();
+            adj[a].push((b, len, crease));
+            adj[b].push((a, len, crease));
+        }
+        EdgeGraph { points, keys, index, adj, diagonals }
+    }
+
+    fn edge(&self, a: usize, b: usize) -> Edge {
+        let (ka, kb) = (self.keys[a], self.keys[b]);
+        if ka <= kb { (ka, kb) } else { (kb, ka) }
+    }
+
+    /// Whether `edge` cuts a four-sided face in two, rather than being one of its sides.
+    pub fn is_diagonal(&self, edge: Edge) -> bool {
+        match (self.point_of(edge.0), self.point_of(edge.1)) {
+            (Some(a), Some(b)) => self.diagonals.contains(&(a.min(b), a.max(b))),
+            _ => false,
+        }
+    }
+
+    fn point_of(&self, key: [u32; 3]) -> Option<usize> {
+        self.index.get(&key).copied()
+    }
+
+    /// The corner nearest `p`.
+    pub fn nearest(&self, p: Vec3) -> Option<usize> {
+        (0..self.points.len()).min_by(|&a, &b| (self.points[a] - p).length_squared().total_cmp(&(self.points[b] - p).length_squared()))
+    }
+
+    /// The loop running through `edge`: from each end, carry on along whichever edge goes on
+    /// most nearly straight, until it comes back round, reaches a border, or turns more than
+    /// about 35 degrees.
+    pub fn edge_loop(&self, edge: Edge) -> Vec<Edge> {
+        let (Some(a), Some(b)) = (self.point_of(edge.0), self.point_of(edge.1)) else { return Vec::new() };
+        let mut out = vec![self.edge(a, b)];
+        for (from, to) in [(a, b), (b, a)] {
+            let (mut prev, mut at) = (from, to);
+            for _ in 0..100_000 {
+                let dir = (self.points[at] - self.points[prev]).normalize_or_zero();
+                let next = self.adj[at]
+                    .iter()
+                    .filter(|(n, ..)| *n != prev && !self.diagonals.contains(&(at.min(*n), at.max(*n))))
+                    .map(|&(n, ..)| (n, (self.points[n] - self.points[at]).normalize_or_zero().dot(dir)))
+                    .max_by(|x, y| x.1.total_cmp(&y.1));
+                let Some((n, straight)) = next else { break };
+                if straight < 0.82 {
+                    break;
+                }
+                let e = self.edge(at, n);
+                if out.contains(&e) {
+                    break;
+                }
+                out.push(e);
+                (prev, at) = (at, n);
+            }
+        }
+        out
+    }
+
+    /// The cheapest run of edges from the corner nearest `from` to the corner nearest `to`,
+    /// where edges along creases cost less, so a rough line drawn near a crease snaps onto it.
+    pub fn trace(&self, from: Vec3, to: Vec3) -> Vec<Edge> {
+        let (Some(s), Some(t)) = (self.nearest(from), self.nearest(to)) else { return Vec::new() };
+        if s == t {
+            return Vec::new();
+        }
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut dist = vec![f32::INFINITY; self.points.len()];
+        let mut back = vec![usize::MAX; self.points.len()];
+        let mut heap = BinaryHeap::new();
+        dist[s] = 0.0;
+        heap.push(Reverse((0u32, s)));
+        // Costs as ordered integers for the heap: fine enough for any model's scale.
+        let scale = 1e6 / (self.points[s] - self.points[t]).length().max(1e-6);
+        while let Some(Reverse((_, u))) = heap.pop() {
+            if u == t {
+                break;
+            }
+            for &(v, len, crease) in &self.adj[u] {
+                let d = dist[u] + len * (1.0 + 3.0 * (1.0 - crease));
+                if d < dist[v] {
+                    dist[v] = d;
+                    back[v] = u;
+                    heap.push(Reverse(((d * scale).min(u32::MAX as f32) as u32, v)));
+                }
+            }
+        }
+        if back[t] == usize::MAX {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut v = t;
+        while v != s {
+            let u = back[v];
+            out.push(self.edge(u, v));
+            v = u;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod edge_graph_tests {
+    use super::*;
+
+    /// A loop from one edge of the sphere's equator goes all the way round it, and a trace
+    /// between opposite corners of a cube's face runs along two of the cube's edges (its
+    /// creases) rather than across the face.
+    #[test]
+    fn loops_and_traces() {
+        let mesh = crate::mesh::sphere(24, 12);
+        let g = EdgeGraph::new(&mesh);
+        // A ring round the sphere: start on an edge along the equator and it goes all the way.
+        let (mut best, mut ring) = (None, Vec::new());
+        for t in mesh.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let (a, b) = (mesh.vertices[t[k] as usize].pos, mesh.vertices[t[(k + 1) % 3] as usize].pos);
+                if a[1].abs() < 1e-4 && b[1].abs() < 1e-4 {
+                    best = Some(edge_key(a, b));
+                }
+            }
+        }
+        if let Some(e) = best {
+            ring = g.edge_loop(e);
+        }
+        assert_eq!(ring.len(), 24, "the equator is 24 edges round");
+
+        let cube = crate::mesh::cube();
+        let g = EdgeGraph::new(&cube);
+        let path = g.trace(Vec3::new(-0.8, 0.8, 0.8), Vec3::new(0.8, 0.8, -0.8));
+        // Two cube edges, not the face's diagonal: the creases are cheaper.
+        assert_eq!(path.len(), 2, "{path:?}");
+    }
+}

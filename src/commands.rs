@@ -75,6 +75,8 @@ pub enum Cmd {
     FlatView,
     TextureSize(u8),
     MarkSeams,
+    SeamLoops,
+    SeamTrace,
     ExportGraphShader,
     MirrorCentre,
     MirrorMiddle,
@@ -331,6 +333,8 @@ pub const COMMANDS: &[Command] = &[
     // UVs
     c(Cmd::Unwrap(UnwrapMethod::Auto), "Auto-unwrap", G::Uv, &[], "uv unwrap layout seams flatten atlas", "Cut seams where they show least and lay the pieces out"),
     c(Cmd::MarkSeams, "Mark seams", G::Uv, &[], "seam cut edge split uv unwrap where to cut mark", "Click edges on the model to mark where unwrapping must cut; again to stop"),
+    c(Cmd::SeamLoops, "Mark seams by loop", G::Uv, &[], "edge loop ring seam whole all the way round select", "Tap an edge on the model to mark the whole loop it's part of as a seam"),
+    c(Cmd::SeamTrace, "Trace seams", G::Uv, &[], "magnetic lasso path draw trace seam snap crease follow", "Draw roughly along the model and the seam snaps to its edges, keeping to creases"),
     c(Cmd::Bake, "Bake mesh maps", G::Uv, &[], "ambient occlusion ao curvature thickness world normal cavity edges dirt grime wear smart mask", "Work out occlusion, curvature and thickness from the model's shape, for the material and for masks"),
     c(Cmd::Repack, "Repack UVs", G::Uv, &[], "pack islands tighter space layout", "Keep every island's shape and lay them out tighter"),
     c(Cmd::Unwrap(UnwrapMethod::Planar), "Planar unwrap", G::Uv, &[], "uv flat projection project front", "Lay the model out flat as the camera sees it now"),
@@ -590,6 +594,8 @@ mod tests {
         ("resolution", Cmd::TextureSize(2)),
         ("symmetry", Cmd::Mirror(Axis::X)),
         ("mirror point", Cmd::MirrorCentre),
+        ("edge loop seam", Cmd::SeamLoops),
+        ("magnetic lasso", Cmd::SeamTrace),
         ("symmetry centre", Cmd::MirrorCentre),
         ("pie menu", Cmd::RadialMenu),
         ("bigger buttons", Cmd::UiScale(2)),
@@ -744,8 +750,8 @@ mod tests {
                 if named == "Ctrl+" || named.ends_with('+') {
                     continue;
                 }
-                // Ctrl+click and Ctrl+drag are pointer gestures, not keys.
-                if named.ends_with("click") || named.ends_with("drag") {
+                // Ctrl+click, drag, tap and draw are pointer gestures, not keys.
+                if ["click", "drag", "tap", "draw"].iter().any(|g| named.ends_with(g)) {
                     continue;
                 }
                 if !labels.iter().any(|l| l == named) {
