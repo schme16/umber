@@ -1070,13 +1070,10 @@ impl UmberApp {
         project::sweep_recovery_dir();
         // The last session's brush may paint with a texture; load it, or fall back to colour.
         app.sync_brush_texture();
-        // Lit by the Studio HDRI that comes with Umber to start with; the light rigs are a tap
-        // away in Lighting, and a project brings its own lighting.
+        // Lit by the Studio HDRI that comes with Umber to start with, and shown behind the
+        // model; the light rigs are a tap away in Lighting, and a project brings its own.
         if let Some(studio) = bundled_environments().map(|d| d.join("studio.hdr")).filter(|p| p.is_file()) {
             app.load_environment(&studio);
-            // Lit by it, but with the plain grey behind the model, so colours are judged
-            // against neutral.
-            app.env_background = false;
         }
         if let Some(path) = initial_file {
             // A shared material opened with Umber is offered to your materials over the cube.

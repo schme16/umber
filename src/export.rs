@@ -35,6 +35,8 @@ pub struct SetMaps {
     pub normal: Vec<u8>,
     /// False when nothing is occluded, so materials leave AO off.
     pub uses_ao: bool,
+    /// Grey height, 128 level, white up; `None` when the material is flat everywhere.
+    pub height: Option<Vec<u8>>,
 }
 
 /// Read a texture set's composited maps back at `size` (one of [`SIZES`]).
@@ -46,6 +48,8 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut uses_ao = false;
+    let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
+    let height = height.iter().any(|&h| h.abs_diff(128) > 2).then_some(height);
     let orm = mat
         .chunks_exact(8)
         .flat_map(|m| {
@@ -62,6 +66,7 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, s
         orm,
         normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
         uses_ao,
+        height,
     }
 }
 
@@ -93,6 +98,8 @@ pub struct MaterialFiles {
     pub images: [String; 3],
     /// Albedo, ORM, normal PNGs.
     pub maps: [String; 3],
+    /// The grey height map PNG, written when the material isn't flat.
+    pub height: String,
     pub tres: String,
 }
 
@@ -102,6 +109,8 @@ pub struct MaterialFiles {
 pub struct Plan {
     pub dir: PathBuf,
     pub glb: String,
+    /// A Godot scene of the model with each surface wearing its `.tres`: drop it in a level.
+    pub scene: String,
     pub materials: Vec<MaterialFiles>,
     pub godot: Option<GodotProject>,
 }
@@ -135,16 +144,17 @@ impl Plan {
                     name: name.to_owned(),
                     images: MAP_SUFFIXES.map(joined),
                     maps: MAP_SUFFIXES.map(|s| format!("{stem}_{}.png", joined(s))),
+                    height: format!("{stem}_{}.png", joined("height")),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
             .collect();
-        Plan { dir: dir.to_owned(), glb: format!("{stem}.glb"), materials, godot: godot_project(dir) }
+        Plan { dir: dir.to_owned(), glb: format!("{stem}.glb"), scene: format!("{stem}.tscn"), materials, godot: godot_project(dir) }
     }
 
-    /// Every file name, the model first.
+    /// Every file name, the scene and model first (height maps only when written).
     pub fn files(&self) -> Vec<&str> {
-        let mut out = vec![self.glb.as_str()];
+        let mut out = vec![self.scene.as_str(), self.glb.as_str()];
         for m in &self.materials {
             out.push(&m.tres);
             out.extend(m.maps.iter().map(String::as_str));
@@ -193,6 +203,31 @@ pub fn total_steps(plan: &Plan) -> u32 {
 /// the mesh's materials). Each file is written beside its final name and renamed into place,
 /// so Godot, watching the folder, never imports half a file.
 pub fn write(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32) -> Result<()> {
+    write_with_relief(plan, mesh, maps, done, relief_scale(mesh))
+}
+
+/// How deep Godot's parallax should run for this model, as its `heightmap_scale` (a hundredth
+/// of the texture across per unit): the height range Umber shows (4% of the model's size)
+/// over the model's own texels per unit, so the depth in Godot matches Umber's view.
+pub fn relief_scale(mesh: &Mesh) -> f32 {
+    let (lo, hi) = mesh.bounds();
+    let relief = (hi - lo).length() * 0.04;
+    let (mut world, mut uv) = (0.0f64, 0.0f64);
+    for t in mesh.indices.chunks_exact(3) {
+        let v = [0, 1, 2].map(|k| &mesh.vertices[t[k] as usize]);
+        let p = v.map(|v| glam::Vec3::from(v.pos));
+        let q = v.map(|v| glam::Vec2::from(v.uv));
+        world += (p[1] - p[0]).cross(p[2] - p[0]).length() as f64;
+        uv += (q[1] - q[0]).perp_dot(q[2] - q[0]).abs() as f64;
+    }
+    if uv <= 1e-12 {
+        return 0.0;
+    }
+    let world_per_uv = (world / uv).sqrt() as f32;
+    (100.0 * relief / world_per_uv.max(1e-6)).clamp(0.0, 16.0)
+}
+
+fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32, relief: f32) -> Result<()> {
     std::fs::create_dir_all(&plan.dir).with_context(|| format!("Couldn't create {}", plan.dir.display()))?;
 
     // Encode every PNG at once; this is most of the time an export takes.
@@ -217,11 +252,19 @@ pub fn write(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32) -> Re
         for (k, name) in files.maps.iter().enumerate() {
             write_file(&plan.dir.join(name), &pngs[i * 3 + k])?;
         }
-        let tres = godot_material(plan, files, maps[i].uses_ao);
+        let height = match &maps[i].height {
+            Some(h) => {
+                write_file(&plan.dir.join(&files.height), &encode_grey_png(h, maps[i].size)?)?;
+                true
+            }
+            None => false,
+        };
+        let tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief));
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
     }
     let glb = glb(plan, mesh, maps, &pngs)?;
     write_file(&plan.dir.join(&plan.glb), &glb)?;
+    write_file(&plan.dir.join(&plan.scene), godot_scene(plan, mesh.materials.len()).as_bytes())?;
     done.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -242,6 +285,32 @@ pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) ->
     Ok(path)
 }
 
+fn encode_grey_png(grey: &[u8], size: u32) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out).write_image(grey, size, size, image::ExtendedColorType::L8)?;
+    Ok(out)
+}
+
+/// A scene of the model, every surface wearing its material's `.tres` (with its height map,
+/// which glTF can't carry), so dragging it into a level shows it as painted.
+fn godot_scene(plan: &Plan, surfaces: usize) -> String {
+    let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let node = plan.glb.trim_end_matches(".glb");
+    let mut out = format!("[gd_scene load_steps={} format=3]\n\n", plan.materials.len() + 2);
+    out += &format!("[ext_resource type=\"PackedScene\" path=\"{}\" id=\"1_model\"]\n", quoted(&plan.resource_path(&plan.glb)));
+    for (i, m) in plan.materials.iter().enumerate() {
+        out += &format!("[ext_resource type=\"Material\" path=\"{}\" id=\"{}_material\"]\n", quoted(&plan.resource_path(&m.tres)), i + 2);
+    }
+    out += &format!("\n[node name=\"{}\" instance=ExtResource(\"1_model\")]\n", quoted(node));
+    // The glTF's one mesh node, by the name Umber gave it.
+    out += &format!("\n[node name=\"{}\" parent=\".\" index=\"0\"]\n", quoted(node));
+    for i in 0..surfaces.min(plan.materials.len()) {
+        out += &format!("surface_material_override/{i} = ExtResource(\"{}_material\")\n", i + 2);
+    }
+    out
+}
+
 fn encode_png(rgb: &[u8], size: u32) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     let mut out = Vec::new();
@@ -259,9 +328,10 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// An `ORMMaterial3D`: Godot's StandardMaterial3D that reads occlusion, roughness and
 /// metalness from one packed texture.
-fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool) -> String {
+fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Option<f32>) -> String {
     let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut out = String::from("[gd_resource type=\"ORMMaterial3D\" load_steps=4 format=3]\n\n");
+    let steps = 4 + relief.is_some() as usize;
+    let mut out = format!("[gd_resource type=\"ORMMaterial3D\" load_steps={steps} format=3]\n\n");
     for (k, map) in files.maps.iter().enumerate() {
         out += &format!(
             "[ext_resource type=\"Texture2D\" path=\"{}\" id=\"{}_{}\"]\n",
@@ -269,6 +339,9 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool) -> String {
             k + 1,
             MAP_SUFFIXES[k]
         );
+    }
+    if relief.is_some() {
+        out += &format!("[ext_resource type=\"Texture2D\" path=\"{}\" id=\"4_height\"]\n", quoted(&plan.resource_path(&files.height)));
     }
     out += "\n[resource]\n";
     out += &format!("resource_name = \"{}\"\n", quoted(&files.name));
@@ -279,6 +352,13 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool) -> String {
     }
     out += "normal_enabled = true\n";
     out += "normal_texture = ExtResource(\"3_normal\")\n";
+    if let Some(scale) = relief {
+        // Parallax from the height map, as Umber shows it: white is up.
+        out += "heightmap_enabled = true\n";
+        out += "heightmap_deep_parallax = true\n";
+        out += &format!("heightmap_scale = {scale:.3}\n");
+        out += "heightmap_texture = ExtResource(\"4_height\")\n";
+    }
     out
 }
 
@@ -439,6 +519,7 @@ mod tests {
             orm: [255, rough, metal].repeat(n),
             normal: [128, 128, 255].repeat(n),
             uses_ao: false,
+            height: None,
         }
     }
 
@@ -462,7 +543,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png"]);
     }
 
     #[test]
@@ -474,17 +555,17 @@ mod tests {
         let plan = Plan::new(&dir, "crate.glb", &["Wood"]);
         assert_eq!(plan.godot.as_ref().unwrap().name, "Sewer Shift");
         assert_eq!(plan.res_dir().as_deref(), Some("res://models/props"));
-        let tres = godot_material(&plan, &plan.materials[0], false);
+        let tres = godot_material(&plan, &plan.materials[0], false, None);
         assert!(tres.contains("path=\"res://models/props/crate_albedo.png\""), "{tres}");
         assert!(!tres.contains("ao_enabled"));
 
         let at_root = Plan::new(&root, "crate.glb", &["Wood"]);
         assert_eq!(at_root.res_dir().as_deref(), Some("res://"));
-        assert!(godot_material(&at_root, &at_root.materials[0], true).contains("path=\"res://crate_orm.png\""));
+        assert!(godot_material(&at_root, &at_root.materials[0], true, None).contains("path=\"res://crate_orm.png\""));
 
         let outside = Plan::new(&std::env::temp_dir(), "crate.glb", &["Wood"]);
         if outside.godot.is_none() {
-            assert!(godot_material(&outside, &outside.materials[0], false).contains("path=\"crate_normal.png\""));
+            assert!(godot_material(&outside, &outside.materials[0], false, None).contains("path=\"crate_normal.png\""));
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
