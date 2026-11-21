@@ -171,6 +171,9 @@ struct ResolveParams {
 // A normal map baked from a high-poly model, which the painted height's normals are laid
 // over; one flat texel when there's none.
 @group(0) @binding(15) var baked_normal: texture_2d<f32>;
+// The high-poly model's height over this one (0.5 level), added to the material's height;
+// one level texel when there's none.
+@group(0) @binding(19) var baked_height: texture_2d<f32>;
 
 fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
     let cc = clamp(c, vec2<i32>(0), dims - vec2<i32>(1));
@@ -201,6 +204,11 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var mat = textureLoad(src_mat, src_px, 0);
     if (all(vec2<i32>(textureDimensions(baked_ao)) == dims)) {
         mat.w *= textureLoad(baked_ao, c, 0).r;
+    }
+    if (all(vec2<i32>(textureDimensions(baked_height)) == dims)) {
+        // Into the height map only: the normal below comes from the painted height, and the
+        // baked normal map already carries this shape.
+        mat.z += textureLoad(baked_height, c, 0).r - 0.5;
     }
     textureStore(out_color, c, vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));

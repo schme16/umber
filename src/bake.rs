@@ -43,6 +43,10 @@ pub struct Bakes {
 pub struct HighBake {
     pub normal_map: Vec<u8>,
     pub normal_view: wgpu::TextureView,
+    /// The high-poly surface's height over the game model's (128 level), added to the
+    /// material's height in the maps.
+    pub height: Vec<u8>,
+    pub height_view: wgpu::TextureView,
     pub missed: f32,
 }
 
@@ -410,7 +414,23 @@ pub fn bake(
     let high = traced.map(|mut t| {
         if let Some(padding) = padding {
             pad_rgba(&mut t.normal_map, padding, size as usize);
+            crate::selection::pad(&mut t.height, padding, size as usize);
         }
+        let height_texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("baked height"),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &t.height,
+        );
         let texture = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -429,6 +449,8 @@ pub fn bake(
         HighBake {
             normal_view: texture.create_view(&Default::default()),
             normal_map: t.normal_map,
+            height_view: height_texture.create_view(&Default::default()),
+            height: t.height,
             missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
         }
     });

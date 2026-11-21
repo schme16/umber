@@ -319,6 +319,9 @@ pub struct Traced {
     /// Texels the game model covers, and how many of those found nothing within reach.
     /// The colour ID of the high-poly surface each texel's ray met ([`NO_ID`] for none).
     pub ids: Vec<u16>,
+    /// How far out (above 128) or in (below) the high-poly surface is from the game model's,
+    /// over the reach either side: 255 is a full reach out, 0 a full reach in.
+    pub height: Vec<u8>,
     pub covered: usize,
     pub missed: usize,
 }
@@ -356,6 +359,7 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
 
     let mut normal_map = [128u8, 128, 255, 0].repeat(s * s);
     let mut ids = vec![NO_ID; s * s];
+    let mut height = vec![128u8; s * s];
     let (mut covered, mut missed) = (0usize, 0usize);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut points = vec![[0f32; 4]; CHUNK_ROWS as usize * s];
@@ -368,13 +372,15 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
         let band_len = BAND_ROWS as usize * s;
         let nm = &mut normal_map[y0 as usize * s * 4..(y0 as usize * s + n) * 4];
         let id_rows = &mut ids[y0 as usize * s..y0 as usize * s + n];
+        let height_rows = &mut height[y0 as usize * s..y0 as usize * s + n];
         let work: Vec<_> = points[..n]
             .chunks_mut(band_len)
             .zip(normals[..n].chunks_mut(band_len))
             .zip(nm.chunks_mut(band_len * 4))
             .zip(id_rows.chunks_mut(band_len))
+            .zip(height_rows.chunks_mut(band_len))
             .enumerate()
-            .map(|(k, (((p, nrm), m), id))| (y0 / BAND_ROWS + k as u32, p, nrm, m, id))
+            .map(|(k, ((((p, nrm), m), id), h))| (y0 / BAND_ROWS + k as u32, p, nrm, m, id, h))
             .collect();
         let work = Mutex::new(work);
         let totals = Mutex::new((0usize, 0usize));
@@ -383,8 +389,8 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
                 scope.spawn(|| {
                     let (mut cov, mut miss) = (0, 0);
                     loop {
-                        let Some((band, p, nrm, m, id)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
-                        let (c, mi) = trace_band(low, high, size, reach, band, &in_band[band as usize], p, nrm, m, id);
+                        let Some((band, p, nrm, m, id, h)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
+                        let (c, mi) = trace_band(low, high, size, reach, band, &in_band[band as usize], p, nrm, m, id, h);
                         cov += c;
                         miss += mi;
                     }
@@ -399,7 +405,7 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
         missed += m;
         rows(y0, count, &points[..n], &normals[..n]);
     }
-    Traced { normal_map, ids, covered, missed }
+    Traced { normal_map, ids, height, covered, missed }
 }
 
 /// One band of rows: every texel the band's triangles cover, traced.
@@ -415,6 +421,7 @@ fn trace_band(
     normals: &mut [[f32; 4]],
     normal_map: &mut [u8],
     ids: &mut [u16],
+    heights: &mut [u8],
 ) -> (usize, usize) {
     let s = size as usize;
     let fsize = size as f32;
@@ -460,6 +467,9 @@ fn trace_band(
                 let (hp, mut hn) = match high.bvh.nearest(p + n * reach, -n, reach * 2.0) {
                     Some((ht, t, u, vv)) => {
                         ids[i] = high.ids[ht as usize];
+                        // Out from the game model's surface is up: the ray started a reach out.
+                        let up = (reach - t) / reach;
+                        heights[i] = ((up * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                         (p + n * reach - n * t, high.normal(ht, u, vv))
                     }
                     None => {

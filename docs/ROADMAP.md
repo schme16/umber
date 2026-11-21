@@ -150,7 +150,10 @@ with the pen, see it lit, export to Godot.
   normal map is in the game model's tangent space and lies under painted height (the slopes
   add), so the view, the Godot export and texture maps all carry it. The high-poly file and
   Reach are kept in the project and baked again on opening; Mesh maps says when too much of
-  the model found nothing within reach.
+  the model found nothing within reach. Added the same day: it bakes height too (how far out
+  or in the detail sits, over Reach either side), added into the material's height so exported
+  height maps carry the sculpt's relief for parallax or displacement; the normal map still
+  comes from the bake, so the detail isn't counted twice.
 - **Preferences.** Done 2026-11-21. The gear in the top bar (or Ctrl+,) opens Preferences: light
   or dark, interface size, folding the panels away, and the way into pen pressure, the camera,
   keys and tips. Each is an ordinary command, so the palette and the shortcut sheet have them

@@ -658,6 +658,7 @@ pub struct Compositor {
     no_padding: wgpu::TextureView,
     no_ao: wgpu::TextureView,
     no_normal: wgpu::TextureView,
+    no_height: wgpu::TextureView,
     islands: wgpu::RenderPipeline,
     jump: wgpu::ComputePipeline,
     /// Paint transfer to new UVs: 8-bit targets, then float.
@@ -702,6 +703,7 @@ impl Compositor {
         let no_padding = tiny("no padding", wgpu::TextureFormat::R32Uint, &NO_SEED.to_le_bytes());
         let no_ao = tiny("no baked occlusion", MASK_FORMAT, &[255; 4]);
         let no_normal = tiny("no baked normal", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
+        let no_height = tiny("no baked height", MASK_FORMAT, &[128; 4]);
 
         let padding = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("padding"),
@@ -799,6 +801,7 @@ impl Compositor {
             no_padding,
             no_ao,
             no_normal,
+            no_height,
             islands,
             jump,
             transfer,
@@ -1272,6 +1275,10 @@ impl Compositor {
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: view(set.bakes.as_ref().and_then(|b| b.high.as_ref()).map(|h| &h.normal_view).unwrap_or(&self.no_normal)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: view(set.bakes.as_ref().and_then(|b| b.high.as_ref()).map(|h| &h.height_view).unwrap_or(&self.no_height)),
                 },
             ],
         });

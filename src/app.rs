@@ -7741,7 +7741,7 @@ impl UmberApp {
                         }).collect();
                         self.ctx.load_texture("bake thumb", egui::ColorImage::new([96, 96], px), egui::TextureOptions::LINEAR)
                     };
-                    let thumbs = vec![
+                    let mut thumbs = vec![
                         ("Occlusion", thumb(&|i| [b.ao[i]; 3])),
                         ("Curvature", thumb(&|i| [b.curvature[i]; 3])),
                         ("Thickness", thumb(&|i| [b.thickness[i]; 3])),
@@ -7751,6 +7751,9 @@ impl UmberApp {
                             None => ("Normals", thumb(&|i| [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]])),
                         },
                     ];
+                    if let Some(h) = &b.high {
+                        thumbs.push(("Height", thumb(&|i| [h.height[i]; 3])));
+                    }
                     self.bake_thumbs = Some((key, thumbs));
                 }
                 if let Some((_, thumbs)) = &self.bake_thumbs {
