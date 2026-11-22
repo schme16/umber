@@ -395,6 +395,9 @@ struct StrokeState {
     /// With Steady on: where the brush is, trailing the pen on a string, and where the pen is.
     lazy: Pos2,
     pointer: Pos2,
+    /// In the flat view: the faces across each seam laid beside it, so the stroke carries on
+    /// over the seam into the island it joins on the model.
+    across: Option<(Rc<wgpu::Buffer>, u32)>,
 }
 
 /// The longest the Steady string gets, in points.
@@ -1121,6 +1124,8 @@ pub struct UmberApp {
     unstacking: std::collections::HashSet<usize>,
     /// The repack under way moved unstacked copies out of the texture by whole two-widths.
     fold_old_uv: bool,
+    /// The flat view's stand-ins for painting across seams, by layout and material.
+    seam_stand_ins: Option<(u64, usize, Option<(Rc<wgpu::Buffer>, u32)>)>,
     /// Each border edge's other side across its seam, made once per layout.
     uv_twins: Option<(u64, Rc<std::collections::HashMap<usize, usize>>)>,
     /// The typed turn (degrees) and scale (percent) the panel's buttons apply.
@@ -1440,6 +1445,7 @@ impl UmberApp {
             uv_pins: Default::default(),
             solve_job: None,
             uv_twins: None,
+            seam_stand_ins: None,
             uv_brush: None,
             uv_brush_size: 60.0,
             uv_brush_strength: 0.5,
@@ -6004,6 +6010,36 @@ impl UmberApp {
         ));
     }
 
+    /// Stand-ins that carry a stroke in the flat view over each seam of material `set`: the
+    /// faces across it, laid beside it as far as a tenth of the texture out. Made once per
+    /// layout.
+    fn seam_stand_ins(&mut self, set: usize) -> Option<(Rc<wgpu::Buffer>, u32)> {
+        if let Some((generation, s, made)) = &self.seam_stand_ins
+            && *generation == self.mesh_generation
+            && *s == set
+        {
+            return made.clone();
+        }
+        let topo = self.uv_topology()?;
+        let mesh = self.mesh.as_ref()?;
+        let mut active = vec![false; mesh.triangle_count()];
+        for r in &self.renderer.mesh_draw(set)?.ranges {
+            for t in (r.start / 3) as usize..(r.end / 3) as usize {
+                active[t] = true;
+            }
+        }
+        let corners = uv_cut::seam_ghosts(mesh, &topo, &active, 0.1);
+        let made = (!corners.is_empty()).then(|| {
+            let buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
+                &self.rs.device,
+                &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor { label: Some("across seams"), contents: bytemuck::cast_slice(&corners), usage: eframe::egui_wgpu::wgpu::BufferUsages::VERTEX },
+            );
+            (Rc::new(buffer), corners.len() as u32)
+        });
+        self.seam_stand_ins = Some((self.mesh_generation, set, made.clone()));
+        made
+    }
+
     /// The picked edges, as the layout points at their ends.
     fn picked_edge_points(&mut self) -> Vec<(u32, u32)> {
         let Some(topo) = self.uv_topology() else { return Vec::new() };
@@ -7073,7 +7109,8 @@ impl UmberApp {
         let finding_face = one_face && only.is_none();
         // A new pattern of scatter for every stroke.
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos });
+        let across = if self.flat.is_some() && only.is_none() && paint.source.is_none() { self.seam_stand_ins(set) } else { None };
+        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across });
         true
     }
 
@@ -7258,6 +7295,7 @@ impl UmberApp {
         let only = st.only.as_ref().map(|(b, n)| (b, *n));
         if let Some(mut draw) = self.renderer.mesh_draw(set) {
             draw.only = only;
+            draw.stand_ins = st.across.as_ref().map(|(b, n)| (&**b, *n));
             self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &dabs);
             let layer = self.sets[set].selected;
             self.sets[set].paint_touch(layer);
@@ -7508,7 +7546,7 @@ impl UmberApp {
         let paint = brush::Paint { mode: brush::Mode::Paint, colour: [1.0; 3], texture: None, grain: None, stamped: false, decal: false, square: false, ..self.paint_values() };
         let pressure = self.pressure();
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos });
+        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across: None });
         self.quick = Some((set, scratch, combine));
         true
     }

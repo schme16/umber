@@ -120,6 +120,96 @@ pub fn make_island(mesh: &Mesh, tris: &[usize], scale: f32) -> (Mesh, Vec<[f32; 
     (out, old_uv)
 }
 
+/// For painting across seams in the flat view: beside each island, the faces of every island it
+/// meets across a seam, laid against it there (turned, scaled and mirrored to fit the seam best),
+/// as far as `reach` from the seam. Each comes back as three stand-in corners for the brush:
+/// placed beside the seam (in the layout's 0 to 1, as the flat view places texels), painting its
+/// own UVs. `active` says which triangles are in the material being painted.
+pub fn seam_ghosts(mesh: &Mesh, topo: &Topology, active: &[bool], reach: f32) -> Vec<crate::mesh::Vertex> {
+    let twins = twins(mesh, topo);
+    let uv = |p: u32| topo.uv(mesh, p);
+    // Matching corners across each seam, by the pair of islands: (here, there) -> [(there's
+    // point, here's point)].
+    let mut seams: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+    for (&i, &j) in &twins {
+        let (e, f) = (topo.edges[i], topo.edges[j]);
+        if !active.get(e[2] as usize).copied().unwrap_or(false) || !active.get(f[2] as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        let list = seams.entry((topo.island(e[0]), topo.island(f[0]))).or_default();
+        for &p in &e[..2] {
+            if let Some(&q) = f[..2].iter().find(|&&q| place(mesh, topo, q) == place(mesh, topo, p)) {
+                list.push((q, p));
+            }
+        }
+    }
+    // Each island's triangles, and each point's.
+    let mut by_point: HashMap<u32, Vec<usize>> = HashMap::new();
+    for t in 0..mesh.triangle_count() {
+        if active.get(t).copied().unwrap_or(false) {
+            for k in 0..3 {
+                by_point.entry(topo.point_of[mesh.indices[t * 3 + k] as usize]).or_default().push(t);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for ((_, _), mut meets) in seams {
+        meets.sort_unstable();
+        meets.dedup();
+        if meets.len() < 2 {
+            continue;
+        }
+        // The turn, scale and shift (after a mirror, if that fits better) that lays there's
+        // seam over here's.
+        let from: Vec<Vec2> = meets.iter().map(|&(q, _)| uv(q)).collect();
+        let to: Vec<Vec2> = meets.iter().map(|&(_, p)| uv(p)).collect();
+        let fit = |flip: bool| {
+            let pre = |p: Vec2| if flip { Vec2::new(-p.x, p.y) } else { p };
+            let n = from.len() as f32;
+            let cf = from.iter().map(|p| pre(*p)).sum::<Vec2>() / n;
+            let ct = to.iter().copied().sum::<Vec2>() / n;
+            let (mut c, mut s, mut sf) = (0.0f32, 0.0f32, 0.0f32);
+            for (a, b) in from.iter().zip(&to) {
+                let (a, b) = (pre(*a) - cf, *b - ct);
+                c += a.x * b.x + a.y * b.y;
+                s += a.x * b.y - a.y * b.x;
+                sf += a.length_squared();
+            }
+            let k = (c * c + s * s).sqrt() / sf.max(1e-20);
+            let r = Vec2::from_angle(s.atan2(c)) * k;
+            let err: f32 = from.iter().zip(&to).map(|(a, b)| (ct + r.rotate(pre(*a) - cf)).distance_squared(*b)).sum();
+            (flip, cf, ct, r, err)
+        };
+        let (a, b) = (fit(false), fit(true));
+        let (flip, cf, ct, r, _) = if a.4 <= b.4 { a } else { b };
+        let lay = |p: Vec2| ct + r.rotate(if flip { Vec2::new(-p.x, p.y) } else { p } - cf);
+        // There's faces near the seam, found outward from it.
+        let seam_at: Vec<Vec2> = to.clone();
+        let near_seam = |p: Vec2| seam_at.iter().map(|s| s.distance_squared(p)).fold(f32::MAX, f32::min) <= reach * reach;
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut todo: Vec<usize> = meets.iter().flat_map(|&(q, _)| by_point.get(&q).cloned().unwrap_or_default()).collect();
+        while let Some(t) = todo.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            let corners = [0, 1, 2].map(|k| mesh.indices[t * 3 + k]);
+            let laid = corners.map(|v| lay(Vec2::from(mesh.vertices[v as usize].uv)));
+            if !laid.iter().any(|p| near_seam(*p)) {
+                continue;
+            }
+            for (k, &v) in corners.iter().enumerate() {
+                let mut g = mesh.vertices[v as usize];
+                g.pos = [laid[k].x, laid[k].y, 0.0];
+                out.push(g);
+            }
+            for &v in &corners {
+                todo.extend(by_point.get(&topo.point_of[v as usize]).into_iter().flatten().copied().filter(|n| !seen.contains(n)));
+            }
+        }
+    }
+    out
+}
+
 /// What a stitch does: where the moved points go, and the seams it closes (by their ends on
 /// the model) so unwrapping keeps them closed.
 pub struct Stitched {
@@ -446,6 +536,24 @@ mod tests {
         assert!(at[&topo.point_of[7]].distance(Vec2::new(0.1, 0.1)) < 1e-5);
         assert!(at[&topo.point_of[5]].distance(Vec2::new(0.2, 0.0)) < 1e-5, "{:?}", at[&topo.point_of[5]]);
         assert!(at[&topo.point_of[6]].distance(Vec2::new(0.2, 0.1)) < 1e-5);
+    }
+
+    #[test]
+    fn across_a_seam_the_other_side_stands_beside_it() {
+        let m = apart();
+        let islands = m.uv_islands();
+        let topo = Topology::new(&m, &islands);
+        let active = vec![true; m.triangle_count()];
+        let ghosts = seam_ghosts(&m, &topo, &active, 0.5);
+        // The right square's corners (UVs off at 0.5..0.6) stand beside the left square's right
+        // edge, a square's width on: x from 0.1 to 0.2.
+        let right: Vec<_> = ghosts.iter().filter(|g| g.uv[0] >= 0.5).collect();
+        assert!(!right.is_empty());
+        for g in &right {
+            assert!(g.pos[0] > 0.1 - 1e-4 && g.pos[0] < 0.2 + 1e-4 && g.pos[1] > -1e-4 && g.pos[1] < 0.1 + 1e-4, "{:?} at {:?}", g.uv, g.pos);
+        }
+        // And the left square's beside the right one's seam.
+        assert!(ghosts.iter().any(|g| g.uv[0] < 0.2));
     }
 
     #[test]
