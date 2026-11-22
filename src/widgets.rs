@@ -38,6 +38,24 @@ pub fn icon_action(ui: &mut Ui, icon: char, enabled: bool, size: f32, tooltip: &
     response.on_hover_text(tooltip)
 }
 
+/// The small turn-back arrow beside a value moved off its default: tapped, it goes back. It
+/// keeps its room while hidden, so nothing shifts when it appears.
+pub fn reset_dot(ui: &mut Ui, moved: bool, tooltip: &str) -> bool {
+    const SIZE: f32 = 24.0;
+    if !moved {
+        ui.allocate_exact_size(Vec2::splat(SIZE), Sense::hover());
+        return false;
+    }
+    icon_action(ui, crate::icons::RESET, true, SIZE, tooltip).clicked()
+}
+
+/// "Reset" for a whole popover or section, beside its close button: greyed out while
+/// everything in it is already as Umber starts.
+pub fn reset_all(ui: &mut Ui, moved: bool, what: &str) -> bool {
+    let tip = if moved { format!("Reset {what}: every setting here back to how Umber starts") } else { "Everything here is as Umber starts".to_owned() };
+    icon_action(ui, crate::icons::RESET, moved, 28.0, &tip).clicked()
+}
+
 /// Segmented control: one choice out of a few, shown side by side.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], height: f32) -> bool {
     segmented_to(ui, value, options, height, None)

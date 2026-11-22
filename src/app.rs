@@ -180,6 +180,10 @@ const AUTOSAVE_PAUSE: f64 = 2.0;
 const BRUSH_SETTLE: f64 = 0.5;
 /// ...and the least time between copies.
 const AUTOSAVE_EVERY: f64 = 30.0;
+/// The lighting Umber starts with, and goes back to on Reset.
+const LIGHT_YAW: f32 = 0.8;
+const ENV_BLUR: f32 = 0.6;
+const FLOOR_SHADOW: f32 = 0.5;
 
 /// Saved in project files, all but the pen curve (that belongs to the tablet, not the work), and
 /// kept in the preferences, curve and all, for the next session.
@@ -1088,13 +1092,13 @@ impl UmberApp {
             planar_axis: UnwrapAxis::View,
             round_axis: UnwrapAxis::Y,
             view_mode: ViewMode::Lit,
-            light_yaw: 0.8,
+            light_yaw: LIGHT_YAW,
             light_preset: LightPreset::Studio,
             env_path: None,
             env_on: false,
-            env_blur: 0.6,
+            env_blur: ENV_BLUR,
             env_background: true,
-            shadow: 0.5,
+            shadow: FLOOR_SHADOW,
             turntable: false,
             turntable_centre: None,
             light_open: false,
@@ -2681,6 +2685,7 @@ impl UmberApp {
                 Some("Needs UVs to repack. Unwrap makes them".into())
             }
             Cmd::ResetTips if !self.tips.any_hidden() => Some("Every tip is still on".into()),
+            Cmd::ResetLighting if !self.lighting_moved() => Some("The lighting is as Umber starts".into()),
             Cmd::History if !self.history.can_undo() && !self.history.can_redo() => Some("Nothing done yet to go back to".into()),
             _ => None,
         }
@@ -2905,6 +2910,7 @@ impl UmberApp {
                 self.env_on = false;
             }
             Cmd::LoadEnvironment => self.open_environment(),
+            Cmd::ResetLighting => self.reset_lighting(),
             Cmd::ExportFolder => {
                 self.pick_export_dir();
             }
@@ -6691,10 +6697,11 @@ impl UmberApp {
                     let height_tip = if decal { "How deep the decal's bumps go; 0.50 is flat. Turn on Height in the brush bar to paint them" } else { height_tip };
                     let b = &mut self.brush;
                     let on = if decal { b.decal_channels } else { [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height] };
-                    for (on, map, label, value, tip) in [
-                        (on[1], maps[0], "Roughness", &mut b.rough, "Turn on Rough in the brush bar to paint it"),
-                        (on[2], maps[1], "Metalness", &mut b.metal, "Turn on Metal in the brush bar to paint it"),
-                        (on[3], decal, "Height", &mut b.height, height_tip),
+                    let bd = BrushSettings::default();
+                    for (on, map, label, value, default, tip) in [
+                        (on[1], maps[0], "Roughness", &mut b.rough, bd.rough, "Turn on Rough in the brush bar to paint it"),
+                        (on[2], maps[1], "Metalness", &mut b.metal, bd.metal, "Turn on Metal in the brush bar to paint it"),
+                        (on[3], decal, "Height", &mut b.height, bd.height, height_tip),
                     ] {
                         if map {
                             // The texture's own map paints this; the slider has nothing to say.
@@ -6712,7 +6719,7 @@ impl UmberApp {
                             continue;
                         }
                         ui.add_enabled_ui(on, |ui| {
-                            let r = labelled_slider(ui, label, value, 0.0..=1.0, w, |v| format!("{v:.2}"));
+                            let r = labelled_slider(ui, label, value, default, 0.0..=1.0, w, |v| format!("{v:.2}"));
                             r.on_disabled_hover_text(tip);
                         });
                     }
@@ -6720,13 +6727,14 @@ impl UmberApp {
                     // Alpha: how solid the surface stays, for cutting out leaves, fences, holes.
                     if !decal {
                         let b = &mut self.brush;
+                        let bd = BrushSettings::default();
                         ui.add_enabled_ui(b.paint_glow, |ui| {
-                            labelled_slider(ui, "Glow", &mut b.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                            labelled_slider(ui, "Glow", &mut b.glow, bd.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("How brightly the paint gives off light of its own colour")
                                 .on_disabled_hover_text("Turn on Glow under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_alpha, |ui| {
-                            labelled_slider(ui, "Alpha", &mut b.alpha, 0.0..=1.0, w, |v| match v {
+                            labelled_slider(ui, "Alpha", &mut b.alpha, bd.alpha, 0.0..=1.0, w, |v| match v {
                                 v if v < 0.5 => format!("{v:.2} cut away"),
                                 v => format!("{v:.2} solid"),
                             })
@@ -6734,22 +6742,22 @@ impl UmberApp {
                             .on_disabled_hover_text("Turn on Alpha under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_coat, |ui| {
-                            labelled_slider(ui, "Coat", &mut b.coat, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                            labelled_slider(ui, "Coat", &mut b.coat, bd.coat, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("How much glossy varnish lies over the surface: car paint, lacquered wood, wet plastic")
                                 .on_disabled_hover_text("Turn on Coat under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_sheen, |ui| {
-                            labelled_slider(ui, "Sheen", &mut b.sheen, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                            labelled_slider(ui, "Sheen", &mut b.sheen, bd.sheen, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("The soft light along the edges of cloth and velvet")
                                 .on_disabled_hover_text("Turn on Sheen under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_subsurface, |ui| {
-                            labelled_slider(ui, "Subsurface", &mut b.subsurface, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                            labelled_slider(ui, "Subsurface", &mut b.subsurface, bd.subsurface, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("Light passing into the surface and out softened and warmed: skin, wax, leaves, marble")
                                 .on_disabled_hover_text("Turn on Subsurface under Effects in the brush bar to paint it");
                         });
                         ui.add_enabled_ui(b.paint_aniso, |ui| {
-                            labelled_slider(ui, "Anisotropy", &mut b.aniso, 0.0..=1.0, w, |v| format!("{v:.2}"))
+                            labelled_slider(ui, "Anisotropy", &mut b.aniso, bd.aniso, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("Highlights stretched across a grain that runs the way you stroke: brushed metal, hair, satin. Needs some roughness to show.")
                                 .on_disabled_hover_text("Turn on Anisotropy under Effects in the brush bar to paint it");
                         });
@@ -6889,9 +6897,9 @@ impl UmberApp {
         ui.add_space(6.0);
         // Scale moves in doublings, so small and large are equally easy to reach.
         let mut doublings = self.brush.texture_scale.max(1e-3).log2();
-        labelled_slider(ui, "Scale", &mut doublings, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
+        labelled_slider(ui, "Scale", &mut doublings, 0.0, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
         self.brush.texture_scale = doublings.exp2();
-        labelled_slider(ui, "Turn", &mut self.brush.texture_turn, -180.0..=180.0, w, |v| format!("{v:.0}°"));
+        labelled_slider(ui, "Turn", &mut self.brush.texture_turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°"));
     }
 
     fn brush_bar(&mut self, ctx: &egui::Context, vp: Rect) {
@@ -6913,11 +6921,11 @@ impl UmberApp {
                             self.tip_button(ui);
                             widgets::caps_label(ui, "Size");
                             widgets::size_slider(ui, &mut self.brush.size, 1.0, 500.0, 110.0);
-                            slider_with_value(ui, "Opacity", &mut self.brush.opacity, 0.0..=1.0, 80.0, pct);
-                            slider_with_value(ui, "Flow", &mut self.brush.flow, 0.0..=1.0, 64.0, pct);
+                            slider_with_value(ui, "Opacity", &mut self.brush.opacity, BrushSettings::default().opacity, 0.0..=1.0, 80.0, pct, "");
+                            slider_with_value(ui, "Flow", &mut self.brush.flow, BrushSettings::default().flow, 0.0..=1.0, 64.0, pct, "");
                             let round = self.brush.tip == brush_tip::Tip::Round;
                             ui.add_enabled_ui(round, |ui| {
-                                ui.horizontal(|ui| slider_with_value(ui, "Hardness", &mut self.brush.hardness, 0.0..=1.0, 64.0, pct))
+                                ui.horizontal(|ui| slider_with_value(ui, "Hardness", &mut self.brush.hardness, BrushSettings::default().hardness, 0.0..=1.0, 64.0, pct, ""))
                                     .response
                                     .on_disabled_hover_text("Only the round tip has a hardness; shaped tips bring their own edge");
                             });
@@ -6935,7 +6943,7 @@ impl UmberApp {
                             }
                         }
                         Tool::Fill => {
-                            slider_with_value(ui, "Opacity", &mut self.brush.opacity, 0.0..=1.0, 80.0, pct);
+                            slider_with_value(ui, "Opacity", &mut self.brush.opacity, BrushSettings::default().opacity, 0.0..=1.0, 80.0, pct, "");
                             widgets::vdivider(ui, 24.0);
                             self.channel_toggles(ui);
                             widgets::vdivider(ui, 24.0);
@@ -6979,13 +6987,9 @@ impl UmberApp {
     /// Feather, and for the wand and quick select how alike colours must be.
     fn select_options(&mut self, ui: &mut egui::Ui) {
         let b = &mut self.brush;
-        ui.scope(|ui| slider_with_value(ui, "Feather", &mut b.feather, 0.0..=64.0, 80.0, |v| format!("{v:.0}px")))
-            .response
-            .on_hover_text("Soften the edge of each new pick by this many texels, so paint fades out at it");
+        slider_with_value(ui, "Feather", &mut b.feather, 0.0, 0.0..=64.0, 80.0, |v| format!("{v:.0}px"), "Soften the edge of each new pick by this many texels, so paint fades out at it");
         if matches!(b.select_shape, Shape::Wand | Shape::Quick) {
-            ui.scope(|ui| slider_with_value(ui, "Similarity", &mut b.similarity, 0.5..=1.0, 80.0, pct))
-                .response
-                .on_hover_text("How alike a colour must be to join in: lower takes in more");
+            slider_with_value(ui, "Similarity", &mut b.similarity, BrushSettings::default().similarity, 0.5..=1.0, 80.0, pct, "How alike a colour must be to join in: lower takes in more");
         }
         if b.select_shape == Shape::Wand {
             widgets::chip(ui, "Contiguous", &mut b.contiguous).on_hover_text("Only the area joined to where you click; off takes that colour everywhere on the material");
@@ -7021,14 +7025,10 @@ impl UmberApp {
         // Size moves in doublings, so a rivet and a whole-side logo are both easy to reach.
         let b = &mut self.brush;
         let mut doublings = b.decal_size.max(0.002).log2();
-        ui.scope(|ui| slider_with_value(ui, "Size", &mut doublings, -8.0..=0.0, 110.0, |v| pct(v.exp2())))
-            .response
-            .on_hover_text("Across its longer side, as a share of the model's size. Drag a corner to size it on the model");
+        slider_with_value(ui, "Size", &mut doublings, BrushSettings::default().decal_size.log2(), -8.0..=0.0, 110.0, |v| pct(v.exp2()), "Across its longer side, as a share of the model's size. Drag a corner to size it on the model");
         b.decal_size = doublings.exp2();
-        ui.scope(|ui| slider_with_value(ui, "Turn", &mut b.decal_turn, -180.0..=180.0, 80.0, |v| format!("{v:.0}°")))
-            .response
-            .on_hover_text("Drag the knob above it to turn it on the model; Shift keeps to steps of 15°");
-        slider_with_value(ui, "Opacity", &mut b.decal_opacity, 0.0..=1.0, 64.0, pct);
+        slider_with_value(ui, "Turn", &mut b.decal_turn, 0.0, -180.0..=180.0, 80.0, |v| format!("{v:.0}°"), "Drag the knob above it to turn it on the model; Shift keeps to steps of 15°");
+        slider_with_value(ui, "Opacity", &mut b.decal_opacity, 1.0, 0.0..=1.0, 64.0, pct, "");
         if one_row {
             widgets::vdivider(ui, 24.0);
             self.decal_actions(ui);
@@ -7067,6 +7067,14 @@ impl UmberApp {
                         if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
                             self.decal_open = false;
                         }
+                        // How decals are laid, not which picture: that stays.
+                        let b = &mut self.brush;
+                        let d = BrushSettings::default();
+                        let now = (b.decal_depth, b.decal_count, b.decal_gap, b.decal_from_view, b.decal_size_varies, b.decal_turn_varies);
+                        let start = (d.decal_depth, d.decal_count, d.decal_gap, d.decal_from_view, d.decal_size_varies, d.decal_turn_varies);
+                        if widgets::reset_all(ui, now != start, "how decals are laid") {
+                            (b.decal_depth, b.decal_count, b.decal_gap, b.decal_from_view, b.decal_size_varies, b.decal_turn_varies) = start;
+                        }
                     });
                 });
                 self.decal_grid(ui, w);
@@ -7094,17 +7102,17 @@ impl UmberApp {
                 if self.decal_picture.as_ref().is_some_and(|(.., h)| *h) {
                     widgets::caps_label(ui, "Bumps");
                     ui.add_space(2.0);
-                    row_slider(ui, "Depth", &mut b.decal_depth, 0.0..=2.0, w, pct).on_hover_text("How deep its bumps go: 100% as the picture has them, 0% flat");
+                    row_slider(ui, "Depth", &mut b.decal_depth, 1.0, 0.0..=2.0, w, pct).on_hover_text("How deep its bumps go: 100% as the picture has them, 0% flat");
                     ui.add_space(4.0);
                 }
                 widgets::caps_label(ui, "In a row");
                 ui.add_space(2.0);
                 let mut count = b.decal_count.clamp(1, MAX_DECAL_ROW) as f32;
-                row_slider(ui, "Copies", &mut count, 1.0..=MAX_DECAL_ROW as f32, w, |v| format!("{v:.0}"))
+                row_slider(ui, "Copies", &mut count, 1.0, 1.0..=MAX_DECAL_ROW as f32, w, |v| format!("{v:.0}"))
                     .on_hover_text("Lay copies side by side along its width, like a row of rivets down a seam. Turn it to turn the row");
                 b.decal_count = count.round() as u32;
                 if b.decal_count > 1 {
-                    row_slider(ui, "Gap", &mut b.decal_gap, 0.0..=6.0, w, pct).on_hover_text("The space between copies, as a share of one's width");
+                    row_slider(ui, "Gap", &mut b.decal_gap, 1.0, 0.0..=6.0, w, pct).on_hover_text("The space between copies, as a share of one's width");
                 }
                 ui.add_space(4.0);
                 widgets::caps_label(ui, "Laid on");
@@ -7118,8 +7126,8 @@ impl UmberApp {
                 ui.add_space(4.0);
                 widgets::caps_label(ui, "Each new one varies");
                 ui.add_space(2.0);
-                row_slider(ui, "Size", &mut b.decal_size_varies, 0.0..=0.9, w, pct).on_hover_text("How much smaller each decal you place can come out");
-                row_slider(ui, "Turn", &mut b.decal_turn_varies, 0.0..=1.0, w, pct).on_hover_text("How far each decal you place can turn; 100% turns each one any way");
+                row_slider(ui, "Size", &mut b.decal_size_varies, 0.0, 0.0..=0.9, w, pct).on_hover_text("How much smaller each decal you place can come out");
+                row_slider(ui, "Turn", &mut b.decal_turn_varies, 0.0, 0.0..=1.0, w, pct).on_hover_text("How far each decal you place can turn; 100% turns each one any way");
             });
         });
         // A press anywhere else closes it; the picture button toggles it itself.
@@ -7269,6 +7277,10 @@ impl UmberApp {
                         if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
                             self.tip_open = false;
                         }
+                        let suggested = self.brush.tip.suggested();
+                        if widgets::reset_all(ui, self.brush.dynamics != suggested, "this tip's spacing, scatter and grain") {
+                            self.brush.dynamics = suggested;
+                        }
                     });
                 });
                 self.tip_grid(ui, w);
@@ -7276,13 +7288,14 @@ impl UmberApp {
                 hint(ui, "Picking a tip sets the spacing, scatter and grain that suit it");
                 ui.add_space(6.0);
 
+                let s = self.brush.tip.suggested();
                 let d = &mut self.brush.dynamics;
                 widgets::caps_label(ui, "Along the stroke");
                 ui.add_space(2.0);
-                row_slider(ui, "Spacing", &mut d.spacing, MIN_SPACING..=1.5, w, pct)
+                row_slider(ui, "Spacing", &mut d.spacing, s.spacing, MIN_SPACING..=1.5, w, pct)
                     .on_hover_text("The gap between dabs, as a share of the brush size. Wide gaps leave a trail of separate marks");
-                row_slider(ui, "Scatter", &mut d.scatter, 0.0..=1.5, w, pct).on_hover_text("How far dabs stray from the line you draw");
-                row_slider(ui, "Angle", &mut d.angle, -180.0..=180.0, w, |v| format!("{v:.0}°"));
+                row_slider(ui, "Scatter", &mut d.scatter, s.scatter, 0.0..=1.5, w, pct).on_hover_text("How far dabs stray from the line you draw");
+                row_slider(ui, "Angle", &mut d.angle, s.angle, -180.0..=180.0, w, |v| format!("{v:.0}°"));
                 ui.horizontal(|ui| {
                     ui.add_space(96.0);
                     widgets::chip(ui, "Follows the stroke", &mut d.follow)
@@ -7293,21 +7306,22 @@ impl UmberApp {
                 ui.add_space(4.0);
                 widgets::caps_label(ui, "Each dab varies");
                 ui.add_space(2.0);
-                row_slider(ui, "Size", &mut d.size_jitter, 0.0..=1.0, w, pct).on_hover_text("How much smaller a dab can come out");
-                row_slider(ui, "Angle", &mut d.angle_jitter, 0.0..=1.0, w, pct).on_hover_text("How far a dab can turn; 100% turns each one any way");
-                row_slider(ui, "Opacity", &mut d.opacity_jitter, 0.0..=1.0, w, pct).on_hover_text("How much fainter a dab can come out");
+                row_slider(ui, "Size", &mut d.size_jitter, s.size_jitter, 0.0..=1.0, w, pct).on_hover_text("How much smaller a dab can come out");
+                row_slider(ui, "Angle", &mut d.angle_jitter, s.angle_jitter, 0.0..=1.0, w, pct).on_hover_text("How far a dab can turn; 100% turns each one any way");
+                row_slider(ui, "Opacity", &mut d.opacity_jitter, s.opacity_jitter, 0.0..=1.0, w, pct).on_hover_text("How much fainter a dab can come out");
                 ui.add_space(4.0);
 
                 widgets::caps_label(ui, "Grain");
                 ui.add_space(2.0);
                 self.grain_tiles(ui, w);
+                let s = self.brush.tip.suggested();
                 let d = &mut self.brush.dynamics;
                 if d.grain != Grain::None {
                     ui.add_space(4.0);
-                    row_slider(ui, "Depth", &mut d.grain_depth, 0.0..=1.0, w, pct)
+                    row_slider(ui, "Depth", &mut d.grain_depth, s.grain_depth, 0.0..=1.0, w, pct)
                         .on_hover_text("How bare the grain's low points stay. Press harder, or raise opacity, to fill them");
                     let mut doublings = d.grain_scale.max(1e-3).log2();
-                    row_slider(ui, "Scale", &mut doublings, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
+                    row_slider(ui, "Scale", &mut doublings, s.grain_scale.max(1e-3).log2(), -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
                     d.grain_scale = doublings.exp2();
                 }
             });
@@ -7492,9 +7506,7 @@ impl UmberApp {
         };
         widgets::segmented(ui, reach, &options, 30.0);
         if *reach == Reach::Face {
-            ui.scope(|ui| slider_with_value(ui, "Edge", &mut b.edge_angle, 5.0..=90.0, 64.0, |v| format!("{v:.0}°")))
-                .response
-                .on_hover_text("Where one face ends: a bend sharper than this. Lower keeps to flatter parts; higher follows rounder ones");
+            slider_with_value(ui, "Edge", &mut b.edge_angle, BrushSettings::default().edge_angle, 5.0..=90.0, 64.0, |v| format!("{v:.0}°"), "Where one face ends: a bend sharper than this. Lower keeps to flatter parts; higher follows rounder ones");
         }
     }
 
@@ -7558,20 +7570,25 @@ impl UmberApp {
                         if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
                             self.pen_open = false;
                         }
+                        let b = &mut self.brush;
+                        let d = BrushSettings::default();
+                        if widgets::reset_all(ui, b.curve != d.curve || b.steady != d.steady || b.catch_up != d.catch_up, "pen pressure") {
+                            (b.curve, b.steady, b.catch_up) = (d.curve, d.steady, d.catch_up);
+                        }
                     });
                 });
                 let live = (pen.active && pen.sample.touching).then_some(pen.sample.pressure);
                 widgets::pressure_curve(ui, egui::vec2(240.0, 140.0), &self.brush.curve, live);
                 ui.add_space(6.0);
-                labelled_slider(ui, "Softness", &mut self.brush.curve.softness, -1.0..=1.0, 240.0, |v| {
+                labelled_slider(ui, "Softness", &mut self.brush.curve.softness, 0.0, -1.0..=1.0, 240.0, |v| {
                     match v {
                         v if v < -0.05 => format!("Firm {:.0}", -v * 100.0),
                         v if v > 0.05 => format!("Soft {:.0}", v * 100.0),
                         _ => "Even".to_owned(),
                     }
                 });
-                labelled_slider(ui, "Lightest touch", &mut self.brush.curve.minimum, 0.0..=0.8, 240.0, pct);
-                labelled_slider(ui, "Steady", &mut self.brush.steady, 0.0..=1.0, 240.0, |v| if v < 0.005 { "Off".to_owned() } else { pct(v) })
+                labelled_slider(ui, "Lightest touch", &mut self.brush.curve.minimum, 0.0, 0.0..=0.8, 240.0, pct);
+                labelled_slider(ui, "Steady", &mut self.brush.steady, 0.0, 0.0..=1.0, 240.0, |v| if v < 0.005 { "Off".to_owned() } else { pct(v) })
                     .on_hover_text("The brush trails the pen on a string, so a shaky hand still draws a smooth line. More is steadier, and lags further behind");
                 if self.brush.steady > 0.005 {
                     ui.checkbox(&mut self.brush.catch_up, "Catch up at the end")
@@ -8113,7 +8130,7 @@ impl UmberApp {
             });
         });
         ui.add_space(4.0);
-        labelled_slider(ui, "Opacity", &mut layer.opacity, 0.0..=1.0, w, pct);
+        labelled_slider(ui, "Opacity", &mut layer.opacity, 1.0, 0.0..=1.0, w, pct);
         // Colour adjustments, folded away until wanted; open by themselves when in use. A
         // folder has them only when it blends as one, over all it holds.
         let adjustable = !folder || layer.blends_alone;
@@ -8137,20 +8154,20 @@ impl UmberApp {
             });
             if adjusting {
                 let a = &mut layer.adjust;
-                row_slider(ui, "Hue", &mut a.hue, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
-                row_slider(ui, "Saturation", &mut a.saturation, 0.0..=2.0, w, pct);
-                row_slider(ui, "Brightness", &mut a.brightness, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
-                row_slider(ui, "Contrast", &mut a.contrast, 0.0..=2.0, w, pct);
-                row_slider(ui, "Shadows", &mut a.shadows, 0.0..=0.95, w, pct).on_hover_text("This and darker becomes black");
+                row_slider(ui, "Hue", &mut a.hue, 0.0, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
+                row_slider(ui, "Saturation", &mut a.saturation, 1.0, 0.0..=2.0, w, pct);
+                row_slider(ui, "Brightness", &mut a.brightness, 0.0, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
+                row_slider(ui, "Contrast", &mut a.contrast, 1.0, 0.0..=2.0, w, pct);
+                row_slider(ui, "Shadows", &mut a.shadows, 0.0, 0.0..=0.95, w, pct).on_hover_text("This and darker becomes black");
                 // On a doubling scale, so 1 sits in the middle.
                 let mut t = a.midtones.max(0.25).log2() * 0.5;
-                if row_slider(ui, "Midtones", &mut t, -1.0..=1.0, w, |t| format!("{:.2}", 4f32.powf(t)))
+                if row_slider(ui, "Midtones", &mut t, 0.0, -1.0..=1.0, w, |t| format!("{:.2}", 4f32.powf(t)))
                     .on_hover_text("Lift (above 1) or deepen (below 1) the tones between")
                     .changed()
                 {
                     a.midtones = 4f32.powf(t);
                 }
-                row_slider(ui, "Highlights", &mut a.highlights, 0.05..=1.0, w, pct).on_hover_text("This and lighter becomes white");
+                row_slider(ui, "Highlights", &mut a.highlights, 1.0, 0.05..=1.0, w, pct).on_hover_text("This and lighter becomes white");
                 ui.add_space(4.0);
             }
         }
@@ -8200,8 +8217,8 @@ impl UmberApp {
                             });
                         });
                     });
-                    row_slider(ui, "Age", &mut st.age, 0.0..=1.0, w, pct).on_hover_text("How old it is: tarnish, rust, patina, lichen, fading and grime creep in from the low spots");
-                    row_slider(ui, "Wear", &mut st.wear, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
+                    row_slider(ui, "Age", &mut st.age, 0.0, 0.0..=1.0, w, pct).on_hover_text("How old it is: tarnish, rust, patina, lichen, fading and grime creep in from the low spots");
+                    row_slider(ui, "Wear", &mut st.wear, 0.0, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
                     if st != was {
                         weather = Some(st);
                     }
@@ -8225,13 +8242,13 @@ impl UmberApp {
             // Size on a doubling scale about the first size, so halving and doubling are the
             // same distance.
             let mut doublings = (pl.scale / first).max(1e-3).log2();
-            if row_slider(ui, "Size", &mut doublings, -3.0..=3.0, w, |d| format!("{:.2}×", d.exp2())).changed() {
+            if row_slider(ui, "Size", &mut doublings, 0.0, -3.0..=3.0, w, |d| format!("{:.2}×", d.exp2())).changed() {
                 pl.scale = first * doublings.exp2();
                 relay = true;
             }
-            relay |= row_slider(ui, "Turn", &mut pl.turn, -180.0..=180.0, w, |v| format!("{v:.0}°")).changed();
-            relay |= row_slider(ui, "Across", &mut pl.offset[0], -0.5..=0.5, w, pct).on_hover_text("Shift it across").changed();
-            relay |= row_slider(ui, "Up", &mut pl.offset[1], -0.5..=0.5, w, pct).on_hover_text("Shift it up").changed();
+            relay |= row_slider(ui, "Turn", &mut pl.turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°")).changed();
+            relay |= row_slider(ui, "Across", &mut pl.offset[0], 0.0, -0.5..=0.5, w, pct).on_hover_text("Shift it across").changed();
+            relay |= row_slider(ui, "Up", &mut pl.offset[1], 0.0, -0.5..=0.5, w, pct).on_hover_text("Shift it up").changed();
             ui.add_space(4.0);
         }
         let mut mask_mode = None;
@@ -8312,13 +8329,13 @@ impl UmberApp {
                 ui.add_space(4.0);
             }
             if f.channels.rough {
-                labelled_slider(ui, "Roughness", &mut f.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
+                labelled_slider(ui, "Roughness", &mut f.rough, 0.5, 0.0..=1.0, w, |v| format!("{v:.2}"));
             }
             if f.channels.metal {
-                labelled_slider(ui, "Metalness", &mut f.metal, 0.0..=1.0, w, |v| format!("{v:.2}"));
+                labelled_slider(ui, "Metalness", &mut f.metal, 0.0, 0.0..=1.0, w, |v| format!("{v:.2}"));
             }
             if f.channels.height {
-                labelled_slider(ui, "Height", &mut f.height, 0.0..=1.0, w, |v| {
+                labelled_slider(ui, "Height", &mut f.height, 0.5, 0.0..=1.0, w, |v| {
                     if (v - 0.5).abs() < 0.005 { "Flat".to_owned() } else { format!("{:+.2}", v - 0.5) }
                 });
             }
@@ -8720,7 +8737,7 @@ impl UmberApp {
         let (lo, hi) = (0.002f32, 0.1f32);
         let mut t = (self.high_reach / lo).ln() / (hi / lo).ln();
         let width = ui.available_width();
-        let r = labelled_slider(ui, "Reach", &mut t, 0.0..=1.0, width, |t| {
+        let r = labelled_slider(ui, "Reach", &mut t, (highpoly::DEFAULT_REACH / lo).ln() / (hi / lo).ln(), 0.0..=1.0, width, |t| {
             let v = lo * (hi / lo).powf(t) * 100.0;
             if v < 1.0 { format!("{v:.1}%") } else { format!("{v:.0}%") }
         })
@@ -8886,6 +8903,9 @@ impl UmberApp {
                             if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
                                 self.light_open = false;
                             }
+                            if widgets::reset_all(ui, self.lighting_moved(), "lighting") {
+                                self.reset_lighting();
+                            }
                         });
                     });
                     let with_env = self.env_on && self.renderer.has_environment();
@@ -8897,10 +8917,10 @@ impl UmberApp {
                     });
                     ui.add_space(6.0);
                     let mut deg = self.light_yaw.to_degrees().rem_euclid(360.0);
-                    if labelled_slider(ui, "Light rotation", &mut deg, 0.0..=360.0, w, |v| format!("{v:.0}°")).changed() {
+                    if labelled_slider(ui, "Light rotation", &mut deg, LIGHT_YAW.to_degrees(), 0.0..=360.0, w, |v| format!("{v:.0}°")).changed() {
                         self.light_yaw = deg.to_radians();
                     }
-                    labelled_slider(ui, "Exposure", &mut self.exposure, 0.25..=3.0, w, |v| format!("{v:.2}"));
+                    labelled_slider(ui, "Exposure", &mut self.exposure, 1.0, 0.25..=3.0, w, |v| format!("{v:.2}"));
                     panel_divider(ui);
                     widgets::caps_label(ui, "Environment");
                     ui.add_space(4.0);
@@ -8924,7 +8944,7 @@ impl UmberApp {
                                 widgets::chip(ui, "Light with it", &mut self.env_on).on_hover_text("Light the model from the image instead of the rig above");
                                 widgets::chip(ui, "Show behind", &mut self.env_background).on_hover_text("See the image behind the model");
                             });
-                            labelled_slider(ui, "Background blur", &mut self.env_blur, 0.0..=1.0, w, pct);
+                            labelled_slider(ui, "Background blur", &mut self.env_blur, ENV_BLUR, 0.0..=1.0, w, pct);
                         }
                         None => {
                             ui.label(egui::RichText::new("Light the model from an HDR panorama (.hdr or .exr), the way a game scene would.").color(pal().text_3));
@@ -8948,7 +8968,7 @@ impl UmberApp {
                         });
                     }
                     panel_divider(ui);
-                    labelled_slider(ui, "Floor shadow", &mut self.shadow, 0.0..=1.0, w, pct);
+                    labelled_slider(ui, "Floor shadow", &mut self.shadow, FLOOR_SHADOW, 0.0..=1.0, w, pct);
                     ui.add_space(4.0);
                     let key = commands::key_label(Cmd::Turntable).unwrap_or_default();
                     ui.horizontal(|ui| {
@@ -8969,6 +8989,31 @@ impl UmberApp {
         }
     }
 
+    /// Whether any lighting setting is off from how Umber starts.
+    fn lighting_moved(&self) -> bool {
+        self.light_preset != LightPreset::Studio
+            || self.light_yaw != LIGHT_YAW
+            || self.exposure != 1.0
+            || self.env_on
+            || self.env_blur != ENV_BLUR
+            || !self.env_background
+            || self.shadow != FLOOR_SHADOW
+            || !self.occlusion
+    }
+
+    /// Lighting as Umber starts: the Studio rig, no environment lighting (a loaded image stays
+    /// loaded, a tap from use again), the floor shadow and contact shading as they were.
+    fn reset_lighting(&mut self) {
+        self.light_preset = LightPreset::Studio;
+        self.light_yaw = LIGHT_YAW;
+        self.exposure = 1.0;
+        self.env_on = false;
+        self.env_blur = ENV_BLUR;
+        self.env_background = true;
+        self.shadow = FLOOR_SHADOW;
+        self.occlusion = true;
+    }
+
     /// How the camera moves, opened from the view bar.
     fn camera_popover(&mut self, ctx: &egui::Context, button: Rect) {
         let mut prefs = self.cam_prefs;
@@ -8985,6 +9030,9 @@ impl UmberApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
                                 self.camera_open = false;
+                            }
+                            if widgets::reset_all(ui, prefs != CameraPrefs::default(), "the camera") {
+                                prefs = CameraPrefs::default();
                             }
                         });
                     });
@@ -10558,6 +10606,11 @@ impl UmberApp {
                     widgets::caps_label(ui, "Pattern generator");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked();
+                        // Back to this kind's starter, keeping its layout.
+                        let start = generators::Generator { seed: g.seed, ..g.kind.starter() };
+                        if widgets::reset_all(ui, g != start, "this pattern") {
+                            g = start;
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -10577,8 +10630,9 @@ impl UmberApp {
                     });
                 }
                 ui.add_space(6.0);
+                let s = g.kind.starter();
                 let mut count = g.count as f32;
-                row_slider(ui, "Across", &mut count, 1.0..=32.0, w, |v| format!("{v:.0}"));
+                row_slider(ui, "Across", &mut count, s.count as f32, 1.0..=32.0, w, |v| format!("{v:.0}"));
                 g.count = count.round().max(1.0) as u32;
                 let gap_label = match g.kind {
                     generators::Kind::Stripes | generators::Kind::Dots | generators::Kind::Chevron | generators::Kind::Waves => "Gap",
@@ -10588,11 +10642,11 @@ impl UmberApp {
                 };
                 // Tread plate has no joints to size.
                 if g.kind != generators::Kind::TreadPlate {
-                    row_slider(ui, gap_label, &mut g.gap, 0.0..=0.9, w, pct);
+                    row_slider(ui, gap_label, &mut g.gap, s.gap, 0.0..=0.9, w, pct);
                 }
-                row_slider(ui, "Variation", &mut g.variation, 0.0..=1.0, w, pct);
-                row_slider(ui, "Raised", &mut g.bevel, 0.0..=1.0, w, pct);
-                row_slider(ui, "Roughness", &mut g.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
+                row_slider(ui, "Variation", &mut g.variation, s.variation, 0.0..=1.0, w, pct);
+                row_slider(ui, "Raised", &mut g.bevel, s.bevel, 0.0..=1.0, w, pct);
+                row_slider(ui, "Roughness", &mut g.rough, s.rough, 0.0..=1.0, w, |v| format!("{v:.2}"));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Colours").color(pal().text_2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -10897,35 +10951,56 @@ fn finished(slot: &mut Option<SaveJob>, ctx: &egui::Context) -> Option<(SaveJob,
     slot.take().map(|job| (job, outcome))
 }
 
+/// A compact slider for a bar: label, track, value, with `about` and the way back to its
+/// default in the tooltip. Too tight for the reset arrow, so a double-click goes back instead.
+#[allow(clippy::too_many_arguments)]
 fn slider_with_value(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,
+    default: f32,
     range: std::ops::RangeInclusive<f32>,
     width: f32,
     fmt: impl Fn(f32) -> String,
-) {
-    widgets::caps_label(ui, label);
-    widgets::track_slider(ui, value, range, width);
-    let text = egui::RichText::new(fmt(*value)).font(theme::mono(12.0));
-    ui.add_sized([44.0, 20.0], egui::Label::new(text));
+    about: &str,
+) -> egui::Response {
+    let back = format!("Double-click the slider for {}", fmt(default));
+    let tip = if about.is_empty() { back } else { format!("{about}\n\n{back}") };
+    ui.scope(|ui| {
+        widgets::caps_label(ui, label);
+        let mut r = widgets::track_slider(ui, value, range, width);
+        take_default(&mut r, false, value, default);
+        let text = egui::RichText::new(fmt(*value)).font(theme::mono(12.0));
+        ui.add_sized([44.0, 20.0], egui::Label::new(text));
+    })
+    .response
+    .on_hover_text(tip)
 }
 
 fn labelled_slider(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,
+    default: f32,
     range: std::ops::RangeInclusive<f32>,
     width: f32,
     fmt: impl Fn(f32) -> String,
 ) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).color(pal().text_2));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(egui::RichText::new(fmt(*value)).font(theme::mono(12.0)));
-        });
-    });
-    let r = widgets::track_slider(ui, value, range, width);
+    let moved = slider_moved(*value, default, &range);
+    let tip = back_to(&fmt(default));
+    let reset = ui
+        .horizontal(|ui| {
+            ui.label(egui::RichText::new(label).color(pal().text_2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let reset = widgets::reset_dot(ui, moved, &tip);
+                ui.label(egui::RichText::new(fmt(*value)).font(theme::mono(12.0)));
+                reset
+            })
+            .inner
+        })
+        .inner;
+    let mut r = widgets::track_slider(ui, value, range, width);
+    take_default(&mut r, reset, value, default);
     ui.add_space(4.0);
     r
 }
@@ -10935,20 +11010,42 @@ fn row_slider(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,
+    default: f32,
     range: std::ops::RangeInclusive<f32>,
     width: f32,
     fmt: impl Fn(f32) -> String,
 ) -> egui::Response {
+    let moved = slider_moved(*value, default, &range);
+    let tip = back_to(&fmt(default));
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(88.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(88.0);
             ui.label(egui::RichText::new(label).color(pal().text_2));
         });
-        let r = widgets::track_slider(ui, value, range, width - 88.0 - 56.0 - 2.0 * ui.spacing().item_spacing.x);
+        let mut r = widgets::track_slider(ui, value, range, width - 88.0 - 56.0 - 24.0 - 3.0 * ui.spacing().item_spacing.x);
         ui.add_sized([56.0, 20.0], egui::Label::new(egui::RichText::new(fmt(*value)).font(theme::mono(12.0))).halign(Align::RIGHT));
+        let reset = widgets::reset_dot(ui, moved, &tip);
+        take_default(&mut r, reset, value, default);
         r
     })
     .inner
+}
+
+/// Whether a slider's value is far enough off its default to offer the way back.
+fn slider_moved(value: f32, default: f32, range: &std::ops::RangeInclusive<f32>) -> bool {
+    (value - default).abs() > (range.end() - range.start()).abs() * 1e-3
+}
+
+fn back_to(default: &str) -> String {
+    format!("Back to {default} (or double-click the slider)")
+}
+
+/// The reset arrow was tapped, or the track double-clicked: the value goes back to its default.
+fn take_default(r: &mut egui::Response, reset: bool, value: &mut f32, default: f32) {
+    if (reset || r.double_clicked()) && *value != default {
+        *value = default;
+        r.mark_changed();
+    }
 }
 
 /// A quiet line of help text in a bar.

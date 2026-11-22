@@ -246,6 +246,7 @@ const GESTURES: &[(&str, &str)] = &[
     ("Turn the model", "Right-drag, or hold Space or Alt and drag; it turns about the point you grab"),
     ("Move the model", "Shift+right-drag, or hold Ctrl+Z and drag (a Huion pen's undo button); a tap still undoes"),
     ("Zoom", "Scroll"),
+    ("Set a slider back", "Double-click it, or tap the turn-back arrow beside its value"),
     ("Fill the whole material", "Shift+click with Fill"),
     ("Straight line", "Shift+click with the brush, eraser, smudge or clone: carries on from where the last stroke ended"),
 ];
