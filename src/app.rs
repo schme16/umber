@@ -80,7 +80,7 @@ impl UnwrapMethod {
 
     fn about(self) -> &'static str {
         match self {
-            UnwrapMethod::Auto => "Cuts seams where they show least and lays the pieces out. Right for most models.",
+            UnwrapMethod::Auto => "Cuts the model into pieces that lie flat and lays them out. Right for most models; Hide seams puts the cuts where they won't show.",
             UnwrapMethod::Planar => "Flat from one side, like a photo. The back gets its own island; faces seen edge-on get squeezed.",
             UnwrapMethod::Box => "Each face flat from the side it faces most. Good for hard surfaces, crates and buildings.",
             UnwrapMethod::Cylinder => "Wrapped around an axis and unrolled, with flat caps. Good for limbs, bottles, pillars and trunks.",
@@ -1170,6 +1170,8 @@ pub struct UmberApp {
     /// turn islands.
     pack_padding: Option<u32>,
     keep_orientation: bool,
+    /// Auto unwrap cuts where a player won't see: creases, underneath, round the back.
+    hide_seams: bool,
     /// A **Pack into space** is under way, so its result says if the islands had to shrink.
     packing_into: bool,
     /// Islands are going to new UDIM tiles: per new material, the set its paint comes from,
@@ -1481,6 +1483,7 @@ impl UmberApp {
             picked_first: None,
             pack_padding: None,
             keep_orientation: false,
+            hide_seams: false,
             packing_into: false,
             tiling: None,
             tiles_over: 2,
@@ -1930,6 +1933,11 @@ impl UmberApp {
         use unwrap::Projection;
         let round = self.round_axis.vector();
         let projection = match self.unwrap_method {
+            UnwrapMethod::Auto if self.hide_seams => {
+                // The back is away from where you're looking now.
+                let front = (self.camera.eye() - self.camera.target).normalize_or_zero();
+                return unwrap::Mode::Hidden(crate::uv_hide::Hints { up: Vec3::Y, front: (front != Vec3::ZERO).then_some(front) });
+            }
             UnwrapMethod::Auto => return unwrap::Mode::Unwrap,
             UnwrapMethod::Planar if self.planar_axis == UnwrapAxis::View => {
                 let view = self.camera.view();
@@ -3322,6 +3330,7 @@ impl UmberApp {
             Cmd::UvPick(i) => self.arranging && self.uv_pick == uv_pick_of(i),
             Cmd::UvBrush(i) => self.arranging && self.uv_brush == Some(uv_brush_of(i)),
             Cmd::DecalWrap => self.brush.decal_wrap,
+            Cmd::HideSeams => self.hide_seams,
             Cmd::AcrossSeams => self.brush.across_seams,
             Cmd::DensityView => self.density_view,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
@@ -3485,6 +3494,13 @@ impl UmberApp {
                 self.pack_into_space();
             }
             Cmd::MoveToNewTile => self.move_to_new_tile(),
+            Cmd::HideSeams => {
+                self.hide_seams = !self.hide_seams;
+                if self.hide_seams {
+                    self.unwrap_method = UnwrapMethod::Auto;
+                }
+                self.workspace = Workspace::Uv;
+            }
             Cmd::PackOverTiles => self.pack_over_tiles(),
             Cmd::DensityView => {
                 self.density_view = !self.density_view;
@@ -10787,8 +10803,17 @@ impl UmberApp {
                             widgets::segmented(ui, axis, axes, 30.0);
                         });
                     }
+                    if self.unwrap_method == UnwrapMethod::Auto {
+                        ui.add_space(6.0);
+                        widgets::chip(ui, "Hide seams", &mut self.hide_seams).on_hover_text(commands::get(Cmd::HideSeams).about);
+                    }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(self.unwrap_method.about()).color(pal().text_3).size(12.0));
+                    let about = if self.unwrap_method == UnwrapMethod::Auto && self.hide_seams {
+                        "Cuts in creases, underneath and round the back, away from where you're looking now, so a player won't see the seams."
+                    } else {
+                        self.unwrap_method.about()
+                    };
+                    ui.label(egui::RichText::new(about).color(pal().text_3).size(12.0));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;

@@ -27,6 +27,8 @@ pub struct Region {
     pub uv: Vec<Vec2>,
     /// Texture lengths per model unit the solve keeps to.
     pub scale: f32,
+    /// The layout runs clockwise (mirrored), so an unfold lays it out that way too.
+    mirrored: bool,
 }
 
 /// The sides of a triangle, as the corners at each end, across from corner 0, 1 and 2.
@@ -68,12 +70,22 @@ impl Region {
             corners3.push(pos);
         }
         let scale = scale.unwrap_or(if area_uv > 1e-14 && area_3d > 1e-14 { (area_uv / area_3d).sqrt() as f32 } else { fallback_scale });
+        let uv = first_vertex.iter().map(|&v| Vec2::from(mesh.vertices[v as usize].uv)).collect();
+        Self::from_parts(points, out_tris, &corners3, uv, scale, signed < 0.0)
+    }
+
+    /// A region from its triangles over points of its own (`tris`), each triangle's corners on
+    /// the model (`corners`), and where each point starts in the layout (`uv`). `mirrored`: the
+    /// layout runs clockwise.
+    pub fn from_parts(points: Vec<u32>, tris: Vec<[u32; 3]>, corners: &[[Vec3; 3]], uv: Vec<Vec2>, scale: f32, mirrored: bool) -> Self {
+        let out_tris = tris;
+        let corners3 = corners;
         // Laid flat, every triangle runs anticlockwise; a layout that runs the other way gets
         // them mirrored to match, since the solve can only turn a triangle, never flip it.
-        let mirror = if signed < 0.0 { -1.0 } else { 1.0 };
-        let mut flat = Vec::with_capacity(tris.len());
-        let mut weight = Vec::with_capacity(tris.len());
-        for pos in &corners3 {
+        let mirror = if mirrored { -1.0 } else { 1.0 };
+        let mut flat = Vec::with_capacity(out_tris.len());
+        let mut weight = Vec::with_capacity(out_tris.len());
+        for pos in corners3 {
             let (e1, e2) = (pos[1] - pos[0], pos[2] - pos[0]);
             let len = e1.length();
             let x = if len > 0.0 { e1 / len } else { Vec3::X };
@@ -92,8 +104,7 @@ impl Region {
             flat.push(f);
             weight.push(w);
         }
-        let uv = first_vertex.iter().map(|&v| Vec2::from(mesh.vertices[v as usize].uv)).collect();
-        Region { points, tris: out_tris, flat, weight, uv, scale }
+        Region { points, tris: out_tris, flat, weight, uv, scale, mirrored }
     }
 
     pub fn len(&self) -> usize {
@@ -182,7 +193,7 @@ impl Region {
         if n < 3 {
             return uv;
         }
-        let orient = if self.signed_area(&uv) < 0.0 { -1.0 } else { 1.0 };
+        let orient = if self.mirrored { -1.0 } else { 1.0 };
         let mut anchors: Vec<usize> = (0..n).filter(|&i| pins[i]).collect();
         let user_pinned = anchors.len() >= 2;
         if !user_pinned {

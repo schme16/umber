@@ -18,6 +18,8 @@ use crate::mesh::{self, Mesh};
 pub enum Mode {
     /// Cut the mesh into charts from scratch and pack them.
     Unwrap,
+    /// As Unwrap, with the cuts where a player won't see them (see [`crate::uv_hide`]).
+    Hidden(crate::uv_hide::Hints),
     /// Lay the surface out by projecting it onto a simple shape, then pack the pieces.
     Project(Projection),
     /// Keep every island's shape and lay them out again, tighter.
@@ -41,7 +43,7 @@ impl Mode {
     /// What it's doing, for the progress card: "Unwrapping".
     pub fn doing(self) -> &'static str {
         match self {
-            Mode::Unwrap | Mode::Project(_) => "Unwrapping",
+            Mode::Unwrap | Mode::Hidden(_) | Mode::Project(_) => "Unwrapping",
             Mode::Repack => "Repacking",
         }
     }
@@ -49,7 +51,7 @@ impl Mode {
     /// What it did, for the toast: "Unwrapped".
     pub fn done(self) -> &'static str {
         match self {
-            Mode::Unwrap | Mode::Project(_) => "Unwrapped",
+            Mode::Unwrap | Mode::Hidden(_) | Mode::Project(_) => "Unwrapped",
             Mode::Repack => "Repacked",
         }
     }
@@ -77,6 +79,11 @@ impl Progress {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// At least this far along (0 to 1).
+    pub fn reach(&self, f: f32) {
+        self.permille.fetch_max((f.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
     }
 }
 
@@ -463,6 +470,13 @@ fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, sp
         // Projected corners split wherever a vertex lands in two places (a seam).
         (source, idx, uvs) = project(mesh, tris, projection);
     }
+    if let Mode::Hidden(hints) = mode {
+        // Cut and laid flat here; xatlas only packs the pieces.
+        (source, idx, uvs) = crate::uv_hide::charts(mesh, tris, seams, hints, progress, (span.0, span.0 + (span.1 - span.0) * 0.6));
+        if progress.cancelled() {
+            bail!("Cancelled");
+        }
+    }
     let pos: Vec<f32> = source.iter().flat_map(|&v| mesh.vertices[v as usize].pos).collect();
     let nrm: Vec<f32> = source.iter().flat_map(|&v| mesh.vertices[v as usize].normal).collect();
 
@@ -484,7 +498,7 @@ fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, sp
     let mut atlas = xatlas::Xatlas::new();
     let added = match mode {
         Mode::Unwrap => atlas.add_mesh(&decl),
-        Mode::Repack | Mode::Project(_) => atlas.add_uv_mesh(&uv_decl),
+        Mode::Repack | Mode::Project(_) | Mode::Hidden(_) => atlas.add_uv_mesh(&uv_decl),
     };
     if let Err(e) = added {
         bail!("xatlas couldn't read the mesh ({e:?})");

@@ -138,6 +138,8 @@ pub enum Cmd {
     PackIntoSpace,
     /// The picked islands to a new UDIM tile of their own.
     MoveToNewTile,
+    /// Auto unwrap puts its cuts where a player won't see them.
+    HideSeams,
     /// The material's islands shared out over several UDIM tiles.
     PackOverTiles,
     SeamTrace,
@@ -457,10 +459,11 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Workspace(Workspace::Materials), "Materials workspace", G::View, &[], "library materials shelf steel rust wood leather graph nodes", "The material library: starter materials to paint with or fill a layer with"),
     c(Cmd::Workspace(Workspace::Export), "Export workspace", G::View, &[], "output godot files size", "Where exports go, at what size, and every file written"),
     // UVs
-    c(Cmd::Unwrap(UnwrapMethod::Auto), "Auto-unwrap", G::Uv, &[], "uv unwrap layout seams flatten atlas", "Cut seams where they show least and lay the pieces out"),
+    c(Cmd::Unwrap(UnwrapMethod::Auto), "Auto-unwrap", G::Uv, &[], "uv unwrap layout seams flatten atlas", "Cut the model into pieces that lie flat and lay them out (with Hide seams on, where a player won't see the cuts)"),
     c(Cmd::MarkSeams, "Mark seams", G::Uv, &[], "seam cut edge split uv unwrap where to cut mark", "Click edges on the model to mark where unwrapping must cut; again to stop"),
     c(Cmd::DensityView, "Texel density view", G::Uv, &[], "texel density resolution px/m pixels per metre consistent uneven heat colour islands", "Colour each island by how many texels it gets for its size: blue fewer than the rest of the model, red more"),
     c(Cmd::MatchDensity, "Match texel density", G::Uv, &[], "texel density same equal resolution scale islands even consistent", "Scale the picked islands to the density of the one picked first, or with one picked, to the rest of the model's"),
+    c(Cmd::HideSeams, "Hide seams when unwrapping", G::Uv, &[], "hide hidden seams seam cuts cut invisible unseen back underside underneath crease creases auto unwrap visible place where", "Auto unwrap cuts in creases, underneath and round the back (away from where you're looking), so a player won't see the seams"),
     c(Cmd::MoveToNewTile, "Move islands to a new UDIM tile", G::Uv, &[], "udim tile tiles new move send picked islands texture set material 1002 resolution texels", "The picked islands, and their paint on every layer, go to a new UDIM tile: a texture set of its own (Body 1002), packed to fill it"),
     c(Cmd::PackOverTiles, "Pack over several UDIM tiles", G::Uv, &[], "udim tile tiles pack spread share over across several many more resolution texture sets materials repack split", "Share this material's islands out over 2, 3 or 4 UDIM tiles, about the same surface on each, and pack each tile to fill its own texture set. The paint goes with them"),
     c(Cmd::PackIntoSpace, "Pack islands into empty space", G::Uv, &[], "pack place fit picked islands empty space gap room without moving rest repack", "Lay the picked islands out again in the room the others leave, and leave the others where they are"),
@@ -793,6 +796,7 @@ mod tests {
         ("same resolution", Cmd::MatchDensity),
         ("fit in the gap", Cmd::PackIntoSpace),
         ("move to udim tile", Cmd::MoveToNewTile),
+        ("seams on the back", Cmd::HideSeams),
         ("spread over udim tiles", Cmd::PackOverTiles),
         ("magnetic lasso", Cmd::SeamTrace),
         ("symmetry centre", Cmd::MirrorCentre),
