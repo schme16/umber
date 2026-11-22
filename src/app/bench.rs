@@ -43,6 +43,9 @@ enum Step {
     /// Every texture set composited again and again, timed as a whole.
     GpuComposite(&'static str),
     Save,
+    /// The project just saved, opened again: how long until it's on screen, and the longest
+    /// the window stood still meanwhile.
+    OpenProject,
     Export,
     Memory,
     /// New paint layers on the set being painted until it has this many.
@@ -59,6 +62,7 @@ impl Step {
             Step::View { name, .. } | Step::Paint { name, .. } | Step::Run { name, .. } => name,
             Step::GpuView(name) | Step::GpuComposite(name) => name,
             Step::Save => "save_project",
+            Step::OpenProject => "open_project",
             Step::Export => "export_godot",
             Step::Memory => "memory_mb",
             Step::PaintLayers(_) => "paint_layers",
@@ -124,6 +128,7 @@ impl Bench {
             GpuView("gpu_view_4k_layers"),
             Memory,
             Save,
+            OpenProject,
             Export,
         ];
         Some(Self {
@@ -204,13 +209,16 @@ impl Bench {
             }
             Step::Open(path) => {
                 let path = path.clone();
-                let t = Instant::now();
-                app.open_now(&path);
-                let took = t.elapsed().as_secs_f64() * 1000.0;
+                if self.frames == 1 {
+                    app.open_now(&path);
+                }
+                if app.opening.is_some() {
+                    return true;
+                }
                 let tris = app.mesh.as_ref().map_or(0, |m| m.triangle_count());
                 self.report.insert(
                     "open_model".into(),
-                    json!({ "file": path.display().to_string(), "triangles": tris, "ms": (took * 100.0).round() / 100.0 }),
+                    json!({ "file": path.display().to_string(), "triangles": tris, "ms": self.ms(), "frames": self.frames }),
                 );
                 app.workspace = Workspace::Paint;
                 app.tool = Tool::Brush;
@@ -397,6 +405,19 @@ impl Bench {
                 } else if app.save_job.is_none() {
                     let size = app.project_path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
                     self.report.insert("save_project".into(), json!({ "ms": self.ms(), "frames": self.frames, "bytes": size }));
+                    self.next(app);
+                }
+            }
+            Step::OpenProject => {
+                if self.frames == 1 {
+                    let Some(path) = app.project_path.clone() else {
+                        self.next(app);
+                        return true;
+                    };
+                    app.open_now(&path);
+                } else if app.opening.is_none() {
+                    let layers = app.sets.iter().map(|s| s.layers.len()).sum::<usize>();
+                    self.report.insert("open_project".into(), json!({ "ms": self.ms(), "frames": self.frames, "layers": layers }));
                     self.next(app);
                 }
             }

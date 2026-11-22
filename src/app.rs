@@ -523,6 +523,34 @@ struct UnwrapJob {
     generation: u64,
 }
 
+/// A model or project being read on a worker thread, so the window keeps drawing meanwhile.
+struct Opening {
+    path: PathBuf,
+    /// Unsaved work from the recovery folder, not a project someone saved.
+    recovered: bool,
+    /// Up to 1000 as a project's layers are decoded; a model stays at 0.
+    progress: Arc<AtomicU32>,
+    result: mpsc::Receiver<anyhow::Result<Opened>>,
+    started: std::time::Instant,
+    /// A project read and going onto the GPU, a few maps a frame.
+    uploading: Option<project::Uploading>,
+}
+
+impl Opening {
+    /// How far along, 0 to 1: reading is the first four fifths, uploading the rest.
+    fn fraction(&self) -> f32 {
+        match &self.uploading {
+            Some(up) => 0.8 + 0.2 * up.fraction(),
+            None => 0.8 * self.progress.load(Ordering::Relaxed) as f32 / 1000.0,
+        }
+    }
+}
+
+enum Opened {
+    Model(Mesh),
+    Project(project::Loaded),
+}
+
 /// An export writing files on a worker thread.
 struct ExportJob {
     plan: export::Plan,
@@ -943,6 +971,9 @@ pub struct UmberApp {
     /// Bumped whenever different work is opened, so a save finishing late knows it's stale.
     document: u64,
     save_job: Option<SaveJob>,
+    opening: Option<Opening>,
+    /// An HDR panorama being decoded on a worker, and whether to light with it once it's in.
+    env_loading: Option<(PathBuf, bool, mpsc::Receiver<Result<image::Rgba32FImage, String>>)>,
     /// Unsaved work is copied here now and then, for the welcome card to offer after a crash.
     recovery_path: Option<PathBuf>,
     /// The history state the recovery copy holds, if one has been written.
@@ -1191,6 +1222,8 @@ impl UmberApp {
             saved_state: 0,
             document: 0,
             save_job: None,
+            opening: None,
+            env_loading: None,
             recovery_path: None,
             recovery_state: None,
             autosave_job: None,
@@ -1219,7 +1252,7 @@ impl UmberApp {
         // Lit by the Studio HDRI that comes with Umber to start with, and shown behind the
         // model; the light rigs are a tap away in Lighting, and a project brings its own.
         if let Some(studio) = bundled_environments().map(|d| d.join("studio.hdr")).filter(|p| p.is_file()) {
-            app.load_environment(&studio);
+            app.load_environment(&studio, true);
         }
         // UMBER_BENCH: a timed, scripted session that opens the model itself.
         app.bench = bench::Bench::from_env(initial_file.clone());
@@ -2006,52 +2039,99 @@ impl UmberApp {
         }
     }
 
+    /// Start reading a model or project on a worker thread; [`Self::poll_opening`] puts it in
+    /// once it's read. Opening another meanwhile lets the first go.
     fn open_now(&mut self, path: &Path) {
-        if project::is_project(path) {
-            self.open_project(path, false);
+        self.open_in_background(path, false);
+    }
+
+    /// Open a project file, or (`recovered`) unsaved work from the recovery folder.
+    fn open_project(&mut self, path: &Path, recovered: bool) {
+        self.open_in_background(path, recovered);
+    }
+
+    fn open_in_background(&mut self, path: &Path, recovered: bool) {
+        let progress = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (owned, done) = (path.to_owned(), progress.clone());
+        let project = project::is_project(path);
+        let spawned = std::thread::Builder::new().name("open".into()).spawn(move || {
+            let read = if project { project::read(&owned, &done).map(Opened::Project) } else { mesh::load(&owned).map(Opened::Model) };
+            let _ = tx.send(read);
+        });
+        if let Err(e) = spawned {
+            self.toast = Some((format!("Couldn't start opening {}: {e}", project::display_name(path)), self.now));
             return;
         }
-        match mesh::load(path) {
-            Ok(mesh) => {
-                // A model without UVs gets the unwrap card instead.
-                let tiles = mesh.materials.iter().filter(|m| mesh::udim_of(&m.name).is_some()).count();
-                let note = mesh.has_uvs.then(|| {
-                    if tiles > 1 {
-                        format!("Opened {}: its UVs use {tiles} UDIM tiles, so each tile is a texture set of its own, painted and exported as its own material. Put {{udim}} in the map file names to number them.", mesh.name)
-                    } else {
-                        format!("Opened {} · {} triangles", mesh.name, fmt_count(mesh.triangle_count()))
-                    }
-                });
-                self.set_mesh(mesh);
-                self.model_path = Some(path.to_owned());
-                self.toast = note.map(|n| (n, self.now));
+        self.opening = Some(Opening { path: path.to_owned(), recovered, progress, result: rx, started: std::time::Instant::now(), uploading: None });
+    }
+
+    /// Put in a model or project once its worker has read it.
+    fn poll_opening(&mut self) {
+        let Some(job) = &mut self.opening else { return };
+        // A read project: some more of it onto the GPU, and once it's all there, in it goes.
+        if let Some(up) = &mut job.uploading {
+            if !up.step(&self.rs.device, &self.rs.queue, std::time::Duration::from_millis(8)) {
+                self.ctx.request_repaint();
+                return;
+            }
+            let Some(mut job) = self.opening.take() else { return };
+            let Some(up) = job.uploading.take() else { return };
+            self.install_project(&job, up);
+            return;
+        }
+        let read = match job.result.try_recv() {
+            Ok(read) => read,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("opening {} stopped part way", project::display_name(&job.path))),
+        };
+        match read {
+            Ok(Opened::Project(loaded)) => {
+                // A project keeps the texture size it was made at; the GPU state follows it.
+                if loaded.size != texset::size() {
+                    texset::set_size(loaded.size);
+                    self.rebuild_for_size();
+                }
+                if let Some(job) = &mut self.opening {
+                    job.uploading = Some(loaded.start_upload());
+                }
+                self.ctx.request_repaint();
+            }
+            Ok(Opened::Model(mesh)) => {
+                let Some(job) = self.opening.take() else { return };
+                self.install_model(&job.path, mesh);
             }
             Err(e) => {
+                self.opening = None;
                 log::error!("{e:#}");
                 self.toast = Some((format!("{e:#}"), self.now));
             }
         }
     }
 
-    /// Open a project file, or (`recovered`) unsaved work from the recovery folder.
-    fn open_project(&mut self, path: &Path, recovered: bool) {
-        let started = std::time::Instant::now();
-        // A project keeps the texture size it was made at; the GPU state follows it.
-        let before = texset::size();
-        let loaded = match project::read(path) {
-            Ok(l) => l,
-            Err(e) => {
-                texset::set_size(before);
-                log::error!("{e:#}");
-                self.toast = Some((format!("{e:#}"), self.now));
-                return;
+    fn install_model(&mut self, path: &Path, mesh: Mesh) {
+        // A model without UVs gets the unwrap card instead.
+        let tiles = mesh.materials.iter().filter(|m| mesh::udim_of(&m.name).is_some()).count();
+        let note = mesh.has_uvs.then(|| {
+            if tiles > 1 {
+                format!("Opened {}: its UVs use {tiles} UDIM tiles, so each tile is a texture set of its own, painted and exported as its own material. Put {{udim}} in the map file names to number them.", mesh.name)
+            } else {
+                format!("Opened {} · {} triangles", mesh.name, fmt_count(mesh.triangle_count()))
             }
-        };
-        if texset::size() != before {
-            self.rebuild_for_size();
-        }
+        });
+        self.set_mesh(mesh);
+        self.model_path = Some(path.to_owned());
+        self.toast = note.map(|n| (n, self.now));
+    }
+
+    fn install_project(&mut self, job: &Opening, loaded: project::Uploading) {
+        let (path, recovered) = (job.path.as_path(), job.recovered);
+        let read = job.started.elapsed();
+        let started = std::time::Instant::now();
         let (mesh, settings, sets, placed) = loaded.into_sets(&self.rs.device, &self.rs.queue, &self.compositor);
-        log::info!("opened {} in {:.0?}", path.display(), started.elapsed());
         self.install(mesh, sets);
         // Fills that can be changed again get their textures back.
         for (si, li, info) in placed {
@@ -2061,6 +2141,7 @@ impl UmberApp {
                 layer.placed = Some(info.placement(gpu));
             }
         }
+        log::info!("opened {} in {read:.0?}; the last step took {:.0?}", path.display(), started.elapsed());
         let saved_as = settings.project_path.clone();
         self.apply_settings(settings);
         self.recoverable.retain(|r| r.path != path);
@@ -2121,8 +2202,7 @@ impl UmberApp {
             self.graph = g;
         }
         if let Some(path) = s.env_path.filter(|p| p.is_file()) {
-            self.load_environment(&path);
-            self.env_on = s.env_on.unwrap_or(true);
+            self.load_environment(&path, s.env_on.unwrap_or(true));
         }
         self.exposure = s.exposure.unwrap_or(self.exposure);
         self.model_path = s.model_path;
@@ -3201,6 +3281,14 @@ impl UmberApp {
             draw_logo_u(ui.painter(), mark);
             ui.label(egui::RichText::new("Umber").font(theme::semibold(14.0)));
             widgets::vdivider(ui, 18.0);
+            if let Some(job) = &self.opening {
+                let name = project::display_name(&job.path);
+                let f = job.fraction();
+                let text = if f > 0.0 { format!("Opening {name} {}", pct(f)) } else { format!("Opening {name}…") };
+                ui.spinner();
+                ui.label(egui::RichText::new(text).color(pal().text_3));
+                return;
+            }
             if self.mesh.is_none() {
                 ui.label(egui::RichText::new("No model open").color(pal().text_2));
                 return;
@@ -4495,22 +4583,46 @@ impl UmberApp {
     }
 
     /// Light the model with an HDR (or EXR) panorama.
-    fn load_environment(&mut self, path: &Path) {
-        let loaded = image::open(path).map(|img| {
-            let img = img.to_rgba32f();
-            // Wider than 2048 adds nothing a viewport can show, and costs memory and time.
-            if img.width() > 2048 {
-                let h = (2048 * img.height() / img.width()).max(1);
-                image::imageops::resize(&img, 2048, h, image::imageops::FilterType::Triangle)
-            } else {
-                img
-            }
+    /// Start decoding an HDR panorama on a worker; [`Self::poll_environment`] lights the
+    /// model with it (or just keeps it, if `use_it` is false) once it's read.
+    fn load_environment(&mut self, path: &Path, use_it: bool) {
+        let (tx, rx) = mpsc::channel();
+        let owned = path.to_owned();
+        let spawned = std::thread::Builder::new().name("environment".into()).spawn(move || {
+            let loaded = image::open(&owned).map(|img| {
+                let img = img.to_rgba32f();
+                // Wider than 2048 adds nothing a viewport can show, and costs memory and time.
+                if img.width() > 2048 {
+                    let h = (2048 * img.height() / img.width()).max(1);
+                    image::imageops::resize(&img, 2048, h, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                }
+            });
+            let _ = tx.send(loaded.map_err(|e| e.to_string()));
         });
+        if spawned.is_ok() {
+            self.env_loading = Some((path.to_owned(), use_it, rx));
+        }
+    }
+
+    fn poll_environment(&mut self) {
+        let Some((path, use_it, rx)) = &self.env_loading else { return };
+        let loaded = match rx.try_recv() {
+            Ok(loaded) => loaded,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("it stopped part way".into()),
+        };
+        let (path, use_it) = (path.clone(), *use_it);
+        self.env_loading = None;
         match loaded {
             Ok(img) => {
                 self.renderer.set_environment(&self.rs, Some((img.width(), img.height(), img.as_raw())));
-                self.env_path = Some(path.to_owned());
-                self.env_on = true;
+                self.env_path = Some(path);
+                self.env_on = use_it;
             }
             Err(e) => {
                 self.toast = Some((format!("Couldn't use {} as an environment: {e}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()), self.now));
@@ -4527,7 +4639,7 @@ impl UmberApp {
         // Captures preset the file, since the dialog would open on the real desktop.
         let path = std::env::var_os("UMBER_ENV_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
         if let Some(path) = path {
-            self.load_environment(&path);
+            self.load_environment(&path, true);
         }
     }
 
@@ -8924,6 +9036,12 @@ impl UmberApp {
                     panel_divider(ui);
                     widgets::caps_label(ui, "Environment");
                     ui.add_space(4.0);
+                    if let Some((path, ..)) = &self.env_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new(format!("Loading {}…", project::display_name(path))).color(pal().text_3));
+                        });
+                    }
                     match self.env_path.clone().filter(|_| self.renderer.has_environment()) {
                         Some(path) => {
                             ui.horizontal(|ui| {
@@ -8981,7 +9099,7 @@ impl UmberApp {
             self.open_environment();
         }
         if let Some(path) = pick_env {
-            self.load_environment(&path);
+            self.load_environment(&path, true);
         }
         let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
         if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
@@ -9064,6 +9182,26 @@ impl UmberApp {
     }
 
     fn welcome(&mut self, ctx: &egui::Context, vp: Rect) {
+        // Something on its way in: say so, rather than offering to open something else.
+        if let Some(job) = &self.opening {
+            let name = project::display_name(&job.path);
+            let f = job.fraction();
+            egui::Area::new(egui::Id::unique("welcome")).order(Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(vp.center()).show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(28)).show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(format!("Opening {name}")).font(theme::semibold(18.0)));
+                        if f > 0.0 {
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(pct(f)).font(theme::mono(12.0)).color(pal().text_3));
+                        }
+                    });
+                });
+            });
+            return;
+        }
         egui::Area::new(egui::Id::unique("welcome")).order(Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(vp.center()).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(28)).show(ui, |ui| {
                 ui.set_width(380.0);
@@ -10412,7 +10550,7 @@ impl UmberApp {
     /// The practice model's current step, over the view where tips show.
     fn practice_card(&mut self, ctx: &egui::Context, vp: Rect) {
         let Some(mut p) = self.practice else { return };
-        if self.mesh.is_none() || self.palette.open || self.pending.is_some() || self.workspace != Workspace::Paint {
+        if self.mesh.is_none() || self.opening.is_some() || self.palette.open || self.pending.is_some() || self.workspace != Workspace::Paint {
             return;
         }
         let model = &practice::MODELS[p.model];
@@ -10780,6 +10918,8 @@ impl eframe::App for UmberApp {
         self.poll_export(&ctx);
         self.poll_maps(&ctx);
         self.poll_saves(&ctx);
+        self.poll_opening();
+        self.poll_environment();
         self.sync_brush_tip();
         self.pen.feed_touches(&ctx);
         self.settle_mask_mode();

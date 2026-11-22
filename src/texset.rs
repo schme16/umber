@@ -281,15 +281,24 @@ impl PaintPixels {
 
     /// A layer with these pixels: colour, material, coverage, alpha, effects and anisotropy,
     /// tightly packed at `size`. The last three are only made when something's painted there.
+    /// A layer from its maps' bytes, all at once.
+    #[cfg(test)]
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 6]) -> Self {
         let pixels = Self::new(device, size);
         if data[3..].iter().any(|d| d.iter().any(|&b| b != 0)) {
             pixels.ensure_extras(device);
         }
-        for ((tex, bpp), bytes) in pixels.textures().into_iter().zip(data) {
-            write_full(queue, tex, bytes, bpp);
+        for (i, bytes) in data.into_iter().enumerate().take(pixels.textures().len()) {
+            pixels.write_map(queue, i, bytes);
         }
         pixels
+    }
+
+    /// Write map `i` (in [`Self::textures`] order) from its bytes.
+    pub fn write_map(&self, queue: &wgpu::Queue, i: usize, bytes: &[u8]) {
+        if let Some((tex, bpp)) = self.textures().get(i) {
+            write_full(queue, tex, bytes, *bpp);
+        }
     }
 
     /// The textures with their bytes per texel, in a fixed order: colour, material and
@@ -447,6 +456,11 @@ impl Adjust {
 
 impl Layer {
     pub fn paint(device: &wgpu::Device, name: impl Into<String>, size: u32) -> Self {
+        Self::paint_from(name, PaintPixels::new(device, size))
+    }
+
+    /// A paint layer holding `pixels`.
+    pub fn paint_from(name: impl Into<String>, pixels: PaintPixels) -> Self {
         Self {
             name: name.into(),
             kind: LayerKind::Paint,
@@ -454,7 +468,7 @@ impl Layer {
             opacity: 1.0,
             visible: true,
             swatch: None,
-            pixels: Some(Rc::new(PaintPixels::new(device, size))),
+            pixels: Some(Rc::new(pixels)),
             mask: None,
             mask_invert: false,
             adjust: Adjust::default(),

@@ -675,6 +675,8 @@ pub struct Loaded {
     pub mesh: Mesh,
     pub settings: Settings,
     sets: Vec<LoadedSet>,
+    /// The texture size it was made at, for the caller to set before [`Loaded::into_sets`].
+    pub size: u32,
 }
 
 struct LoadedSet {
@@ -696,10 +698,16 @@ pub fn is_project(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
 }
 
-/// Read and decode a project file. Pure CPU work; [`Loaded::into_sets`] puts it on the GPU.
-pub fn read(path: &Path) -> Result<Loaded> {
-    let file = File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(file)).with_context(|| format!("{} isn't an Umber project", display_name(path)))?;
+/// Read and decode a project file. Pure CPU work, so it can run on another thread;
+/// [`Loaded::into_sets`] puts it on the GPU, and the caller sets the texture size to
+/// [`Loaded::size`] first. The layers are read and decoded side by side, a zip reader each,
+/// and `progress` counts up to 1000 as they finish.
+pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
+    let open = || -> Result<zip::ZipArchive<BufReader<File>>> {
+        let file = File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
+        zip::ZipArchive::new(BufReader::new(file)).with_context(|| format!("{} isn't an Umber project", display_name(path)))
+    };
+    let mut zip = open()?;
     let manifest: Manifest = {
         let entry = zip.by_name(MANIFEST).with_context(|| format!("{} isn't an Umber project", display_name(path)))?;
         serde_json::from_reader(entry).context("project.json is damaged")?
@@ -708,8 +716,6 @@ pub fn read(path: &Path) -> Result<Loaded> {
         bail!("{} was saved by a newer Umber; update Umber to open it", display_name(path));
     }
     ensure!(crate::texset::SIZES.contains(&manifest.size), "{} uses {}px textures, which this Umber doesn't know", display_name(path), manifest.size);
-    // Its layers are at its own size; everything made for it from here is too.
-    crate::texset::set_size(manifest.size);
 
     let m = &manifest.mesh;
     let bytes = entry_bytes(&mut zip, MESH)?;
@@ -736,52 +742,189 @@ pub fn read(path: &Path) -> Result<Loaded> {
     };
     ensure!(manifest.sets.len() == mesh.materials.len(), "{} has a texture set missing", display_name(path));
 
+    // Every layer, as (set, layer, its size), for the workers to share out.
+    let mut jobs = Vec::new();
+    for (s, set) in manifest.sets.iter().enumerate() {
+        let set_size = set.size.unwrap_or(manifest.size);
+        ensure!(crate::texset::SIZES.contains(&set_size), "{} uses {}px textures, which this Umber doesn't know", display_name(path), set_size);
+        jobs.extend((0..set.layers.len()).map(|l| (s, l, set_size)));
+    }
+    let total = jobs.len().max(1) as u32;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let finished = AtomicU32::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).max(1);
+    let sets_info = &manifest.sets;
+    type Decoded = (usize, usize, Option<[Vec<u8>; 6]>, Option<Vec<u8>>);
+    let decoded: Vec<Result<Vec<Decoded>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<Decoded>> {
+                    let mut zip = open()?;
+                    let mut out = Vec::new();
+                    while let Some(&(s, l, size)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let (pixels, mask) = read_layer(&mut zip, path, s, l, &sets_info[s].layers[l], size)?;
+                        out.push((s, l, pixels, mask));
+                        let n = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                        progress.store(n * 1000 / total, Ordering::Relaxed);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| bail!("reading {} went wrong", display_name(path)))).collect()
+    });
+    let mut pixels: std::collections::HashMap<(usize, usize), (Option<[Vec<u8>; 6]>, Option<Vec<u8>>)> = std::collections::HashMap::new();
+    for part in decoded {
+        for (s, l, p, mask) in part? {
+            pixels.insert((s, l), (p, mask));
+        }
+    }
+
     let mut sets = Vec::new();
     for (s, set) in manifest.sets.into_iter().enumerate() {
         let set_size = set.size.unwrap_or(manifest.size);
-        ensure!(crate::texset::SIZES.contains(&set_size), "{} uses {}px textures, which this Umber doesn't know", display_name(path), set_size);
-        let texels = (set_size * set_size) as usize;
-        let mut layers = Vec::new();
-        for (l, info) in set.layers.into_iter().enumerate() {
-            let dir = format!("sets/{s}/{l}");
-            let pixels = if info.fill.is_none() && !info.folder {
-                let colour = png_entry(&mut zip, &format!("{dir}/colour.png"), false, set_size)?;
-                let material = entry_bytes(&mut zip, &format!("{dir}/material.rgba16f"))?;
-                let coverage = png_entry(&mut zip, &format!("{dir}/coverage.png"), false, set_size)?;
-                ensure!(material.len() == texels * 8, "layer {} in {} is damaged", info.name, display_name(path));
-                // Alpha came later: a project from before it has none painted.
-                let alpha = if zip.by_name(&format!("{dir}/alpha.png")).is_ok() {
-                    png_entry(&mut zip, &format!("{dir}/alpha.png"), false, set_size)?
-                } else {
-                    vec![0u8; texels * 4]
-                };
-                let effects = if zip.by_name(&format!("{dir}/effects.png")).is_ok() {
-                    png_entry(&mut zip, &format!("{dir}/effects.png"), false, set_size)?
-                } else {
-                    vec![0u8; texels * 4]
-                };
-                let aniso = if zip.by_name(&format!("{dir}/anisotropy.png")).is_ok() {
-                    png_entry(&mut zip, &format!("{dir}/anisotropy.png"), false, set_size)?
-                } else {
-                    vec![0u8; texels * 4]
-                };
-                Some([colour, material, coverage, alpha, effects, aniso])
-            } else {
-                None
-            };
-            let mask = if info.has_mask { Some(png_entry(&mut zip, &format!("{dir}/mask.png"), true, set_size)?) } else { None };
-            layers.push(LoadedLayer { info, pixels, mask });
-        }
+        let layers = set
+            .layers
+            .into_iter()
+            .enumerate()
+            .map(|(l, info)| {
+                let (pixels, mask) = pixels.remove(&(s, l)).unwrap_or((None, None));
+                LoadedLayer { info, pixels, mask }
+            })
+            .collect();
         sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, layers });
     }
-    Ok(Loaded { mesh, settings: manifest.settings, sets })
+    progress.store(1000, Ordering::Relaxed);
+    Ok(Loaded { mesh, settings: manifest.settings, sets, size: manifest.size })
+}
+
+/// One layer's maps and mask, decoded.
+#[allow(clippy::type_complexity)]
+fn read_layer<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    path: &Path,
+    s: usize,
+    l: usize,
+    info: &LayerInfo,
+    size: u32,
+) -> Result<(Option<[Vec<u8>; 6]>, Option<Vec<u8>>)> {
+    let dir = format!("sets/{s}/{l}");
+    let texels = (size * size) as usize;
+    let pixels = if info.fill.is_none() && !info.folder {
+        let colour = png_entry(zip, &format!("{dir}/colour.png"), false, size)?;
+        let material = entry_bytes(zip, &format!("{dir}/material.rgba16f"))?;
+        let coverage = png_entry(zip, &format!("{dir}/coverage.png"), false, size)?;
+        ensure!(material.len() == texels * 8, "layer {} in {} is damaged", info.name, display_name(path));
+        // Alpha, effects and anisotropy came later, and are left out when nothing is painted
+        // in them: none there is none painted. One that's all clear comes back empty, which
+        // the upload skips, so the UI thread never looks through it.
+        let mut optional = |name: &str| -> Result<Vec<u8>> {
+            let entry = format!("{dir}/{name}.png");
+            if zip.by_name(&entry).is_err() {
+                return Ok(Vec::new());
+            }
+            let px = png_entry(zip, &entry, false, size)?;
+            Ok(if px.iter().all(|&b| b == 0) { Vec::new() } else { px })
+        };
+        let alpha = optional("alpha")?;
+        let effects = optional("effects")?;
+        let aniso = optional("anisotropy")?;
+        Some([colour, material, coverage, alpha, effects, aniso])
+    } else {
+        None
+    };
+    let mask = if info.has_mask { Some(png_entry(zip, &format!("{dir}/mask.png"), true, size)?) } else { None };
+    Ok((pixels, mask))
+}
+
+/// A read project going onto the GPU a map at a time, so no one frame stalls on all of it
+/// (a 4K project with 8 paint layers is about 2 GB of writes).
+pub struct Uploading {
+    loaded: Loaded,
+    /// Paint layers made so far, by (set, layer).
+    made: std::collections::HashMap<(usize, usize), PaintPixels>,
+    /// The next (set, layer, map) to write.
+    next: (usize, usize, usize),
+    writes: (usize, usize),
+}
+
+impl Uploading {
+    /// Write maps until `budget` has gone (always at least one). True once all are in.
+    pub fn step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            let (s, l, i) = self.next;
+            let Some(set) = self.loaded.sets.get_mut(s) else { return true };
+            let Some(layer) = set.layers.get_mut(l) else {
+                self.next = (s + 1, 0, 0);
+                continue;
+            };
+            let Some(maps) = layer.pixels.as_mut() else {
+                self.next = (s, l + 1, 0);
+                continue;
+            };
+            let size = set.size;
+            let pixels = self.made.entry((s, l)).or_insert_with(|| {
+                let p = PaintPixels::new(device, size);
+                if maps[3..].iter().any(|m| !m.is_empty()) {
+                    p.ensure_extras(device);
+                }
+                p
+            });
+            if i >= pixels.textures().len() {
+                layer.pixels = None;
+                self.next = (s, l + 1, 0);
+                continue;
+            }
+            // Taken, so its memory goes as soon as it's written.
+            let bytes = std::mem::take(&mut maps[i]);
+            if !bytes.is_empty() {
+                pixels.write_map(queue, i, &bytes);
+            }
+            self.writes.0 += 1;
+            self.next = (s, l, i + 1);
+            if started.elapsed() >= budget {
+                return false;
+            }
+        }
+    }
+
+    /// How far along, 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        self.writes.0 as f32 / self.writes.1.max(1) as f32
+    }
+
+    /// Build the texture sets from the layers now on the GPU.
+    pub fn into_sets(mut self, device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor) -> (Mesh, Settings, Vec<TextureSet>, Vec<(usize, usize, PlacedInfo)>) {
+        while !self.step(device, queue, std::time::Duration::MAX) {}
+        let made = std::mem::take(&mut self.made);
+        self.loaded.build(device, queue, compositor, made)
+    }
 }
 
 impl Loaded {
-    /// Upload every layer and build the texture sets, one per material.
+    /// Start putting it on the GPU a map at a time, with [`Uploading::step`].
+    pub fn start_upload(self) -> Uploading {
+        let writes = self.sets.iter().flat_map(|s| &s.layers).filter_map(|l| l.pixels.as_ref()).map(|m| 3 + if m[3..].iter().any(|x| !x.is_empty()) { 3 } else { 0 }).sum();
+        Uploading { loaded: self, made: Default::default(), next: (0, 0, 0), writes: (0, writes) }
+    }
+
+    /// Upload every layer and build the texture sets, one per material, all at once.
     /// Also returns each layer's placement (set, layer, placement), for the caller to draw its
     /// texture again.
+    #[cfg(test)]
     pub fn into_sets(self, device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor) -> (Mesh, Settings, Vec<TextureSet>, Vec<(usize, usize, PlacedInfo)>) {
+        self.start_upload().into_sets(device, queue, compositor)
+    }
+
+    /// The texture sets, with the paint layers `made` already uploaded.
+    fn build(
+        self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &Compositor,
+        mut made: std::collections::HashMap<(usize, usize), PaintPixels>,
+    ) -> (Mesh, Settings, Vec<TextureSet>, Vec<(usize, usize, PlacedInfo)>) {
         let mut placed = Vec::new();
         let sets = self
             .sets
@@ -793,7 +936,7 @@ impl Loaded {
                         placed.push((si, li, p.clone()));
                     }
                 }
-                let layers: Vec<Layer> = set.layers.into_iter().map(|l| restore_layer(device, queue, l, set.size)).collect();
+                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, l, made.remove(&(si, li)), set.size)).collect();
                 compositor.set_with(device, set.name, layers, set.selected, set.size)
             })
             .collect();
@@ -801,9 +944,9 @@ impl Loaded {
     }
 }
 
-fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, size: u32) -> Layer {
+fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, made: Option<PaintPixels>, size: u32) -> Layer {
     let info = l.info;
-    let mut layer = match (info.fill, l.pixels) {
+    let mut layer = match (info.fill, made) {
         _ if info.folder => Layer::folder(info.name),
         (Some(f), _) => Layer::fill(
             info.name,
@@ -815,13 +958,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, siz
                 channels: Channels { colour: f.channels[0], rough: f.channels[1], metal: f.channels[2], height: f.channels[3] },
             },
         ),
-        (None, pixels) => {
-            let mut layer = Layer::paint(device, info.name, size);
-            if let Some([c, m, v, x, e, a]) = pixels {
-                layer.pixels = Some(std::rc::Rc::new(PaintPixels::upload(device, queue, size, [&c, &m, &v, &x, &e, &a])));
-            }
-            layer
-        }
+        (None, Some(pixels)) => Layer::paint_from(info.name, pixels),
+        (None, None) => Layer::paint(device, info.name, size),
     };
     layer.blend = BlendMode::ALL.into_iter().find(|b| format!("{b:?}") == info.blend).unwrap_or(BlendMode::Normal);
     layer.opacity = info.opacity.clamp(0.0, 1.0);
@@ -994,7 +1132,7 @@ mod tests {
         snapshot.write(&path, &done).unwrap();
         assert_eq!(done.load(Ordering::Relaxed), steps);
 
-        let (mesh2, settings2, sets2, _) = read(&path).unwrap().into_sets(&device, &queue, &compositor);
+        let (mesh2, settings2, sets2, _) = read(&path, &AtomicU32::new(0)).unwrap().into_sets(&device, &queue, &compositor);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mesh2.indices, mesh.indices);
         assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&mesh2.vertices), bytemuck::cast_slice::<Vertex, u8>(&mesh.vertices));
@@ -1029,7 +1167,7 @@ mod tests {
     fn not_a_project() {
         let path = std::env::temp_dir().join(format!("umber-not-a-project-{}.umber", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let err = read(&path).err().unwrap();
+        let err = read(&path, &AtomicU32::new(0)).err().unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(format!("{err:#}").contains("isn't an Umber project"), "{err:#}");
     }
