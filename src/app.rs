@@ -1583,7 +1583,7 @@ impl UmberApp {
         self.sets = sets;
         let steps = self.history.clear_keeping();
         self.trash.extend(steps.into_iter().map(|c| Box::new(c) as Box<dyn std::any::Any>));
-        self.mesh_to_gpu();
+        self.mesh_to_gpu(false, false);
     }
 
     /// Let go of one piece of old work (a set's layers, an undo step), so dropping a lot of it
@@ -1633,11 +1633,15 @@ impl UmberApp {
         self.high_loading = None;
         self.stroke_end = None;
         self.mesh = Some(mesh);
-        self.mesh_to_gpu();
+        self.mesh_to_gpu(false, false);
     }
 
     /// Upload the current mesh and work out each set's UV islands again.
-    fn mesh_to_gpu(&mut self) {
+    /// Put the mesh on the GPU after it changed. `same_shape` says only its UVs did, so what was
+    /// worked out from the shape alone (the model's ray tree and edge graph) carries over instead
+    /// of being made again, and `by_hand` that whole points moved, so the layout's points and
+    /// edges carry over too: at a million triangles that is about 1.7 s a hand edit doesn't spend.
+    fn mesh_to_gpu(&mut self, same_shape: bool, by_hand: bool) {
         let Some(mesh) = &self.mesh else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.renderer.set_mesh(&self.rs, mesh, &self.sets);
@@ -1649,7 +1653,27 @@ impl UmberApp {
         self.islands = None;
         self.faces = None;
         self.uv_health = None;
+        let was = self.mesh_generation;
         self.mesh_generation += 1;
+        if !same_shape {
+            return;
+        }
+        let now = self.mesh_generation;
+        for generation in [self.model_bvh.as_mut().map(|b| &mut b.0), self.edge_graph.as_mut().map(|g| &mut g.0)].into_iter().flatten() {
+            if *generation == was {
+                *generation = now;
+            }
+        }
+        if let Some((generation, topo)) = self.uv_topology.take()
+            && by_hand
+            && generation == was
+            && let Ok(topo) = Rc::try_unwrap(topo)
+            && let Some(islands) = self.islands()
+            && let Some(mesh) = self.mesh.as_ref()
+            && let Some(topo) = topo.carried_to(mesh, &islands)
+        {
+            self.uv_topology = Some((now, Rc::new(topo)));
+        }
     }
 
     // ---------------------------------------------------------------- unwrap
@@ -1743,7 +1767,7 @@ impl UmberApp {
         let first = self.picked_first.and_then(|f| self.islands().and_then(|i| picked.iter().copied().find(|t| i[*t] == f)));
         let size = self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
         let before = std::mem::take(&mut self.packing_into).then_some(()).filter(|_| !picked.is_empty()).and_then(|_| self.mesh.as_ref().map(|m| unwrap::density_of(m, picked.iter().copied())));
-        self.apply_layout(done, what);
+        self.apply_layout(done, what, false);
         if let Some(islands) = self.islands() {
             self.picked_islands = picked.iter().filter_map(|t| islands.get(*t).copied()).collect();
             self.picked_first = first.and_then(|t| islands.get(t).copied());
@@ -1764,7 +1788,8 @@ impl UmberApp {
     }
 
     /// Put in new UVs, carrying the paint along to them, as one undo step, and say `what`.
-    fn apply_layout(&mut self, done: unwrap::Unwrapped, what: String) {
+    /// `by_hand`: points were moved, turned or scaled, none joined or split apart.
+    fn apply_layout(&mut self, done: unwrap::Unwrapped, what: String, by_hand: bool) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(old) = self.mesh.replace(done.mesh) else { return };
@@ -1793,8 +1818,9 @@ impl UmberApp {
             set.selection = None;
             set.bakes = None;
         }
-        self.history.push(Change::Mesh { mesh: Box::new(old), stacks });
-        self.mesh_to_gpu();
+        let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
+        self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand });
+        self.mesh_to_gpu(same_shape, by_hand);
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
         self.toast = Some((format!("{what}{moved}"), self.now));
     }
@@ -3509,7 +3535,7 @@ impl UmberApp {
 
     fn after_history(&mut self, applied: Option<Applied>) {
         match applied {
-            Some(Applied { mesh: true, .. }) => self.mesh_to_gpu(),
+            Some(Applied { mesh: true, same_shape, by_hand, .. }) => self.mesh_to_gpu(same_shape, by_hand),
             Some(Applied { set, .. }) => self.active_set = set,
             None => {}
         }
@@ -5382,7 +5408,7 @@ impl UmberApp {
         }
         mesh::compute_tangents(&mut out.vertices, &out.indices);
         let picked = self.uv_pick_summary();
-        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {picked}."));
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {picked}."), true);
     }
 
     /// What's picked, in words: "3 islands", "1 point".
@@ -5454,7 +5480,7 @@ impl UmberApp {
         }
         mesh::compute_tangents(&mut out.vertices, &out.indices);
         let n = by_island.len();
-        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {n} island{}{tail}.", if n == 1 { "" } else { "s" }));
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {n} island{}{tail}.", if n == 1 { "" } else { "s" }), true);
     }
 
     /// The part of the UV panel that turns and scales what's picked by typed amounts, with

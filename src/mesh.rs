@@ -144,6 +144,14 @@ impl Mesh {
             .unwrap_or(0)
     }
 
+    /// Whether `other` is the same model with only its UVs (or shading) changed: the same
+    /// triangles over the same positions, so whatever was worked out from the shape still holds.
+    pub fn same_shape(&self, other: &Mesh) -> bool {
+        self.indices == other.indices
+            && self.vertices.len() == other.vertices.len()
+            && self.vertices.iter().zip(&other.vertices).all(|(a, b)| a.pos == b.pos)
+    }
+
     /// An island number for every triangle: triangles joined by corners with the same position
     /// and UV belong to one UV island.
     pub fn uv_islands(&self) -> Vec<u32> {

@@ -46,7 +46,8 @@ pub enum Change {
     /// Several steps taken as one, applied in order.
     Group(Vec<Change>),
     /// The mesh and, per set, its stack and selection from before.
-    Mesh { mesh: Box<Mesh>, stacks: Vec<(Vec<Layer>, usize)> },
+    /// `by_hand`: points were moved, turned or scaled, none joined or split apart.
+    Mesh { mesh: Box<Mesh>, stacks: Vec<(Vec<Layer>, usize)>, by_hand: bool },
 }
 
 impl Change {
@@ -90,6 +91,10 @@ pub struct Applied {
     pub set: usize,
     /// The mesh was swapped, so its GPU buffers and island maps need rebuilding.
     pub mesh: bool,
+    /// The swap only changed the UVs: the model's shape is the same.
+    pub same_shape: bool,
+    /// And it was a hand edit, which moves whole points: the layout's points and edges hold.
+    pub by_hand: bool,
 }
 
 /// Every step carries an id, so the state the work is in has a name: the id of the step on
@@ -325,13 +330,16 @@ fn same_opt_rc<T>(a: &Option<std::rc::Rc<T>>, b: &Option<std::rc::Rc<T>>) -> boo
 
 fn apply(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (Applied, Change) {
     let (set, back) = apply_to_sets(change, sets, mesh, device, queue);
-    let swapped = matches!(back, Change::Mesh { .. });
-    (Applied { set, mesh: swapped }, back)
+    let (swapped, same_shape, by_hand) = match &back {
+        Change::Mesh { mesh: before, by_hand, .. } => (true, before.same_shape(mesh), *by_hand),
+        _ => (false, false, false),
+    };
+    (Applied { set, mesh: swapped, same_shape, by_hand }, back)
 }
 
 fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (usize, Change) {
     match change {
-        Change::Mesh { mesh: before, stacks } => {
+        Change::Mesh { mesh: before, stacks, by_hand } => {
             let current_mesh = std::mem::replace(mesh, *before);
             let current = sets
                 .iter_mut()
@@ -347,7 +355,7 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
                     back
                 })
                 .collect();
-            (0, Change::Mesh { mesh: Box::new(current_mesh), stacks: current })
+            (0, Change::Mesh { mesh: Box::new(current_mesh), stacks: current, by_hand })
         }
         Change::Stack { set, layers, selected } => {
             let s = &mut sets[set];

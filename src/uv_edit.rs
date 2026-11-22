@@ -123,6 +123,28 @@ impl Topology {
         Topology { point_of, start, members, island, edges: list.iter().map(|e| e.1).collect(), border: list.iter().map(|e| e.2).collect(), partner }
     }
 
+    /// Carry this over to `mesh`, a new layout of the same model, when every point's corners
+    /// still sit together (as they do after moving, turning or scaling points), so a hand edit
+    /// doesn't sort a million triangles again. `islands` is the new layout's.
+    pub fn carried_to(mut self, mesh: &Mesh, islands: &[u32]) -> Option<Self> {
+        if mesh.vertices.len() != self.point_of.len() {
+            return None;
+        }
+        for p in 0..self.point_count() {
+            let at = self.vertices(p as u32);
+            let uv = mesh.vertices[at[0] as usize].uv;
+            if at[1..].iter().any(|&v| mesh.vertices[v as usize].uv != uv) {
+                return None;
+            }
+        }
+        for (t, idx) in mesh.indices.chunks_exact(3).enumerate() {
+            for &v in idx {
+                self.island[self.point_of[v as usize] as usize] = islands.get(t).copied().unwrap_or(0);
+            }
+        }
+        Some(self)
+    }
+
     pub fn point_count(&self) -> usize {
         self.island.len()
     }
@@ -489,6 +511,31 @@ mod tests {
     }
 
     #[test]
+    fn moving_points_keeps_the_layout_and_tearing_them_does_not() {
+        let m = strip();
+        let t = topo(&m);
+        // Move the middle bottom point: the shape is the same and every point still holds.
+        let mut moved = m.clone();
+        moved.vertices[1].uv = [0.3, 0.1];
+        assert!(m.same_shape(&moved));
+        let carried = topo(&m).carried_to(&moved, &moved.uv_islands()).expect("whole points moved");
+        assert_eq!(carried.point_of, t.point_of);
+        assert_eq!(carried.edges, t.edges);
+        // Two vertices that were one point now apart: it has to be worked out again.
+        let mut doubled = m.clone();
+        doubled.vertices.push(doubled.vertices[1]);
+        doubled.indices[6] = 6;
+        let t2 = topo(&doubled);
+        let mut torn = doubled.clone();
+        torn.vertices[6].uv = [0.9, 0.9];
+        assert!(t2.carried_to(&torn, &torn.uv_islands()).is_none());
+        // A moved corner is a new shape.
+        let mut bent = m.clone();
+        bent.vertices[4].pos[1] = 0.5;
+        assert!(!m.same_shape(&bent));
+    }
+
+    #[test]
     fn corners_split_at_a_seam_are_two_points() {
         let mut m = strip();
         // Vertex 1 doubled with the same place but a different UV, for the right-hand quad.
@@ -642,9 +689,23 @@ mod timing {
         let picked: BTreeSet<u32> = [topo.point_of[(n / 2 * (n + 1) + n / 2) as usize]].into();
         let w = topo.weights(&m, &picked, 0.05);
         let t4 = std::time::Instant::now();
+        let _bvh = crate::highpoly::Bvh::build(&m);
+        let t5 = std::time::Instant::now();
+        let _graph = crate::unwrap::EdgeGraph::new(&m);
+        let t6 = std::time::Instant::now();
+        let edge_count = topo.edges.len();
+        let mut moved = m.clone();
+        moved.vertices[(n / 2 * (n + 1) + n / 2) as usize].uv[0] += 0.001;
+        let t7 = std::time::Instant::now();
+        assert!(m.same_shape(&moved));
+        let islands = moved.uv_islands();
+        let t8 = std::time::Instant::now();
+        assert!(topo.carried_to(&moved, &islands).is_some());
+        let t9 = std::time::Instant::now();
+        eprintln!("after a hand edit: same shape check and islands {:?}, points and edges carried over {:?}", t8 - t7, t9 - t8);
         eprintln!(
-            "{} triangles: islands {:?}, topology {:?} ({} edges), edge pick {:?} ({near:?}), soft weights {:?} ({} points)",
-            m.triangle_count(), t1 - t0, t2 - t1, topo.edges.len(), t3 - t2, t4 - t3, w.len()
+            "{} triangles: islands {:?}, topology {:?} ({} edges), edge pick {:?} ({near:?}), soft weights {:?} ({} points), model tree {:?}, edge graph {:?}",
+            m.triangle_count(), t1 - t0, t2 - t1, edge_count, t3 - t2, t4 - t3, w.len(), t5 - t4, t6 - t5
         );
     }
 }
