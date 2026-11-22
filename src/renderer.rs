@@ -159,6 +159,8 @@ pub enum Overlay {
     Heat = 3,
     /// UV islands lit up: brass over the picked ones, paler over the one under the pen.
     Islands = 4,
+    /// The heat map, with nothing where the value is 0 (outside the islands).
+    Density = 5,
 }
 
 struct GpuMesh {

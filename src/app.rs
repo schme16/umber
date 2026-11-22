@@ -598,6 +598,8 @@ enum IslandOp {
     Straighten,
     /// Pin them, or unpin them if they all are.
     Pin,
+    /// Scale each to this density, in texture lengths per model unit, about its middle.
+    Density(f32),
 }
 
 /// One half of the view when the model and its layout are side by side.
@@ -967,6 +969,14 @@ pub struct UmberApp {
     island_hover_at: Option<Pos2>,
     /// The line between the model and the layout is being dragged.
     split_dragging: bool,
+    /// Each island coloured by its texel density in the UV workspace, against the model's,
+    /// and the map of it, made once per layout.
+    density_view: bool,
+    density_map: Option<((u64, usize), Rc<Mask>)>,
+    /// The density **Set density** scales picked islands to, in texels per metre.
+    density_target: f32,
+    /// The island picked first, which **Match density** brings the others to.
+    picked_first: Option<u32>,
     /// The picked and hovered islands as a texture-space map, for lighting them up on the
     /// model: made again when the pick, the hover or the layout changes.
     island_tint: Option<((u64, usize, Vec<u32>, Option<u32>), Rc<Mask>)>,
@@ -1239,6 +1249,10 @@ impl UmberApp {
             hover_island: None,
             island_hover_at: None,
             split_dragging: false,
+            density_view: false,
+            density_map: None,
+            density_target: 512.0,
+            picked_first: None,
             island_tint: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -2795,7 +2809,8 @@ impl UmberApp {
             Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
                 Some(if cmd == Cmd::LayerUp { "It's at the top already".into() } else { "It's at the bottom already".into() })
             }
-            Cmd::StraightenIslands | Cmd::PinIslands if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one in the texture view".into()),
+            Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
+            Cmd::DensityView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to measure. Unwrap makes them".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
             Cmd::Unwrap(_) | Cmd::Repack if self.unwrap_job.is_some() => Some("Already working on it".into()),
             Cmd::Repack if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to repack. Unwrap makes them".into()),
@@ -2822,6 +2837,7 @@ impl UmberApp {
             Cmd::MarkSeams => self.marking_seams && self.seam_way == SeamWay::Edges,
             Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
             Cmd::ArrangeIslands => self.arranging,
+            Cmd::DensityView => self.density_view,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => {
                 let n = texset::SIZES[i as usize % texset::SIZES.len()];
@@ -2949,6 +2965,13 @@ impl UmberApp {
             }
             Cmd::StraightenIslands => self.island_op(IslandOp::Straighten),
             Cmd::PinIslands => self.island_op(IslandOp::Pin),
+            Cmd::MatchDensity => self.match_density(),
+            Cmd::DensityView => {
+                self.density_view = !self.density_view;
+                if self.density_view {
+                    self.workspace = Workspace::Uv;
+                }
+            }
             Cmd::SeamLoops | Cmd::SeamTrace => {
                 self.seam_way = if cmd == Cmd::SeamLoops { SeamWay::Loops } else { SeamWay::Trace };
                 self.marking_seams = true;
@@ -3742,6 +3765,7 @@ impl UmberApp {
     fn frame_params(&mut self, rect: Rect) -> FrameParams {
         let aspect = rect.width() / rect.height().max(1.0);
         let islands = self.island_tint.is_some() && self.shows_islands();
+        let density = self.density_map.is_some() && self.shows_density();
         FrameParams {
             view: self.camera.view(),
             proj: self.camera.projection(aspect),
@@ -3751,6 +3775,7 @@ impl UmberApp {
             flat: self.flat_params(rect),
             overlay: match (self.mask_mode, self.mask_alone) {
                 _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
+                (false, _) if density => Overlay::Density,
                 (false, _) if islands => Overlay::Islands,
                 (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
                 (false, _) => Overlay::Off,
@@ -3759,6 +3784,57 @@ impl UmberApp {
             },
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
             occlusion: self.occlusion,
+        }
+    }
+
+    /// Whether islands are coloured by their density: asked for, in the UV workspace, with no
+    /// mask being shown.
+    fn shows_density(&self) -> bool {
+        self.density_view && self.workspace == Workspace::Uv && !self.mask_mode && !self.picking_id && self.mesh.as_ref().is_some_and(|m| m.has_uvs)
+    }
+
+    /// Each island's density against the whole material's, as a map over the texture.
+    fn density_overlay(&mut self) -> Option<Rc<Mask>> {
+        if !self.shows_density() {
+            return None;
+        }
+        let key = (self.mesh_generation, self.active_set);
+        if let Some((k, m)) = &self.density_map
+            && *k == key
+        {
+            return Some(m.clone());
+        }
+        let tris = self.material_triangles();
+        let islands = self.islands()?;
+        let mesh = self.mesh.as_ref()?;
+        let size = self.sets.get(self.active_set)?.size.min(1024);
+        let overall = unwrap::density_of(mesh, tris.iter().copied());
+        let values = unwrap::density_values(mesh, &tris, &islands, overall);
+        let rgba = unwrap::triangle_map(mesh, &values, size);
+        let m = Rc::new(Mask::upload(&self.rs.device, &self.rs.queue, size, &rgba));
+        self.density_map = Some((key, m.clone()));
+        Some(m)
+    }
+
+    /// Every triangle of the active material.
+    fn material_triangles(&self) -> Vec<usize> {
+        self.renderer.mesh_draw(self.active_set).map_or_else(Vec::new, |d| d.ranges.iter().flat_map(|r| (r.start / 3) as usize..(r.end / 3) as usize).collect())
+    }
+
+    /// Bring the picked islands to the density of the one picked first, or with just one
+    /// picked, to the rest of the material's.
+    fn match_density(&mut self) {
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return };
+        let picked = self.picked_triangles();
+        let target = match self.picked_first.filter(|f| self.picked_islands.contains(f) && self.picked_islands.len() > 1) {
+            Some(first) => unwrap::density_of(&mesh, picked.iter().copied().filter(|t| islands[*t] == first)),
+            None => {
+                let rest: Vec<usize> = self.material_triangles().into_iter().filter(|t| !self.picked_islands.contains(&islands[*t])).collect();
+                unwrap::density_of(&mesh, rest)
+            }
+        };
+        if target > 0.0 {
+            self.island_op(IslandOp::Density(target));
         }
     }
 
@@ -4012,10 +4088,14 @@ impl UmberApp {
                     if !self.picked_islands.remove(&i) {
                         self.picked_islands.insert(i);
                     }
+                    if self.picked_first.is_none_or(|f| !self.picked_islands.contains(&f)) {
+                        self.picked_first = self.picked_islands.contains(&i).then_some(i);
+                    }
                 }
                 Some(i) => {
                     if !self.picked_islands.contains(&i) {
                         self.picked_islands = [i].into_iter().collect();
+                        self.picked_first = Some(i);
                     }
                     if self.flat.is_some() {
                         self.island_drag = Some((o, Vec2::ZERO));
@@ -4155,12 +4235,15 @@ impl UmberApp {
         if islands.is_none() {
             self.island_tint = None;
         }
+        let density = self.density_overlay();
         let params = self.frame_params(rect);
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
         let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
             Some((self.active_set, m, false))
         } else if self.mask_mode {
             self.sets.get(self.active_set).and_then(|s| s.selected_layer()).and_then(|l| l.mask.as_ref().map(|m| (self.active_set, m, l.mask_invert)))
+        } else if let Some(m) = density.as_ref() {
+            Some((self.active_set, m, false))
         } else if let Some(m) = islands.as_ref() {
             Some((self.active_set, m, false))
         } else {
@@ -4646,7 +4729,7 @@ impl UmberApp {
 
     /// Move the picked islands' UVs through `f` (given each island's triangles, so it can work
     /// per island) and carry the paint with them.
-    fn reshape_islands(&mut self, what: &str, f: impl Fn(&[usize], &Mesh, &mut [glam::Vec2])) {
+    fn reshape_islands(&mut self, what: &str, tail: &str, f: impl Fn(&[usize], &Mesh, &mut [glam::Vec2])) {
         let tris = self.picked_triangles();
         let (Some(mesh), Some(islands)) = (self.mesh.clone(), self.islands()) else { return };
         if tris.is_empty() {
@@ -4667,7 +4750,7 @@ impl UmberApp {
         }
         mesh::compute_tangents(&mut out.vertices, &out.indices);
         let n = by_island.len();
-        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {n} island{}.", if n == 1 { "" } else { "s" }));
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {n} island{}{tail}.", if n == 1 { "" } else { "s" }));
     }
 
     fn island_op(&mut self, op: IslandOp) {
@@ -4683,12 +4766,12 @@ impl UmberApp {
             (lo + hi) * 0.5
         }
         match op {
-            IslandOp::Move(d) => self.reshape_islands("Moved", |group, mesh, uvs| {
+            IslandOp::Move(d) => self.reshape_islands("Moved", "", |group, mesh, uvs| {
                 for v in corners(group, mesh) {
                     uvs[v] += d;
                 }
             }),
-            IslandOp::Turn => self.reshape_islands("Turned", |group, mesh, uvs| {
+            IslandOp::Turn => self.reshape_islands("Turned", "", |group, mesh, uvs| {
                 let vs = corners(group, mesh);
                 let c = middle(&vs, uvs);
                 for v in vs {
@@ -4696,14 +4779,14 @@ impl UmberApp {
                     uvs[v] = c + glam::Vec2::new(-q.y, q.x);
                 }
             }),
-            IslandOp::Flip => self.reshape_islands("Flipped", |group, mesh, uvs| {
+            IslandOp::Flip => self.reshape_islands("Flipped", "", |group, mesh, uvs| {
                 let vs = corners(group, mesh);
                 let c = middle(&vs, uvs);
                 for v in vs {
                     uvs[v].x = 2.0 * c.x - uvs[v].x;
                 }
             }),
-            IslandOp::Straighten => self.reshape_islands("Straightened", |group, mesh, uvs| {
+            IslandOp::Straighten => self.reshape_islands("Straightened", "", |group, mesh, uvs| {
                 let vs = corners(group, mesh);
                 let pts: Vec<glam::Vec2> = vs.iter().map(|&v| uvs[v]).collect();
                 let turn = glam::Vec2::from_angle(-unwrap::straighten_angle(&pts));
@@ -4712,6 +4795,22 @@ impl UmberApp {
                     uvs[v] = c + turn.rotate(uvs[v] - c);
                 }
             }),
+            IslandOp::Density(target) => {
+                let px = target * self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
+                let tail = format!(" to {} px/m. Repack fits them back together without overlaps", px.round());
+                self.reshape_islands("Scaled", &tail, |group, mesh, uvs| {
+                    let d = unwrap::density_of(mesh, group.iter().copied());
+                    if d <= 0.0 {
+                        return;
+                    }
+                    let k = target / d;
+                    let vs = corners(group, mesh);
+                    let c = middle(&vs, uvs);
+                    for v in vs {
+                        uvs[v] = c + (uvs[v] - c) * k;
+                    }
+                });
+            }
             IslandOp::Pin => {
                 let tris = self.picked_triangles();
                 let all = tris.iter().all(|t| self.pinned.contains(t));
@@ -8819,6 +8918,15 @@ impl UmberApp {
                             });
                         });
                     }
+                    ui.horizontal(|ui| {
+                        let mut on = self.density_view;
+                        if widgets::chip(ui, "Density", &mut on).on_hover_text(commands::get(Cmd::DensityView).about).clicked() {
+                            self.density_view = on;
+                        }
+                        if self.density_view {
+                            ui.label(egui::RichText::new("blue fewer texels, red more").color(pal().text_3).size(12.0));
+                        }
+                    });
                     panel_divider(ui);
                     for line in uv_advice(health) {
                         ui.label(egui::RichText::new(line).color(pal().text_2));
@@ -8927,9 +9035,38 @@ impl UmberApp {
                                 }
                             });
                         });
+                        ui.add_space(6.0);
+                        let size = self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
+                        let picked = self.picked_triangles();
+                        let now = self.mesh.as_ref().map_or(0.0, |m| unwrap::density_of(m, picked.iter().copied())) * size;
+                        let mut density = None;
+                        let mut matching = false;
+                        ui.add_enabled_ui(!self.picked_islands.is_empty(), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let label = if picked.is_empty() { "Density".to_owned() } else { format!("{} px/m", fmt_count(now.round() as usize)) };
+                                ui.label(egui::RichText::new(label).color(pal().text_2)).on_hover_text("Texels per metre of the picked islands, at this material's texture size");
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::button(ui, "Set", false, 30.0).on_hover_text("Scale the picked islands to the density typed beside it").clicked() {
+                                        density = Some(self.density_target / size);
+                                    }
+                                    ui.add(egui::DragValue::new(&mut self.density_target).range(1.0..=100_000.0).speed(4.0).suffix(" px/m").max_decimals(0))
+                                        .on_hover_text("A density many games keep to everywhere, such as 512 px/m");
+                                    if widgets::button(ui, "Match", false, 30.0).on_hover_text(commands::get(Cmd::MatchDensity).about).clicked() {
+                                        matching = true;
+                                    }
+                                });
+                            });
+                        });
+                        if let Some(d) = density {
+                            op = Some(IslandOp::Density(d));
+                        }
                         hint(ui, "Tap an island on the model or in the texture view to pick it (Shift picks more), and drag it in the texture view to move it. Pinned islands, dashed blue, stay put when you Unwrap or Repack.");
                         if let Some(op) = op {
                             self.island_op(op);
+                        }
+                        if matching {
+                            self.match_density();
                         }
                     }
                     if self.marking_seams {

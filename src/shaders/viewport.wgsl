@@ -7,7 +7,7 @@ struct Globals {
     cam_pos: vec4<f32>,
     key_dir: vec4<f32>,
     fill_dir: vec4<f32>,
-    params: vec4<f32>, // mask overlay (0 off, 1 tint, 2 alone), mask inverted, view mode, unused
+    params: vec4<f32>, // overlay (0 off, 1 tint, 2 alone, 3 heat, 4 islands, 5 density), mask inverted, view mode, source pass
     misc: vec4<f32>,   // exposure, relief (model units the height range runs; 0 off)
     key_col: vec4<f32>,
     fill_col: vec4<f32>,
@@ -199,9 +199,12 @@ fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
         // Linear, so the grey on screen is the grey painted.
         return vec4<f32>(vec3<f32>(pow(shown, 2.2)), 1.0);
     }
-    if (how == 3u) {
-        // Blue, green, yellow, red as the value rises.
-        let t = o.r;
+    if (how == 3u || how == 5u) {
+        // Blue, green, yellow, red as the value rises. Density keeps 0 for no island there.
+        if (how == 5u && o.r < 0.002) {
+            return vec4<f32>(c, 1.0);
+        }
+        let t = select(o.r, (o.r * 255.0 - 1.0) / 254.0, how == 5u);
         let heat = select(
             mix(vec3<f32>(0.05, 0.2, 0.9), vec3<f32>(0.1, 0.8, 0.2), t * 3.0),
             select(mix(vec3<f32>(0.1, 0.8, 0.2), vec3<f32>(0.95, 0.85, 0.1), t * 3.0 - 1.0), mix(vec3<f32>(0.95, 0.85, 0.1), vec3<f32>(0.9, 0.1, 0.05), t * 3.0 - 2.0), t > 0.6667),

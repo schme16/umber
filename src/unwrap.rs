@@ -715,6 +715,37 @@ pub fn health(mesh: &Mesh, material: usize) -> Health {
     }
 }
 
+/// Texture lengths per model unit over the triangles given: UV area over surface area, square
+/// rooted. Times the texture size, it's texels per metre (per model unit).
+pub fn density_of(mesh: &Mesh, tris: impl IntoIterator<Item = usize>) -> f32 {
+    let (mut area, mut uv_area) = (0.0f64, 0.0f64);
+    for t in tris {
+        let [a, b, c] = [0, 1, 2].map(|k| &mesh.vertices[mesh.indices[t * 3 + k] as usize]);
+        let (p0, p1, p2) = (Vec3::from(a.pos), Vec3::from(b.pos), Vec3::from(c.pos));
+        let (q0, q1, q2) = (Vec2::from(a.uv), Vec2::from(b.uv), Vec2::from(c.uv));
+        area += ((p1 - p0).cross(p2 - p0).length() * 0.5) as f64;
+        uv_area += ((q1 - q0).perp_dot(q2 - q0).abs() * 0.5) as f64;
+    }
+    if area > 0.0 { (uv_area / area).sqrt() as f32 } else { 0.0 }
+}
+
+/// Each island's density against `overall`, as a value for the heat overlay: the middle for
+/// the same, towards 0 for fewer texels and 1 for more, reaching the ends at four times off.
+pub fn density_values(mesh: &Mesh, tris: &[usize], islands: &[u32], overall: f32) -> Vec<(usize, u8)> {
+    let mut by_island: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for &t in tris {
+        by_island.entry(islands[t]).or_default().push(t);
+    }
+    let mut out = Vec::with_capacity(tris.len());
+    for group in by_island.values() {
+        let d = density_of(mesh, group.iter().copied());
+        let t = if overall > 0.0 && d > 0.0 { 0.5 + (d / overall).log2() / 4.0 } else { 0.0 };
+        let v = (t.clamp(0.0, 1.0) * 254.0) as u8 + 1;
+        out.extend(group.iter().map(|&t| (t, v)));
+    }
+    out
+}
+
 /// The triangles given, each filled with its value, as an RGBA map `size` texels square over
 /// the layout (only red counts): for lighting up islands on the model.
 pub fn triangle_map(mesh: &Mesh, tris: &[(usize, u8)], size: u32) -> Vec<u8> {
@@ -900,6 +931,33 @@ mod tests {
         for (a, b) in mesh.indices.iter().zip(&out.mesh.indices) {
             assert_eq!(mesh.vertices[*a as usize].pos, out.mesh.vertices[*b as usize].pos);
         }
+    }
+
+    /// Density agrees with the health check's, doubles when the UVs do, and the overlay puts
+    /// an island at the overall density in the middle, an eighth as dense at the bottom.
+    #[test]
+    fn density_measures_and_colours() {
+        let out = run(&no_uvs(mesh::sphere(48, 24)), Mode::Unwrap, &Progress::default(), &HashSet::new()).expect("unwrap");
+        let mut mesh = out.mesh;
+        let all: Vec<usize> = (0..mesh.triangle_count()).collect();
+        let d = density_of(&mesh, all.iter().copied());
+        assert!((d - health(&mesh, 0).density).abs() < d * 0.02, "{d} vs {}", health(&mesh, 0).density);
+        let islands = mesh.uv_islands();
+        let values = density_values(&mesh, &all, &islands, d);
+        // The biggest island, not a sliver of the pole's flat triangles.
+        let mut counts = std::collections::HashMap::new();
+        for i in &islands {
+            *counts.entry(*i).or_insert(0) += 1;
+        }
+        let first = *counts.iter().max_by_key(|(_, n)| **n).unwrap().0;
+        let v = values.iter().find(|(t, _)| islands[*t] == first).unwrap().1;
+        assert!((v as f32 - 128.0).abs() < 40.0, "an ordinary island lands mid-scale, got {v}");
+        assert!(density_values(&mesh, &all, &islands, d * 8.0).iter().all(|(_, v)| *v == 1));
+        for v in &mut mesh.vertices {
+            v.uv = [v.uv[0] * 2.0, v.uv[1] * 2.0];
+        }
+        let doubled = density_of(&mesh, all.iter().copied());
+        assert!((doubled / d - 2.0).abs() < 1e-3, "{doubled} / {d}");
     }
 
     /// Every projection gives every face a place of its own in the square.
