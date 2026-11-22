@@ -36,6 +36,13 @@ impl Region {
     /// The triangles `tris` of `mesh` as a region. `fallback_scale` (texture lengths per model
     /// unit) is used when the region has no area in the layout to take its scale from.
     pub fn new(mesh: &Mesh, topo: &Topology, tris: &[usize], fallback_scale: f32) -> Self {
+        Self::with_points(mesh, tris, &|v| topo.point_of[v as usize], None, fallback_scale)
+    }
+
+    /// As [`Region::new`], with the point each vertex is at given by `point_of` (a point is
+    /// placed at its first vertex's UV), and the scale to keep given outright by `scale`, if it is.
+    pub fn with_points(mesh: &Mesh, tris: &[usize], point_of: &dyn Fn(u32) -> u32, scale: Option<f32>, fallback_scale: f32) -> Self {
+        let mut first_vertex: Vec<u32> = Vec::new();
         let mut local: HashMap<u32, u32> = HashMap::new();
         let mut points = Vec::new();
         let mut out_tris = Vec::with_capacity(tris.len());
@@ -44,9 +51,10 @@ impl Region {
         for &t in tris {
             let idx = &mesh.indices[t * 3..t * 3 + 3];
             let p = [0, 1, 2].map(|k| {
-                let gp = topo.point_of[idx[k] as usize];
+                let gp = point_of(idx[k]);
                 *local.entry(gp).or_insert_with(|| {
                     points.push(gp);
+                    first_vertex.push(idx[k]);
                     points.len() as u32 - 1
                 })
             });
@@ -59,7 +67,7 @@ impl Region {
             out_tris.push(p);
             corners3.push(pos);
         }
-        let scale = if area_uv > 1e-14 && area_3d > 1e-14 { (area_uv / area_3d).sqrt() as f32 } else { fallback_scale };
+        let scale = scale.unwrap_or(if area_uv > 1e-14 && area_3d > 1e-14 { (area_uv / area_3d).sqrt() as f32 } else { fallback_scale });
         // Laid flat, every triangle runs anticlockwise; a layout that runs the other way gets
         // them mirrored to match, since the solve can only turn a triangle, never flip it.
         let mirror = if signed < 0.0 { -1.0 } else { 1.0 };
@@ -84,7 +92,7 @@ impl Region {
             flat.push(f);
             weight.push(w);
         }
-        let uv = points.iter().map(|&p| topo.uv(mesh, p)).collect();
+        let uv = first_vertex.iter().map(|&v| Vec2::from(mesh.vertices[v as usize].uv)).collect();
         Region { points, tris: out_tris, flat, weight, uv, scale }
     }
 

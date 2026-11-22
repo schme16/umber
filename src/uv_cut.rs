@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
 use crate::mesh::Mesh;
 use crate::uv_edit::Topology;
@@ -31,6 +31,93 @@ pub fn twins(mesh: &Mesh, topo: &Topology) -> HashMap<usize, usize> {
         }
     }
     out
+}
+
+/// Each triangle's neighbours on the model across its three sides (by position, so seams
+/// don't part them), `u32::MAX` where there's none.
+pub struct Neighbours(pub Vec<[u32; 3]>);
+
+impl Neighbours {
+    pub fn new(mesh: &Mesh) -> Self {
+        let key = |v: u32| mesh.vertices[v as usize].pos.map(f32::to_bits);
+        let mut by_side: HashMap<([u32; 3], [u32; 3]), [u32; 2]> = HashMap::with_capacity(mesh.indices.len());
+        for t in 0..mesh.triangle_count() {
+            for k in 0..3 {
+                let (a, b) = (key(mesh.indices[t * 3 + k]), key(mesh.indices[t * 3 + (k + 1) % 3]));
+                let e = by_side.entry(if a <= b { (a, b) } else { (b, a) }).or_insert([u32::MAX; 2]);
+                if e[0] == u32::MAX {
+                    e[0] = t as u32;
+                } else if e[1] == u32::MAX {
+                    e[1] = t as u32;
+                }
+            }
+        }
+        let mut out = vec![[u32::MAX; 3]; mesh.triangle_count()];
+        for t in 0..mesh.triangle_count() {
+            for k in 0..3 {
+                let (a, b) = (key(mesh.indices[t * 3 + k]), key(mesh.indices[t * 3 + (k + 1) % 3]));
+                let e = by_side[&if a <= b { (a, b) } else { (b, a) }];
+                out[t][k] = if e[0] == t as u32 { e[1] } else { e[0] };
+            }
+        }
+        Neighbours(out)
+    }
+
+    /// The triangles joined to `seed` (where `allowed`) whose middles are within `reach` of
+    /// `centre`, without crossing a crease sharper than the angle whose cosine is `crease`:
+    /// what a brush over the model takes in.
+    pub fn region(&self, mesh: &Mesh, seed: usize, centre: Vec3, reach: f32, crease: f32, allowed: &[bool]) -> Vec<usize> {
+        let corner = |t: usize, k: usize| Vec3::from(mesh.vertices[mesh.indices[t * 3 + k] as usize].pos);
+        let normal = |t: usize| (corner(t, 1) - corner(t, 0)).cross(corner(t, 2) - corner(t, 0)).normalize_or_zero();
+        let middle = |t: usize| (corner(t, 0) + corner(t, 1) + corner(t, 2)) / 3.0;
+        let mut seen: HashSet<usize> = [seed].into();
+        let mut todo = vec![seed];
+        let mut out = vec![seed];
+        while let Some(t) = todo.pop() {
+            let n = normal(t);
+            for &u in &self.0[t] {
+                let u = u as usize;
+                if u == u32::MAX as usize || !allowed.get(u).copied().unwrap_or(false) || !seen.insert(u) {
+                    continue;
+                }
+                if middle(u).distance(centre) > reach || normal(u).dot(n) < crease {
+                    continue;
+                }
+                out.push(u);
+                todo.push(u);
+            }
+        }
+        out
+    }
+}
+
+/// The triangles `tris` made one island of their own: given vertices of their own, joined
+/// wherever they meet on the model (across any seams between them), and laid flat afresh about
+/// where they were, at `scale` texture lengths per model unit. Gives the new mesh and each
+/// vertex's UV to carry paint from.
+pub fn make_island(mesh: &Mesh, tris: &[usize], scale: f32) -> (Mesh, Vec<[f32; 2]>) {
+    let mut out = mesh.clone();
+    let mut old_uv: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.uv).collect();
+    let mut joined: HashMap<[u32; 3], u32> = HashMap::new();
+    for &t in tris {
+        for k in 0..3 {
+            let v = mesh.indices[t * 3 + k];
+            let key = mesh.vertices[v as usize].pos.map(f32::to_bits);
+            let new = *joined.entry(key).or_insert_with(|| {
+                out.vertices.push(mesh.vertices[v as usize]);
+                old_uv.push(mesh.vertices[v as usize].uv);
+                out.vertices.len() as u32 - 1
+            });
+            out.indices[t * 3 + k] = new;
+        }
+    }
+    let region = crate::uv_solve::Region::with_points(&out, tris, &|v| v, Some(scale), scale);
+    let laid = region.unfold(&vec![false; region.len()], 12);
+    for (&v, uv) in region.points.iter().zip(&laid) {
+        out.vertices[v as usize].uv = uv.to_array();
+    }
+    crate::mesh::compute_tangents(&mut out.vertices, &out.indices);
+    (out, old_uv)
 }
 
 /// What a stitch does: where the moved points go, and the seams it closes (by their ends on

@@ -130,6 +130,41 @@ pub fn edge_key(a: [f32; 3], b: [f32; 3]) -> Edge {
     if a <= b { (a, b) } else { (b, a) }
 }
 
+/// The model's hard edges, by their ends: where the shading breaks (the corners either side
+/// have different normals), so cutting there lets a normal map bake clean. A model smooth all
+/// over has none of those, so then it's edges whose faces meet at more than `sharp` degrees.
+/// Gives them and whether they came from the shading.
+pub fn hard_edges(mesh: &Mesh, sharp: f32) -> (Vec<Edge>, bool) {
+    let mut sides: HashMap<Edge, Vec<(usize, [u32; 2])>> = HashMap::new();
+    for t in 0..mesh.triangle_count() {
+        for k in 0..3 {
+            let (a, b) = (mesh.indices[t * 3 + k], mesh.indices[t * 3 + (k + 1) % 3]);
+            sides.entry(edge_key(mesh.vertices[a as usize].pos, mesh.vertices[b as usize].pos)).or_default().push((t, [a, b]));
+        }
+    }
+    let normal = |v: u32| Vec3::from(mesh.vertices[v as usize].normal);
+    let face = |t: usize| {
+        let p = [0, 1, 2].map(|k| Vec3::from(mesh.vertices[mesh.indices[t * 3 + k] as usize].pos));
+        (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero()
+    };
+    let mut shading = Vec::new();
+    let mut angle = Vec::new();
+    let limit = sharp.to_radians().cos();
+    for (e, list) in &sides {
+        let [(t0, v0), (t1, v1)] = list[..] else { continue };
+        // Each end's corner normal on one side against the other's, matched by position.
+        let pos = |v: u32| mesh.vertices[v as usize].pos;
+        let other = |v: u32| if pos(v1[0]) == pos(v) { v1[0] } else { v1[1] };
+        if v0.iter().any(|&v| normal(v).dot(normal(other(v))) < 0.999) {
+            shading.push(*e);
+        }
+        if face(t0).dot(face(t1)) < limit {
+            angle.push(*e);
+        }
+    }
+    if shading.is_empty() { (angle, false) } else { (shading, true) }
+}
+
 /// Which side of the marked seams each triangle is on: triangles joined by edges that aren't
 /// seams share a number. Pieces the seams close off get numbers of their own.
 fn seam_regions(mesh: &Mesh, tris: &[usize], seams: &HashSet<Edge>) -> Vec<u32> {
@@ -1554,3 +1589,35 @@ mod straighten_tests {
     }
 }
 
+
+#[cfg(test)]
+mod hard_edge_tests {
+    use super::*;
+
+    #[test]
+    fn a_cube_with_split_normals_is_hard_along_its_twelve_edges() {
+        // Six faces of four corners each, every face with its own normals.
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        for (n, u, v) in faces {
+            let (n, u, v) = (Vec3::from(n), Vec3::from(u), Vec3::from(v));
+            let base = vertices.len() as u32;
+            for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                vertices.push(crate::mesh::Vertex { pos: (n + u * a + v * b).into(), normal: n.into(), uv: [0.0, 0.0], tangent: [1.0, 0.0, 0.0, 1.0] });
+            }
+            indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        }
+        let cube = Mesh::test_mesh(vertices, indices);
+        let (edges, shading) = hard_edges(&cube, 60.0);
+        assert!(shading);
+        assert_eq!(edges.len(), 12);
+    }
+}

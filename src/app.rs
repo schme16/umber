@@ -1105,6 +1105,10 @@ pub struct UmberApp {
     /// Stacks to lay back together after the repack under way: each first island's triangles
     /// and its copies'.
     restack: Vec<(Vec<usize>, Vec<Vec<usize>>)>,
+    /// Each triangle's neighbours on the model, made once per shape.
+    model_neighbours: Option<(u64, Rc<uv_cut::Neighbours>)>,
+    /// Painting faces into the pick by dragging over the model (true: taking them away).
+    face_painting: Option<bool>,
     /// Triangles of stacked copies the next repack sets free (Unstack).
     unstacking: std::collections::HashSet<usize>,
     /// The repack under way moved unstacked copies out of the texture by whole two-widths.
@@ -1434,6 +1438,8 @@ impl UmberApp {
             uv_brush_stroke: None,
             restack: Vec::new(),
             unstacking: Default::default(),
+            model_neighbours: None,
+            face_painting: None,
             fold_old_uv: false,
             uv_turn_by: 15.0,
             uv_scale_by: 50.0,
@@ -1734,7 +1740,7 @@ impl UmberApp {
             return;
         }
         let now = self.mesh_generation;
-        for generation in [self.model_bvh.as_mut().map(|b| &mut b.0), self.edge_graph.as_mut().map(|g| &mut g.0)].into_iter().flatten() {
+        for generation in [self.model_bvh.as_mut().map(|b| &mut b.0), self.edge_graph.as_mut().map(|g| &mut g.0), self.model_neighbours.as_mut().map(|n| &mut n.0)].into_iter().flatten() {
             if *generation == was {
                 *generation = now;
             }
@@ -3133,6 +3139,7 @@ impl UmberApp {
             Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
             Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if self.solve_job.is_some() => Some("Already working on it".into()),
             Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if !self.arranging || !self.uv_anything_picked() => Some("Pick something first: Arrange UV islands, then tap an island, point, edge or face".into()),
+            Cmd::UvMakeIsland if !self.arranging || self.uv_pick != uv_edit::Pick::Faces || self.uv_picked.is_empty() => Some("Pick faces first: Arrange UV islands, Faces, then drag over the model".into()),
             Cmd::UvStitch | Cmd::UvSplit if !self.arranging || self.uv_pick != uv_edit::Pick::Edges || self.uv_picked.is_empty() => Some("Pick edges first: Arrange UV islands, Edges, then tap one".into()),
             Cmd::UvPinPoints if !self.arranging || self.uv_pick == uv_edit::Pick::Islands || self.uv_picked.is_empty() => Some("Pick points first: Arrange UV islands, Points, then tap one".into()),
             Cmd::DensityView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to measure. Unwrap makes them".into()),
@@ -3303,6 +3310,8 @@ impl UmberApp {
             Cmd::UvPinPoints => self.pin_uv_points(),
             Cmd::UvStitch => self.uv_stitch(),
             Cmd::StackIslands => self.stack_islands(),
+            Cmd::UvMakeIsland => self.uv_make_island(),
+            Cmd::SeamsFromHardEdges => self.seams_from_hard_edges(),
             Cmd::UnstackIslands => self.unstack_islands(),
             Cmd::UvBrush(i) => {
                 if !self.arranging {
@@ -4459,6 +4468,17 @@ impl UmberApp {
                 self.uv_brush_press(o, rect);
             } else {
                 self.uv_press(o, rect, shift, ctrl);
+                // Faces on the model: a drag paints more of them in (Ctrl takes them away).
+                if self.uv_pick == uv_edit::Pick::Faces && self.flat.is_none() {
+                    self.face_painting = Some(ctrl);
+                }
+            }
+        }
+        if let Some(away) = self.face_painting {
+            if primary_down && arrange_mode && self.flat.is_none() {
+                self.paint_faces(hover, rect, away);
+            } else {
+                self.face_painting = None;
             }
         }
         if self.uv_brush_stroke.is_some() {
@@ -5877,6 +5897,100 @@ impl UmberApp {
         Some(t)
     }
 
+    fn model_neighbours(&mut self) -> Option<Rc<uv_cut::Neighbours>> {
+        if let Some((generation, n)) = &self.model_neighbours
+            && *generation == self.mesh_generation
+        {
+            return Some(n.clone());
+        }
+        let n = Rc::new(uv_cut::Neighbours::new(self.mesh.as_ref()?));
+        self.model_neighbours = Some((self.mesh_generation, n.clone()));
+        Some(n)
+    }
+
+    /// Paint faces into the pick (or `away`, out of it) where the pen is over the model: the
+    /// face under it and those round it within half the brush size on screen, stopping at
+    /// creases.
+    fn paint_faces(&mut self, pos: Option<Pos2>, rect: Rect, away: bool) {
+        let Some(pos) = pos else { return };
+        let active = self.uv_active();
+        let Some(hit) = self.pick(pos, rect).filter(|h| active.get(h.triangle).copied().unwrap_or(false)) else { return };
+        let (Some(topo), Some(near), Some(mesh)) = (self.uv_topology(), self.model_neighbours(), self.mesh.as_ref()) else { return };
+        let corner = |k: usize| Vec3::from(mesh.vertices[mesh.indices[hit.triangle * 3 + k] as usize].pos);
+        let centre = corner(0) * hit.bary[0] + corner(1) * hit.bary[1] + corner(2) * hit.bary[2];
+        let per_px = 2.0 * (centre - self.camera.eye()).length() * (self.camera.fov_y * 0.5).tan() / rect.height().max(1.0);
+        let reach = self.uv_brush_size * 0.5 * per_px;
+        // About 40 degrees: a box's edge stops it, a smooth curve doesn't.
+        for t in near.region(mesh, hit.triangle, centre, reach, 0.766, &active) {
+            let e = topo.face_of(t);
+            if away {
+                self.uv_picked.remove(&e);
+            } else {
+                self.uv_picked.insert(e);
+            }
+        }
+    }
+
+    /// The picked faces made an island of their own: cut out along their outline, joined across
+    /// any seams inside them, and laid flat about where they were.
+    fn uv_make_island(&mut self) {
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let set: std::collections::HashSet<usize> =
+            self.uv_picked.iter().filter_map(|e| if let uv_edit::Element::Face(f) = e { Some(*f as usize) } else { None }).flat_map(|f| topo.face(f).collect::<Vec<_>>()).collect();
+        if set.is_empty() {
+            return;
+        }
+        let mut tris: Vec<usize> = set.iter().copied().collect();
+        tris.sort_unstable();
+        // Seams round it, so Unwrap keeps it apart; none inside it, so it stays whole.
+        let key = |t: usize, k: usize| mesh.vertices[mesh.indices[t * 3 + k] as usize].pos;
+        let mut sides: std::collections::HashMap<unwrap::Edge, u32> = Default::default();
+        for &t in &tris {
+            for k in 0..3 {
+                *sides.entry(unwrap::edge_key(key(t, k), key(t, (k + 1) % 3))).or_default() += 1;
+            }
+        }
+        for (e, n) in sides {
+            if n == 1 {
+                self.seams.insert(e);
+            } else {
+                self.seams.remove(&e);
+            }
+        }
+        let scale = unwrap::density_of(&mesh, tris.iter().copied()).max(1e-6);
+        let (out, old_uv) = uv_cut::make_island(&mesh, &tris, scale);
+        let n = tris.len();
+        self.apply_layout(
+            unwrap::Unwrapped { mesh: out, old_uv },
+            format!("Made an island of {n} triangle{}, laid flat where they were and picked; Pack into space finds it room of its own.", if n == 1 { "" } else { "s" }),
+            false,
+        );
+        // Picked as an island, ready to move or pack.
+        self.set_uv_pick(uv_edit::Pick::Islands);
+        if let Some(islands) = self.islands() {
+            self.picked_islands = [islands[tris[0]]].into_iter().collect();
+            self.picked_first = Some(islands[tris[0]]);
+        }
+    }
+
+    /// Mark seams along the model's hard edges.
+    fn seams_from_hard_edges(&mut self) {
+        let Some(mesh) = self.mesh.as_ref() else { return };
+        let (edges, shading) = unwrap::hard_edges(mesh, 60.0);
+        let before = self.seams.len();
+        self.seams.extend(edges);
+        let n = self.seams.len() - before;
+        let s = if n == 1 { "" } else { "s" };
+        self.toast = Some((
+            match (n, shading) {
+                (0, _) => "No hard edges left to mark.".into(),
+                (_, true) => format!("Marked {n} seam{s} where the shading breaks. Unwrap with Auto to cut there."),
+                (_, false) => format!("The shading is smooth all over, so marked {n} seam{s} along edges sharper than 60°. Unwrap with Auto to cut there."),
+            },
+            self.now,
+        ));
+    }
+
     /// The picked edges, as the layout points at their ends.
     fn picked_edge_points(&mut self) -> Vec<(u32, u32)> {
         let Some(topo) = self.uv_topology() else { return Vec::new() };
@@ -6125,6 +6239,7 @@ impl UmberApp {
         let mut solve = None;
         let mut pin = false;
         let mut cut = None;
+        let mut make_island = false;
         ui.add_enabled_ui(any, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -6136,6 +6251,9 @@ impl UmberApp {
                 }
                 if widgets::button(ui, "Straighten strip", false, 30.0).on_hover_text(commands::get(Cmd::UvStraightenStrip).about).clicked() {
                     solve = Some(Solve::Strip);
+                }
+                if self.uv_pick == Pick::Faces && widgets::button(ui, "Make island", false, 30.0).on_hover_text(commands::get(Cmd::UvMakeIsland).about).clicked() {
+                    make_island = true;
                 }
                 if self.uv_pick == Pick::Edges {
                     if widgets::button(ui, "Stitch", false, 30.0).on_hover_text(commands::get(Cmd::UvStitch).about).clicked() {
@@ -6161,6 +6279,9 @@ impl UmberApp {
         }
         if pin {
             self.pin_uv_points();
+        }
+        if make_island {
+            self.uv_make_island();
         }
         match cut {
             Some(true) => self.uv_stitch(),
@@ -6197,7 +6318,11 @@ impl UmberApp {
             Pick::Edges => "an edge",
             Pick::Faces => "a face",
         };
-        let pinned = if k == Pick::Islands { " Pinned islands, dashed blue, stay put when you Unwrap or Repack." } else { " Pinned points, blue squares, stay put when you Relax or Unfold." };
+        let pinned = match k {
+            Pick::Islands => " Pinned islands, dashed blue, stay put when you Unwrap or Repack.",
+            Pick::Faces => " On the model, drag to paint faces in (Ctrl takes them out; it stops at creases), then Make island lays them out on their own. Pinned points, blue squares, stay put when you Relax or Unfold.",
+            _ => " Pinned points, blue squares, stay put when you Relax or Unfold.",
+        };
         if let Some(b) = self.uv_brush {
             let does = match b {
                 uv_edit::UvBrush::Grab => "drags the points under it along",
@@ -10610,6 +10735,9 @@ impl UmberApp {
                                 SeamWay::Trace => "Draw roughly where the seam goes: it follows the model's edges, keeping to creases. Ctrl+draw clears.",
                             },
                         );
+                        if widgets::button(ui, "From hard edges", false, 30.0).on_hover_text(commands::get(Cmd::SeamsFromHardEdges).about).clicked() {
+                            self.seams_from_hard_edges();
+                        }
                     }
                     if let Some(mode) = start {
                         self.start_unwrap(mode);

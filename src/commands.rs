@@ -117,6 +117,10 @@ pub enum Cmd {
     UvStitch,
     /// Lay islands the same shape on top of each other to share texels.
     StackIslands,
+    /// Cut the picked faces out as an island of their own and unfold it.
+    UvMakeIsland,
+    /// Mark seams along the model's hard edges.
+    SeamsFromHardEdges,
     /// Spread stacked islands out again.
     UnstackIslands,
     /// Work the layout with the Grab (0), Relax (1) or Pinch (2) brush, or put it down.
@@ -459,6 +463,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::UvBrush(0), "UV Grab brush", G::Uv, &[], "uv sculpt grab push drag brush layout points pressure", "Drag the layout's points along with the pen, those under the middle of the brush the furthest"),
     c(Cmd::UvBrush(1), "UV Relax brush", G::Uv, &[], "uv sculpt relax smooth even brush layout points pressure", "Brush over the layout to even its points out where it's bunched or stretched"),
     c(Cmd::UvBrush(2), "UV Pinch brush", G::Uv, &[], "uv sculpt pinch gather pull brush layout points pressure", "Brush over the layout to draw its points in toward the pen"),
+    c(Cmd::UvMakeIsland, "Make UV island", G::Uv, &[], "make island new chart region paint faces unwrap part cut out uv", "Cut the picked faces out of their islands as one of their own, laid flat; paint faces in by dragging over the model in Faces"),
     c(Cmd::StackIslands, "Stack alike islands", G::Uv, &[], "stack overlap share same identical copies mirror bolts rivets texels uv islands", "Lay islands the same shape on the model (every bolt, both halves of a mirrored part) over each other, so they share texels and paint; with one picked, everything its shape joins it"),
     c(Cmd::UnstackIslands, "Unstack islands", G::Uv, &[], "unstack separate spread apart overlap copies uv islands", "Spread stacked islands out again, each into space of its own with the paint it showed"),
     c(Cmd::UvStitch, "Stitch UV edges", G::Uv, &[], "stitch join weld sew merge seam uv edge island together", "Bring the island across the picked edges' seam over and join it there, so the texture runs across without a break"),
@@ -467,6 +472,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::StraightenIslands, "Straighten islands", G::Uv, &[], "straighten align square level uv island rotate", "Turn each picked island so it sits square to the texture, wasting less of it"),
     c(Cmd::PinIslands, "Pin islands", G::Uv, &[], "pin lock keep fix freeze uv island repack", "Keep the picked islands where they are when you Unwrap or Repack; the rest are fitted round them"),
     c(Cmd::SeamLoops, "Mark seams by loop", G::Uv, &[], "edge loop ring seam whole all the way round select", "Tap an edge on the model to mark the whole loop it's part of as a seam"),
+    c(Cmd::SeamsFromHardEdges, "Seams from hard edges", G::Uv, &[], "hard edges sharp smoothing groups split normals seams mark auto bake normal map", "Mark seams wherever the shading breaks (or, on a model smooth all over, along edges sharper than 60°), so normal maps bake clean"),
     c(Cmd::SeamTrace, "Trace seams", G::Uv, &[], "magnetic lasso path draw trace seam snap crease follow", "Draw roughly along the model and the seam snaps to its edges, keeping to creases"),
     c(Cmd::BakeHighPoly, "Bake from a high-poly model…", G::Uv, &[], "high poly highpoly sculpt detail normal map bake transfer zbrush cage ray low poly game model", "Bake a normal map, occlusion, curvature and thickness from a detailed version of the model onto this one"),
     c(Cmd::Bake, "Bake mesh maps", G::Uv, &[], "ambient occlusion ao curvature thickness world normal cavity edges dirt grime wear smart mask", "Work out occlusion, curvature and thickness from the model's shape, for the material and for masks"),
