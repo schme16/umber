@@ -1,7 +1,8 @@
-# Writes three OBJ test models into the directory given: knot-no-uvs.obj (a torus knot with no
+# Writes four OBJ test models into the directory given: knot-no-uvs.obj (a torus knot with no
 # UVs, for Auto-unwrap), crate-loose-uvs.obj (a box whose faces are bunched into one corner
-# of the UV square, for Repack) and vase-no-uvs.obj (a lathed vase with a flat base and no UVs,
-# for the projections). Used by scripts/captures/unwrap.sh, repack.sh and projections.sh.
+# of the UV square, for Repack), vase-no-uvs.obj (a lathed vase with a flat base and no UVs,
+# for the projections) and bolts.obj (four bolts, one mirrored, on a plate, for stacking). Used
+# by scripts/captures/unwrap.sh, repack.sh, projections.sh and stack.sh.
 #   python3 scripts/make-test-models.py target/models
 import math, sys
 out = sys.argv[1]
@@ -60,3 +61,32 @@ with open(f"{out}/vase-no-uvs.obj", "w") as f:
             f.write(f"f {a} {d} {c}\nf {a} {c} {b}\n")
     for j in range(S):
         f.write(f"f {centre} {j + 1} {(j + 1) % S + 1}\n")
+# Bolts: four of one bolt (the last a mirror image) on a plate, no UVs, for stacking alike islands.
+with open(f"{out}/bolts.obj", "w") as f:
+    verts, faces = [], []
+    def bolt(cx, cz, mirror):
+        base, n = len(verts), 8
+        rings = [(0.0, 0.5), (0.3, 0.5), (0.3, 0.25), (1.2, 0.25), (1.25, 0.0)]
+        for h, r in rings:
+            for i in range(n):
+                a = 2 * math.pi * i / n
+                x, z = math.cos(a) * r, math.sin(a) * r
+                verts.append((cx + (-x if mirror else x), h, cz + z))
+        for k in range(len(rings) - 1):
+            for i in range(n):
+                a = base + k * n + i; b = base + k * n + (i + 1) % n
+                c = base + (k + 1) * n + (i + 1) % n; d = base + (k + 1) * n + i
+                faces.append((a, d, c, b) if mirror else (a, b, c, d))
+        c0 = len(verts); verts.append((cx, 0.0, cz))
+        for i in range(n):
+            a = base + i; b = base + (i + 1) % n
+            faces.append((c0, a, b) if mirror else (c0, b, a))
+    for i, (x, z) in enumerate([(0, 0), (3, 0), (0, 3), (3, 3)]):
+        bolt(x, z, i == 3)
+    b = len(verts)
+    verts += [(-1, -0.1, -1), (4, -0.1, -1), (4, -0.1, 4), (-1, -0.1, 4)]
+    faces.append((b, b + 3, b + 2, b + 1))
+    for v in verts:
+        f.write("v %f %f %f\n" % v)
+    for fc in faces:
+        f.write("f " + " ".join(str(i + 1) for i in fc) + "\n")
