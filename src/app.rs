@@ -18,6 +18,7 @@ use crate::brush_tip::{self, Grain};
 use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
+use crate::udim;
 use crate::decal_library;
 use crate::bake;
 use crate::highpoly::{self, HighPoly};
@@ -1171,6 +1172,11 @@ pub struct UmberApp {
     keep_orientation: bool,
     /// A **Pack into space** is under way, so its result says if the islands had to shrink.
     packing_into: bool,
+    /// Islands are going to new UDIM tiles: per new material, the set its paint comes from,
+    /// and what to say when it's done.
+    tiling: Option<(Vec<usize>, String)>,
+    /// How many tiles **Pack over** spreads a material's islands across.
+    tiles_over: u32,
     /// The picked and hovered islands as a texture-space map, for lighting them up on the
     /// model: made again when the pick, the hover or the layout changes.
     island_tint: Option<((u64, usize, Vec<u32>, Option<u32>, Vec<usize>, Vec<usize>), Rc<Mask>)>,
@@ -1476,6 +1482,8 @@ impl UmberApp {
             pack_padding: None,
             keep_orientation: false,
             packing_into: false,
+            tiling: None,
+            tiles_over: 2,
             island_tint: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -1792,6 +1800,83 @@ impl UmberApp {
         self.start_unwrap_pinned(unwrap::Mode::Repack, pinned, true);
     }
 
+    /// The picked islands, and their paint on every layer, to a new UDIM tile of their own:
+    /// a new material and texture set ("Body 1002"), packed to fill it.
+    fn move_to_new_tile(&mut self) {
+        let picked = self.picked_triangles();
+        if picked.is_empty() {
+            return;
+        }
+        let n = picked.len();
+        let islands = self.picked_islands.len();
+        self.start_tiles(vec![picked], false, move |names| {
+            format!("Moved {islands} island{} ({n} triangles) to {}, a texture set of its own.", if islands == 1 { "" } else { "s" }, names.join(", "))
+        });
+    }
+
+    /// The material's islands shared out over `tiles_over` UDIM tiles, about the same surface
+    /// on each, each tile packed to fill its own texture set.
+    fn pack_over_tiles(&mut self) {
+        let n = self.tiles_over.clamp(2, 10) as usize;
+        let Some(islands) = self.islands() else { return };
+        let Some(draw) = self.renderer.mesh_draw(self.active_set) else { return };
+        let tris: Vec<usize> = draw.ranges.iter().flat_map(|r| (r.start / 3) as usize..(r.end / 3) as usize).collect();
+        let Some(mesh) = self.mesh.as_ref() else { return };
+        let mut groups = udim::share_out(mesh, &tris, &islands, n);
+        // The first share stays in this material's own tile.
+        groups.remove(0);
+        groups.retain(|g| !g.is_empty());
+        if groups.is_empty() {
+            self.toast = Some(("There's only one island, so there's nothing to share out.".into(), self.now));
+            return;
+        }
+        let total = groups.len() + 1;
+        self.start_tiles(groups, true, move |names| {
+            let (list, are) = match names {
+                [one] => (one.clone(), "is"),
+                [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
+                [] => (String::new(), "are"),
+            };
+            format!("Packed over {total} tiles: {list} {are} new, each a texture set of its own.")
+        });
+    }
+
+    /// Move each group of the active material's triangles to a new tile and pack the new ones
+    /// (and with `repack_here`, this material too), leaving every other material where it is.
+    fn start_tiles(&mut self, groups: Vec<Vec<usize>>, repack_here: bool, say: impl FnOnce(&[String]) -> String) {
+        if self.unwrap_job.is_some() {
+            return;
+        }
+        let Some(mut mesh) = self.mesh.clone() else { return };
+        let material = self.active_set;
+        let made = udim::move_to_new_tiles(&mut mesh, material, &groups);
+        if made.is_empty() {
+            return;
+        }
+        let names: Vec<String> = made.iter().map(|&m| mesh.materials[m].name.clone()).collect();
+        let repack: std::collections::HashSet<usize> = made.iter().copied().chain(repack_here.then_some(material)).collect();
+        let pinned = mesh.submeshes.iter().filter(|s| !repack.contains(&s.material)).flat_map(|s| (s.index_start / 3) as usize..((s.index_start + s.index_count) / 3) as usize).collect();
+        self.end_stroke();
+        self.restack.clear();
+        self.unstacking.clear();
+        self.fold_old_uv = false;
+        self.packing_into = false;
+        self.tiling = Some((made.iter().map(|_| material).collect(), say(&names)));
+        let mut sizes: Vec<u32> = self.sets.iter().map(|s| s.size).collect();
+        let size = sizes.get(material).copied().unwrap_or_else(texset::size);
+        sizes.extend(made.iter().map(|_| size));
+        let packing = unwrap::Packing { padding: self.pack_padding, sizes, keep_orientation: self.keep_orientation, keep_scale: false, riders: Default::default() };
+        let progress = unwrap::Progress::default();
+        let (send, result) = mpsc::channel();
+        let worker = progress.clone();
+        let seams = self.seams.clone();
+        let mode = unwrap::Mode::Repack;
+        std::thread::spawn(move || {
+            let _ = send.send(unwrap::run_packed(&mesh, mode, &worker, &seams, &pinned, &packing));
+        });
+        self.unwrap_job = Some(UnwrapJob { mode, progress, result, generation: self.mesh_generation });
+    }
+
     /// With `keep_scale`, what isn't pinned keeps its size and fits into the gaps by shape.
     fn start_unwrap_pinned(&mut self, mode: unwrap::Mode, pinned: std::collections::HashSet<usize>, keep_scale: bool) {
         if self.unwrap_job.is_some() {
@@ -1903,6 +1988,7 @@ impl UmberApp {
                 }
             }
         }
+        let tiling = self.tiling.take();
         if mode == unwrap::Mode::Repack {
             for (lead, members) in std::mem::take(&mut self.restack) {
                 for m in &members {
@@ -1911,7 +1997,10 @@ impl UmberApp {
             }
             mesh::compute_tangents(&mut done.mesh.vertices, &done.mesh.indices);
         }
-        self.apply_layout(done, what, false);
+        match tiling {
+            Some((sources, said)) => self.apply_layout_from(done, said, false, sources),
+            None => self.apply_layout(done, what, false),
+        }
         if let Some(islands) = self.islands() {
             self.picked_islands = picked.iter().filter_map(|t| islands.get(*t).copied()).collect();
             self.picked_first = first.and_then(|t| islands.get(t).copied());
@@ -1934,6 +2023,13 @@ impl UmberApp {
     /// Put in new UVs, carrying the paint along to them, as one undo step, and say `what`.
     /// `by_hand`: points were moved, turned or scaled, none joined or split apart.
     fn apply_layout(&mut self, done: unwrap::Unwrapped, what: String, by_hand: bool) {
+        self.apply_layout_from(done, what, by_hand, Vec::new());
+    }
+
+    /// [`Self::apply_layout`] for a layout with more materials than there are sets (islands
+    /// gone to new UDIM tiles): `sources` gives, for each material past the old ones, the set
+    /// whose stack and paint it starts from.
+    fn apply_layout_from(&mut self, done: unwrap::Unwrapped, what: String, by_hand: bool, sources: Vec<usize>) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(old) = self.mesh.replace(done.mesh) else { return };
@@ -1942,6 +2038,23 @@ impl UmberApp {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         // Paint only moves when it had somewhere to be: without UVs every texel sat at 0,0.
         let carry = old.has_uvs;
+        // The new tiles' sets, empty for the moment, so the renderer has one per material.
+        let kept = self.sets.len();
+        for (k, &from) in sources.iter().enumerate() {
+            let size = self.sets.get(from).map_or_else(texset::size, |s| s.size);
+            let name = mesh.materials.get(kept + k).map_or_else(String::new, |m| m.name.clone());
+            let mut set = self.compositor.set_with(device, name, Vec::new(), 0, size);
+            set.baked_ao = self.sets.get(from).is_some_and(|s| s.baked_ao);
+            self.sets.push(set);
+        }
+        for (set, material) in self.sets.iter_mut().zip(&mesh.materials) {
+            if set.name != material.name {
+                if let Some(n) = self.export_sizes.remove(&set.name) {
+                    self.export_sizes.insert(material.name.clone(), n);
+                }
+                set.name.clone_from(&material.name);
+            }
+        }
         self.renderer.set_mesh(&self.rs, mesh, &self.sets);
         let pairs: Vec<[f32; 4]> =
             mesh.vertices.iter().zip(&done.old_uv).map(|(v, o)| [v.uv[0], v.uv[1], o[0], o[1]]).collect();
@@ -1950,13 +2063,26 @@ impl UmberApp {
             contents: bytemuck::cast_slice(&pairs),
             usage: egui_wgpu::wgpu::BufferUsages::VERTEX,
         });
-        let mut stacks = Vec::with_capacity(self.sets.len());
-        for (i, set) in self.sets.iter_mut().enumerate() {
-            let moved = match (carry, self.renderer.mesh_draw(i)) {
-                (true, Some(draw)) => self.compositor.transfer(device, queue, set, &uvs, draw.indices, &draw.ranges),
-                _ => set.layers.clone(),
-            };
-            stacks.push((std::mem::replace(&mut set.layers, moved), set.selected));
+        // Every stack is moved before any is swapped in: a new tile reads its paint from the
+        // old layout of the set it came off.
+        let from = |i: usize| if i < kept { i } else { sources[i - kept] };
+        let moved: Vec<(Vec<Layer>, usize)> = (0..self.sets.len())
+            .map(|i| {
+                let src = &self.sets[from(i)];
+                let layers = match (carry, self.renderer.mesh_draw(i)) {
+                    (true, Some(draw)) => self.compositor.transfer(device, queue, src, &uvs, draw.indices, &draw.ranges),
+                    _ => src.layers.clone(),
+                };
+                (layers, src.selected)
+            })
+            .collect();
+        let mut stacks = Vec::with_capacity(kept);
+        for (i, (set, (layers, selected))) in self.sets.iter_mut().zip(moved).enumerate() {
+            let before = std::mem::replace(&mut set.layers, layers);
+            if i < kept {
+                stacks.push((before, set.selected));
+            }
+            set.selected = selected.min(set.layers.len().saturating_sub(1));
             set.committed = set.layers.clone();
             set.touch();
             set.selection = None;
@@ -1965,7 +2091,7 @@ impl UmberApp {
         let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
         let keeps = old.keeps_vertices(self.mesh.as_ref().expect("just set"));
         self.keep_pins(keeps);
-        self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand });
+        self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand, tail: Vec::new() });
         self.mesh_to_gpu(same_shape, by_hand);
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
         self.toast = Some((format!("{what}{moved}"), self.now));
@@ -3158,7 +3284,9 @@ impl UmberApp {
             Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
                 Some(if cmd == Cmd::LayerUp { "It's at the top already".into() } else { "It's at the bottom already".into() })
             }
-            Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
+            Cmd::MoveToNewTile | Cmd::PackOverTiles if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
+            Cmd::MoveToNewTile | Cmd::PackOverTiles if self.unwrap_job.is_some() => Some("Already working on it".into()),
+            Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace | Cmd::MoveToNewTile if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
             Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if self.solve_job.is_some() => Some("Already working on it".into()),
             Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if !self.arranging || !self.uv_anything_picked() => Some("Pick something first: Arrange UV islands, then tap an island, point, edge or face".into()),
             Cmd::UvMakeIsland if !self.arranging || self.uv_pick != uv_edit::Pick::Faces || self.uv_picked.is_empty() => Some("Pick faces first: Arrange UV islands, Faces, then drag over the model".into()),
@@ -3356,6 +3484,8 @@ impl UmberApp {
                 self.workspace = Workspace::Uv;
                 self.pack_into_space();
             }
+            Cmd::MoveToNewTile => self.move_to_new_tile(),
+            Cmd::PackOverTiles => self.pack_over_tiles(),
             Cmd::DensityView => {
                 self.density_view = !self.density_view;
                 if self.density_view {
@@ -10733,6 +10863,7 @@ impl UmberApp {
                     if self.arranging && self.uv_pick == uv_edit::Pick::Islands {
                         let mut op = None;
                         let mut pack_into = false;
+                        let mut tiles: Option<Cmd> = None;
                         let mut stacking = None;
                         ui.add_enabled_ui(!self.picked_islands.is_empty(), |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -10764,6 +10895,22 @@ impl UmberApp {
                             if widgets::button(ui, "Unstack", false, 30.0).on_hover_text(commands::get(Cmd::UnstackIslands).about).clicked() {
                                 stacking = Some(false);
                             }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            if widgets::button(ui, "Move to new tile", false, 30.0).on_hover_text(commands::get(Cmd::MoveToNewTile).about).clicked() {
+                                tiles = Some(Cmd::MoveToNewTile);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            if widgets::button(ui, "Pack over", false, 30.0).on_hover_text(commands::get(Cmd::PackOverTiles).about).clicked() {
+                                tiles = Some(Cmd::PackOverTiles);
+                            }
+                            widgets::segmented(ui, &mut self.tiles_over, &[(2, "2"), (3, "3"), (4, "4")], 30.0);
+                            ui.label(egui::RichText::new("tiles").color(pal().text_3));
                         });
                         ui.add_space(6.0);
                         let size = self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
@@ -10799,6 +10946,9 @@ impl UmberApp {
                         }
                         if pack_into {
                             self.pack_into_space();
+                        }
+                        if let Some(cmd) = tiles {
+                            self.run(cmd);
                         }
                         match stacking {
                             Some(true) => self.stack_islands(),

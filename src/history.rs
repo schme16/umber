@@ -47,7 +47,9 @@ pub enum Change {
     Group(Vec<Change>),
     /// The mesh and, per set, its stack and selection from before.
     /// `by_hand`: points were moved, turned or scaled, none joined or split apart.
-    Mesh { mesh: Box<Mesh>, stacks: Vec<(Vec<Layer>, usize)>, by_hand: bool },
+    /// `tail`: the sets after the first `stacks.len()`, as they were (none, before islands
+    /// went to a new UDIM tile's set), swapped back in whole.
+    Mesh { mesh: Box<Mesh>, stacks: Vec<(Vec<Layer>, usize)>, by_hand: bool, tail: Vec<TextureSet> },
 }
 
 impl Change {
@@ -57,11 +59,11 @@ impl Change {
             Change::Pixels { .. } | Change::Stack { .. } | Change::Placed { .. } => 0,
             Change::Selection { before, .. } => before.as_ref().map_or(0, Selection::bytes_used),
             Change::Group(steps) => steps.iter().map(Change::gpu_bytes).sum(),
-            Change::Mesh { stacks, .. } => {
+            Change::Mesh { stacks, tail, .. } => {
                 let layer = |l: &Layer| {
                     l.pixels.as_ref().map_or(0, |p| p.bytes()) + l.mask.as_ref().map_or(0, |m| m.size() as u64 * m.size() as u64 * 4)
                 };
-                stacks.iter().flat_map(|(layers, _)| layers).map(layer).sum()
+                stacks.iter().flat_map(|(layers, _)| layers).chain(tail.iter().flat_map(|s| &s.layers)).map(layer).sum::<u64>() + tail.iter().map(TextureSet::map_bytes).sum::<u64>()
             }
         }
     }
@@ -204,14 +206,14 @@ impl History {
     }
 
     /// Returns the texture set the step touched, so the caller can show it.
-    pub fn undo(&mut self, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
+    pub fn undo(&mut self, sets: &mut Vec<TextureSet>, mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
         let (id, change, label) = self.undo.pop()?;
         let (applied, back) = apply(change, sets, mesh, device, queue);
         self.redo.push((id, back, label));
         Some(applied)
     }
 
-    pub fn redo(&mut self, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
+    pub fn redo(&mut self, sets: &mut Vec<TextureSet>, mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
         let (id, change, label) = self.redo.pop()?;
         let (applied, back) = apply(change, sets, mesh, device, queue);
         self.undo.push((id, back, label));
@@ -330,7 +332,7 @@ fn same_opt_rc<T>(a: &Option<std::rc::Rc<T>>, b: &Option<std::rc::Rc<T>>) -> boo
     }
 }
 
-fn apply(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (Applied, Change) {
+fn apply(change: Change, sets: &mut Vec<TextureSet>, mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (Applied, Change) {
     let (set, back) = apply_to_sets(change, sets, mesh, device, queue);
     let (swapped, same_shape, by_hand, keeps_vertices) = match &back {
         Change::Mesh { mesh: before, by_hand, .. } => (true, before.same_shape(mesh), *by_hand, before.keeps_vertices(mesh)),
@@ -339,10 +341,19 @@ fn apply(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu
     (Applied { set, mesh: swapped, same_shape, by_hand, keeps_vertices }, back)
 }
 
-fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (usize, Change) {
+fn apply_to_sets(change: Change, sets: &mut Vec<TextureSet>, mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (usize, Change) {
     match change {
-        Change::Mesh { mesh: before, stacks, by_hand } => {
+        Change::Mesh { mesh: before, stacks, by_hand, tail } => {
             let current_mesh = std::mem::replace(mesh, *before);
+            let current_tail = sets.split_off(stacks.len().min(sets.len()));
+            sets.extend(tail);
+            // A set is named after its material, and a material can be renamed with its layout
+            // ("Body" becomes "Body 1001" when some of it goes to tile 1002).
+            for (s, m) in sets.iter_mut().zip(&mesh.materials) {
+                if s.name != m.name {
+                    s.name.clone_from(&m.name);
+                }
+            }
             let current = sets
                 .iter_mut()
                 .zip(stacks)
@@ -357,7 +368,7 @@ fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, devic
                     back
                 })
                 .collect();
-            (0, Change::Mesh { mesh: Box::new(current_mesh), stacks: current, by_hand })
+            (0, Change::Mesh { mesh: Box::new(current_mesh), stacks: current, by_hand, tail: current_tail })
         }
         Change::Stack { set, layers, selected } => {
             let s = &mut sets[set];

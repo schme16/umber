@@ -136,6 +136,10 @@ pub enum Cmd {
     DensityView,
     MatchDensity,
     PackIntoSpace,
+    /// The picked islands to a new UDIM tile of their own.
+    MoveToNewTile,
+    /// The material's islands shared out over several UDIM tiles.
+    PackOverTiles,
     SeamTrace,
     ExportGraphShader,
     MirrorCentre,
@@ -457,6 +461,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::MarkSeams, "Mark seams", G::Uv, &[], "seam cut edge split uv unwrap where to cut mark", "Click edges on the model to mark where unwrapping must cut; again to stop"),
     c(Cmd::DensityView, "Texel density view", G::Uv, &[], "texel density resolution px/m pixels per metre consistent uneven heat colour islands", "Colour each island by how many texels it gets for its size: blue fewer than the rest of the model, red more"),
     c(Cmd::MatchDensity, "Match texel density", G::Uv, &[], "texel density same equal resolution scale islands even consistent", "Scale the picked islands to the density of the one picked first, or with one picked, to the rest of the model's"),
+    c(Cmd::MoveToNewTile, "Move islands to a new UDIM tile", G::Uv, &[], "udim tile tiles new move send picked islands texture set material 1002 resolution texels", "The picked islands, and their paint on every layer, go to a new UDIM tile: a texture set of its own (Body 1002), packed to fill it"),
+    c(Cmd::PackOverTiles, "Pack over several UDIM tiles", G::Uv, &[], "udim tile tiles pack spread share over across several many more resolution texture sets materials repack split", "Share this material's islands out over 2, 3 or 4 UDIM tiles, about the same surface on each, and pack each tile to fill its own texture set. The paint goes with them"),
     c(Cmd::PackIntoSpace, "Pack islands into empty space", G::Uv, &[], "pack place fit picked islands empty space gap room without moving rest repack", "Lay the picked islands out again in the room the others leave, and leave the others where they are"),
     c(Cmd::ArrangeIslands, "Arrange UV islands", G::Uv, &[], "uv island move pick select edit layout rearrange straighten pin flip rotate", "Pick UV islands in the texture view to move, straighten, turn, flip or pin them; the paint moves with them"),
     c(Cmd::UvPick(0), "Pick UV islands", G::Uv, &[], "uv island pick select whole layout arrange", "Arrange the layout a whole island at a time"),
@@ -786,6 +792,8 @@ mod tests {
         ("texel density", Cmd::DensityView),
         ("same resolution", Cmd::MatchDensity),
         ("fit in the gap", Cmd::PackIntoSpace),
+        ("move to udim tile", Cmd::MoveToNewTile),
+        ("spread over udim tiles", Cmd::PackOverTiles),
         ("magnetic lasso", Cmd::SeamTrace),
         ("symmetry centre", Cmd::MirrorCentre),
         ("pie menu", Cmd::RadialMenu),
