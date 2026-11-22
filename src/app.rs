@@ -2012,13 +2012,12 @@ impl UmberApp {
         for set in &mut self.sets {
             self.compositor.update(device, queue, set);
         }
-        let raws: Vec<maps::Raw> = self.sets.iter().map(|s| maps::read(device, queue, s, self.size_for(&s.name))).collect();
+        // Read back on the worker, as Export to Godot does: at 4K the three maps of one material
+        // took 160 ms to come back, at 8K 675 ms, all of it with the window standing still.
+        let sources: Vec<(texset::SetTextures, u32)> = self.sets.iter().map(|s| (s.maps(), self.size_for(&s.name))).collect();
         // The model too, as a .glb with the maps inside, for engines that take glTF.
         let model = match (self.maps_with_model, &self.mesh) {
-            (true, Some(mesh)) => {
-                let set_maps: Vec<export::SetMaps> = self.sets.iter().map(|s| export::read_maps(device, queue, &s.maps(), self.size_for(&s.name))).collect();
-                Some((mesh.clone(), set_maps))
-            }
+            (true, Some(mesh)) => Some(mesh.clone()),
             _ => None,
         };
         // The FBX points each material at its colour and normal maps among the files written.
@@ -2043,10 +2042,15 @@ impl UmberApp {
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
         let (job_plan, job_done) = (plan.clone(), done.clone());
+        let (device, queue) = (self.rs.device.clone(), self.rs.queue.clone());
         std::thread::spawn(move || {
+            let raws: Vec<maps::Raw> = sources.iter().map(|(s, size)| maps::read(&device, &queue, s, *size)).collect();
             let result = maps::write(&job_plan, &raws, &job_done)
                 .and_then(|()| match &model {
-                    Some((mesh, set_maps)) => export::write_glb(&job_plan.dir, &mesh.name, mesh, set_maps).map(|_| ()),
+                    Some(mesh) => {
+                        let set_maps: Vec<export::SetMaps> = sources.iter().map(|(s, size)| export::read_maps(&device, &queue, s, *size)).collect();
+                        export::write_glb(&job_plan.dir, &mesh.name, mesh, &set_maps).map(|_| ())
+                    }
                     None => Ok(()),
                 })
                 .and_then(|()| match &fbx {

@@ -862,10 +862,6 @@ impl TextureSet {
 
     /// The alpha, effects and anisotropy maps' texels at mip `level`, RGBA8: read back, or
     /// filled with "solid, none, none" when nothing paints them.
-    pub fn read_extras(&self, device: &wgpu::Device, queue: &wgpu::Queue, level: u32) -> [Vec<u8>; 3] {
-        self.maps().read_extras(device, queue, level)
-    }
-
     /// Handles to the set's maps, to read back on a worker.
     pub fn maps(&self) -> SetTextures {
         let o = &self.outputs;
@@ -2618,7 +2614,7 @@ pub(crate) mod tests {
         comp.update(&device, &queue, &mut set);
         let small = set.map_bytes();
         let id = set.outputs_id();
-        assert_eq!(set.read_extras(&device, &queue, 0)[0][..4], [255, 0, 0, 255], "solid, no coat");
+        assert_eq!(set.maps().read_extras(&device, &queue, 0)[0][..4], [255, 0, 0, 255], "solid, no coat");
 
         let see_through = Layer::paint(&device, "glass", size());
         let px = see_through.pixels.clone().unwrap();
@@ -2630,16 +2626,16 @@ pub(crate) mod tests {
         comp.update(&device, &queue, &mut set);
         assert_ne!(set.outputs_id(), id, "maps made again");
         assert!(set.map_bytes() > small);
-        let [extra, _, aniso] = set.read_extras(&device, &queue, 0);
+        let [extra, _, aniso] = set.maps().read_extras(&device, &queue, 0);
         assert_eq!(extra[..2], [128, 0], "alpha laid down");
         assert_eq!(aniso[0], 255, "anisotropy laid down");
-        let [extra, ..] = set.read_extras(&device, &queue, 2);
+        let [extra, ..] = set.maps().read_extras(&device, &queue, 2);
         assert_eq!(extra.len() as u32, (size() >> 2) * (size() >> 2) * 4, "smaller mips read back too");
 
         set.layers.pop();
         comp.update(&device, &queue, &mut set);
         assert_eq!(set.map_bytes(), small, "gone with the layer");
-        let [extra, ..] = set.read_extras(&device, &queue, 1);
+        let [extra, ..] = set.maps().read_extras(&device, &queue, 1);
         assert_eq!(extra.len() as u32, (size() >> 1) * (size() >> 1) * 4);
         assert_eq!(extra[..4], [255, 0, 0, 255]);
     }
@@ -2665,7 +2661,7 @@ pub(crate) mod tests {
             set.layers.push(layer);
         }
         comp.update(&device, &queue, &mut set);
-        let [extra, effects, aniso] = set.read_extras(&device, &queue, 0);
+        let [extra, effects, aniso] = set.maps().read_extras(&device, &queue, 0);
         let keep = 0.7f32.powi(n);
         let exact = |from: f32, to: f32| ((from * keep + to * (1.0 - keep)) * 255.0).round() as i32;
         let near = |got: u8, want: i32, what: &str| assert!((got as i32 - want).abs() <= 2, "{what}: {got} for {want}");
@@ -3035,5 +3031,38 @@ mod folder_tests {
         assert_eq!(move_in_stack(&mut s, 3, false), Some(2));
         assert_eq!(spell(&s), "BCFad");
         assert_eq!(move_in_stack(&mut s, 2, false), None);
+    }
+}
+
+#[cfg(test)]
+mod readback_timing {
+    use super::*;
+
+    /// `cargo test --release texset::readback_timing -- --ignored --nocapture`: how long reading a
+    /// texture set's three output maps back holds things up, at 4K and 8K.
+    #[test]
+    #[ignore]
+    fn reading_maps_back() {
+        let (device, queue) = tests::gpu();
+        for size in [4096u32, 8192] {
+            let make = |format: wgpu::TextureFormat| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            };
+            let (color, mat, normal) = (make(wgpu::TextureFormat::Rgba8Unorm), make(wgpu::TextureFormat::Rgba16Float), make(wgpu::TextureFormat::Rgba8Unorm));
+            let t0 = std::time::Instant::now();
+            let _ = read_level(&device, &queue, &color, 0, 4);
+            let _ = read_level(&device, &queue, &mat, 0, 8);
+            let _ = read_level(&device, &queue, &normal, 0, 4);
+            eprintln!("{size}: colour, material and normal read back in {:?}", t0.elapsed());
+        }
     }
 }

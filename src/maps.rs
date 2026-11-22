@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context, Result};
 use eframe::wgpu;
 
-use crate::texset::{self, TextureSet};
+use crate::texset;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Preset {
@@ -213,9 +213,9 @@ pub fn aniso_flow(texel: [u8; 3]) -> [f32; 3] {
 }
 
 /// Read `set`'s maps back at `size` (one of [`crate::export::SIZES`]).
-pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, size: u32) -> Raw {
+pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &crate::texset::SetTextures, size: u32) -> Raw {
     let level = (set.size / size.clamp(1, set.size)).trailing_zeros();
-    let [color, mat, normal] = set.output_textures();
+    let [color, mat, normal] = &set.outputs;
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
