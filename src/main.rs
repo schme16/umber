@@ -19,6 +19,7 @@ mod graph_gpu;
 mod help;
 mod ibl;
 mod highpoly;
+mod remodel;
 mod history;
 mod maps;
 mod library;

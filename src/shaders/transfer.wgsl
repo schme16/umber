@@ -47,3 +47,31 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let bottom = mix(fetch(base + vec2<i32>(0, 1), size), fetch(base + vec2<i32>(1, 1), size), f.x);
     return mix(top, bottom, f.y);
 }
+
+// Moving paint to a new model: no corners to draw, since the new triangles don't respect the
+// old seams. One triangle covers the whole target, and each texel reads where its paint was
+// from a lookup worked out on the CPU (see remodel.rs): the old UV in 16 bits a side, or none.
+
+@vertex
+fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@group(0) @binding(2) var lookup: texture_2d<u32>;
+
+@fragment
+fn fs_lookup(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let code = textureLoad(lookup, vec2<i32>(frag.xy), 0).r;
+    if code == NO_SEED {
+        discard;
+    }
+    let old_uv = vec2<f32>(f32(code & 0xffffu), f32(code >> 16u)) / 65535.0;
+    let size = vec2<i32>(textureDimensions(src));
+    let t = old_uv * vec2<f32>(size) - 0.5;
+    let base = vec2<i32>(floor(t));
+    let f = t - floor(t);
+    let top = mix(fetch(base, size), fetch(base + vec2<i32>(1, 0), size), f.x);
+    let bottom = mix(fetch(base + vec2<i32>(0, 1), size), fetch(base + vec2<i32>(1, 1), size), f.x);
+    return mix(top, bottom, f.y);
+}

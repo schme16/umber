@@ -48,6 +48,7 @@
   mips), and tiled undo snapshots
 - `src/decal.rs`: decals: the built-in pictures, where a placed decal sits on the surface, its
   own straight-down view for painting, and its handles on screen
+- `src/remodel.rs`: Update model: matching a new version of the model to the old, texel by texel
 - `src/history.rs`: undo and redo (whole-stack snapshots for layer edits, tiles for pixels)
 - `scripts/capture.sh`: screenshots and videos on a hidden Xvfb display (see docs/TESTING.md)
 
@@ -323,6 +324,17 @@ with the pen, see it lit, export to Godot.
   too (as it now does for Size and Turn). A starter as it comes still saves as just its name.
   Smart material parts keep what they were filled with, so their Steel, Paint and Grime can be
   aged and worn as well.
+- **Update the model and keep the paint.** Done 2026-11-23. **Update model…** (the arrow beside
+  Open in the top bar, or the palette) brings in a changed version of the model, such as a new
+  bevel or UVs moved in Blender, and keeps every layer and mask. Every texel of the new UV
+  layout finds the nearest point of the old surface that faces the same way and fetches its
+  paint from there, so paint follows even where the seams moved (Unwrap's corner-by-corner
+  transfer would smear across them). The back of a thin plate is never taken for its front.
+  Each material carries on from the one of the same name, or the one most of its surface lies
+  on; a part that's all new starts with an empty paint layer, and the message says how much
+  of the model the paint followed onto and which materials came or went. Mesh maps that were
+  baked bake again by themselves. One undo step puts the old model and its sets back. The
+  matching runs on a worker: 130,000 triangles at 4K in 0.8 s, 2K in 0.3 s.
 
 ## Later milestones
 

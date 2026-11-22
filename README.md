@@ -25,6 +25,7 @@ Linux only for now. You need a Vulkan driver.
 | Zoom | Scroll | |
 | Frame the model | | F |
 | Open a model (glTF, OBJ, FBX, STL, PLY) | Drop a file on the window | Ctrl+O |
+| Bring in a changed version of the model and keep the paint | **Update model…** (the arrow beside Open, or the palette): every layer and mask follows, and mesh maps bake again | |
 | Tools | Tool rail on the left | B E S G C D W I |
 | Paint | Left drag with Brush or Eraser | |
 | Select part of the model | Select tool: drag a rectangle or ellipse, click with the wand, or paint with quick select. Shift adds, Ctrl takes away; painting stays inside | W, Ctrl+A, Ctrl+D, Ctrl+Shift+I |

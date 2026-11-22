@@ -13,6 +13,7 @@ use crate::selection::Shape;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     Open,
+    UpdateModel,
     Save,
     SaveAs,
     Export,
@@ -302,6 +303,7 @@ pub const LEVELS: [f32; 3] = [0.0, 0.5, 1.0];
 pub const COMMANDS: &[Command] = &[
     // File
     c(Cmd::Open, "Open…", G::File, &[ctrl(Key::O)], "load import model project file fbx gltf glb obj stl ply scan mesh", "Open a model (glTF, OBJ, FBX, STL, PLY) or an .umber project"),
+    c(Cmd::UpdateModel, "Update model…", G::File, &[], "new version changed modified reimport re-import reload refresh replace swap model mesh blender bevel uvs keep paint transfer rebake", "Bring in a changed version of the model (a new bevel, UVs moved in Blender) and keep the paint: every layer and mask carries over, and the mesh maps bake again"),
     c(Cmd::Save, "Save", G::File, &[ctrl(Key::S)], "keep store write project umber", "Save the model, every layer and your settings to one .umber file"),
     c(Cmd::SaveAs, "Save as…", G::File, &[ctrl_shift(Key::S)], "copy rename new project umber", "Save to a new .umber file, and keep working on that one"),
     c(Cmd::Export, "Export to Godot", G::File, &[ctrl(Key::E)], "glb gltf textures maps output engine game send write", "Write a scene to drop into a Godot level, with the model, its materials and their maps"),
@@ -732,6 +734,9 @@ mod tests {
         ("save as", Cmd::SaveAs),
         ("open fbx", Cmd::Open),
         ("load a model", Cmd::Open),
+        ("reimport the model", Cmd::UpdateModel),
+        ("changed the model in blender", Cmd::UpdateModel),
+        ("keep paint new version", Cmd::UpdateModel),
         ("export", Cmd::Export),
         ("exprot", Cmd::Export),
         ("send to godot", Cmd::Export),

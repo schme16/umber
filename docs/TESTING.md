@@ -58,6 +58,14 @@ python3 scripts/make-highpoly-test.py target/models
 UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/highpoly.sh
 ```
 
+Update model takes `UMBER_UPDATE_MODEL_FILE`. `make-remodel-test.py` writes a plain box and a
+version with bevelled edges and its UVs laid out from scratch:
+
+```bash
+python3 scripts/make-remodel-test.py target/models
+UMBER_UPDATE_MODEL_FILE=$PWD/target/models/crate-v2.obj BIN=target/release/umber scripts/capture.sh scripts/captures/update-model.sh target/models/crate.obj
+```
+
 Add images as layers takes `UMBER_IMPORT_FILES` (paths joined with `:`):
 
 ```bash

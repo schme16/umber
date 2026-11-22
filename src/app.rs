@@ -22,6 +22,7 @@ use crate::udim;
 use crate::decal_library;
 use crate::bake;
 use crate::highpoly::{self, HighPoly};
+use crate::remodel;
 use crate::export;
 use crate::fbx;
 use crate::maps;
@@ -572,6 +573,26 @@ impl Opening {
             Some(up) => 0.8 + 0.2 * up.fraction(),
             None => 0.8 * self.progress.load(Ordering::Relaxed) as f32 / 1000.0,
         }
+    }
+}
+
+/// A new version of the model being read and matched to the old one on a worker.
+struct Remodeling {
+    path: PathBuf,
+    /// The work and the model it was started for: either changing lets the result go.
+    document: u64,
+    generation: u64,
+    /// Bands of texels matched so far, out of `total` (0 while the model is still being read).
+    progress: Arc<AtomicU32>,
+    total: Arc<AtomicU32>,
+    result: mpsc::Receiver<Result<remodel::Remodeled, String>>,
+    started: std::time::Instant,
+}
+
+impl Remodeling {
+    fn fraction(&self) -> f32 {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 { 0.0 } else { (self.progress.load(Ordering::Relaxed) as f32 / total as f32).min(1.0) }
     }
 }
 
@@ -1216,6 +1237,7 @@ pub struct UmberApp {
     document: u64,
     save_job: Option<SaveJob>,
     opening: Option<Opening>,
+    remodeling: Option<Remodeling>,
     /// An HDR panorama being decoded on a worker, and whether to light with it once it's in.
     env_loading: Option<(PathBuf, bool, mpsc::Receiver<Result<image::Rgba32FImage, String>>)>,
     /// Unsaved work is copied here now and then, for the welcome card to offer after a crash.
@@ -1509,6 +1531,7 @@ impl UmberApp {
             document: 0,
             save_job: None,
             opening: None,
+            remodeling: None,
             env_loading: None,
             recovery_path: None,
             recovery_state: None,
@@ -3251,6 +3274,9 @@ impl UmberApp {
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
             Cmd::Bake | Cmd::MarkSeams if model.is_none() => no_model(),
+            Cmd::UpdateModel if model.is_none() => Some("Open the model or project to update first".into()),
+            Cmd::UpdateModel if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: the paint is found again through its UVs".into()),
+            Cmd::UpdateModel if self.remodeling.is_some() => Some("Already updating the model".into()),
             Cmd::FillNewLayer | Cmd::ImportImages if model.is_none() => no_model(),
             Cmd::FillNewLayer if self.brush.texture.is_none() => Some("Pick a material or texture for the brush first (the colour circles)".into()),
             Cmd::Bake if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: bakes are laid out in the UVs".into()),
@@ -3420,6 +3446,7 @@ impl UmberApp {
         }
         match cmd {
             Cmd::Open => self.open_dialog(),
+            Cmd::UpdateModel => self.update_model_dialog(),
             Cmd::Save => {
                 self.save(false);
             }
@@ -3843,16 +3870,18 @@ impl UmberApp {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(mesh) = self.mesh.as_mut() else { return };
+        let tris = mesh.triangle_count();
         let applied = self.history.undo(&mut self.sets, mesh, &self.rs.device, &self.rs.queue);
-        self.after_history(applied);
+        self.after_history(applied, tris);
     }
 
     fn redo(&mut self) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(mesh) = self.mesh.as_mut() else { return };
+        let tris = mesh.triangle_count();
         let applied = self.history.redo(&mut self.sets, mesh, &self.rs.device, &self.rs.queue);
-        self.after_history(applied);
+        self.after_history(applied, tris);
     }
 
     /// "Brush on Rust", "Fill on the mask of Rust": a paint step's name in the history list.
@@ -3865,9 +3894,15 @@ impl UmberApp {
         }
     }
 
-    fn after_history(&mut self, applied: Option<Applied>) {
+    /// `tris`: how many triangles the model had before the step.
+    fn after_history(&mut self, applied: Option<Applied>, tris: usize) {
         match applied {
             Some(Applied { mesh: true, same_shape, by_hand, keeps_vertices, .. }) => {
+                // Back to (or forward to) another version of the model.
+                if self.mesh.as_ref().is_some_and(|m| m.triangle_count() != tris) {
+                    self.forget_triangle_picks();
+                    self.uv_trouble = self.mesh.as_ref().and_then(uv_trouble);
+                }
                 self.keep_pins(keeps_vertices);
                 self.mesh_to_gpu(same_shape, by_hand)
             }
@@ -3904,6 +3939,13 @@ impl UmberApp {
             let name = ui.label(egui::RichText::new(self.work_name()).color(pal().text_2));
             if let Some(path) = &self.project_path {
                 name.on_hover_text(home_relative(path));
+            }
+            if let Some(job) = &self.remodeling {
+                let file = job.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let f = job.fraction();
+                let text = if f > 0.0 { format!("Updating to {file} {}", pct(f)) } else { format!("Updating to {file}…") };
+                ui.spinner();
+                ui.label(egui::RichText::new(text).color(pal().text_3)).on_hover_text("Matching the new version to the old one, so the paint can follow. Keep working meanwhile");
             }
             if let Some(job) = &self.save_job {
                 let f = job.done.load(Ordering::Relaxed) as f32 / job.steps.max(1) as f32;
@@ -3988,8 +4030,31 @@ impl UmberApp {
             if let Some(cmd) = chosen {
                 self.run(cmd);
             }
+            // With a model open, Open has an arrow beside it too, for a new version of the model.
+            let mut chosen = None;
+            if self.mesh.is_some() {
+                let more = open_menu_arrow(ui);
+                egui::Popup::menu(&more).show(|ui| {
+                    if menu_item(ui, "Open…", &format!("A model or project · {}", commands::key_label(Cmd::Open).unwrap_or_default())).clicked() {
+                        chosen = Some(Cmd::Open);
+                    }
+                    let update = menu_item(ui, "Update model…", "A new version, keeping the paint");
+                    if update.clicked() {
+                        chosen = Some(Cmd::UpdateModel);
+                    }
+                    if let Some(why) = self.unavailable(Cmd::UpdateModel) {
+                        update.on_hover_text(why);
+                    }
+                });
+            }
+            let spacing = if self.mesh.is_some() { 0.0 } else { ui.spacing().item_spacing.x };
+            let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, spacing);
             if widgets::icon_button(ui, icons::FOLDER_OPEN, false, 36.0, &format!("Open a model or project ({})", commands::key_label(Cmd::Open).unwrap_or_default())).clicked() {
-                self.open_dialog();
+                chosen = Some(Cmd::Open);
+            }
+            ui.spacing_mut().item_spacing.x = gap;
+            if let Some(cmd) = chosen {
+                self.run(cmd);
             }
             widgets::vdivider(ui, 18.0);
             let search = format!("Search commands ({})\nType what you want to do; every command is there", commands::key_label(Cmd::Palette).unwrap_or_default());
@@ -7896,6 +7961,189 @@ impl UmberApp {
         for then in b.then {
             then(self);
         }
+    }
+
+    // ---------------------------------------------------------------- update the model
+
+    /// Ask for a changed version of the model (a new bevel, UVs moved in Blender), then read
+    /// it and match it to this one on a worker; [`Self::poll_remodeling`] puts it in with the
+    /// paint carried over.
+    fn update_model_dialog(&mut self) {
+        if let Some(why) = self.unavailable(Cmd::UpdateModel) {
+            self.toast = Some((why, self.now));
+            return;
+        }
+        let start = self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)).or_else(|| self.start_folder());
+        let mut dialog = self.dialog().set_title("Update to which version of the model?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        // Captures preset the file, since the dialog would open on the real desktop.
+        let path = std::env::var_os("UMBER_UPDATE_MODEL_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
+        if let Some(path) = path {
+            self.start_remodel(path);
+        }
+    }
+
+    fn start_remodel(&mut self, path: PathBuf) {
+        let Some(old) = self.mesh.clone() else { return };
+        let sizes: Vec<u32> = self.sets.iter().map(|s| s.size).collect();
+        let (progress, total) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        let (p, done, all) = (path.clone(), progress.clone(), total.clone());
+        let spawned = std::thread::Builder::new().name("update model".into()).spawn(move || {
+            let started = std::time::Instant::now();
+            let result = mesh::load(&p).map_err(|e| format!("{e:#}")).and_then(|new| {
+                if !new.has_uvs {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    return Err(format!("{name} has no UVs, so the paint has nowhere to go. Unwrap it in Blender first, or open it on its own and use Auto."));
+                }
+                let tris = new.triangle_count();
+                let r = remodel::remodel(&old, new, &sizes, &done, &all);
+                log::info!("matched {} ({tris} triangles) to the old model in {:.2}s", p.display(), started.elapsed().as_secs_f32());
+                Ok(r)
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        if let Err(e) = spawned {
+            self.toast = Some((format!("Couldn't start updating the model: {e}"), self.now));
+            return;
+        }
+        self.remodeling = Some(Remodeling {
+            path,
+            document: self.document,
+            generation: self.mesh_generation,
+            progress,
+            total,
+            result: rx,
+            started: std::time::Instant::now(),
+        });
+    }
+
+    /// Put the new version of the model in once its worker has matched it.
+    fn poll_remodeling(&mut self) {
+        let Some(job) = &self.remodeling else { return };
+        if job.document != self.document {
+            self.remodeling = None;
+            return;
+        }
+        let result = match job.result.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("the update stopped part way".into()),
+        };
+        let Some(job) = self.remodeling.take() else { return };
+        if job.generation != self.mesh_generation {
+            self.toast = Some(("The UVs changed while the new version was being matched, so it wasn't put in. Update the model again to bring it in.".into(), self.now));
+            return;
+        }
+        match result {
+            Ok(done) => self.apply_remodel(&job.path, done, job.started),
+            Err(e) => {
+                log::error!("{e}");
+                self.toast = Some((format!("Couldn't update the model: {e}"), self.now));
+            }
+        }
+    }
+
+    /// Swap the model for its new version: each material's stack carries on, every layer's
+    /// paint and mask fetched texel by texel from where it was, in one undo step. Mesh maps
+    /// that were baked are baked again.
+    fn apply_remodel(&mut self, path: &Path, done: remodel::Remodeled, started: std::time::Instant) {
+        if self.decal.is_some() {
+            self.set_down_decal();
+        }
+        self.end_stroke();
+        self.history.record_stack_changes(&mut self.sets);
+        let Some(old_name) = self.mesh.as_ref().map(|m| m.name.clone()) else { return };
+        let mut mesh = done.mesh;
+        // It's the same model, so it keeps its name (and with it the names of exported files).
+        mesh.name = old_name;
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let (mut covered, mut found) = (0usize, 0usize);
+        let mut fresh = Vec::new();
+        let mut sets = Vec::with_capacity(mesh.materials.len());
+        for (material, lookup) in mesh.materials.iter().zip(&done.lookups) {
+            if let Some((l, src)) = lookup.as_ref().and_then(|l| Some((l, self.sets.get(l.source)?))) {
+                let layers = self.compositor.transfer_by_lookup(device, queue, src, l);
+                let mut set = self.compositor.set_with(device, material.name.clone(), layers, src.selected, l.size);
+                set.baked_ao = src.baked_ao;
+                if let Some(n) = self.export_sizes.get(&src.name).copied() {
+                    self.export_sizes.entry(material.name.clone()).or_insert(n);
+                }
+                covered += l.covered;
+                found += l.found;
+                sets.push(set);
+                continue;
+            }
+            // Nothing of the old model under it: a part that's all new, set up as opening does.
+            fresh.push(material.name.clone());
+            let mut set = self.compositor.new_set(device, queue, material, texset::size());
+            if !set.layers.iter().any(|l| l.kind == LayerKind::Paint) {
+                set.layers.push(Layer::paint(device, "Paint layer 1", set.size));
+                set.selected = set.layers.len() - 1;
+                set.committed = set.layers.clone();
+            }
+            sets.push(set);
+        }
+        let used: Vec<usize> = done.lookups.iter().flatten().map(|l| l.source).collect();
+        let dropped: Vec<String> = self.sets.iter().enumerate().filter(|(i, _)| !used.contains(i)).map(|(_, s)| s.name.clone()).collect();
+        let rebake = self.sets.iter().any(|s| s.bakes.is_some()) || self.high_poly.is_some();
+        let old_sets = std::mem::replace(&mut self.sets, sets);
+        let Some(old) = self.mesh.replace(mesh) else { return };
+        self.uv_trouble = self.mesh.as_ref().and_then(uv_trouble);
+        self.forget_triangle_picks();
+        // The whole list of sets swaps back on undo, since the materials may not line up.
+        self.history.push_as("Updated the model", Change::Mesh { mesh: Box::new(old), stacks: Vec::new(), by_hand: false, tail: old_sets });
+        self.keep_pins(false);
+        self.mesh_to_gpu(false, false);
+        self.model_path = Some(path.to_owned());
+        log::info!("updated the model to {} in {:.2}s, {found} of {covered} texels found paint", path.display(), started.elapsed().as_secs_f32());
+
+        let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let share = if covered == 0 { 1.0 } else { found as f32 / covered as f32 };
+        let mut text = if share >= 0.995 {
+            format!("Updated to {file}: the paint followed onto all of it.")
+        } else {
+            format!("Updated to {file}: the paint followed onto {} of it. The rest is new, or moved too far to match, so it's left for you to paint.", pct(share))
+        };
+        match fresh.len() {
+            0 => {}
+            1 => text += &format!(" {} is new: it starts with an empty paint layer.", fresh[0]),
+            _ => text += &format!(" {} are new: each starts with an empty paint layer.", fresh.join(", ")),
+        }
+        match dropped.len() {
+            0 => {}
+            1 => text += &format!(" {} isn't in the new version, so its paint isn't either.", dropped[0]),
+            _ => text += &format!(" {} aren't in the new version, so their paint isn't either.", dropped.join(", ")),
+        }
+        text += " Ctrl+Z puts the old model back.";
+        if rebake {
+            self.toast = Some((format!("{text} Baking the mesh maps again…"), self.now));
+            self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
+                app.toast = Some((format!("{text} The mesh maps are baked again."), app.now));
+            })));
+        } else {
+            self.toast = Some((text, self.now));
+        }
+    }
+
+    /// Let go of anything kept by triangle number, after the model's triangles changed.
+    fn forget_triangle_picks(&mut self) {
+        self.pinned.clear();
+        self.picked_islands.clear();
+        self.picked_first = None;
+        self.uv_picked.clear();
+        self.uv_drag = None;
+        self.uv_box = None;
+        self.restack.clear();
+        self.unstacking.clear();
+        self.active_set = self.active_set.min(self.sets.len().saturating_sub(1));
     }
 
     /// Ask for a high-poly model, then read it on a worker thread and bake from it.
@@ -13228,6 +13476,7 @@ impl eframe::App for UmberApp {
         self.poll_maps(&ctx);
         self.poll_saves(&ctx);
         self.poll_opening();
+        self.poll_remodeling();
         self.poll_environment();
         self.sync_brush_tip();
         self.pen.feed_touches(&ctx);
@@ -13585,6 +13834,17 @@ fn save_menu_arrow(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::CHEVRON_DOWN, theme::icon_font(13.0), fg);
     resp.on_hover_text(format!("Save as… ({})", commands::key_label(Cmd::SaveAs).unwrap_or_default()))
+}
+
+fn open_menu_arrow(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 36.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), pal().raised);
+    }
+    let fg = if hovered { pal().text } else { pal().icon };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::CHEVRON_DOWN, theme::icon_font(13.0), fg);
+    resp.on_hover_text("Open, or update the model to a new version and keep the paint")
 }
 
 fn menu_item(ui: &mut egui::Ui, title: &str, detail: &str) -> egui::Response {

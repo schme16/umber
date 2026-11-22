@@ -189,6 +189,8 @@ pub(crate) struct Bvh {
     tris: Vec<[Vec3; 3]>,
     /// Each of those triangles' number in the mesh.
     ids: Vec<u32>,
+    /// And the other way: where each of the mesh's triangles sits in the tree's order.
+    slots: Vec<u32>,
 }
 
 const LEAF: usize = 4;
@@ -233,7 +235,11 @@ impl Bvh {
             todo.push(left as usize + 1);
         }
         let tris = ids.iter().map(|&i| corners[i as usize]).collect();
-        Self { nodes, tris, ids }
+        let mut slots = vec![0u32; ids.len()];
+        for (slot, &i) in ids.iter().enumerate() {
+            slots[i as usize] = slot as u32;
+        }
+        Self { nodes, tris, ids, slots }
     }
 
     /// The nearest triangle the ray meets between 0 and `tmax`, either side counted: its
@@ -298,6 +304,109 @@ impl Bvh {
         }
         best
     }
+
+    /// The nearest point to `p` on any triangle facing the way `facing` does (a face turned
+    /// more than 90 degrees from it is passed over, so the back of a thin plate is never taken
+    /// for its front), no further off than `reach`: the triangle's number in the mesh, the
+    /// distance and the barycentric u and v. `hint` is a triangle to measure first, such as the
+    /// last texel's, which makes most searches start with a tight bound.
+    pub(crate) fn closest(&self, p: Vec3, facing: Vec3, reach: f32, hint: Option<u32>) -> Option<(u32, f32, f32, f32)> {
+        let mut best: Option<(u32, f32, f32, f32)> = None;
+        let mut far2 = reach * reach;
+        let consider = |slot: usize, far2: &mut f32, best: &mut Option<(u32, f32, f32, f32)>| {
+            let [a, b, c] = self.tris[slot];
+            if (b - a).cross(c - a).dot(facing) <= 0.0 {
+                return;
+            }
+            let (q, u, v) = closest_on_triangle(p, a, b, c);
+            let d2 = (q - p).length_squared();
+            if d2 < *far2 {
+                *far2 = d2;
+                *best = Some((self.ids[slot], d2, u, v));
+            }
+        };
+        if let Some(slot) = hint.and_then(|h| self.slot_of(h)) {
+            consider(slot, &mut far2, &mut best);
+            // A touch more, so a neighbour exactly as near still wins on its own merits.
+            far2 *= 1.0001;
+        }
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let node = &self.nodes[stack[top] as usize];
+            if box_distance2(node, p) > far2 {
+                continue;
+            }
+            if node.count == 0 {
+                let (a, b) = (node.start, node.start + 1);
+                let (da, db) = (box_distance2(&self.nodes[a as usize], p), box_distance2(&self.nodes[b as usize], p));
+                let (first, second, df, ds) = if da <= db { (a, b, da, db) } else { (b, a, db, da) };
+                if ds <= far2 && top < 64 {
+                    stack[top] = second;
+                    top += 1;
+                }
+                if df <= far2 && top < 64 {
+                    stack[top] = first;
+                    top += 1;
+                }
+            } else {
+                for slot in node.start as usize..(node.start + node.count) as usize {
+                    consider(slot, &mut far2, &mut best);
+                }
+            }
+        }
+        best.map(|(t, d2, u, v)| (t, d2.sqrt(), u, v))
+    }
+
+    /// Where triangle `tri` of the mesh sits in the tree's order.
+    fn slot_of(&self, tri: u32) -> Option<usize> {
+        self.slots.get(tri as usize).map(|&s| s as usize)
+    }
+}
+
+/// How far `p` is from the node's box, squared (0 inside it).
+fn box_distance2(n: &Node, p: Vec3) -> f32 {
+    let d = (n.lo - p).max(p - n.hi).max(Vec3::ZERO);
+    d.length_squared()
+}
+
+/// The nearest point to `p` on the triangle a, b, c, with its barycentric u (towards b) and v
+/// (towards c). Ericson's region test, from Real-Time Collision Detection.
+pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32) {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, 0.0, 0.0);
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, 1.0, 0.0);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let u = d1 / (d1 - d3);
+        return (a + ab * u, u, 0.0);
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, 0.0, 1.0);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let v = d2 / (d2 - d6);
+        return (a + ac * v, 0.0, v);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, 1.0 - w, w);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let (u, v) = (vb * denom, vc * denom);
+    (a + ab * u + ac * v, u, v)
 }
 
 /// Where the ray enters the node's box, or infinity if it misses.

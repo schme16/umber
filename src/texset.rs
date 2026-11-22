@@ -1029,6 +1029,8 @@ pub struct Compositor {
     jump: wgpu::ComputePipeline,
     /// Paint transfer to new UVs: 8-bit targets, float, then masks.
     transfer: [wgpu::RenderPipeline; 3],
+    /// The same, texel by texel through a lookup, for a new version of the model.
+    transfer_lookup: [wgpu::RenderPipeline; 3],
 }
 
 impl Compositor {
@@ -1148,6 +1150,25 @@ impl Compositor {
             })
         });
 
+        let transfer_lookup = [COLOR_FORMAT, MAT_FORMAT, MASK_FORMAT].map(|format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("paint transfer by lookup"),
+                layout: None,
+                vertex: wgpu::VertexState { module: &transfer_module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &transfer_module,
+                    entry_point: Some("fs_lookup"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+
         let resolve_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("resolve params"),
             size: 16,
@@ -1189,6 +1210,7 @@ impl Compositor {
             islands,
             jump,
             transfer,
+            transfer_lookup,
         }
     }
 
@@ -1440,7 +1462,7 @@ impl Compositor {
         ranges: &[std::ops::Range<u32>],
     ) -> Vec<Layer> {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("paint transfer") });
-        let mut copy = |src: &wgpu::Texture, dst: &wgpu::Texture| {
+        let copy = |src: &wgpu::Texture, dst: &wgpu::Texture| {
             let pipeline = &self.transfer[match src.format() {
                 MAT_FORMAT => 1,
                 MASK_FORMAT => 2,
@@ -1474,26 +1496,91 @@ impl Compositor {
                 pass.draw_indexed(r.clone(), 0, 0..1);
             }
         };
-        let moved = set
-            .layers
+        let moved = Self::move_layers(device, set, set.size, copy);
+        queue.submit([enc.finish()]);
+        moved
+    }
+
+    /// The set's stack with every paint layer's pixels and every mask copied by `copy`
+    /// (source, target) into new textures of `size`. Fill layers carry over as they are.
+    fn move_layers(device: &wgpu::Device, set: &TextureSet, size: u32, mut copy: impl FnMut(&wgpu::Texture, &wgpu::Texture)) -> Vec<Layer> {
+        set.layers
             .iter()
             .map(|layer| {
                 let mut out = layer.clone();
                 if let Some(src) = &layer.pixels {
-                    let dst = src.like(device, set.size);
+                    let dst = src.like(device, size);
                     for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                         copy(s, d);
                     }
                     out.pixels = Some(Rc::new(dst));
                 }
                 if let Some(src) = &layer.mask {
-                    let texture = layer_texture(device, "layer mask", MASK_FORMAT, set.size);
+                    let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
                     copy(&src.texture, &texture);
                     out.mask = Some(Rc::new(Mask { view: texture.create_view(&Default::default()), texture }));
                 }
                 out
             })
-            .collect();
+            .collect()
+    }
+
+    /// The set's stack moved onto a new version of the model: every texel of every paint layer
+    /// and mask fetches its paint from the old UV `lookup` gives it ([`crate::remodel`]), at
+    /// the lookup's size, which is the set's own. Texels with nowhere to fetch from are left
+    /// clear. The old textures are untouched, for undo.
+    pub fn transfer_by_lookup(&self, device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, lookup: &crate::remodel::Lookup) -> Vec<Layer> {
+        let size = lookup.size;
+        let table = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("paint lookup"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            table.as_image_copy(),
+            bytemuck::cast_slice(&lookup.texels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        let table_view = table.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("paint transfer by lookup") });
+        let copy = |src: &wgpu::Texture, dst: &wgpu::Texture| {
+            let pipeline = &self.transfer_lookup[match src.format() {
+                MAT_FORMAT => 1,
+                MASK_FORMAT => 2,
+                _ => 0,
+            }];
+            let src_view = src.create_view(&Default::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("transfer by lookup"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: view(&src_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: view(set.padding.as_ref().unwrap_or(&self.no_padding)) },
+                    wgpu::BindGroupEntry { binding: 2, resource: view(&table_view) },
+                ],
+            });
+            let dst_view = dst.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("paint transfer by lookup"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        };
+        let moved = Self::move_layers(device, set, size, copy);
         queue.submit([enc.finish()]);
         moved
     }
@@ -2488,6 +2575,33 @@ pub(crate) mod tests {
         // The old layer still holds the old layout, for undo.
         let old = &layer.pixels.as_ref().unwrap().color;
         assert_eq!(read_texel(&device, &queue, old, size() / 4, size() / 2, 4), vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn transfer_by_lookup_fetches_each_texel_from_its_old_uv() {
+        let (device, queue) = gpu();
+        let comp = Compositor::new(&device, &queue);
+        let n = size();
+        // Red on the left half, nothing on the right.
+        let layer = Layer::paint(&device, "p", n);
+        let half: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0; 4] }).collect();
+        write_full(&queue, &layer.pixels.as_ref().unwrap().color, &half, 4);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        set.layers = vec![layer.clone()];
+        // The right half's texels fetch from the left half; the left half fetches nothing.
+        let texels: Vec<u32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = (i % n, i / n);
+                if x < n / 2 { crate::remodel::NONE } else { crate::remodel::encode(glam::Vec2::new((x - n / 2) as f32 + 0.5, y as f32 + 0.5) / n as f32) }
+            })
+            .collect();
+        let lookup = crate::remodel::Lookup { source: 0, size: n, texels, covered: 0, found: 0 };
+        let moved = comp.transfer_by_lookup(&device, &queue, &set, &lookup);
+        let color = &moved[0].pixels.as_ref().unwrap().color;
+        assert_eq!(read_texel(&device, &queue, color, n * 3 / 4, n / 2, 4), vec![255, 0, 0, 255]);
+        assert_eq!(read_texel(&device, &queue, color, n / 4, n / 2, 4), vec![0; 4], "nothing to fetch stays clear");
+        let old = &layer.pixels.as_ref().unwrap().color;
+        assert_eq!(read_texel(&device, &queue, old, n / 4, n / 2, 4), vec![255, 0, 0, 255], "the old layer is untouched, for undo");
     }
 
     #[test]
