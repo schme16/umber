@@ -157,6 +157,8 @@ pub enum Overlay {
     Alone = 2,
     /// A heat map over the model: blue where the value is low, through green and yellow to red.
     Heat = 3,
+    /// UV islands lit up: brass over the picked ones, paler over the one under the pen.
+    Islands = 4,
 }
 
 struct GpuMesh {
@@ -210,6 +212,8 @@ pub struct ViewportRenderer {
     targets: Option<Targets>,
     /// The unlit picture clone and smudge paint from (see [`ViewportRenderer::render_source`]).
     source_targets: Option<Targets>,
+    /// The second half of the view when the model and its layout are side by side.
+    side_targets: Option<Targets>,
     /// Drawing the source: clear to nothing and leave the selection off.
     source_pass: bool,
     /// A clear texel, bound where no mask is shown.
@@ -514,7 +518,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -984,6 +988,15 @@ impl ViewportRenderer {
         self.source_pass = false;
         std::mem::swap(&mut self.targets, &mut self.source_targets);
         self.source_targets.as_ref().expect("just drawn").display.clone()
+    }
+
+    /// Like [`Self::render`], into a second picture of its own, for the half of a
+    /// side-by-side view that isn't being worked in.
+    pub fn render_side(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams) -> egui::TextureId {
+        std::mem::swap(&mut self.targets, &mut self.side_targets);
+        let id = self.render(rs, size, p);
+        std::mem::swap(&mut self.targets, &mut self.side_targets);
+        id
     }
 
     /// The UV and texture set under every pixel of a `size` view, row by row: `None` where

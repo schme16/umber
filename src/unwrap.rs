@@ -715,6 +715,38 @@ pub fn health(mesh: &Mesh, material: usize) -> Health {
     }
 }
 
+/// The triangles given, each filled with its value, as an RGBA map `size` texels square over
+/// the layout (only red counts): for lighting up islands on the model.
+pub fn triangle_map(mesh: &Mesh, tris: &[(usize, u8)], size: u32) -> Vec<u8> {
+    let n = size as usize;
+    let mut out = vec![0u8; n * n * 4];
+    for &(tri, v) in tris {
+        let idx = &mesh.indices[tri * 3..tri * 3 + 3];
+        let t = [0, 1, 2].map(|k| Vec2::from(mesh.vertices[idx[k] as usize].uv) * size as f32);
+        let den = (t[1] - t[0]).perp_dot(t[2] - t[0]);
+        if den.abs() < 1e-9 {
+            continue;
+        }
+        let lo = t[0].min(t[1]).min(t[2]).floor() - 1.0;
+        let hi = t[0].max(t[1]).max(t[2]).ceil() + 1.0;
+        let len = [(t[2] - t[1]).length(), (t[0] - t[2]).length(), (t[1] - t[0]).length()];
+        for y in (lo.y.max(0.0) as usize)..(hi.y.min(size as f32).max(0.0) as usize) {
+            for x in (lo.x.max(0.0) as usize)..(hi.x.min(size as f32).max(0.0) as usize) {
+                let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                // Inside, or within a texel of an edge, so neighbours meet without a gap.
+                let w = [(t[1] - c).perp_dot(t[2] - c), (t[2] - c).perp_dot(t[0] - c), (t[0] - c).perp_dot(t[1] - c)].map(|a| a / den);
+                if (0..3).all(|k| w[k] * den.abs() / len[k].max(1e-6) > -1.0) {
+                    let o = (y * n + x) * 4;
+                    if v > out[o] {
+                        out[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Long axis over short axis of the ellipse a circle on the surface becomes in UV space.
 /// Each triangle's stretch drawn into its place in the UV square, `size` across: red is
 /// 0 (none) to 255 (2.5 to 1 or worse), alpha 255 where a triangle is, a texel either side of

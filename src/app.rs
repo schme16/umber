@@ -600,6 +600,25 @@ enum IslandOp {
     Pin,
 }
 
+/// One half of the view when the model and its layout are side by side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pane {
+    Model,
+    Layout,
+}
+
+/// The model and its UV layout side by side. The half under the pen is the one worked in;
+/// the other is drawn as it stands.
+struct Split {
+    /// Where the layout half's texture sits and how big, as [`UmberApp::flat`] keeps it, from
+    /// that half's top-left; none until it's first fitted.
+    layout: Option<(Vec2, f32)>,
+    /// How wide the layout half was last frame, so the texture stays put in what shows of it
+    /// when the line between the halves moves.
+    layout_width: f32,
+    active: Pane,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SeamWay {
     Edges,
@@ -938,6 +957,19 @@ pub struct UmberApp {
     /// The texture laid flat in the viewport instead of the model: where its top-left corner
     /// sits (points from the viewport's), and how many points across it is.
     flat: Option<(Vec2, f32)>,
+    /// The model and its layout side by side, when they are.
+    split: Option<Split>,
+    /// The whole viewport, where `view` is the half worked in when the view is split.
+    view_full: Rect,
+    /// The island under the pen in the UV workspace, lit up on the model and the layout alike,
+    /// and where the pen was when it was found.
+    hover_island: Option<u32>,
+    island_hover_at: Option<Pos2>,
+    /// The line between the model and the layout is being dragged.
+    split_dragging: bool,
+    /// The picked and hovered islands as a texture-space map, for lighting them up on the
+    /// model: made again when the pick, the hover or the layout changes.
+    island_tint: Option<((u64, usize, Vec<u32>, Option<u32>), Rc<Mask>)>,
     /// The floor under the model: centre, radius, and the mesh it was worked out for.
     floor: (Vec3, f32, u64),
     exposure: f32,
@@ -1202,6 +1234,12 @@ impl UmberApp {
             island_outline: None,
             pinned: Default::default(),
             flat: None,
+            split: tips.side_by_side().then_some(Split { layout: None, layout_width: 0.0, active: Pane::Model }),
+            view_full: Rect::NOTHING,
+            hover_island: None,
+            island_hover_at: None,
+            split_dragging: false,
+            island_tint: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
             model_path: None,
@@ -2738,9 +2776,9 @@ impl UmberApp {
             Cmd::MaskFromSelection if layer.is_none() => Some("Select a layer first".into()),
             Cmd::Copy | Cmd::Cut | Cmd::Paste if model.is_none() => no_model(),
             Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::Tool(Tool::Decal) if self.flat.is_some() => Some("Works on the model: stand it back up first (Texture view off)".into()),
-            Cmd::FlatView if model.is_none() => no_model(),
+            Cmd::FlatView | Cmd::SideBySide if model.is_none() => no_model(),
             Cmd::TextureSize(_) | Cmd::MaterialSize(_) if model.is_none() => no_model(),
-            Cmd::FlatView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to lay the texture out. Unwrap makes them".into()),
+            Cmd::FlatView | Cmd::SideBySide if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to lay the texture out. Unwrap makes them".into()),
             Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
@@ -2779,7 +2817,8 @@ impl UmberApp {
             Cmd::SelectShape(shape) => self.tool == Tool::Select && self.brush.select_shape == shape,
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
-            Cmd::FlatView => self.flat.is_some(),
+            Cmd::FlatView => self.flat.is_some() && self.split.is_none(),
+            Cmd::SideBySide => self.split.is_some(),
             Cmd::MarkSeams => self.marking_seams && self.seam_way == SeamWay::Edges,
             Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
             Cmd::ArrangeIslands => self.arranging,
@@ -2903,7 +2942,7 @@ impl UmberApp {
                 if self.arranging {
                     self.workspace = Workspace::Uv;
                     self.marking_seams = false;
-                    if self.flat.is_none() {
+                    if self.flat.is_none() && self.split.is_none() {
                         self.toggle_flat();
                     }
                 }
@@ -2925,6 +2964,13 @@ impl UmberApp {
                 }
             }
             Cmd::FlatView => self.toggle_flat(),
+            Cmd::SideBySide => {
+                if self.split.take().is_none() {
+                    self.split = Some(Split { layout: None, layout_width: 0.0, active: Pane::Model });
+                }
+                self.flat = None;
+                self.tips.set_side_by_side(self.split.is_some());
+            }
             Cmd::TextureSize(i) => self.change_texture_size(texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::MaterialSize(i) => self.change_material_size(self.active_set, texset::SIZES[i as usize % texset::SIZES.len()]),
             Cmd::UiScale(i) => {
@@ -3570,9 +3616,194 @@ impl UmberApp {
 
     // ---------------------------------------------------------------- viewport
 
+    /// The viewport: the model, or its texture laid flat, or the two side by side.
     fn viewport(&mut self, ui: &mut egui::Ui) -> Rect {
-        let rect = ui.max_rect();
-        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let full = ui.max_rect();
+        self.view_full = full;
+        if self.split.is_none() {
+            let response = ui.allocate_rect(full, Sense::click_and_drag());
+            return self.viewport_pane(ui, full, response);
+        }
+        // The line between the halves: dragged, it follows the pen; double-clicked, it goes
+        // back to the middle.
+        // Each half keeps room to work in beside the tool rail and the side panel.
+        let cover = self.right_cover();
+        let (least, most) = (full.left() + 92.0 + 240.0, full.right() - cover - 240.0);
+        let at = full.left() + full.width() * self.tips.split_at().unwrap_or(0.5);
+        let x = if least < most { at.clamp(least, most) } else { full.center().x }.round();
+        let model = Rect::from_min_max(full.min, egui::pos2(x, full.bottom()));
+        let layout = Rect::from_min_max(egui::pos2(x, full.top()), full.max);
+        let (pos, down, pressed) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down(), i.pointer.any_pressed()));
+        // The half under the pen is worked in, unless something started in the other is still
+        // going: a stroke, a drag, a turn.
+        let busy = self.stroke.is_some()
+            || self.island_drag.is_some()
+            || self.nav.dragging
+            || self.seam_drag.is_some()
+            || self.seam_trace.is_some()
+            || self.marquee.is_some()
+            || self.split_dragging;
+        if (!down || pressed) && !busy
+            && let Some(p) = pos
+        {
+            let pane = if p.x < x { Pane::Model } else { Pane::Layout };
+            if let Some(split) = self.split.as_mut()
+                && split.active != pane
+            {
+                split.active = pane;
+                self.hover_island = None;
+            }
+        }
+        let Some(split) = self.split.as_mut() else { return full };
+        if let Some((offset, _)) = split.layout.as_mut()
+            && split.layout_width > 0.0
+        {
+            // The middle of what shows moves by half as much as the line does.
+            offset.x += (layout.width() - split.layout_width) * 0.5;
+        }
+        split.layout_width = layout.width();
+        let fitted = *split.layout.get_or_insert_with(|| {
+            // Fitted into what the side panel leaves showing.
+            let w = (layout.width() - cover).max(layout.width() * 0.5);
+            let across = (w.min(layout.height()) - 80.0).max(100.0);
+            (egui::vec2((w - across) * 0.5, (layout.height() - across) * 0.5), across)
+        });
+        let active = split.active;
+        // Both halves take part in hit-testing every frame, so the first tap in either lands.
+        let model_resp = ui.interact(model, egui::Id::unique("model half"), Sense::click_and_drag());
+        let layout_resp = ui.interact(layout, egui::Id::unique("layout half"), Sense::click_and_drag());
+        match active {
+            Pane::Model => {
+                self.flat = None;
+                self.viewport_pane(ui, model, model_resp);
+                self.side_pane(ui, layout, Some(fitted));
+            }
+            Pane::Layout => {
+                self.flat = Some(fitted);
+                self.viewport_pane(ui, layout, layout_resp);
+                if let (Some(split), Some(f)) = (self.split.as_mut(), self.flat) {
+                    split.layout = Some(f);
+                }
+                self.side_pane(ui, model, None);
+            }
+        }
+        self.split_line(ui, full, x);
+        full
+    }
+
+    /// How much of the viewport's right side a panel covers.
+    fn right_cover(&self) -> f32 {
+        if self.workspace != Workspace::Paint || !self.tips.panels_hidden() { 336.0 } else { 0.0 }
+    }
+
+    /// The line between the model and the layout, with a grip to drag it by.
+    fn split_line(&mut self, ui: &mut egui::Ui, full: Rect, x: f32) {
+        let hit = Rect::from_center_size(egui::pos2(x, full.center().y), egui::vec2(12.0, full.height()));
+        let resp = ui.interact(hit, egui::Id::unique("split line"), Sense::click_and_drag()).on_hover_text("Drag to resize. Double-click to put it back in the middle");
+        let live = resp.hovered() || resp.dragged();
+        if live {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        self.split_dragging = resp.dragged();
+        if resp.dragged()
+            && let Some(at) = resp.interact_pointer_pos()
+        {
+            self.tips.set_split_at(Some(((at.x - full.left()) / full.width().max(1.0)).clamp(0.1, 0.9)), false);
+        }
+        if resp.drag_stopped() {
+            let at = self.tips.split_at();
+            self.tips.set_split_at(at, true);
+        }
+        if resp.double_clicked() {
+            self.tips.set_split_at(None, true);
+        }
+        let p = ui.painter();
+        p.rect_filled(Rect::from_min_max(egui::pos2(x - 1.0, full.top()), egui::pos2(x + 1.0, full.bottom())), CornerRadius::ZERO, if live { pal().accent } else { pal().panel_line });
+        let grip = Rect::from_center_size(egui::pos2(x, full.center().y), egui::vec2(6.0, 40.0));
+        p.rect_filled(grip, CornerRadius::same(3), if live { pal().accent } else { pal().track });
+    }
+
+    /// The half of a split view that isn't being worked in, drawn as it stands: the model if
+    /// `flat` is none, else the texture laid flat there.
+    fn side_pane(&mut self, ui: &egui::Ui, rect: Rect, flat: Option<(Vec2, f32)>) {
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+        let worked_in = std::mem::replace(&mut self.flat, flat);
+        let drawing = std::time::Instant::now();
+        let params = self.frame_params(rect);
+        let tex = self.renderer.render_side(&self.rs, size, &params);
+        self.stats.cpu("Drawing the other half", drawing.elapsed());
+        ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+        self.uv_overlays(&ui.painter_at(rect), rect, None, false);
+        self.flat = worked_in;
+    }
+
+    /// What the renderer needs to draw `rect` as things stand.
+    fn frame_params(&mut self, rect: Rect) -> FrameParams {
+        let aspect = rect.width() / rect.height().max(1.0);
+        let islands = self.island_tint.is_some() && self.shows_islands();
+        FrameParams {
+            view: self.camera.view(),
+            proj: self.camera.projection(aspect),
+            eye: self.camera.eye(),
+            light: self.lighting(),
+            view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
+            flat: self.flat_params(rect),
+            overlay: match (self.mask_mode, self.mask_alone) {
+                _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
+                (false, _) if islands => Overlay::Islands,
+                (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
+                (false, _) => Overlay::Off,
+                (true, false) => Overlay::Tint,
+                (true, true) => Overlay::Alone,
+            },
+            relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
+            occlusion: self.occlusion,
+        }
+    }
+
+    /// Whether picked and hovered islands are lit up: in the UV workspace, when nothing else
+    /// is being shown over the model.
+    fn shows_islands(&self) -> bool {
+        self.workspace == Workspace::Uv && !self.mask_mode && !self.picking_id && (!self.picked_islands.is_empty() || self.hover_island.is_some())
+    }
+
+    /// The picked islands (1) and the one under the pen (0.5) as a map over the texture.
+    fn island_tint_map(&mut self) -> Option<Rc<Mask>> {
+        if !self.shows_islands() {
+            return None;
+        }
+        let mut picked: Vec<u32> = self.picked_islands.iter().copied().collect();
+        picked.sort_unstable();
+        let key = (self.mesh_generation, self.active_set, picked, self.hover_island);
+        if let Some((k, m)) = &self.island_tint
+            && *k == key
+        {
+            return Some(m.clone());
+        }
+        let islands = self.islands()?;
+        let mesh = self.mesh.as_ref()?;
+        let draw = self.renderer.mesh_draw(self.active_set)?;
+        let size = self.sets.get(self.active_set)?.size.min(1024);
+        let mut tris = Vec::new();
+        for r in &draw.ranges {
+            for t in (r.start / 3) as usize..(r.end / 3) as usize {
+                let Some(i) = islands.get(t) else { continue };
+                if key.2.binary_search(i).is_ok() {
+                    tris.push((t, 255));
+                } else if key.3 == Some(*i) {
+                    tris.push((t, 128));
+                }
+            }
+        }
+        let rgba = unwrap::triangle_map(mesh, &tris, size);
+        let m = Rc::new(Mask::upload(&self.rs.device, &self.rs.queue, size, &rgba));
+        self.island_tint = Some((key, m.clone()));
+        Some(m)
+    }
+
+    /// The pane worked in: the model, or the texture laid flat if [`Self::flat`] is set.
+    fn viewport_pane(&mut self, ui: &mut egui::Ui, rect: Rect, response: egui::Response) -> Rect {
         let ppp = ui.ctx().pixels_per_point();
         self.view = (rect, ppp);
 
@@ -3766,12 +3997,13 @@ impl UmberApp {
         } else if self.stroke.is_some() {
             self.stroke_frame(&moves, rect, ppp, &cam);
         }
-        if self.decal.is_some() {
+        if self.decal.is_some() && self.flat.is_none() {
             self.decal_frame(hover, primary_down, shift, rect);
         }
-        // Arranging islands in the texture view: a tap picks the island under it (Shift adds
-        // or takes away), and dragging a picked one moves them all.
-        let arrange_mode = self.workspace == Workspace::Uv && self.arranging && self.flat.is_some() && self.mesh.is_some();
+        // Arranging islands: a tap picks the island under it (Shift adds or takes away), on the
+        // model or in the texture view, and in the texture view dragging a picked one moves
+        // them all.
+        let arrange_mode = self.workspace == Workspace::Uv && self.arranging && self.mesh.is_some();
         if arrange_mode && pressed && !hand && response.hovered()
             && let Some(o) = origin
         {
@@ -3785,14 +4017,16 @@ impl UmberApp {
                     if !self.picked_islands.contains(&i) {
                         self.picked_islands = [i].into_iter().collect();
                     }
-                    self.island_drag = Some((o, Vec2::ZERO));
+                    if self.flat.is_some() {
+                        self.island_drag = Some((o, Vec2::ZERO));
+                    }
                 }
                 None => self.picked_islands.clear(),
             }
         }
         if let Some((start, _)) = self.island_drag {
             let now = hover.unwrap_or(start);
-            if primary_down && arrange_mode {
+            if primary_down && arrange_mode && self.flat.is_some() {
                 self.island_drag = Some((start, now - start));
             } else {
                 self.island_drag = None;
@@ -3806,7 +4040,7 @@ impl UmberApp {
         }
         // Marking seams in the UV workspace: a tap toggles the edge nearest the pointer; a drag
         // marks the edges running along it (with Ctrl, clears them).
-        let seam_mode = self.workspace == Workspace::Uv && self.marking_seams && self.mesh.is_some();
+        let seam_mode = self.workspace == Workspace::Uv && self.marking_seams && self.mesh.is_some() && self.flat.is_none();
         if seam_mode && pressed && !hand && response.hovered()
             && let Some(o) = origin
         {
@@ -3906,28 +4140,29 @@ impl UmberApp {
         self.compositor.keep_sizes(self.sets.iter().map(|s| s.size));
         self.stats.cpu("Compositing layers", compositing.elapsed());
         self.update_id_preview(hover.filter(|p| rect.contains(*p)), rect);
-        let params = FrameParams {
-            view,
-            proj,
-            eye: self.camera.eye(),
-            light: self.lighting(),
-            view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
-            flat: self.flat_params(rect),
-            overlay: match (self.mask_mode, self.mask_alone) {
-                _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
-                (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
-                (false, _) => Overlay::Off,
-                (true, false) => Overlay::Tint,
-                (true, true) => Overlay::Alone,
-            },
-            relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
-            occlusion: self.occlusion,
-        };
+        // The island under the pen, lit up on the model and the layout alike.
+        if self.workspace == Workspace::Uv && self.mesh.is_some() && !self.marking_seams {
+            let over = hover.filter(|p| rect.contains(*p) && response.hovered() && self.island_drag.is_none());
+            if over != self.island_hover_at {
+                self.island_hover_at = over;
+                self.hover_island = over.and_then(|h| self.island_at(h, rect));
+            }
+        } else {
+            self.hover_island = None;
+            self.island_hover_at = None;
+        }
+        let islands = self.island_tint_map();
+        if islands.is_none() {
+            self.island_tint = None;
+        }
+        let params = self.frame_params(rect);
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
         let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
             Some((self.active_set, m, false))
         } else if self.mask_mode {
             self.sets.get(self.active_set).and_then(|s| s.selected_layer()).and_then(|l| l.mask.as_ref().map(|m| (self.active_set, m, l.mask_invert)))
+        } else if let Some(m) = islands.as_ref() {
+            Some((self.active_set, m, false))
         } else {
             stretch.as_ref().map(|m| (self.active_set, m, false))
         };
@@ -3955,55 +4190,7 @@ impl UmberApp {
             };
             p.add(shape(Stroke::new(1.2, colour)));
         }
-        // Seams, red, while the UV workspace is up, and the edge a click would mark.
-        if self.workspace == Workspace::Uv && self.mesh.is_some() {
-            let p = ui.painter_at(rect);
-            let screen = self.to_screen(rect);
-            let line = |a: [u32; 3], b: [u32; 3]| (screen(Vec3::from(a.map(f32::from_bits))), screen(Vec3::from(b.map(f32::from_bits))));
-            for (a, b) in &self.seams {
-                if let (Some(a), Some(b)) = line(*a, *b) {
-                    p.line_segment([a, b], Stroke::new(3.0, Color32::from_rgb(0xe0, 0x40, 0x30)));
-                }
-            }
-            if seam_mode
-                && self.seam_trace.is_none()
-                && let Some((a, b)) = hover.filter(|_| response.hovered()).and_then(|h| self.edge_near(h, rect))
-                && let (Some(a), Some(b)) = line(a, b)
-            {
-                p.line_segment([a, b], Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 220, 120, 200)));
-            }
-            // Every island outlined faintly, picked ones in brass (moved along with a drag),
-            // pinned ones dashed blue.
-            if let (Some((offset, across)), true) = (self.flat, self.arranging) {
-                let drag = self.island_drag.map_or(Vec2::ZERO, |(_, d)| d);
-                let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
-                let outline = self.island_outline();
-                if let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) {
-                    let at = |v: u32, shift: Vec2| rect.min + offset + Vec2::from(mesh.vertices[v as usize].uv) * across + shift;
-                    let mut lit = Vec::new();
-                    for &(a, b, t) in outline.iter() {
-                        if picked.contains(&t) {
-                            lit.push((a, b));
-                        } else if self.pinned.contains(&t) {
-                            p.extend(egui::Shape::dashed_line(&[at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(2.0, Color32::from_rgb(0x70, 0xb0, 0xe8)), 6.0, 4.0));
-                        } else {
-                            p.line_segment([at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(40, 36, 30, 170)));
-                        }
-                    }
-                    for (a, b) in lit {
-                        p.line_segment([at(a, drag), at(b, drag)], Stroke::new(2.5, pal().accent));
-                    }
-                }
-            }
-            // A trace being drawn, as a dashed guide until it's let go and snaps to the edges.
-            if let Some((pts, clearing)) = &self.seam_trace {
-                let shown: Vec<Pos2> = pts.iter().filter_map(|w| screen(*w)).chain(hover).collect();
-                let colour = if *clearing { Color32::from_rgba_unmultiplied(200, 200, 200, 200) } else { Color32::from_rgba_unmultiplied(255, 220, 120, 220) };
-                for w in shown.windows(2) {
-                    p.extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(2.5, colour), 8.0, 5.0));
-                }
-            }
-        }
+        self.uv_overlays(&ui.painter_at(rect), rect, hover.filter(|_| response.hovered()), seam_mode);
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
         // that's being copied now.
         if in_paint && self.tool == Tool::Clone
@@ -4069,7 +4256,7 @@ impl UmberApp {
                 None => egui::CursorIcon::Crosshair,
             });
         }
-        if self.workspace == Workspace::Paint && self.tool == Tool::Decal && self.mesh.is_some() {
+        if self.workspace == Workspace::Paint && self.tool == Tool::Decal && self.mesh.is_some() && self.flat.is_none() {
             let ghost_at = if hand || nav_drag || !response.hovered() || self.decal_open { None } else { hover };
             self.decal_overlay(ui.painter(), rect, ghost_at);
         }
@@ -4090,6 +4277,60 @@ impl UmberApp {
             ui.painter().rect_stroke(rect.shrink(8.0), CornerRadius::same(16), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
         }
         rect
+    }
+
+    /// Over the model or the layout in the UV workspace: seams in red on the model, with the
+    /// edge a tap would mark and any trace being drawn; on the layout every island outlined
+    /// faintly, picked ones in brass (moved along with a drag), pinned ones dashed blue.
+    /// `hover` is the pen, when it's over this view.
+    fn uv_overlays(&mut self, p: &egui::Painter, rect: Rect, hover: Option<Pos2>, seam_mode: bool) {
+        if self.workspace != Workspace::Uv || self.mesh.is_none() {
+            return;
+        }
+        if let Some((offset, across)) = self.flat {
+            let drag = self.island_drag.map_or(Vec2::ZERO, |(_, d)| d);
+            let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
+            let outline = self.island_outline();
+            if let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) {
+                let at = |v: u32, shift: Vec2| rect.min + offset + Vec2::from(mesh.vertices[v as usize].uv) * across + shift;
+                let mut lit = Vec::new();
+                for &(a, b, t) in outline.iter() {
+                    if picked.contains(&t) {
+                        lit.push((a, b));
+                    } else if self.pinned.contains(&t) {
+                        p.extend(egui::Shape::dashed_line(&[at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(2.0, Color32::from_rgb(0x70, 0xb0, 0xe8)), 6.0, 4.0));
+                    } else {
+                        p.line_segment([at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(40, 36, 30, 170)));
+                    }
+                }
+                for (a, b) in lit {
+                    p.line_segment([at(a, drag), at(b, drag)], Stroke::new(2.5, pal().accent));
+                }
+            }
+            return;
+        }
+        let screen = self.to_screen(rect);
+        let line = |a: [u32; 3], b: [u32; 3]| (screen(Vec3::from(a.map(f32::from_bits))), screen(Vec3::from(b.map(f32::from_bits))));
+        for (a, b) in &self.seams {
+            if let (Some(a), Some(b)) = line(*a, *b) {
+                p.line_segment([a, b], Stroke::new(3.0, Color32::from_rgb(0xe0, 0x40, 0x30)));
+            }
+        }
+        if seam_mode
+            && self.seam_trace.is_none()
+            && let Some((a, b)) = hover.and_then(|h| self.edge_near(h, rect))
+            && let (Some(a), Some(b)) = line(a, b)
+        {
+            p.line_segment([a, b], Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 220, 120, 200)));
+        }
+        // A trace being drawn, as a dashed guide until it's let go and snaps to the edges.
+        if let Some((pts, clearing)) = &self.seam_trace {
+            let shown: Vec<Pos2> = pts.iter().filter_map(|w| screen(*w)).chain(hover).collect();
+            let colour = if *clearing { Color32::from_rgba_unmultiplied(200, 200, 200, 200) } else { Color32::from_rgba_unmultiplied(255, 220, 120, 220) };
+            for w in shown.windows(2) {
+                p.extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(2.5, colour), 8.0, 5.0));
+            }
+        }
     }
 
     /// Change how the camera moves, and remember it. Going back to turntable turning stands
@@ -4328,13 +4569,20 @@ impl UmberApp {
     }
 
     /// Lay the texture flat, fitted to the view, or stand the model back up.
+    /// With the model and layout side by side, the half under the pen goes full size.
     fn toggle_flat(&mut self) {
-        if self.flat.is_some() {
+        if let Some(split) = self.split.take() {
+            self.tips.set_side_by_side(false);
+            self.flat = None;
+            if split.active == Pane::Model {
+                return;
+            }
+        } else if self.flat.is_some() {
             self.flat = None;
             return;
         }
         self.set_down_decal();
-        let (rect, _) = self.view;
+        let rect = self.view_full;
         let across = (rect.width().min(rect.height()) - 120.0).max(100.0);
         self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
     }
@@ -8679,7 +8927,7 @@ impl UmberApp {
                                 }
                             });
                         });
-                        hint(ui, "Tap an island in the texture view to pick it (Shift picks more), drag to move it. Pinned islands, dashed blue, stay put when you Unwrap or Repack.");
+                        hint(ui, "Tap an island on the model or in the texture view to pick it (Shift picks more), and drag it in the texture view to move it. Pinned islands, dashed blue, stay put when you Unwrap or Repack.");
                         if let Some(op) = op {
                             self.island_op(op);
                         }
@@ -8967,10 +9215,15 @@ impl UmberApp {
                             36.0,
                         );
                         widgets::vdivider(ui, 18.0);
-                        let mut flat = self.flat.is_some();
+                        let mut flat = self.flat.is_some() && self.split.is_none();
                         let flat_tip = format!("{}: {}", commands::tip(Cmd::FlatView), commands::get(Cmd::FlatView).about);
                         if widgets::chip(ui, "Flat", &mut flat).on_hover_text(flat_tip).clicked() {
                             self.run(Cmd::FlatView);
+                        }
+                        let mut split = self.split.is_some();
+                        let split_tip = format!("{}: {}", commands::tip(Cmd::SideBySide), commands::get(Cmd::SideBySide).about);
+                        if widgets::chip(ui, "Both", &mut split).on_hover_text(split_tip).clicked() {
+                            self.run(Cmd::SideBySide);
                         }
                         let tip = "Camera: how dragging turns the model and how scrolling zooms";
                         let b = widgets::icon_button(ui, icons::ROTATE_3D, self.camera_open, 36.0, tip);

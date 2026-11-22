@@ -208,6 +208,11 @@ fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
             t > 0.3333);
         return vec4<f32>(mix(c, heat, 0.6), 1.0);
     }
+    if (how == 4u) {
+        // Islands: brass over the picked ones (1), paler over the one under the pen (0.5).
+        let lit = select(vec3<f32>(0.98, 0.9, 0.62), vec3<f32>(0.85, 0.62, 0.2), o.r > 0.75);
+        return vec4<f32>(mix(c, lit, select(0.0, 0.5, o.r > 0.25)), 1.0);
+    }
     return vec4<f32>(mix(c, vec3<f32>(0.75, 0.06, 0.04), (1.0 - shown) * 0.6), 1.0);
 }
 

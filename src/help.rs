@@ -508,6 +508,11 @@ struct Prefs {
     /// How tall the list in the Layers panel was dragged, in points; none shares the height out
     /// by itself.
     layer_list_height: Option<f32>,
+    /// The model and its UV layout are shown side by side.
+    side_by_side: bool,
+    /// Where the line between the model and the layout was dragged to, as a share of the
+    /// view's width; none puts it in the middle.
+    split_at: Option<f32>,
 }
 
 /// Remembers which tips have been seen, in `$XDG_CONFIG_HOME/umber/prefs.json`.
@@ -593,6 +598,8 @@ impl Tips {
             panels_hidden: self.prefs.panels_hidden,
             light_theme: self.prefs.light_theme,
             layer_list_height: self.prefs.layer_list_height,
+            side_by_side: self.prefs.side_by_side,
+            split_at: self.prefs.split_at,
             ..Prefs::default()
         };
         self.write();
@@ -636,6 +643,27 @@ impl Tips {
     /// Kept only in memory while a drag is under way, and written when it ends.
     pub fn set_layer_list_height(&mut self, height: Option<f32>, save: bool) {
         self.prefs.layer_list_height = height;
+        if save {
+            self.write();
+        }
+    }
+
+    pub fn side_by_side(&self) -> bool {
+        self.prefs.side_by_side
+    }
+
+    pub fn set_side_by_side(&mut self, on: bool) {
+        self.prefs.side_by_side = on;
+        self.write();
+    }
+
+    pub fn split_at(&self) -> Option<f32> {
+        self.prefs.split_at
+    }
+
+    /// Kept only in memory while a drag is under way, and written when it ends.
+    pub fn set_split_at(&mut self, at: Option<f32>, save: bool) {
+        self.prefs.split_at = at;
         if save {
             self.write();
         }

@@ -95,6 +95,7 @@ pub enum Cmd {
     LoadEnvironment,
     Turntable,
     FlatView,
+    SideBySide,
     /// Every material at one of [`crate::texset::SIZES`].
     TextureSize(u8),
     /// The material being painted at one of [`crate::texset::SIZES`].
@@ -175,6 +176,9 @@ const fn key(key: Key) -> Shortcut {
 }
 const fn ctrl(key: Key) -> Shortcut {
     Shortcut { ctrl: true, shift: false, key }
+}
+const fn shift(key: Key) -> Shortcut {
+    Shortcut { ctrl: false, shift: true, key }
 }
 const fn ctrl_shift(key: Key) -> Shortcut {
     Shortcut { ctrl: true, shift: true, key }
@@ -401,6 +405,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::MaterialSize(3), "This material's size: 4K", G::Uv, &[], "resolution 4096 texture size material set hero", "Paint just this material at 4096 texels across"),
     c(Cmd::MaterialSize(4), "This material's size: 8K", G::Uv, &[], "resolution 8192 texture size material set hero", "Paint just this material at 8192 texels across"),
     c(Cmd::FlatView, "Texture view", G::View, &[key(Key::Tab)], "flat 2d uv texture unwrapped paint layout square image", "Lay the texture out flat and paint, fill and select on it; again to stand the model back up"),
+    c(Cmd::SideBySide, "Model and layout side by side", G::View, &[shift(Key::Tab)], "split uv editor layout model both linked two views compare 2d 3d", "The model on the left and its texture laid flat on the right, linked: what's under the pen on one lights up on the other. Paint in either"),
     c(Cmd::Turntable, "Turntable", G::View, &[key(Key::T)], "spin model rotate turn around orbit showcase present spinning", "Turn the model slowly round, to look it over"),
     c(Cmd::View(ViewMode::Lit), "Lit view", G::View, &[], "lighting shaded render pbr material", "See the model lit, as it will look in the game"),
     c(Cmd::View(ViewMode::Colour), "Colour view", G::View, &[], "albedo base unlit flat diffuse color", "See only the base colour, without lighting"),
@@ -725,6 +730,8 @@ mod tests {
         ("hexagon pattern", Cmd::Generator),
         ("cobblestones", Cmd::Generator),
         ("flat texture", Cmd::FlatView),
+        ("uv editor", Cmd::SideBySide),
+        ("split view", Cmd::SideBySide),
         ("light", Cmd::LightingPanel),
         ("sunlight", Cmd::Light(LightPreset::Outdoor)),
         ("move a selection", Cmd::Cut),
