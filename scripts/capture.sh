@@ -3,7 +3,8 @@
 #
 #   scripts/capture.sh <steps.sh> [umber args...]
 #
-# Starts Xvfb (1600x1000, or SIZE=WxH), runs the debug build on it, then sources <steps.sh> with these helpers:
+# Starts Xvfb (1600x1000, or SIZE=WxH), runs the debug build on it, waits 2 s (or SETTLE seconds: 0 to
+# catch what happens as it opens), then sources <steps.sh> with these helpers:
 #   move X Y        put the pointer at window coordinates (the window sits at 0,0)
 #   click X Y       move there and click (left button)
 #   drag X1 Y1 X2 Y2 [steps]   press, move in steps, release
@@ -54,7 +55,7 @@ done
 [ -n "$WIN" ] || { echo "Umber window never appeared; see $OUT/umber.log" >&2; exit 1; }
 xdotool windowmove "$WIN" 0 0
 xdotool windowsize "$WIN" "${SIZE%x*}" "${SIZE#*x}"
-sleep 2
+sleep ${SETTLE:-2}
 
 move() { xdotool mousemove "$1" "$2"; sleep 0.15; }
 click() { move "$1" "$2"; xdotool mousedown 1; sleep 0.05; xdotool mouseup 1; sleep 0.4; }
