@@ -678,7 +678,7 @@ impl ViewportRenderer {
     pub fn mesh_draw(&self, set: usize) -> Option<crate::brush::MeshDraw<'_>> {
         let mesh = self.mesh.as_ref()?;
         let ranges = mesh.submeshes.iter().filter(|(_, m)| *m == set).map(|(r, _)| r.clone()).collect();
-        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None })
+        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None })
     }
 
     /// What a frame of the viewport draws.

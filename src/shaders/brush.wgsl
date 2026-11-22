@@ -40,6 +40,10 @@ struct Stroke {
     coat: vec4<f32>,
     // The anisotropy it paints (-1 for none), then the stroke's way on screen (zero: along U).
     aniso: vec4<f32>,
+    // 1 while drawing stand-ins: triangles that paint their own texels but are placed on screen
+    // by stand-in positions (unfolded for a wrapping decal, set beside a seam in the flat view),
+    // which nothing hides and which always face the brush.
+    stand_in: vec4<f32>,
 };
 
 struct Dab {
@@ -256,7 +260,11 @@ fn flat() -> bool {
 
 /// What the view places for this texel: its point on the model, or its UV when flat.
 fn placed(i: UvOut) -> vec3<f32> {
-    return select(i.world, vec3<f32>(i.uv, 0.0), flat());
+    return select(i.world, vec3<f32>(i.uv, 0.0), flat() && !standing_in());
+}
+
+fn standing_in() -> bool {
+    return s.stand_in.x > 0.5;
 }
 
 /// Where `world` lands on screen, in viewport pixels.
@@ -321,7 +329,7 @@ fn through_grain(m: f32, g: f32) -> f32 {
 /// With `on_surface`, it must also lie on that nearest surface rather than in empty space in
 /// front of it: a mirror image off the side of the model isn't a place paint can go.
 fn visible(world: vec3<f32>, px: vec2<f32>, on_surface: bool) -> bool {
-    if (flat()) {
+    if (flat() || standing_in()) {
         return true;
     }
     let size = vec2<i32>(textureDimensions(dist));
@@ -355,7 +363,7 @@ fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32, mirr
 
     // Fade out where the surface turns away, so paint doesn't smear along grazing faces.
     let toward = select(normalize(s.eye.xyz - world), s.along.xyz, s.along.w > 0.5 && !flat());
-    let facing = select(smoothstep(0.03, 0.18, abs(dot(n, toward))), 1.0, flat());
+    let facing = select(smoothstep(0.03, 0.18, abs(dot(n, toward))), 1.0, flat() || standing_in());
     if (facing <= 0.0) {
         return vec2<f32>(m_in, 0.0);
     }
@@ -425,7 +433,7 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
     // Symmetry: the texel also takes paint laid on its mirror images, across each chosen
     // axis through the centre and every combination of them.
     let axes = u32(s.mirror.w + 0.5);
-    if (axes > 0u && !flat()) {
+    if (axes > 0u && !flat() && !standing_in()) {
         for (var k = 1u; k < 8u; k++) {
             if ((k & axes) != k) {
                 continue;

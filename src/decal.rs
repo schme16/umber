@@ -1198,6 +1198,97 @@ impl Placed {
         View { view_proj: proj * view, eye, size: [RES, RES], along: Some(self.normal), flat: false }
     }
 
+    /// The faces round the decal laid flat in its plane, as a sticker bends over a rounded edge:
+    /// from `seed` (the face under its middle) across every side where the faces meet at less
+    /// than `smooth` degrees, as far as the picture reaches, flattened as one piece (so it has
+    /// no cracks) and set so its middle sits where the decal does. Each face comes back as three
+    /// stand-in corners for the brush: placed where it lies flat, painting its own UVs.
+    pub fn wrapped(&self, mesh: &crate::mesh::Mesh, near: &crate::uv_cut::Neighbours, seed: usize, smooth: f32) -> Vec<crate::mesh::Vertex> {
+        let corner = |t: usize, k: usize| mesh.indices[t * 3 + k];
+        let pos = |v: u32| Vec3::from(mesh.vertices[v as usize].pos);
+        let middle = |t: usize| (pos(corner(t, 0)) + pos(corner(t, 1)) + pos(corner(t, 2))) / 3.0;
+        let face_normal = |t: usize| (pos(corner(t, 1)) - pos(corner(t, 0))).cross(pos(corner(t, 2)) - pos(corner(t, 0))).normalize_or_zero();
+        let limit = smooth.to_radians().cos();
+        let h = self.half();
+        // The faces within reach over the surface, nearest first.
+        let reach = h.length() * 1.4;
+        let mut dist: std::collections::HashMap<usize, f32> = [(seed, middle(seed).distance(self.at))].into();
+        let mut todo = std::collections::BinaryHeap::new();
+        todo.push((std::cmp::Reverse(0u32), seed));
+        while let Some((_, t)) = todo.pop() {
+            let d = dist[&t];
+            for &u in &near.0[t] {
+                if u == u32::MAX {
+                    continue;
+                }
+                let u = u as usize;
+                if face_normal(u).dot(face_normal(t)) < limit {
+                    continue;
+                }
+                let du = d + middle(u).distance(middle(t));
+                if du <= reach && dist.get(&u).is_none_or(|&old| du < old) {
+                    dist.insert(u, du);
+                    todo.push((std::cmp::Reverse((du / reach * 1e6) as u32), u));
+                }
+            }
+        }
+        let mut tris: Vec<usize> = dist.keys().copied().collect();
+        tris.sort_unstable();
+        // Corners joined by where they are on the model, so UV seams don't split the sticker.
+        let mut weld: std::collections::HashMap<[u32; 3], u32> = Default::default();
+        let mut at_of: Vec<Vec3> = Vec::new();
+        let mut id = vec![u32::MAX; mesh.vertices.len()];
+        for &t in &tris {
+            for k in 0..3 {
+                let v = corner(t, k);
+                let n = *weld.entry(mesh.vertices[v as usize].pos.map(f32::to_bits)).or_insert_with(|| {
+                    at_of.push(pos(v));
+                    at_of.len() as u32 - 1
+                });
+                id[v as usize] = n;
+            }
+        }
+        let region = crate::uv_solve::Region::with_points(mesh, &tris, &|v| id[v as usize], Some(1.0), 1.0);
+        let flat = region.unfold(&vec![false; region.len()], 8);
+        // Where each point sits on the decal's plane now (seen straight on), and how much it
+        // counts in fitting the flattened piece over that: most at the middle.
+        let (right, up) = self.axes();
+        let onto = |p: Vec3| Vec2::new((p - self.at).dot(right), (p - self.at).dot(up));
+        let target: Vec<Vec2> = region.points.iter().map(|&p| onto(at_of[p as usize])).collect();
+        let weight: Vec<f32> = target.iter().map(|q| (-q.length_squared() / (h.length_squared() * 0.25).max(1e-12)).exp()).collect();
+        let fit = |flat: &[Vec2]| {
+            let total: f32 = weight.iter().sum::<f32>().max(1e-12);
+            let cf = flat.iter().zip(&weight).map(|(p, w)| *p * *w).sum::<Vec2>() / total;
+            let ct = target.iter().zip(&weight).map(|(p, w)| *p * *w).sum::<Vec2>() / total;
+            let (mut c, mut s) = (0.0f32, 0.0f32);
+            for ((p, q), w) in flat.iter().zip(&target).zip(&weight) {
+                let (p, q) = (*p - cf, *q - ct);
+                c += w * (p.x * q.x + p.y * q.y);
+                s += w * (p.x * q.y - p.y * q.x);
+            }
+            let r = Vec2::from_angle(s.atan2(c));
+            let placed: Vec<Vec2> = flat.iter().map(|p| ct + r.rotate(*p - cf)).collect();
+            let err: f32 = placed.iter().zip(&target).zip(&weight).map(|((a, b), w)| w * a.distance_squared(*b)).sum();
+            (placed, err)
+        };
+        // It may have come out mirrored: take whichever way round sits better.
+        let (straight, e1) = fit(&flat);
+        let mirrored: Vec<Vec2> = flat.iter().map(|p| Vec2::new(-p.x, p.y)).collect();
+        let (turned, e2) = fit(&mirrored);
+        let placed = if e1 <= e2 { straight } else { turned };
+        let local: std::collections::HashMap<u32, usize> = region.points.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        let mut out = Vec::with_capacity(tris.len() * 3);
+        for &t in &tris {
+            for k in 0..3 {
+                let v = mesh.vertices[corner(t, k) as usize];
+                let q = placed[local[&id[corner(t, k) as usize]]];
+                let p = self.at + right * q.x + up * q.y;
+                out.push(crate::mesh::Vertex { pos: p.into(), normal: self.normal.into(), uv: v.uv, tangent: v.tangent });
+            }
+        }
+        out
+    }
+
     /// The one dab that covers the whole of [`Self::view`].
     pub fn dab(strength: f32) -> Dab {
         let c = RES as f32 * 0.5;
@@ -1262,6 +1353,41 @@ impl Handles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_decal_lies_flat_over_a_bend_at_its_length_on_the_surface() {
+        use crate::mesh::{Mesh, Vertex};
+        // A strip of eight squares across, bent 40 degrees down at the middle.
+        let n = 8u32;
+        let bend = 40f32.to_radians();
+        let mut vertices = Vec::new();
+        for y in 0..=1 {
+            for x in 0..=n {
+                let u = x as f32 / n as f32 * 2.0 - 1.0;
+                let p = if u <= 0.0 { Vec3::new(u, 0.0, y as f32 * 0.25) } else { Vec3::new(u * bend.cos(), -u * bend.sin(), y as f32 * 0.25) };
+                vertices.push(Vertex { pos: p.into(), normal: [0.0, 1.0, 0.0], uv: [x as f32 / n as f32, y as f32], tangent: [1.0, 0.0, 0.0, 1.0] });
+            }
+        }
+        let mut indices = Vec::new();
+        for x in 0..n {
+            let (a, b) = (x, x + n + 1);
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+        let mesh = Mesh::test_mesh(vertices, indices);
+        let near = crate::uv_cut::Neighbours::new(&mesh);
+        let placed = Placed { at: Vec3::new(-0.1, 0.0, 0.125), normal: Vec3::Y, up: Vec3::Z, turn: 0.0, size: 1.6, aspect: 1.0 };
+        let seed = (0..mesh.triangle_count()).find(|&t| (0..3).all(|k| mesh.vertices[mesh.indices[t * 3 + k] as usize].pos[0] <= 0.0)).unwrap();
+        let corners = placed.wrapped(&mesh, &near, seed, 50.0);
+        assert!(!corners.is_empty());
+        // Every corner on the decal's plane.
+        assert!(corners.iter().all(|c| c.pos[1].abs() < 1e-3), "flat");
+        // The strip's far end, round the bend, lies its length along the surface from the start.
+        let far = corners.iter().filter(|c| c.uv[0] > 0.99).map(|c| c.pos[0]).fold(f32::MIN, f32::max);
+        let near_end = corners.iter().filter(|c| c.uv[0] < 0.01).map(|c| c.pos[0]).fold(f32::MAX, f32::min);
+        if far > f32::MIN && near_end < f32::MAX {
+            assert!((far - near_end - 2.0).abs() < 0.05, "length over the bend: {}", far - near_end);
+        }
+    }
 
     fn flat() -> Placed {
         // On the ground, seen from above with the camera's up along -Z.

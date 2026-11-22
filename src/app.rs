@@ -275,6 +275,10 @@ struct BrushSettings {
     decal_gap: f32,
     /// Laid on facing the way you look, rather than facing out of the surface.
     decal_from_view: bool,
+    /// Bent over edges where the faces meet smoothly, like a sticker, rather than projected
+    /// straight through (which stretches it down the far side).
+    #[serde(default)]
+    decal_wrap: bool,
     /// Before several mirrors: the one axis mirrored. Read from older settings only.
     #[serde(skip_serializing)]
     mirror: Option<Axis>,
@@ -354,6 +358,7 @@ impl Default for BrushSettings {
             decal_count: 1,
             decal_gap: 1.0,
             decal_from_view: false,
+            decal_wrap: false,
             mirror: None,
             mirror_axes: 0,
             mirror_centre: None,
@@ -512,7 +517,7 @@ struct DecalState {
     /// What it was last painted as: placement, paint, strength, picture, and the row's copies
     /// and gap. Picking another
     /// picture changes the one being placed.
-    painted: Option<(decal::Placed, brush::Paint, f32, decal::Source, u32, f32)>,
+    painted: Option<(decal::Placed, brush::Paint, f32, decal::Source, u32, f32, bool)>,
     /// A drag on it in progress: what was grabbed, where the press was, how it sat then, and
     /// whether it's still a tap inside it (one that lets go without moving stamps another).
     grip: Option<(decal::Grip, Pos2, decal::Placed, bool)>,
@@ -617,6 +622,9 @@ struct UvBrushStroke {
     at: std::collections::HashMap<u32, glam::Vec2>,
     neighbours: Option<Rc<Vec<Vec<u32>>>>,
 }
+
+/// Faces meeting at less than this many degrees are one surface to a wrapping decal.
+const DECAL_WRAP_ANGLE: f32 = 50.0;
 
 /// What [`App::uv_solve`] does to what's picked.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3171,6 +3179,7 @@ impl UmberApp {
             Cmd::ArrangeIslands => self.arranging,
             Cmd::UvPick(i) => self.arranging && self.uv_pick == uv_pick_of(i),
             Cmd::UvBrush(i) => self.arranging && self.uv_brush == Some(uv_brush_of(i)),
+            Cmd::DecalWrap => self.brush.decal_wrap,
             Cmd::DensityView => self.density_view,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => {
@@ -3311,6 +3320,10 @@ impl UmberApp {
             Cmd::UvStitch => self.uv_stitch(),
             Cmd::StackIslands => self.stack_islands(),
             Cmd::UvMakeIsland => self.uv_make_island(),
+            Cmd::DecalWrap => {
+                self.brush.decal_wrap = !self.brush.decal_wrap;
+                self.repaint_decal();
+            }
             Cmd::SeamsFromHardEdges => self.seams_from_hard_edges(),
             Cmd::UnstackIslands => self.unstack_islands(),
             Cmd::UvBrush(i) => {
@@ -7319,7 +7332,7 @@ impl UmberApp {
                 },
             );
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
-            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None }
+            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None }
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let target = match (mask, &layer.mask, &layer.pixels) {
@@ -8515,18 +8528,36 @@ impl UmberApp {
         let strength = self.brush.decal_opacity.clamp(0.0, 1.0);
         let picture = self.decal_picture.as_ref().map_or_else(decal::Source::default, |(s, ..)| s.clone());
         let (count, gap) = (self.brush.decal_count.clamp(1, MAX_DECAL_ROW), self.brush.decal_gap);
-        let now = Some((placed, paint, strength, picture, count, gap));
+        let now = Some((placed, paint, strength, picture, count, gap, self.brush.decal_wrap));
         if st.painted == now {
             return;
         }
         let set = st.set;
         let copies = self.decal_row(&placed);
+        // Wrapping round edges: each copy paints only through its faces unfolded into its plane.
+        let near = if self.brush.decal_wrap { self.model_neighbours() } else { None };
         if let Some(draw) = self.renderer.mesh_draw(set) {
             let (device, queue) = (&self.rs.device, &self.rs.queue);
             self.brush_engine.restart(device, queue);
             for copy in copies {
                 let view = copy.view(self.model_size() * 2.0);
-                self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]);
+                let wrapped = near.as_ref().zip(self.mesh.as_ref()).and_then(|(near, mesh)| {
+                    let reach = copy.size.max(1e-4);
+                    let hit = mesh.raycast(copy.at + copy.normal * reach, -copy.normal).filter(|h| h.t < reach * 2.0)?;
+                    let corners = copy.wrapped(mesh, near, hit.triangle, DECAL_WRAP_ANGLE);
+                    let buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
+                        device,
+                        &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor { label: Some("decal wrapped"), contents: bytemuck::cast_slice(&corners), usage: eframe::egui_wgpu::wgpu::BufferUsages::VERTEX },
+                    );
+                    Some((buffer, corners.len() as u32))
+                });
+                match &wrapped {
+                    Some((buffer, n)) => {
+                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)) };
+                        self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
+                    }
+                    None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),
+                }
             }
             self.sets[set].touch();
         }
@@ -9139,10 +9170,10 @@ impl UmberApp {
                         // How decals are laid, not which picture: that stays.
                         let b = &mut self.brush;
                         let d = BrushSettings::default();
-                        let now = (b.decal_depth, b.decal_count, b.decal_gap, b.decal_from_view, b.decal_size_varies, b.decal_turn_varies);
-                        let start = (d.decal_depth, d.decal_count, d.decal_gap, d.decal_from_view, d.decal_size_varies, d.decal_turn_varies);
+                        let now = (b.decal_depth, b.decal_count, b.decal_gap, b.decal_from_view, b.decal_wrap, b.decal_size_varies, b.decal_turn_varies);
+                        let start = (d.decal_depth, d.decal_count, d.decal_gap, d.decal_from_view, d.decal_wrap, d.decal_size_varies, d.decal_turn_varies);
                         if widgets::reset_all(ui, now != start, "how decals are laid") {
-                            (b.decal_depth, b.decal_count, b.decal_gap, b.decal_from_view, b.decal_size_varies, b.decal_turn_varies) = start;
+                            (b.decal_depth, b.decal_count, b.decal_gap, b.decal_from_view, b.decal_wrap, b.decal_size_varies, b.decal_turn_varies) = start;
                         }
                     });
                 });
@@ -9192,6 +9223,9 @@ impl UmberApp {
                 } else {
                     "Lies flat on the surface where you click, whichever way you're looking"
                 });
+                ui.add_space(2.0);
+                widgets::chip(ui, "Wrap round edges", &mut b.decal_wrap)
+                    .on_hover_text("Bend it over edges where the faces meet smoothly, like a sticker on a rounded corner, instead of stretching it down the far side. It stops at sharp edges");
                 ui.add_space(4.0);
                 widgets::caps_label(ui, "Each new one varies");
                 ui.add_space(2.0);
