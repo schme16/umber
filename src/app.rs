@@ -279,6 +279,9 @@ struct BrushSettings {
     /// straight through (which stretches it down the far side).
     #[serde(default)]
     decal_wrap: bool,
+    /// In the texture view, a stroke that runs off an island's edge carries on into the island
+    /// that edge joins on the model.
+    across_seams: bool,
     /// Before several mirrors: the one axis mirrored. Read from older settings only.
     #[serde(skip_serializing)]
     mirror: Option<Axis>,
@@ -359,6 +362,7 @@ impl Default for BrushSettings {
             decal_gap: 1.0,
             decal_from_view: false,
             decal_wrap: false,
+            across_seams: true,
             mirror: None,
             mirror_axes: 0,
             mirror_centre: None,
@@ -3190,6 +3194,7 @@ impl UmberApp {
             Cmd::UvPick(i) => self.arranging && self.uv_pick == uv_pick_of(i),
             Cmd::UvBrush(i) => self.arranging && self.uv_brush == Some(uv_brush_of(i)),
             Cmd::DecalWrap => self.brush.decal_wrap,
+            Cmd::AcrossSeams => self.brush.across_seams,
             Cmd::DensityView => self.density_view,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => {
@@ -3330,6 +3335,7 @@ impl UmberApp {
             Cmd::UvStitch => self.uv_stitch(),
             Cmd::StackIslands => self.stack_islands(),
             Cmd::UvMakeIsland => self.uv_make_island(),
+            Cmd::AcrossSeams => self.brush.across_seams = !self.brush.across_seams,
             Cmd::DecalWrap => {
                 self.brush.decal_wrap = !self.brush.decal_wrap;
                 self.repaint_decal();
@@ -7113,7 +7119,7 @@ impl UmberApp {
         let finding_face = one_face && only.is_none();
         // A new pattern of scatter for every stroke.
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        let across = if self.flat.is_some() && only.is_none() && paint.source.is_none() { self.seam_stand_ins(set) } else { None };
+        let across = if self.brush.across_seams && self.flat.is_some() && only.is_none() && paint.source.is_none() { self.seam_stand_ins(set) } else { None };
         self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across });
         true
     }
@@ -9652,6 +9658,8 @@ impl UmberApp {
         widgets::segmented(ui, reach, &options, 30.0);
         if *reach == Reach::Face {
             slider_with_value(ui, "Edge", &mut b.edge_angle, BrushSettings::default().edge_angle, 5.0..=90.0, 64.0, |v| format!("{v:.0}°"), "Where one face ends: a bend sharper than this. Lower keeps to flatter parts; higher follows rounder ones");
+        } else if !fill && self.flat.is_some() {
+            widgets::chip(ui, "Across seams", &mut b.across_seams).on_hover_text(commands::get(Cmd::AcrossSeams).about);
         }
     }
 
