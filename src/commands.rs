@@ -115,6 +115,10 @@ pub enum Cmd {
     UvPinPoints,
     /// Join the picked border edges to the island across their seam.
     UvStitch,
+    /// Lay islands the same shape on top of each other to share texels.
+    StackIslands,
+    /// Spread stacked islands out again.
+    UnstackIslands,
     /// Work the layout with the Grab (0), Relax (1) or Pinch (2) brush, or put it down.
     UvBrush(u8),
     /// Cut the layout along the picked edges.
@@ -455,6 +459,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::UvBrush(0), "UV Grab brush", G::Uv, &[], "uv sculpt grab push drag brush layout points pressure", "Drag the layout's points along with the pen, those under the middle of the brush the furthest"),
     c(Cmd::UvBrush(1), "UV Relax brush", G::Uv, &[], "uv sculpt relax smooth even brush layout points pressure", "Brush over the layout to even its points out where it's bunched or stretched"),
     c(Cmd::UvBrush(2), "UV Pinch brush", G::Uv, &[], "uv sculpt pinch gather pull brush layout points pressure", "Brush over the layout to draw its points in toward the pen"),
+    c(Cmd::StackIslands, "Stack alike islands", G::Uv, &[], "stack overlap share same identical copies mirror bolts rivets texels uv islands", "Lay islands the same shape on the model (every bolt, both halves of a mirrored part) over each other, so they share texels and paint; with one picked, everything its shape joins it"),
+    c(Cmd::UnstackIslands, "Unstack islands", G::Uv, &[], "unstack separate spread apart overlap copies uv islands", "Spread stacked islands out again, each into space of its own with the paint it showed"),
     c(Cmd::UvStitch, "Stitch UV edges", G::Uv, &[], "stitch join weld sew merge seam uv edge island together", "Bring the island across the picked edges' seam over and join it there, so the texture runs across without a break"),
     c(Cmd::UvSplit, "Split UV edges", G::Uv, &[], "split cut tear seam rip uv edge island apart", "Cut the layout along the picked edges; a piece that comes away moves clear, and the cut is marked as a seam"),
     c(Cmd::UvPinPoints, "Pin UV points", G::Uv, &[], "pin unpin uv point vertex lock hold unfold relax", "Pin the picked points so Relax and Unfold leave them where they are; again to unpin"),
@@ -763,6 +769,7 @@ mod tests {
         ("sew uv", Cmd::UvStitch),
         ("uv sculpt", Cmd::UvBrush(0)),
         ("rip uv", Cmd::UvSplit),
+        ("overlap identical islands", Cmd::StackIslands),
         ("pin uv island", Cmd::PinIslands),
         ("texel density", Cmd::DensityView),
         ("same resolution", Cmd::MatchDensity),

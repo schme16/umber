@@ -106,6 +106,9 @@ pub struct Packing {
     /// leave (and made smaller only if it can't fit), rather than filling the biggest clear
     /// rectangle.
     pub keep_scale: bool,
+    /// Triangles of islands stacked on others: left out of the packing and left where they
+    /// are, without keeping room for them, to be laid back over their islands afterwards.
+    pub riders: HashSet<usize>,
 }
 
 impl Packing {
@@ -195,8 +198,9 @@ pub fn run_packed(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<
     for (g, &(material, tris)) in groups.iter().enumerate() {
         let span = (g as f32 / groups.len() as f32, (g + 1) as f32 / groups.len() as f32);
         let pack = Pack { padding: packing.padding_for(material), keep_orientation: packing.keep_orientation, keep_scale: packing.keep_scale };
-        let charts = if tris.iter().any(|t| pinned.contains(t)) {
-            around_pinned(mesh, tris, mode, progress, span, seams, pinned, pack)?
+        let charts = if tris.iter().any(|t| pinned.contains(t) || packing.riders.contains(t)) {
+            let held: HashSet<usize> = pinned.union(&packing.riders).copied().collect();
+            around_pinned(mesh, tris, mode, progress, span, seams, &held, &packing.riders, pack)?
         } else {
             unwrap_group(mesh, tris, mode, progress, span, seams, pack)?
         };
@@ -225,14 +229,16 @@ pub fn run_packed(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<
 /// One material's triangles laid out with some of them pinned: the free ones laid out as
 /// usual, then fitted into the clear space; the pinned ones keep their UVs.
 #[allow(clippy::too_many_arguments)]
-fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>, pinned: &HashSet<usize>, pack: Pack) -> Result<Charts> {
+fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>, pinned: &HashSet<usize>, riders: &HashSet<usize>, pack: Pack) -> Result<Charts> {
     let free: Vec<usize> = tris.iter().copied().filter(|t| !pinned.contains(t)).collect();
+    // Only what's really pinned keeps its room; riders get laid over their islands after.
+    let walls: HashSet<usize> = pinned.difference(riders).copied().collect();
     let mut laid = if free.is_empty() { Charts { vertices: Vec::new(), indices: Vec::new() } } else { unwrap_group(mesh, &free, mode, progress, span, seams, pack)? };
     // Where the pinned triangles sit, on a grid, to find the space they leave.
     const GRID: usize = 128;
     let mut taken = vec![false; GRID * GRID];
     let uv_of = |t: usize, c: usize| Vec2::from(mesh.vertices[mesh.indices[t * 3 + c] as usize].uv);
-    for &t in tris.iter().filter(|t| pinned.contains(t)) {
+    for &t in tris.iter().filter(|t| walls.contains(t)) {
         let q = [0, 1, 2].map(|c| uv_of(t, c) * GRID as f32);
         let (lo, hi) = (q[0].min(q[1]).min(q[2]), q[0].max(q[1]).max(q[2]));
         // Padded by a cell, so nothing is laid right up against a pinned island.
@@ -249,7 +255,7 @@ fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, s
             hi = hi.max(Vec2::from(*uv));
         }
         let size = (hi - lo).max(Vec2::splat(1e-6));
-        let fitted = pack.keep_scale.then(|| fit_by_shape(mesh, tris, &free, &laid, lo, pinned)).flatten();
+        let fitted = pack.keep_scale.then(|| fit_by_shape(mesh, tris, &free, &laid, lo, &walls)).flatten();
         let (at, k) = fitted.unwrap_or_else(|| {
             let (at, room) = clear_space(&taken, GRID, size);
             (at, (room.x / size.x).min(room.y / size.y))
@@ -792,9 +798,16 @@ pub fn health(mesh: &Mesh, material: usize) -> Health {
     };
     let density_spread = if dens.is_empty() { 1.0 } else { percentile(0.9) / percentile(0.1).max(f32::MIN_POSITIVE) };
 
-    // Coverage map.
+    // Coverage map. A triangle laid exactly over another (alike islands stacked to share
+    // their texels) is meant, so it counts once.
     let mut count = vec![0u8; MAP * MAP];
+    let mut laid: HashSet<[[u32; 2]; 3]> = HashSet::with_capacity(tris.len());
     for &t in &tris {
+        let mut key = [0, 1, 2].map(|k| corner(t, k).uv.map(f32::to_bits));
+        key.sort_unstable();
+        if !laid.insert(key) {
+            continue;
+        }
         let q = [0, 1, 2].map(|k| Vec2::from(corner(t, k).uv) * MAP as f32);
         raster(q, |x, y| {
             let c = &mut count[y * MAP + x];

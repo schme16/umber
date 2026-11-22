@@ -44,6 +44,7 @@ use crate::theme::{self, *};
 use crate::uv_edit;
 use crate::uv_solve;
 use crate::uv_cut;
+use crate::uv_stack;
 use crate::unwrap::{self, Health};
 use crate::{icons, widgets};
 
@@ -1101,6 +1102,13 @@ pub struct UmberApp {
     uv_brush_size: f32,
     uv_brush_strength: f32,
     uv_brush_stroke: Option<UvBrushStroke>,
+    /// Stacks to lay back together after the repack under way: each first island's triangles
+    /// and its copies'.
+    restack: Vec<(Vec<usize>, Vec<Vec<usize>>)>,
+    /// Triangles of stacked copies the next repack sets free (Unstack).
+    unstacking: std::collections::HashSet<usize>,
+    /// The repack under way moved unstacked copies out of the texture by whole two-widths.
+    fold_old_uv: bool,
     /// Each border edge's other side across its seam, made once per layout.
     uv_twins: Option<(u64, Rc<std::collections::HashMap<usize, usize>>)>,
     /// The typed turn (degrees) and scale (percent) the panel's buttons apply.
@@ -1424,6 +1432,9 @@ impl UmberApp {
             uv_brush_size: 60.0,
             uv_brush_strength: 0.5,
             uv_brush_stroke: None,
+            restack: Vec::new(),
+            unstacking: Default::default(),
+            fold_old_uv: false,
             uv_turn_by: 15.0,
             uv_scale_by: 50.0,
             island_outline: None,
@@ -1762,13 +1773,42 @@ impl UmberApp {
         if self.unwrap_job.is_some() {
             return;
         }
-        let Some(mesh) = self.mesh.clone() else { return };
+        let Some(mut mesh) = self.mesh.clone() else { return };
         self.end_stroke();
         let progress = unwrap::Progress::default();
         let (send, result) = mpsc::channel();
         let worker = progress.clone();
         let seams = self.seams.clone();
-        let packing = unwrap::Packing { padding: self.pack_padding, sizes: self.sets.iter().map(|s| s.size).collect(), keep_orientation: self.keep_orientation, keep_scale };
+        // A full repack keeps stacks: the stacked copies sit out of the packing and are laid
+        // back over their islands after.
+        self.restack = if mode == unwrap::Mode::Repack && !keep_scale { self.stacks() } else { Vec::new() };
+        // Unstack: its copies go free.
+        let free = std::mem::take(&mut self.unstacking);
+        for (_, members) in &mut self.restack {
+            members.retain(|m| !m.iter().any(|t| free.contains(t)));
+        }
+        self.restack.retain(|(_, members)| !members.is_empty());
+        // Copies set free are each moved out of the texture by a whole two widths first, so
+        // the packer sees them apart from the island they sat on; the paint is read back from
+        // where they were (see apply_unwrap).
+        self.fold_old_uv = !free.is_empty();
+        if let Some(islands) = self.islands().filter(|_| !free.is_empty()) {
+            let mut order: Vec<u32> = free.iter().map(|&t| islands[t]).collect();
+            order.sort_unstable();
+            order.dedup();
+            let mut moved = std::collections::HashSet::new();
+            for &t in &free {
+                let k = order.binary_search(&islands[t]).unwrap_or(0) as f32;
+                for c in 0..3 {
+                    let v = mesh.indices[t * 3 + c] as usize;
+                    if moved.insert(v) {
+                        mesh.vertices[v].uv[0] += 2.0 * (k + 1.0);
+                    }
+                }
+            }
+        }
+        let riders = self.restack.iter().flat_map(|(_, members)| members.iter().flatten().copied()).collect();
+        let packing = unwrap::Packing { padding: self.pack_padding, sizes: self.sets.iter().map(|s| s.size).collect(), keep_orientation: self.keep_orientation, keep_scale, riders };
         self.packing_into = keep_scale;
         std::thread::spawn(move || {
             let _ = send.send(unwrap::run_packed(&mesh, mode, &worker, &seams, &pinned, &packing));
@@ -1831,6 +1871,22 @@ impl UmberApp {
         let first = self.picked_first.and_then(|f| self.islands().and_then(|i| picked.iter().copied().find(|t| i[*t] == f)));
         let size = self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
         let before = std::mem::take(&mut self.packing_into).then_some(()).filter(|_| !picked.is_empty()).and_then(|_| self.mesh.as_ref().map(|m| unwrap::density_of(m, picked.iter().copied())));
+        let mut done = done;
+        if std::mem::take(&mut self.fold_old_uv) {
+            for uv in &mut done.old_uv {
+                if uv[0] >= 1.5 {
+                    uv[0] -= 2.0 * (uv[0] / 2.0).floor();
+                }
+            }
+        }
+        if mode == unwrap::Mode::Repack {
+            for (lead, members) in std::mem::take(&mut self.restack) {
+                for m in &members {
+                    uv_stack::lay_over(&mut done.mesh, &mut done.old_uv, &lead, m);
+                }
+            }
+            mesh::compute_tangents(&mut done.mesh.vertices, &done.mesh.indices);
+        }
         self.apply_layout(done, what, false);
         if let Some(islands) = self.islands() {
             self.picked_islands = picked.iter().filter_map(|t| islands.get(*t).copied()).collect();
@@ -3246,6 +3302,8 @@ impl UmberApp {
             Cmd::UvStraightenStrip => self.uv_solve(Solve::Strip),
             Cmd::UvPinPoints => self.pin_uv_points(),
             Cmd::UvStitch => self.uv_stitch(),
+            Cmd::StackIslands => self.stack_islands(),
+            Cmd::UnstackIslands => self.unstack_islands(),
             Cmd::UvBrush(i) => {
                 if !self.arranging {
                     self.run(Cmd::ArrangeIslands);
@@ -5860,6 +5918,70 @@ impl UmberApp {
         let n = edges.len();
         self.uv_picked.clear();
         self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("Split along {n} edge{}.", if n == 1 { "" } else { "s" }), false);
+    }
+
+    /// The islands Stack and Unstack look at: the picked ones when two or more are, otherwise
+    /// every island in the material (so one picked island gathers everything its shape).
+    fn stack_candidates(&mut self) -> std::collections::HashSet<u32> {
+        if self.picked_islands.len() >= 2 {
+            return self.picked_islands.iter().copied().collect();
+        }
+        let Some(islands) = self.islands() else { return Default::default() };
+        let tris = self.material_triangles();
+        tris.into_iter().map(|t| islands[t]).collect()
+    }
+
+    /// The stacks as they stand, by triangles: each first island's and its stacked copies'.
+    fn stacks(&mut self) -> Vec<(Vec<usize>, Vec<Vec<usize>>)> {
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return Vec::new() };
+        let all: std::collections::HashSet<u32> = islands.iter().copied().collect();
+        let tris_of = |i: u32| (0..islands.len()).filter(|&t| islands[t] == i).collect::<Vec<_>>();
+        uv_stack::alike(&mesh, &islands, &all, None)
+            .into_iter()
+            .filter_map(|g| {
+                let members: Vec<Vec<usize>> = g[1..].iter().filter(|m| uv_stack::stacked(&mesh, m)).map(|m| tris_of(m.island)).collect();
+                (!members.is_empty()).then(|| (tris_of(g[0].island), members))
+            })
+            .collect()
+    }
+
+    /// Lay islands the same shape as each other on top of one another, sharing texels and the
+    /// first one's paint.
+    fn stack_islands(&mut self) {
+        let which = self.stack_candidates();
+        let lead = self.picked_first.filter(|f| self.picked_islands.contains(f));
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return };
+        let groups = uv_stack::alike(&mesh, &islands, &which, lead);
+        let (out, old_uv, n) = uv_stack::stack(&mesh, &groups);
+        if n == 0 {
+            self.toast = Some((
+                if groups.is_empty() { "No islands here are the same shape as each other.".into() } else { "They're stacked already.".into() },
+                self.now,
+            ));
+            return;
+        }
+        let stacks = groups.len();
+        self.apply_layout(
+            unwrap::Unwrapped { mesh: out, old_uv },
+            format!("Stacked {n} island{} on {stacks} other{}: they share texels and paint now. Repack keeps them stacked; Unstack spreads them out.", if n == 1 { "" } else { "s" }, if stacks == 1 { "" } else { "s" }),
+            false,
+        );
+    }
+
+    /// Spread stacked islands out again, each copy into space of its own with the paint it
+    /// had.
+    fn unstack_islands(&mut self) {
+        let which = self.stack_candidates();
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return };
+        let copies: std::collections::HashSet<u32> =
+            uv_stack::alike(&mesh, &islands, &which, None).iter().flat_map(|g| g[1..].iter().filter(|m| uv_stack::stacked(&mesh, m)).map(|m| m.island)).collect();
+        if copies.is_empty() {
+            self.toast = Some(("Nothing here is stacked.".into(), self.now));
+            return;
+        }
+        // Everything repacked, these copies set free, other stacks kept.
+        self.unstacking = (0..islands.len()).filter(|&t| copies.contains(&islands[t])).collect();
+        self.start_unwrap_pinned(unwrap::Mode::Repack, self.pinned.clone(), false);
     }
 
     /// Pin the picked points, or unpin them if they all are.
@@ -10402,6 +10524,7 @@ impl UmberApp {
                     if self.arranging && self.uv_pick == uv_edit::Pick::Islands {
                         let mut op = None;
                         let mut pack_into = false;
+                        let mut stacking = None;
                         ui.add_enabled_ui(!self.picked_islands.is_empty(), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -10422,6 +10545,16 @@ impl UmberApp {
                                     pack_into = true;
                                 }
                             });
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            if widgets::button(ui, "Stack alike", false, 30.0).on_hover_text(commands::get(Cmd::StackIslands).about).clicked() {
+                                stacking = Some(true);
+                            }
+                            if widgets::button(ui, "Unstack", false, 30.0).on_hover_text(commands::get(Cmd::UnstackIslands).about).clicked() {
+                                stacking = Some(false);
+                            }
                         });
                         ui.add_space(6.0);
                         let size = self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
@@ -10457,6 +10590,11 @@ impl UmberApp {
                         }
                         if pack_into {
                             self.pack_into_space();
+                        }
+                        match stacking {
+                            Some(true) => self.stack_islands(),
+                            Some(false) => self.unstack_islands(),
+                            None => {}
                         }
                     }
                     if self.arranging {
