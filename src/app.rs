@@ -977,6 +977,12 @@ pub struct UmberApp {
     density_target: f32,
     /// The island picked first, which **Match density** brings the others to.
     picked_first: Option<u32>,
+    /// Texels between islands when packing (none for the usual gap), and whether packing may
+    /// turn islands.
+    pack_padding: Option<u32>,
+    keep_orientation: bool,
+    /// A **Pack into space** is under way, so its result says if the islands had to shrink.
+    packing_into: bool,
     /// The picked and hovered islands as a texture-space map, for lighting them up on the
     /// model: made again when the pick, the hover or the layout changes.
     island_tint: Option<((u64, usize, Vec<u32>, Option<u32>), Rc<Mask>)>,
@@ -1253,6 +1259,9 @@ impl UmberApp {
             density_map: None,
             density_target: 512.0,
             picked_first: None,
+            pack_padding: None,
+            keep_orientation: false,
+            packing_into: false,
             island_tint: None,
             floor: (Vec3::ZERO, 1.0, u64::MAX),
             exposure: 1.0,
@@ -1527,6 +1536,22 @@ impl UmberApp {
     // ---------------------------------------------------------------- unwrap
 
     fn start_unwrap(&mut self, mode: unwrap::Mode) {
+        self.start_unwrap_pinned(mode, self.pinned.clone(), false);
+    }
+
+    /// Lay the picked islands out again in the space the rest leave, without moving the rest.
+    fn pack_into_space(&mut self) {
+        let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
+        let Some(mesh) = self.mesh.as_ref() else { return };
+        if picked.is_empty() {
+            return;
+        }
+        let pinned = (0..mesh.triangle_count()).filter(|t| !picked.contains(t) || self.pinned.contains(t)).collect();
+        self.start_unwrap_pinned(unwrap::Mode::Repack, pinned, true);
+    }
+
+    /// With `keep_scale`, what isn't pinned keeps its size and fits into the gaps by shape.
+    fn start_unwrap_pinned(&mut self, mode: unwrap::Mode, pinned: std::collections::HashSet<usize>, keep_scale: bool) {
         if self.unwrap_job.is_some() {
             return;
         }
@@ -1536,9 +1561,10 @@ impl UmberApp {
         let (send, result) = mpsc::channel();
         let worker = progress.clone();
         let seams = self.seams.clone();
-        let pinned = self.pinned.clone();
+        let packing = unwrap::Packing { padding: self.pack_padding, sizes: self.sets.iter().map(|s| s.size).collect(), keep_orientation: self.keep_orientation, keep_scale };
+        self.packing_into = keep_scale;
         std::thread::spawn(move || {
-            let _ = send.send(unwrap::run_pinned(&mesh, mode, &worker, &seams, &pinned));
+            let _ = send.send(unwrap::run_packed(&mesh, mode, &worker, &seams, &pinned, &packing));
         });
         self.unwrap_job = Some(UnwrapJob { mode, progress, result, generation: self.mesh_generation });
     }
@@ -1593,7 +1619,29 @@ impl UmberApp {
     /// thing one undo step.
     fn apply_unwrap(&mut self, done: unwrap::Unwrapped, mode: unwrap::Mode) {
         let what = format!("{} {}.", mode.done(), self.mesh.as_ref().map_or("", |m| m.name.as_str()));
+        // Islands are numbered afresh in a new layout: keep the same triangles picked.
+        let picked = self.picked_triangles();
+        let first = self.picked_first.and_then(|f| self.islands().and_then(|i| picked.iter().copied().find(|t| i[*t] == f)));
+        let size = self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32;
+        let before = std::mem::take(&mut self.packing_into).then_some(()).filter(|_| !picked.is_empty()).and_then(|_| self.mesh.as_ref().map(|m| unwrap::density_of(m, picked.iter().copied())));
         self.apply_layout(done, what);
+        if let Some(islands) = self.islands() {
+            self.picked_islands = picked.iter().filter_map(|t| islands.get(*t).copied()).collect();
+            self.picked_first = first.and_then(|t| islands.get(t).copied());
+        }
+        if let (Some(before), Some(mesh)) = (before, self.mesh.as_ref()) {
+            let after = unwrap::density_of(mesh, picked.iter().copied());
+            if after < before * 0.97 {
+                self.toast = Some((
+                    format!(
+                        "There wasn't room at {} px/m, so it went in at {} px/m. Repack makes room for everything at once. Ctrl+Z puts it back.",
+                        (before * size).round(),
+                        (after * size).round()
+                    ),
+                    self.now,
+                ));
+            }
+        }
     }
 
     /// Put in new UVs, carrying the paint along to them, as one undo step, and say `what`.
@@ -2809,7 +2857,7 @@ impl UmberApp {
             Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
                 Some(if cmd == Cmd::LayerUp { "It's at the top already".into() } else { "It's at the bottom already".into() })
             }
-            Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
+            Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
             Cmd::DensityView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to measure. Unwrap makes them".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
             Cmd::Unwrap(_) | Cmd::Repack if self.unwrap_job.is_some() => Some("Already working on it".into()),
@@ -2966,6 +3014,10 @@ impl UmberApp {
             Cmd::StraightenIslands => self.island_op(IslandOp::Straighten),
             Cmd::PinIslands => self.island_op(IslandOp::Pin),
             Cmd::MatchDensity => self.match_density(),
+            Cmd::PackIntoSpace => {
+                self.workspace = Workspace::Uv;
+                self.pack_into_space();
+            }
             Cmd::DensityView => {
                 self.density_view = !self.density_view;
                 if self.density_view {
@@ -8985,6 +9037,20 @@ impl UmberApp {
                             start = Some(unwrap::Mode::Repack);
                         }
                     });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Padding").color(pal().text_2))
+                            .on_hover_text("Texels left between islands, so paint at one's edge doesn't bleed into the next as the texture gets smaller in the distance. Auto leaves about 6 at 2K");
+                        let choices = [(None, "Auto"), (Some(2), "2"), (Some(4), "4"), (Some(8), "8"), (Some(16), "16")];
+                        let labels: Vec<&str> = choices.iter().map(|c| c.1).collect();
+                        ui.add_space(ui.available_width() - widgets::segmented_width(ui.ctx(), &labels));
+                        widgets::segmented(ui, &mut self.pack_padding, &choices, 30.0);
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        widgets::chip(ui, "Keep orientation", &mut self.keep_orientation)
+                            .on_hover_text("Unwrap and Repack leave islands facing the way they do, for wood grain, fabric and trims that have to run one way");
+                    });
                     ui.add_space(6.0);
                     hint(ui, "Paint moves to the new layout, and Ctrl+Z undoes it.");
                     ui.add_space(6.0);
@@ -9017,6 +9083,7 @@ impl UmberApp {
                     });
                     if self.arranging {
                         let mut op = None;
+                        let mut pack_into = false;
                         ui.add_enabled_ui(!self.picked_islands.is_empty(), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -9032,6 +9099,9 @@ impl UmberApp {
                                 let all_pinned = !self.picked_islands.is_empty() && { let t = self.picked_triangles(); !t.is_empty() && t.iter().all(|t| self.pinned.contains(t)) };
                                 if widgets::button(ui, if all_pinned { "Unpin" } else { "Pin" }, false, 30.0).on_hover_text(commands::get(Cmd::PinIslands).about).clicked() {
                                     op = Some(IslandOp::Pin);
+                                }
+                                if widgets::button(ui, "Pack into space", false, 30.0).on_hover_text(commands::get(Cmd::PackIntoSpace).about).clicked() {
+                                    pack_into = true;
                                 }
                             });
                         });
@@ -9067,6 +9137,9 @@ impl UmberApp {
                         }
                         if matching {
                             self.match_density();
+                        }
+                        if pack_into {
+                            self.pack_into_space();
                         }
                     }
                     if self.marking_seams {

@@ -92,6 +92,32 @@ const PACK_RESOLUTION: u32 = 1024;
 /// Texels between charts at the packing resolution (about twice that in the texture).
 const PADDING: u32 = 3;
 
+/// How charts are packed into the square.
+#[derive(Clone, Debug, Default)]
+pub struct Packing {
+    /// Texels between islands in each material's texture, by material: none leaves the
+    /// usual gap (about six texels at 2K).
+    pub padding: Option<u32>,
+    /// Each material's texture size, to turn `padding` into a gap at the packing resolution.
+    pub sizes: Vec<u32>,
+    /// Islands keep the way they face, for wood grain, fabric and trims that run one way.
+    pub keep_orientation: bool,
+    /// What isn't pinned keeps its size, fitted by its shape into the gaps the pinned islands
+    /// leave (and made smaller only if it can't fit), rather than filling the biggest clear
+    /// rectangle.
+    pub keep_scale: bool,
+}
+
+impl Packing {
+    /// The gap between charts at the packing resolution for `material`.
+    fn padding_for(&self, material: usize) -> u32 {
+        match (self.padding, self.sizes.get(material)) {
+            (Some(texels), Some(&size)) if size > 0 => (texels * PACK_RESOLUTION).div_ceil(size).max(1),
+            _ => PADDING,
+        }
+    }
+}
+
 /// An edge of the model by where its ends are (bit patterns, smaller end first), so it means
 /// the same edge whichever split copies of its corners a triangle uses.
 pub type Edge = ([u32; 3], [u32; 3]);
@@ -149,6 +175,11 @@ pub fn run(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>) 
 /// [`run`], leaving the triangles in `pinned` exactly where they are in the UV square: the
 /// rest are laid out, then fitted into the biggest clear space the pinned ones leave.
 pub fn run_pinned(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>, pinned: &HashSet<usize>) -> Result<Unwrapped> {
+    run_packed(mesh, mode, progress, seams, pinned, &Packing::default())
+}
+
+/// [`run_pinned`], packing the way `packing` says.
+pub fn run_packed(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<Edge>, pinned: &HashSet<usize>, packing: &Packing) -> Result<Unwrapped> {
     // Triangles of each material, in mesh order.
     let mut by_material: Vec<Vec<usize>> = vec![Vec::new(); mesh.materials.len().max(1)];
     let last = by_material.len() - 1;
@@ -156,17 +187,18 @@ pub fn run_pinned(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<
         let first = s.index_start as usize / 3;
         by_material[s.material.min(last)].extend(first..first + s.index_count as usize / 3);
     }
-    let groups: Vec<&Vec<usize>> = by_material.iter().filter(|t| !t.is_empty()).collect();
+    let groups: Vec<(usize, &Vec<usize>)> = by_material.iter().enumerate().filter(|(_, t)| !t.is_empty()).collect();
 
     let mut vertices = Vec::new();
     let mut old_uv = Vec::new();
     let mut indices = vec![0u32; mesh.indices.len()];
-    for (g, tris) in groups.iter().enumerate() {
+    for (g, &(material, tris)) in groups.iter().enumerate() {
         let span = (g as f32 / groups.len() as f32, (g + 1) as f32 / groups.len() as f32);
+        let pack = Pack { padding: packing.padding_for(material), keep_orientation: packing.keep_orientation, keep_scale: packing.keep_scale };
         let charts = if tris.iter().any(|t| pinned.contains(t)) {
-            around_pinned(mesh, tris, mode, progress, span, seams, pinned)?
+            around_pinned(mesh, tris, mode, progress, span, seams, pinned, pack)?
         } else {
-            unwrap_group(mesh, tris, mode, progress, span, seams)?
+            unwrap_group(mesh, tris, mode, progress, span, seams, pack)?
         };
         let base = vertices.len() as u32;
         for (src, uv) in charts.vertices {
@@ -192,9 +224,10 @@ pub fn run_pinned(mesh: &Mesh, mode: Mode, progress: &Progress, seams: &HashSet<
 
 /// One material's triangles laid out with some of them pinned: the free ones laid out as
 /// usual, then fitted into the clear space; the pinned ones keep their UVs.
-fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>, pinned: &HashSet<usize>) -> Result<Charts> {
+#[allow(clippy::too_many_arguments)]
+fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>, pinned: &HashSet<usize>, pack: Pack) -> Result<Charts> {
     let free: Vec<usize> = tris.iter().copied().filter(|t| !pinned.contains(t)).collect();
-    let mut laid = if free.is_empty() { Charts { vertices: Vec::new(), indices: Vec::new() } } else { unwrap_group(mesh, &free, mode, progress, span, seams)? };
+    let mut laid = if free.is_empty() { Charts { vertices: Vec::new(), indices: Vec::new() } } else { unwrap_group(mesh, &free, mode, progress, span, seams, pack)? };
     // Where the pinned triangles sit, on a grid, to find the space they leave.
     const GRID: usize = 128;
     let mut taken = vec![false; GRID * GRID];
@@ -216,8 +249,11 @@ fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, s
             hi = hi.max(Vec2::from(*uv));
         }
         let size = (hi - lo).max(Vec2::splat(1e-6));
-        let (at, room) = clear_space(&taken, GRID, size);
-        let k = (room.x / size.x).min(room.y / size.y);
+        let fitted = pack.keep_scale.then(|| fit_by_shape(mesh, tris, &free, &laid, lo, pinned)).flatten();
+        let (at, k) = fitted.unwrap_or_else(|| {
+            let (at, room) = clear_space(&taken, GRID, size);
+            (at, (room.x / size.x).min(room.y / size.y))
+        });
         for (_, uv) in &mut laid.vertices {
             *uv = (at + (Vec2::from(*uv) - lo) * k).to_array();
         }
@@ -253,6 +289,68 @@ fn around_pinned(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, s
         }
     }
     Ok(Charts { vertices, indices })
+}
+
+/// Where the freshly laid charts fit, at the size they had before (or smaller, if there's no
+/// room for that), among the pinned triangles of `tris`, going by the shapes of both: where
+/// to put the corner `lo` and how much to scale them by.
+fn fit_by_shape(mesh: &Mesh, tris: &[usize], free: &[usize], laid: &Charts, lo: Vec2, pinned: &HashSet<usize>) -> Option<(Vec2, f32)> {
+    const FIT: usize = 512;
+    let uv_of = |t: usize, c: usize| Vec2::from(mesh.vertices[mesh.indices[t * 3 + c] as usize].uv);
+    // The cells the pinned triangles cover, grown by one all round, so islands keep a gap and
+    // slivers too thin to cover a cell's middle still count.
+    let mut covered = vec![false; FIT * FIT];
+    for &t in tris.iter().filter(|t| pinned.contains(t)) {
+        raster_in([0, 1, 2].map(|c| uv_of(t, c) * FIT as f32), FIT, |x, y| covered[y * FIT + x] = true);
+    }
+    let mut taken = covered.clone();
+    for y in 0..FIT {
+        for x in 0..FIT {
+            if covered[y * FIT + x] {
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if (0..FIT as i32).contains(&nx) && (0..FIT as i32).contains(&ny) {
+                        taken[ny as usize * FIT + nx as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    // How much the laid charts must grow to be as dense as the triangles were.
+    let laid_uv = |k: usize, c: usize| Vec2::from(laid.vertices[laid.indices[k * 3 + c] as usize].1);
+    let (mut area, mut laid_area) = (0.0f64, 0.0f64);
+    for (k, &t) in free.iter().enumerate() {
+        let (q0, q1, q2) = (uv_of(t, 0), uv_of(t, 1), uv_of(t, 2));
+        area += ((q1 - q0).perp_dot(q2 - q0).abs() * 0.5) as f64;
+        let (l0, l1, l2) = (laid_uv(k, 0), laid_uv(k, 1), laid_uv(k, 2));
+        laid_area += ((l1 - l0).perp_dot(l2 - l0).abs() * 0.5) as f64;
+    }
+    if area <= 0.0 || laid_area <= 0.0 {
+        return None;
+    }
+    let mut scale = (area / laid_area).sqrt() as f32;
+    for _ in 0..24 {
+        let mut shape = Vec::new();
+        for k in 0..free.len() {
+            raster_in([0, 1, 2].map(|c| (laid_uv(k, c) - lo) * scale * FIT as f32), FIT, |x, y| shape.push((x as i32, y as i32)));
+        }
+        shape.sort_unstable();
+        shape.dedup();
+        let (w, h) = shape.iter().fold((0, 0), |(w, h), &(x, y)| (w.max(x + 1), h.max(y + 1)));
+        // Bigger than the square at this size: rastering clipped it, so try smaller.
+        let whole = laid.vertices.iter().all(|(_, uv)| ((Vec2::from(*uv) - lo) * scale).max_element() <= 1.0);
+        if whole && !shape.is_empty() && w <= FIT as i32 && h <= FIT as i32 {
+            for oy in 0..=FIT as i32 - h {
+                for ox in 0..=FIT as i32 - w {
+                    if shape.iter().all(|&(x, y)| !taken[(y + oy) as usize * FIT + (x + ox) as usize]) {
+                        return Some((Vec2::new(ox as f32, oy as f32) / FIT as f32, scale));
+                    }
+                }
+            }
+        }
+        scale *= 0.9;
+    }
+    None
 }
 
 /// The biggest rectangle of clear cells (row by row from the top-left) to fit something of
@@ -292,7 +390,16 @@ struct Charts {
     indices: Vec<u32>,
 }
 
-fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>) -> Result<Charts> {
+/// One material's packing: the gap between charts at the packing resolution, and whether
+/// charts may be turned.
+#[derive(Clone, Copy)]
+struct Pack {
+    padding: u32,
+    keep_orientation: bool,
+    keep_scale: bool,
+}
+
+fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, span: (f32, f32), seams: &HashSet<Edge>, pack_with: Pack) -> Result<Charts> {
     // Marked seams split the surface: xatlas never puts triangles of different "materials" in
     // one piece, so each region the seams close off gets its own.
     let regions = (mode == Mode::Unwrap && !seams.is_empty()).then(|| seam_regions(mesh, tris, seams));
@@ -368,7 +475,13 @@ fn unwrap_group(mesh: &Mesh, tris: &[usize], mode: Mode, progress: &Progress, sp
     // atlas, shrink until everything fits on one. (Searching upwards from the estimate never
     // fitted more in on test models, and brute-force packing gains a few percent for ten
     // times the wait.)
-    let mut pack = xatlas::PackOptions { resolution: PACK_RESOLUTION, padding: PADDING, ..Default::default() };
+    let mut pack = xatlas::PackOptions {
+        resolution: PACK_RESOLUTION,
+        padding: pack_with.padding,
+        rotate_charts: !pack_with.keep_orientation,
+        rotate_charts_to_axis: !pack_with.keep_orientation,
+        ..Default::default()
+    };
     atlas.pack_charts(&pack);
     for _ in 0..12 {
         if atlas.atlas_count() <= 1 || progress.cancelled() {
@@ -867,7 +980,12 @@ fn clipped_fraction(q: [Vec2; 3]) -> f32 {
 
 /// Every texel centre of the map inside the triangle (in texels), with a top-left rule so
 /// triangles sharing an edge never both claim a texel on it.
-fn raster(q: [Vec2; 3], mut plot: impl FnMut(usize, usize)) {
+fn raster(q: [Vec2; 3], plot: impl FnMut(usize, usize)) {
+    raster_in(q, MAP, plot)
+}
+
+/// [`raster`] on a grid `n` cells square.
+fn raster_in(q: [Vec2; 3], n: usize, mut plot: impl FnMut(usize, usize)) {
     let [mut a, mut b, c] = q;
     if (b - a).perp_dot(c - a) < 0.0 {
         std::mem::swap(&mut a, &mut b);
@@ -877,7 +995,7 @@ fn raster(q: [Vec2; 3], mut plot: impl FnMut(usize, usize)) {
         return;
     }
     let lo = a.min(b).min(c).floor().max(Vec2::ZERO);
-    let hi = a.max(b).max(c).ceil().min(Vec2::splat(MAP as f32));
+    let hi = a.max(b).max(c).ceil().min(Vec2::splat(n as f32));
     if lo.x >= hi.x || lo.y >= hi.y {
         return;
     }
@@ -958,6 +1076,77 @@ mod tests {
         }
         let doubled = density_of(&mesh, all.iter().copied());
         assert!((doubled / d - 2.0).abs() < 1e-3, "{doubled} / {d}");
+    }
+
+    /// More padding leaves less of the square to the islands, and Keep orientation only moves
+    /// and scales them: every UV edge still points the way it did.
+    #[test]
+    fn packing_padding_and_orientation() {
+        let first = run(&no_uvs(mesh::sphere(48, 24)), Mode::Unwrap, &Progress::default(), &HashSet::new()).expect("unwrap").mesh;
+        let used = |padding: u32| {
+            let packing = Packing { padding: Some(padding), sizes: vec![1024], ..Default::default() };
+            health(&run_packed(&first, Mode::Repack, &Progress::default(), &HashSet::new(), &HashSet::new(), &packing).expect("repack").mesh, 0).used
+        };
+        let (tight, loose) = (used(1), used(24));
+        assert!(loose < tight * 0.95, "24 texels of padding used {loose}, 1 used {tight}");
+
+        let packing = Packing { sizes: vec![1024], keep_orientation: true, ..Default::default() };
+        let out = run_packed(&first, Mode::Repack, &Progress::default(), &HashSet::new(), &HashSet::new(), &packing).expect("repack").mesh;
+        let dir = |m: &Mesh, t: usize| {
+            let uv = |c: usize| Vec2::from(m.vertices[m.indices[t * 3 + c] as usize].uv);
+            (uv(1) - uv(0)).normalize_or_zero()
+        };
+        let mut checked = 0;
+        for t in 0..first.triangle_count() {
+            let (a, b) = (dir(&first, t), dir(&out, t));
+            if a != Vec2::ZERO && b != Vec2::ZERO {
+                assert!(a.dot(b) > 0.999, "triangle {t} turned: {a} -> {b}");
+                checked += 1;
+            }
+        }
+        assert!(checked > first.triangle_count() / 2);
+    }
+
+    /// An island moved off the square comes back into a gap the size it was, without landing
+    /// on the others, which stay put.
+    #[test]
+    fn packs_into_the_gaps_at_its_own_size() {
+        let mut mesh = run(&no_uvs(mesh::sphere(48, 24)), Mode::Unwrap, &Progress::default(), &HashSet::new()).expect("unwrap").mesh;
+        let islands = mesh.uv_islands();
+        let mut counts = HashMap::new();
+        for i in &islands {
+            *counts.entry(*i).or_insert(0usize) += 1;
+        }
+        // A middling island, so there's room for it.
+        let mut by_size: Vec<(u32, usize)> = counts.into_iter().filter(|(_, n)| *n > 20).collect();
+        by_size.sort_by_key(|(i, n)| (*n, *i));
+        let island = by_size[by_size.len() / 2].0;
+        let free: Vec<usize> = (0..mesh.triangle_count()).filter(|t| islands[*t] == island).collect();
+        let before = density_of(&mesh, free.iter().copied());
+        let overlap = health(&mesh, 0).overlap;
+        let mut moved = HashSet::new();
+        for &t in &free {
+            for c in 0..3 {
+                moved.insert(mesh.indices[t * 3 + c]);
+            }
+        }
+        for v in moved {
+            let uv = &mut mesh.vertices[v as usize].uv;
+            *uv = [uv[0] + 5.0, uv[1] + 5.0];
+        }
+        let pinned: HashSet<usize> = (0..mesh.triangle_count()).filter(|t| islands[*t] != island).collect();
+        let packing = Packing { sizes: vec![1024], keep_scale: true, ..Default::default() };
+        let out = run_packed(&mesh, Mode::Repack, &Progress::default(), &HashSet::new(), &pinned, &packing).expect("pack").mesh;
+        let after = density_of(&out, free.iter().copied());
+        assert!((after / before - 1.0).abs() < 0.02, "density {before} -> {after}");
+        let h = health(&out, 0);
+        assert_eq!(h.outside, 0.0);
+        assert!(h.overlap <= overlap + 0.0005, "overlap {overlap} -> {}", h.overlap);
+        for &t in pinned.iter().take(50) {
+            for c in 0..3 {
+                assert_eq!(mesh.vertices[mesh.indices[t * 3 + c] as usize].uv, out.vertices[out.indices[t * 3 + c] as usize].uv);
+            }
+        }
     }
 
     /// Every projection gives every face a place of its own in the square.
