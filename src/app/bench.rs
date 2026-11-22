@@ -32,6 +32,8 @@ enum Step {
     /// Every starter material's ball for the shelf, from cold.
     Previews,
     View { name: &'static str, orbit: bool },
+    /// The window as `set` leaves it, held still: what the panels cost on their own.
+    Panels { name: &'static str, set: fn(&mut UmberApp) },
     /// A figure of eight with the brush at `size`; on the lowest paint layer with `under`
     /// (others composited over it), else the selected one.
     Paint { name: &'static str, size: f32, under: bool },
@@ -59,7 +61,7 @@ impl Step {
             Step::Wait(_) => "wait",
             Step::Starters => "starter_materials_drawn",
             Step::Previews => "shelf_balls",
-            Step::View { name, .. } | Step::Paint { name, .. } | Step::Run { name, .. } => name,
+            Step::View { name, .. } | Step::Paint { name, .. } | Step::Run { name, .. } | Step::Panels { name, .. } => name,
             Step::GpuView(name) | Step::GpuComposite(name) => name,
             Step::Save => "save_project",
             Step::OpenProject => "open_project",
@@ -108,6 +110,24 @@ impl Bench {
             Wait(10),
             View { name: "view_still", orbit: false },
             View { name: "view_turning", orbit: true },
+            // The Materials workspace with every starter on its shelf, then the busiest the
+            // window gets: the palette open over the shortcut sheet, back in Paint.
+            Panels { name: "ui_materials_shelf", set: |app| app.workspace = Workspace::Materials },
+            Panels {
+                name: "ui_everything_open",
+                set: |app| {
+                    app.workspace = Workspace::Paint;
+                    app.shortcuts_open = true;
+                    app.palette.open = true;
+                },
+            },
+            Panels {
+                name: "ui_closed_again",
+                set: |app| {
+                    app.shortcuts_open = false;
+                    app.palette.open = false;
+                },
+            },
             GpuView("gpu_view"),
             Paint { name: "paint_2k", size: 64.0, under: false },
             Paint { name: "paint_2k_big_brush", size: 400.0, under: false },
@@ -260,6 +280,16 @@ impl Bench {
                         "shelf_balls".into(),
                         json!({ "count": each.len(), "frames": self.frames, "ms": self.ms(), "each_ms_mean": round(mean), "each_ms_max": round(worst) }),
                     );
+                    self.next(app);
+                }
+            }
+            Step::Panels { name, set } => {
+                if self.frames == 1 {
+                    set(app);
+                }
+                if self.frames >= FRAMES {
+                    let name = *name;
+                    self.report.insert(name.into(), app.stats.summary());
                     self.next(app);
                 }
             }
