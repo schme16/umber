@@ -105,6 +105,14 @@ pub enum Cmd {
     ArrangeIslands,
     /// Pick islands (0), points (1), edges (2) or faces (3) while arranging the layout.
     UvPick(u8),
+    /// Take the stretch out of what's picked, keeping pinned points.
+    UvRelax,
+    /// Lay the islands of what's picked out again from their seams, keeping pinned points.
+    UvUnfold,
+    /// Lay the picked run of four-sided faces out as a straight grid.
+    UvStraightenStrip,
+    /// Pin the picked points, or unpin them if they all are.
+    UvPinPoints,
     StraightenIslands,
     PinIslands,
     DensityView,
@@ -435,6 +443,10 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::UvPick(1), "Pick UV points", G::Uv, &[], "uv point vertex vertices pick select move edit layout snap pixel soft", "Pick single UV points, on the model or in the texture view, to move, turn and scale; the paint moves with them"),
     c(Cmd::UvPick(2), "Pick UV edges", G::Uv, &[], "uv edge line pick select move edit layout straight", "Pick UV edges, on the model or in the texture view, to move, turn and scale; the paint moves with them"),
     c(Cmd::UvPick(3), "Pick UV faces", G::Uv, &[], "uv face polygon quad pick select move edit layout", "Pick UV faces, on the model or in the texture view, to move, turn and scale; the paint moves with them"),
+    c(Cmd::UvRelax, "Relax UVs", G::Uv, &[], "relax smooth stretch minimize minimise even out uv layout arap", "Take the stretch out of what's picked, so the texture lies evenly on the model; pinned points stay put"),
+    c(Cmd::UvUnfold, "Unfold UVs", G::Uv, &[], "unfold unwrap again lay flat lscm live unwrap pins island", "Lay the islands of what's picked out again from their seams, as they'd unwrap on their own, keeping pinned points where they are"),
+    c(Cmd::UvStraightenStrip, "Straighten UV strip", G::Uv, &[], "straighten strip follow active quads belt trim grid rectangle straight uv", "Lay a run of four-sided faces out as a straight grid, so a trim or tiling texture runs straight along a belt, pipe or edge"),
+    c(Cmd::UvPinPoints, "Pin UV points", G::Uv, &[], "pin unpin uv point vertex lock hold unfold relax", "Pin the picked points so Relax and Unfold leave them where they are; again to unpin"),
     c(Cmd::StraightenIslands, "Straighten islands", G::Uv, &[], "straighten align square level uv island rotate", "Turn each picked island so it sits square to the texture, wasting less of it"),
     c(Cmd::PinIslands, "Pin islands", G::Uv, &[], "pin lock keep fix freeze uv island repack", "Keep the picked islands where they are when you Unwrap or Repack; the rest are fitted round them"),
     c(Cmd::SeamLoops, "Mark seams by loop", G::Uv, &[], "edge loop ring seam whole all the way round select", "Tap an edge on the model to mark the whole loop it's part of as a seam"),
@@ -733,6 +745,10 @@ mod tests {
         ("move uv vertex", Cmd::UvPick(1)),
         ("uv edge", Cmd::UvPick(2)),
         ("straighten uvs", Cmd::StraightenIslands),
+        ("minimize stretch", Cmd::UvRelax),
+        ("live unwrap", Cmd::UvUnfold),
+        ("follow active quads", Cmd::UvStraightenStrip),
+        ("pin uv vertex", Cmd::UvPinPoints),
         ("pin uv", Cmd::PinIslands),
         ("texel density", Cmd::DensityView),
         ("same resolution", Cmd::MatchDensity),

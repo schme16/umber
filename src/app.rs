@@ -42,6 +42,7 @@ use crate::selection::{self, Combine, Selection, Shape};
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
 use crate::uv_edit;
+use crate::uv_solve;
 use crate::unwrap::{self, Health};
 use crate::{icons, widgets};
 
@@ -524,6 +525,18 @@ struct UnwrapJob {
     generation: u64,
 }
 
+/// Relax or Unfold working on a worker thread, so a big island never holds the window up.
+struct SolveJob {
+    how: Solve,
+    /// Each moved layout point and where it goes.
+    result: mpsc::Receiver<Vec<(u32, glam::Vec2)>>,
+    /// The layout it started from; the result is dropped if that changed since.
+    generation: u64,
+    started: std::time::Instant,
+    /// How many runs Straighten strip laid out.
+    strips: usize,
+}
+
 /// A model or project being read on a worker thread, so the window keeps drawing meanwhile.
 struct Opening {
     path: PathBuf,
@@ -587,6 +600,14 @@ struct SaveJob {
 enum Pending {
     Open(PathBuf),
     Close,
+}
+
+/// What [`App::uv_solve`] does to what's picked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Solve {
+    Relax,
+    Unfold,
+    Strip,
 }
 
 /// Something done to the picked UV islands.
@@ -1047,6 +1068,10 @@ pub struct UmberApp {
     /// Soft pick, and how far it reaches, as a share of the texture's width.
     uv_soft: bool,
     uv_soft_reach: f32,
+    /// Vertices of pinned UV points: Relax and Unfold leave them where they are. Unwrapping
+    /// numbers the vertices afresh, so it lets them go.
+    uv_pins: std::collections::HashSet<u32>,
+    solve_job: Option<SolveJob>,
     /// The typed turn (degrees) and scale (percent) the panel's buttons apply.
     uv_turn_by: f32,
     uv_scale_by: f32,
@@ -1361,6 +1386,8 @@ impl UmberApp {
             uv_snap: false,
             uv_soft: false,
             uv_soft_reach: 0.08,
+            uv_pins: Default::default(),
+            solve_job: None,
             uv_turn_by: 15.0,
             uv_scale_by: 50.0,
             island_outline: None,
@@ -1597,6 +1624,7 @@ impl UmberApp {
     fn install(&mut self, mesh: Mesh, sets: Vec<TextureSet>) {
         self.seams.clear();
         self.pinned.clear();
+        self.uv_pins.clear();
         self.picked_islands.clear();
         self.uv_picked.clear();
         self.uv_drag = None;
@@ -1819,6 +1847,9 @@ impl UmberApp {
             set.bakes = None;
         }
         let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
+        if !by_hand {
+            self.uv_pins.clear();
+        }
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand });
         self.mesh_to_gpu(same_shape, by_hand);
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
@@ -2443,6 +2474,7 @@ impl UmberApp {
         }
         self.seams = s.seams.iter().map(|[a, b]| unwrap::edge_key(*a, *b)).collect();
         self.pinned = s.pinned.iter().copied().collect();
+        self.uv_pins = s.pinned_points.iter().copied().collect();
         if let Some(g) = s.graph.filter(|g| g.output().is_some()) {
             self.graph = g;
         }
@@ -2493,6 +2525,11 @@ impl UmberApp {
             seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
             pinned: {
                 let mut p: Vec<usize> = self.pinned.iter().copied().collect();
+                p.sort();
+                p
+            },
+            pinned_points: {
+                let mut p: Vec<u32> = self.uv_pins.iter().copied().collect();
                 p.sort();
                 p
             },
@@ -3003,6 +3040,9 @@ impl UmberApp {
                 Some(if cmd == Cmd::LayerUp { "It's at the top already".into() } else { "It's at the bottom already".into() })
             }
             Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
+            Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if self.solve_job.is_some() => Some("Already working on it".into()),
+            Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if !self.arranging || !self.uv_anything_picked() => Some("Pick something first: Arrange UV islands, then tap an island, point, edge or face".into()),
+            Cmd::UvPinPoints if !self.arranging || self.uv_pick == uv_edit::Pick::Islands || self.uv_picked.is_empty() => Some("Pick points first: Arrange UV islands, Points, then tap one".into()),
             Cmd::DensityView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to measure. Unwrap makes them".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
             Cmd::Unwrap(_) | Cmd::Repack if self.unwrap_job.is_some() => Some("Already working on it".into()),
@@ -3164,6 +3204,10 @@ impl UmberApp {
                 }
             }
             Cmd::StraightenIslands => self.island_op(IslandOp::Straighten),
+            Cmd::UvRelax => self.uv_solve(Solve::Relax),
+            Cmd::UvUnfold => self.uv_solve(Solve::Unfold),
+            Cmd::UvStraightenStrip => self.uv_solve(Solve::Strip),
+            Cmd::UvPinPoints => self.pin_uv_points(),
             Cmd::PinIslands => self.island_op(IslandOp::Pin),
             Cmd::MatchDensity => self.match_density(),
             Cmd::PackIntoSpace => {
@@ -3535,7 +3579,12 @@ impl UmberApp {
 
     fn after_history(&mut self, applied: Option<Applied>) {
         match applied {
-            Some(Applied { mesh: true, same_shape, by_hand, .. }) => self.mesh_to_gpu(same_shape, by_hand),
+            Some(Applied { mesh: true, same_shape, by_hand, .. }) => {
+                if !by_hand {
+                    self.uv_pins.clear();
+                }
+                self.mesh_to_gpu(same_shape, by_hand)
+            }
             Some(Applied { set, .. }) => self.active_set = set,
             None => {}
         }
@@ -4636,6 +4685,19 @@ impl UmberApp {
                         p.circle_filled(pt(q), 2.5, pal().accent.gamma_multiply(0.25 + 0.75 * k));
                     }
                 }
+                // Pinned points: small blue squares, one per point however many vertices it has.
+                let mut shown_pins = std::collections::HashSet::new();
+                for &v in &self.uv_pins {
+                    if let Some(&q) = t.point_of.get(v as usize)
+                        && shown_pins.insert(q)
+                    {
+                        let at = pt(q);
+                        if rect.expand(4.0).contains(at) {
+                            p.rect_filled(egui::Rect::from_center_size(at, egui::vec2(7.0, 7.0)), 1.0, Color32::from_black_alpha(150));
+                            p.rect_filled(egui::Rect::from_center_size(at, egui::vec2(5.0, 5.0)), 1.0, Color32::from_rgb(0x70, 0xb0, 0xe8));
+                        }
+                    }
+                }
                 let hover = Color32::from_rgba_unmultiplied(255, 220, 120, 220);
                 let picked_els = self.uv_picked.iter().map(|e| (*e, pal().accent));
                 for (e, colour) in picked_els.chain(self.uv_hover.filter(|_| self.uv_drag.is_none()).map(|e| (e, hover))) {
@@ -5411,6 +5473,170 @@ impl UmberApp {
         self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {picked}."), true);
     }
 
+    /// The triangles Relax, Unfold and Straighten strip work on: the picked islands, the picked
+    /// faces, or the faces round the picked points and edges. `whole` widens it to their islands.
+    fn uv_solve_triangles(&mut self, whole: bool) -> Vec<usize> {
+        if self.uv_pick == uv_edit::Pick::Islands {
+            return self.picked_triangles();
+        }
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return Vec::new() };
+        let active = self.uv_active();
+        let mut out: Vec<usize> = if self.uv_pick == uv_edit::Pick::Faces {
+            self.uv_picked.iter().filter_map(|e| if let uv_edit::Element::Face(f) = e { Some(*f as usize) } else { None }).flat_map(|f| topo.face(f).collect::<Vec<_>>()).collect()
+        } else {
+            let points = topo.points(&mesh, &self.uv_picked);
+            (0..mesh.triangle_count())
+                .filter(|&t| active.get(t).copied().unwrap_or(false) && (0..3).any(|k| points.contains(&topo.point_of[mesh.indices[t * 3 + k] as usize])))
+                .collect()
+        };
+        if whole && let Some(islands) = self.islands() {
+            let which: std::collections::HashSet<u32> = out.iter().map(|&t| islands[t]).collect();
+            out = (0..mesh.triangle_count()).filter(|&t| active.get(t).copied().unwrap_or(false) && which.contains(&islands[t])).collect();
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Relax, unfold or straighten what's picked, island by island, as one undo step that
+    /// carries the paint along.
+    fn uv_solve(&mut self, how: Solve) {
+        let tris = self.uv_solve_triangles(how == Solve::Unfold);
+        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.clone(), self.islands()) else { return };
+        if tris.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let fallback = unwrap::density_of(&mesh, 0..mesh.triangle_count()).max(1e-6);
+        let mut groups: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+        for &t in &tris {
+            groups.entry(islands[t]).or_default().push(t);
+        }
+        // Points shared with faces outside what's being relaxed hold it to the rest.
+        let inside: std::collections::HashSet<usize> = tris.iter().copied().collect();
+        let mut held = vec![false; topo.point_count()];
+        if how == Solve::Relax {
+            for t in 0..mesh.triangle_count() {
+                if !inside.contains(&t) {
+                    for k in 0..3 {
+                        held[topo.point_of[mesh.indices[t * 3 + k] as usize] as usize] = true;
+                    }
+                }
+            }
+        }
+        let pinned = |p: u32| topo.vertices(p).iter().any(|v| self.uv_pins.contains(v));
+        let moved = Vec::new();
+        let mut straightened = 0;
+        let mut work = Vec::new();
+        for group in groups.values() {
+            let region = uv_solve::Region::new(&mesh, &topo, group, fallback);
+            if how == Solve::Strip {
+                // The grid first, then whatever it couldn't reach relaxed in round it.
+                let grid = uv_solve::straighten_strip(&mesh, &topo, group, region.scale);
+                if grid.is_empty() {
+                    continue;
+                }
+                straightened += 1;
+                let at: std::collections::HashMap<u32, glam::Vec2> = grid.into_iter().collect();
+                let start: Vec<glam::Vec2> = region.points.iter().zip(&region.uv).map(|(p, uv)| at.get(p).copied().unwrap_or(*uv)).collect();
+                let keep: Vec<bool> = region.points.iter().map(|p| at.contains_key(p)).collect();
+                work.push((region, keep, Some(start)));
+                continue;
+            }
+            let keep: Vec<bool> = region.points.iter().map(|&p| (how == Solve::Relax && held[p as usize]) || pinned(p)).collect();
+            work.push((region, keep, None));
+        }
+        if !work.is_empty() {
+            if self.solve_job.is_some() {
+                return;
+            }
+            let (send, result) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut moved = Vec::new();
+                for (region, keep, start) in work {
+                    let new = if how == Solve::Unfold {
+                        region.unfold(&keep, 12)
+                    } else {
+                        let mut uv = start.unwrap_or_else(|| region.uv.clone());
+                        if keep.iter().any(|k| !k) {
+                            region.relax(&mut uv, &keep, 12);
+                        }
+                        uv
+                    };
+                    moved.extend(region.points.iter().zip(new.iter().zip(&region.uv)).filter(|(_, (n, o))| n.distance_squared(**o) > 0.0).map(|(&p, (n, _))| (p, *n)));
+                }
+                let _ = send.send(moved);
+            });
+            self.solve_job = Some(SolveJob { how, result, generation: self.mesh_generation, started, strips: straightened });
+            return;
+        }
+        self.finish_solve(how, moved, straightened);
+    }
+
+    /// Put in what Relax or Unfold worked out, once it's ready.
+    fn poll_solve(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.solve_job else { return };
+        let moved = match job.result.try_recv() {
+            Ok(moved) => moved,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        let job = self.solve_job.take().expect("checked");
+        log::info!("{:?}: {:.0} ms", job.how, job.started.elapsed().as_secs_f64() * 1000.0);
+        if job.generation != self.mesh_generation {
+            return;
+        }
+        self.finish_solve(job.how, moved, job.strips);
+    }
+
+    fn finish_solve(&mut self, how: Solve, moved: Vec<(u32, glam::Vec2)>, straightened: usize) {
+        if moved.is_empty() {
+            self.toast = Some((
+                match how {
+                    Solve::Strip => "Straighten strip needs four-sided faces: pick a run of them, like a belt or a trim.".into(),
+                    _ => "Nothing to move: every point there is pinned or held by the faces round it.".into(),
+                },
+                self.now,
+            ));
+            return;
+        }
+        let what = match how {
+            Solve::Relax => "Relaxed",
+            Solve::Unfold => "Unfolded",
+            Solve::Strip => "Straightened",
+        };
+        let what = if how == Solve::Strip && straightened > 1 { format!("{what} {straightened} strips in") } else { what.to_owned() };
+        self.apply_uv_moves(&moved, &what);
+    }
+
+    /// Pin the picked points, or unpin them if they all are.
+    fn pin_uv_points(&mut self) {
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let points = topo.points(&mesh, &self.uv_picked);
+        if points.is_empty() {
+            return;
+        }
+        let all = points.iter().all(|&p| topo.vertices(p).iter().any(|v| self.uv_pins.contains(v)));
+        for &p in &points {
+            for v in topo.vertices(p) {
+                if all {
+                    self.uv_pins.remove(v);
+                } else {
+                    self.uv_pins.insert(*v);
+                }
+            }
+        }
+        let n = points.len();
+        let s = if n == 1 { "" } else { "s" };
+        self.toast = Some((
+            if all { format!("Unpinned {n} point{s}: Relax and Unfold can move them again.") } else { format!("Pinned {n} point{s}: Relax and Unfold leave them where they are.") },
+            self.now,
+        ));
+    }
+
     /// What's picked, in words: "3 islands", "1 point".
     fn uv_pick_summary(&self) -> String {
         let (n, one, many) = match self.uv_pick {
@@ -5523,6 +5749,38 @@ impl UmberApp {
                 }
             }
         });
+        ui.add_space(4.0);
+        let mut solve = None;
+        let mut pin = false;
+        ui.add_enabled_ui(any, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if widgets::button(ui, "Relax", false, 30.0).on_hover_text(commands::get(Cmd::UvRelax).about).clicked() {
+                    solve = Some(Solve::Relax);
+                }
+                if widgets::button(ui, "Unfold", false, 30.0).on_hover_text(commands::get(Cmd::UvUnfold).about).clicked() {
+                    solve = Some(Solve::Unfold);
+                }
+                if widgets::button(ui, "Straighten strip", false, 30.0).on_hover_text(commands::get(Cmd::UvStraightenStrip).about).clicked() {
+                    solve = Some(Solve::Strip);
+                }
+                if self.uv_pick != Pick::Islands {
+                    let all = self.uv_topology().zip(self.mesh.clone()).is_some_and(|(t, m)| {
+                        let pts = t.points(&m, &self.uv_picked);
+                        !pts.is_empty() && pts.iter().all(|&p| t.vertices(p).iter().any(|v| self.uv_pins.contains(v)))
+                    });
+                    if widgets::button(ui, if all { "Unpin" } else { "Pin" }, false, 30.0).on_hover_text(commands::get(Cmd::UvPinPoints).about).clicked() {
+                        pin = true;
+                    }
+                }
+            });
+        });
+        if let Some(how) = solve {
+            self.uv_solve(how);
+        }
+        if pin {
+            self.pin_uv_points();
+        }
         let k = self.uv_pick;
         let what = match k {
             Pick::Islands => "an island",
@@ -5530,7 +5788,7 @@ impl UmberApp {
             Pick::Edges => "an edge",
             Pick::Faces => "a face",
         };
-        let pinned = if k == Pick::Islands { " Pinned islands, dashed blue, stay put when you Unwrap or Repack." } else { "" };
+        let pinned = if k == Pick::Islands { " Pinned islands, dashed blue, stay put when you Unwrap or Repack." } else { " Pinned points, blue squares, stay put when you Relax or Unfold." };
         hint(
             ui,
             &format!(
@@ -9833,7 +10091,9 @@ impl UmberApp {
                         if widgets::chip(ui, "Arrange islands", &mut on).on_hover_text(commands::get(Cmd::ArrangeIslands).about).clicked() {
                             self.run(Cmd::ArrangeIslands);
                         }
-                        if self.uv_anything_picked() {
+                        if let Some(job) = &self.solve_job {
+                            ui.label(egui::RichText::new(match job.how { Solve::Relax => "Relaxing…", Solve::Unfold => "Unfolding…", Solve::Strip => "Straightening…" }).color(pal().text_3));
+                        } else if self.uv_anything_picked() {
                             ui.label(egui::RichText::new(format!("{} picked", self.uv_pick_summary())).color(pal().text_3));
                         }
                     });
@@ -12140,6 +12400,7 @@ impl eframe::App for UmberApp {
             self.handle_shortcuts(&ctx);
         }
         self.poll_unwrap(&ctx);
+        self.poll_solve(&ctx);
         self.poll_decal_import();
         self.poll_material_maker();
         self.poll_export(&ctx);

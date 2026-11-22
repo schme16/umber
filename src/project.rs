@@ -257,6 +257,9 @@ pub struct Settings {
     /// Triangles whose UV islands are pinned, so repacking leaves them be.
     #[serde(default)]
     pub pinned: Vec<usize>,
+    /// Vertices of the UV points pinned, so Relax and Unfold leave them be.
+    #[serde(default)]
+    pub pinned_points: Vec<u32>,
     /// The material graph being built.
     pub graph: Option<crate::graph::Graph>,
     pub exposure: Option<f32>,
