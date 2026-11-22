@@ -183,7 +183,7 @@ struct Node {
     count: u32,
 }
 
-struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
     /// Corners of each triangle, in the tree's order.
     tris: Vec<[Vec3; 3]>,
@@ -194,7 +194,7 @@ struct Bvh {
 const LEAF: usize = 4;
 
 impl Bvh {
-    fn build(mesh: &Mesh) -> Self {
+    pub(crate) fn build(mesh: &Mesh) -> Self {
         let corners: Vec<[Vec3; 3]> =
             mesh.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].pos))).collect();
         let centre: Vec<Vec3> = corners.iter().map(|c| (c[0] + c[1] + c[2]) / 3.0).collect();
@@ -238,7 +238,7 @@ impl Bvh {
 
     /// The nearest triangle the ray meets between 0 and `tmax`, either side counted: its
     /// number in the mesh, the distance and the barycentric u and v.
-    fn nearest(&self, o: Vec3, d: Vec3, tmax: f32) -> Option<(u32, f32, f32, f32)> {
+    pub(crate) fn nearest(&self, o: Vec3, d: Vec3, tmax: f32) -> Option<(u32, f32, f32, f32)> {
         // A ray straight along an axis would give 0 x infinity in the box test; nudge it.
         let tiny = |x: f32| if x.abs() < 1e-12 { 1e-12f32.copysign(x) } else { x };
         let inv = Vec3::new(tiny(d.x), tiny(d.y), tiny(d.z)).recip();

@@ -38,6 +38,7 @@ mod texset;
 mod texture_set;
 mod theme;
 mod unwrap;
+mod uv_edit;
 mod widgets;
 
 /// eframe's GPU setup, plus timestamp queries where the adapter has them, so the F3 overlay

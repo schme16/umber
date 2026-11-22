@@ -807,6 +807,14 @@ fn builtin(name: &str, mut vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
 }
 
 #[cfg(test)]
+impl Mesh {
+    /// A one-material mesh from bare corners and triangles, for tests.
+    pub fn test_mesh(vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
+        builtin("Test", vertices, indices)
+    }
+}
+
+#[cfg(test)]
 mod udim_tests {
     use super::*;
 

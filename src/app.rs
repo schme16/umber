@@ -41,6 +41,7 @@ use crate::renderer::{FrameParams, LightPreset, Lighting, Overlay, ViewMode, Vie
 use crate::selection::{self, Combine, Selection, Shape};
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
+use crate::uv_edit;
 use crate::unwrap::{self, Health};
 use crate::{icons, widgets};
 
@@ -591,8 +592,8 @@ enum Pending {
 /// Something done to the picked UV islands.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum IslandOp {
-    /// By this much, in UV units.
-    Move(glam::Vec2),
+    /// Turn (radians, clockwise as the layout is seen) and scale each about its middle.
+    TurnScale(f32, f32),
     Turn,
     Flip,
     Straighten,
@@ -600,6 +601,83 @@ enum IslandOp {
     Pin,
     /// Scale each to this density, in texture lengths per model unit, about its middle.
     Density(f32),
+}
+
+/// What [`UmberApp::uv_weights`] was worked out for: the layout, the material, what's picked
+/// and soft pick's reach.
+type UvWeightsKey = (u64, usize, uv_edit::Pick, Vec<uv_edit::Element>, Vec<u32>, u32);
+
+/// A move, turn or scale of the picked part of the layout, from a press in the layout.
+struct UvDrag {
+    grip: uv_edit::Grip,
+    /// Where the pen pressed, in the layout's 0 to 1.
+    from: glam::Vec2,
+    /// The box round the points that move all the way, as it was at the press.
+    lo: glam::Vec2,
+    hi: glam::Vec2,
+    /// Where the press was on screen, so a tap that barely moves stays a tap.
+    pressed: Pos2,
+    /// Whether the box round the points shows while it goes: not for a single point.
+    boxed: bool,
+    /// The move as it stands, and where it takes each point.
+    xf: uv_edit::Xform,
+    moved: Vec<(u32, glam::Vec2)>,
+}
+
+/// The box round the picked part of the layout, on screen: corners in [`uv_edit::Grip::Corner`]
+/// order, the middles of the sides in [`uv_edit::Grip::Side`] order, and the knob that turns it.
+struct UvHandles {
+    corners: [Pos2; 4],
+    sides: [Pos2; 4],
+    knob: Pos2,
+    /// The middle of the top side, where the knob's stalk starts, and of the box.
+    top: Pos2,
+    centre: Pos2,
+    /// Which handles the box is big enough on screen for.
+    corners_show: bool,
+    top_bottom: bool,
+    left_right: bool,
+    /// The box as it stood before any turn, where a press moves what's picked.
+    area: Rect,
+}
+
+impl UvHandles {
+    /// What a press at `p` takes hold of: the knob, a corner, a side, or the inside.
+    fn grip_at(&self, p: Pos2) -> Option<uv_edit::Grip> {
+        const GRAB: f32 = 14.0;
+        if self.knob.distance(p) <= GRAB {
+            return Some(uv_edit::Grip::Turn);
+        }
+        if self.corners_show
+            && let Some(i) = (0..4).filter(|i| self.corners[*i].distance(p) <= GRAB).min_by(|a, b| self.corners[*a].distance(p).total_cmp(&self.corners[*b].distance(p)))
+        {
+            return Some(uv_edit::Grip::Corner(i as u8));
+        }
+        for i in 0..4 {
+            let shows = if i % 2 == 0 { self.top_bottom } else { self.left_right };
+            if shows && self.sides[i].distance(p) <= GRAB {
+                return Some(uv_edit::Grip::Side(i as u8));
+            }
+        }
+        self.area.expand(6.0).contains(p).then_some(uv_edit::Grip::Move)
+    }
+}
+
+/// The kind of pick [`Cmd::UvPick`] chooses.
+fn uv_pick_of(i: u8) -> uv_edit::Pick {
+    [uv_edit::Pick::Islands, uv_edit::Pick::Points, uv_edit::Pick::Edges, uv_edit::Pick::Faces][i as usize % 4]
+}
+
+/// A straight line as two triangles of `mesh`: thousands of them draw as one shape.
+fn line_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, width: f32, colour: Color32) {
+    let d = (b - a).normalized().rot90() * (width * 0.5);
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(a + d, colour);
+    mesh.colored_vertex(a - d, colour);
+    mesh.colored_vertex(b - d, colour);
+    mesh.colored_vertex(b + d, colour);
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
 }
 
 /// One half of the view when the model and its layout are side by side.
@@ -946,7 +1024,32 @@ pub struct UmberApp {
     arranging: bool,
     picked_islands: std::collections::HashSet<u32>,
     island_of: Option<(u64, Rc<Vec<u32>>)>,
-    island_drag: Option<(Pos2, Vec2)>,
+    /// Picking points, edges or faces instead of whole islands, and what's picked.
+    uv_pick: uv_edit::Pick,
+    uv_picked: std::collections::BTreeSet<uv_edit::Element>,
+    /// The point, edge or face under the pen (found where `island_hover_at` says).
+    uv_hover: Option<uv_edit::Element>,
+    /// The model's triangles in a tree for ray tests, once per layout.
+    model_bvh: Option<(u64, Rc<highpoly::Bvh>)>,
+    /// The layout's points, edges and faces, once per layout.
+    uv_topology: Option<(u64, Rc<uv_edit::Topology>)>,
+    /// Which triangles are in the active material, once per layout and material.
+    uv_active: Option<(u64, usize, Rc<Vec<bool>>)>,
+    /// How much each point follows a move of what's picked, worked out when the pick changes.
+    uv_weights: Option<(UvWeightsKey, Rc<Vec<(u32, f32)>>)>,
+    /// A move, turn or scale of what's picked, under way in the layout.
+    uv_drag: Option<UvDrag>,
+    /// A box being dragged out in the layout to pick what's inside it: where it started, and
+    /// whether it adds (Shift) or takes away (Ctrl).
+    uv_box: Option<(Pos2, Pos2, bool, bool)>,
+    /// Moved points land on texel corners.
+    uv_snap: bool,
+    /// Soft pick, and how far it reaches, as a share of the texture's width.
+    uv_soft: bool,
+    uv_soft_reach: f32,
+    /// The typed turn (degrees) and scale (percent) the panel's buttons apply.
+    uv_turn_by: f32,
+    uv_scale_by: f32,
     /// The active material's island outlines (corner, corner, triangle), once per layout.
     island_outline: Option<(u64, usize, Rc<Vec<(u32, u32, usize)>>)>,
     /// Triangles whose islands are pinned: Unwrap and Repack leave them where they are.
@@ -985,7 +1088,7 @@ pub struct UmberApp {
     packing_into: bool,
     /// The picked and hovered islands as a texture-space map, for lighting them up on the
     /// model: made again when the pick, the hover or the layout changes.
-    island_tint: Option<((u64, usize, Vec<u32>, Option<u32>), Rc<Mask>)>,
+    island_tint: Option<((u64, usize, Vec<u32>, Option<u32>, Vec<usize>, Vec<usize>), Rc<Mask>)>,
     /// The floor under the model: centre, radius, and the mesh it was worked out for.
     floor: (Vec3, f32, u64),
     exposure: f32,
@@ -1246,7 +1349,20 @@ impl UmberApp {
             arranging: false,
             picked_islands: Default::default(),
             island_of: None,
-            island_drag: None,
+            uv_pick: uv_edit::Pick::Islands,
+            uv_picked: Default::default(),
+            uv_hover: None,
+            uv_topology: None,
+            model_bvh: None,
+            uv_active: None,
+            uv_weights: None,
+            uv_drag: None,
+            uv_box: None,
+            uv_snap: false,
+            uv_soft: false,
+            uv_soft_reach: 0.08,
+            uv_turn_by: 15.0,
+            uv_scale_by: 50.0,
             island_outline: None,
             pinned: Default::default(),
             flat: None,
@@ -1482,6 +1598,9 @@ impl UmberApp {
         self.seams.clear();
         self.pinned.clear();
         self.picked_islands.clear();
+        self.uv_picked.clear();
+        self.uv_drag = None;
+        self.uv_box = None;
         self.marking_seams = false;
         if self.stroke.take().is_some() {
             self.brush_engine.end(&self.rs.device, &self.rs.queue);
@@ -2885,6 +3004,7 @@ impl UmberApp {
             Cmd::MarkSeams => self.marking_seams && self.seam_way == SeamWay::Edges,
             Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
             Cmd::ArrangeIslands => self.arranging,
+            Cmd::UvPick(i) => self.arranging && self.uv_pick == uv_pick_of(i),
             Cmd::DensityView => self.density_view,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => {
@@ -3000,6 +3120,12 @@ impl UmberApp {
                 let name = self.my_materials.iter().find(|m| m.graph == self.graph).map(|m| m.name.clone()).unwrap_or_default();
                 self.save_name = Some(name);
                 self.focus_save_name = true;
+            }
+            Cmd::UvPick(i) => {
+                if !self.arranging {
+                    self.run(Cmd::ArrangeIslands);
+                }
+                self.set_uv_pick(uv_pick_of(i));
             }
             Cmd::ArrangeIslands => {
                 self.arranging = !self.arranging;
@@ -3712,7 +3838,8 @@ impl UmberApp {
         // The half under the pen is worked in, unless something started in the other is still
         // going: a stroke, a drag, a turn.
         let busy = self.stroke.is_some()
-            || self.island_drag.is_some()
+            || self.uv_drag.is_some()
+            || self.uv_box.is_some()
             || self.nav.dragging
             || self.seam_drag.is_some()
             || self.seam_trace.is_some()
@@ -3893,7 +4020,10 @@ impl UmberApp {
     /// Whether picked and hovered islands are lit up: in the UV workspace, when nothing else
     /// is being shown over the model.
     fn shows_islands(&self) -> bool {
-        self.workspace == Workspace::Uv && !self.mask_mode && !self.picking_id && (!self.picked_islands.is_empty() || self.hover_island.is_some())
+        self.workspace == Workspace::Uv
+            && !self.mask_mode
+            && !self.picking_id
+            && (!self.picked_islands.is_empty() || self.hover_island.is_some() || self.uv_picked.iter().chain(self.uv_hover.iter()).any(|e| matches!(e, uv_edit::Element::Face(_))))
     }
 
     /// The picked islands (1) and the one under the pen (0.5) as a map over the texture.
@@ -3903,7 +4033,18 @@ impl UmberApp {
         }
         let mut picked: Vec<u32> = self.picked_islands.iter().copied().collect();
         picked.sort_unstable();
-        let key = (self.mesh_generation, self.active_set, picked, self.hover_island);
+        // Picked faces light up like picked islands, and the one under the pen like the island
+        // under it.
+        let faces = |e: &uv_edit::Element| if let uv_edit::Element::Face(t) = e { Some(*t as usize) } else { None };
+        let topo = self.uv_topology();
+        let face_tris = |list: Vec<usize>| -> Vec<usize> {
+            let mut out: Vec<usize> = list.into_iter().flat_map(|t| topo.as_ref().map(|g| g.face(t).collect::<Vec<_>>()).unwrap_or_default()).collect();
+            out.sort_unstable();
+            out
+        };
+        let picked_faces = face_tris(self.uv_picked.iter().filter_map(faces).collect());
+        let hover_face = face_tris(self.uv_hover.iter().filter_map(faces).collect());
+        let key = (self.mesh_generation, self.active_set, picked, self.hover_island, picked_faces, hover_face);
         if let Some((k, m)) = &self.island_tint
             && *k == key
         {
@@ -3917,9 +4058,9 @@ impl UmberApp {
         for r in &draw.ranges {
             for t in (r.start / 3) as usize..(r.end / 3) as usize {
                 let Some(i) = islands.get(t) else { continue };
-                if key.2.binary_search(i).is_ok() {
+                if key.2.binary_search(i).is_ok() || key.4.binary_search(&t).is_ok() {
                     tris.push((t, 255));
-                } else if key.3 == Some(*i) {
+                } else if key.3 == Some(*i) || key.5.binary_search(&t).is_ok() {
                     tris.push((t, 128));
                 }
             }
@@ -4128,46 +4269,22 @@ impl UmberApp {
         if self.decal.is_some() && self.flat.is_none() {
             self.decal_frame(hover, primary_down, shift, rect);
         }
-        // Arranging islands: a tap picks the island under it (Shift adds or takes away), on the
-        // model or in the texture view, and in the texture view dragging a picked one moves
-        // them all.
+        // Arranging the layout: a tap picks the island, point, edge or face under it (Shift adds
+        // or takes away), on the model or in the layout. In the layout, dragging what's picked
+        // moves it, the box round it turns and scales it, and a drag from empty space picks
+        // what the box it draws takes in.
         let arrange_mode = self.workspace == Workspace::Uv && self.arranging && self.mesh.is_some();
         if arrange_mode && pressed && !hand && response.hovered()
             && let Some(o) = origin
         {
-            match self.island_at(o, rect) {
-                Some(i) if shift => {
-                    if !self.picked_islands.remove(&i) {
-                        self.picked_islands.insert(i);
-                    }
-                    if self.picked_first.is_none_or(|f| !self.picked_islands.contains(&f)) {
-                        self.picked_first = self.picked_islands.contains(&i).then_some(i);
-                    }
-                }
-                Some(i) => {
-                    if !self.picked_islands.contains(&i) {
-                        self.picked_islands = [i].into_iter().collect();
-                        self.picked_first = Some(i);
-                    }
-                    if self.flat.is_some() {
-                        self.island_drag = Some((o, Vec2::ZERO));
-                    }
-                }
-                None => self.picked_islands.clear(),
-            }
+            let ctrl = ui.input(|i| i.modifiers.command);
+            self.uv_press(o, rect, shift, ctrl);
         }
-        if let Some((start, _)) = self.island_drag {
-            let now = hover.unwrap_or(start);
+        if self.uv_drag.is_some() || self.uv_box.is_some() {
             if primary_down && arrange_mode && self.flat.is_some() {
-                self.island_drag = Some((start, now - start));
+                self.uv_drag_frame(hover, rect, shift);
             } else {
-                self.island_drag = None;
-                let d = now - start;
-                if let Some((_, across)) = self.flat
-                    && d.length() > 3.0
-                {
-                    self.island_op(IslandOp::Move(glam::Vec2::new(d.x, d.y) / across));
-                }
+                self.uv_release(rect);
             }
         }
         // Marking seams in the UV workspace: a tap toggles the edge nearest the pointer; a drag
@@ -4274,13 +4391,20 @@ impl UmberApp {
         self.update_id_preview(hover.filter(|p| rect.contains(*p)), rect);
         // The island under the pen, lit up on the model and the layout alike.
         if self.workspace == Workspace::Uv && self.mesh.is_some() && !self.marking_seams {
-            let over = hover.filter(|p| rect.contains(*p) && response.hovered() && self.island_drag.is_none());
+            let over = hover.filter(|p| rect.contains(*p) && response.hovered() && self.uv_drag.is_none() && self.uv_box.is_none());
             if over != self.island_hover_at {
                 self.island_hover_at = over;
-                self.hover_island = over.and_then(|h| self.island_at(h, rect));
+                if self.arranging && self.uv_pick != uv_edit::Pick::Islands {
+                    self.hover_island = None;
+                    self.uv_hover = over.and_then(|h| self.uv_element_at(h, rect));
+                } else {
+                    self.uv_hover = None;
+                    self.hover_island = over.and_then(|h| self.island_at(h, rect));
+                }
             }
         } else {
             self.hover_island = None;
+            self.uv_hover = None;
             self.island_hover_at = None;
         }
         let islands = self.island_tint_map();
@@ -4423,28 +4547,178 @@ impl UmberApp {
             return;
         }
         if let Some((offset, across)) = self.flat {
-            let drag = self.island_drag.map_or(Vec2::ZERO, |(_, d)| d);
             let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
             let outline = self.island_outline();
-            if let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) {
-                let at = |v: u32, shift: Vec2| rect.min + offset + Vec2::from(mesh.vertices[v as usize].uv) * across + shift;
-                let mut lit = Vec::new();
-                for &(a, b, t) in outline.iter() {
-                    if picked.contains(&t) {
-                        lit.push((a, b));
-                    } else if self.pinned.contains(&t) {
-                        p.extend(egui::Shape::dashed_line(&[at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(2.0, Color32::from_rgb(0x70, 0xb0, 0xe8)), 6.0, 4.0));
-                    } else {
-                        p.line_segment([at(a, Vec2::ZERO), at(b, Vec2::ZERO)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(40, 36, 30, 170)));
+            let elements = self.arranging && self.uv_pick != uv_edit::Pick::Islands;
+            let topo = if self.arranging { self.uv_topology() } else { None };
+            let active = elements.then(|| self.uv_active());
+            let weights = (elements && self.uv_soft && !self.uv_picked.is_empty()).then(|| self.uv_weights());
+            let handles = if self.arranging && self.uv_box.is_none() { self.uv_handles(rect) } else { None };
+            // While a drag is under way, the points it moves are drawn where it takes them.
+            let shown: std::collections::HashMap<u32, glam::Vec2> = self.uv_drag.as_ref().map(|d| d.moved.iter().copied().collect()).unwrap_or_default();
+            let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) else { return };
+            let flat = |q: glam::Vec2| rect.min + offset + Vec2::new(q.x, q.y) * across;
+            let point_uv = |p: u32| -> glam::Vec2 {
+                match (&topo, shown.get(&p)) {
+                    (_, Some(q)) => *q,
+                    (Some(t), None) => t.uv(mesh, p),
+                    (None, None) => glam::Vec2::ZERO,
+                }
+            };
+            let at = |v: u32| -> Pos2 {
+                match &topo {
+                    Some(t) if !shown.is_empty() => flat(point_uv(t.point_of[v as usize])),
+                    _ => flat(glam::Vec2::from(mesh.vertices[v as usize].uv)),
+                }
+            };
+            let pt = |p: u32| flat(point_uv(p));
+            // Picking points, edges or faces, the edges inside the islands show faintly, so
+            // there's something to aim at. Edges too short to see are left out.
+            if let (Some(t), Some(active)) = (&topo, &active) {
+                let clip = rect.expand(2.0);
+                let mut wire = egui::Mesh::default();
+                let faint = Color32::from_rgba_unmultiplied(40, 36, 30, 80);
+                for (i, e) in t.edges.iter().enumerate() {
+                    if t.border[i] || !active.get(e[2] as usize).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let (a, b) = (pt(e[0]), pt(e[1]));
+                    if (!clip.contains(a) && !clip.contains(b)) || (a - b).length_sq() < 4.0 {
+                        continue;
+                    }
+                    line_quad(&mut wire, a, b, 1.0, faint);
+                }
+                p.add(egui::Shape::mesh(wire));
+            }
+            let mut lit = Vec::new();
+            for &(a, b, t) in outline.iter() {
+                if picked.contains(&t) && !elements {
+                    lit.push((a, b));
+                } else if self.pinned.contains(&t) {
+                    p.extend(egui::Shape::dashed_line(&[at(a), at(b)], Stroke::new(2.0, Color32::from_rgb(0x70, 0xb0, 0xe8)), 6.0, 4.0));
+                } else {
+                    p.line_segment([at(a), at(b)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(40, 36, 30, 170)));
+                }
+            }
+            for (a, b) in lit {
+                p.line_segment([at(a), at(b)], Stroke::new(2.5, pal().accent));
+            }
+            if let Some(t) = &topo {
+                // Soft pick: the points that follow part of the way, fainter the less they move.
+                if let Some(w) = &weights {
+                    for &(q, k) in w.iter().filter(|(_, k)| *k < 1.0) {
+                        p.circle_filled(pt(q), 2.5, pal().accent.gamma_multiply(0.25 + 0.75 * k));
                     }
                 }
-                for (a, b) in lit {
-                    p.line_segment([at(a, drag), at(b, drag)], Stroke::new(2.5, pal().accent));
+                let hover = Color32::from_rgba_unmultiplied(255, 220, 120, 220);
+                let picked_els = self.uv_picked.iter().map(|e| (*e, pal().accent));
+                for (e, colour) in picked_els.chain(self.uv_hover.filter(|_| self.uv_drag.is_none()).map(|e| (e, hover))) {
+                    match e {
+                        uv_edit::Element::Point(v) => {
+                            p.circle(pt(t.point_of[v as usize]), 4.0, colour, Stroke::new(1.0, Color32::from_black_alpha(160)));
+                        }
+                        uv_edit::Element::Edge(a, b) => {
+                            let ends = [pt(t.point_of[a as usize]), pt(t.point_of[b as usize])];
+                            p.line_segment(ends, Stroke::new(5.0, Color32::from_black_alpha(110)));
+                            p.line_segment(ends, Stroke::new(3.0, colour));
+                        }
+                        // Faces are lit up in the texture; their outline is drawn below.
+                        uv_edit::Element::Face(_) => {}
+                    }
                 }
+                // The outline of the picked faces, and of the face under the pen: the sides that
+                // only one of them has, so a patch of faces shows as one shape.
+                let corner = |tri: usize, k: usize| t.point_of[mesh.indices[tri * 3 + k] as usize];
+                let sides = |faces: &mut dyn Iterator<Item = u32>| {
+                    let mut count: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+                    for f in faces {
+                        let tris: Vec<usize> = t.face(f as usize).collect();
+                        for &tri in &tris {
+                            for k in 0..3 {
+                                let (a, b) = (corner(tri, k), corner(tri, (k + 1) % 3));
+                                let diagonal = tris.iter().any(|o| *o != tri && (0..3).any(|j| corner(*o, j) == a) && (0..3).any(|j| corner(*o, j) == b));
+                                if !diagonal {
+                                    *count.entry((a.min(b), a.max(b))).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                    count.into_iter().filter(|(_, n)| *n == 1).map(|(e, _)| e).collect::<Vec<_>>()
+                };
+                let face_of = |e: &uv_edit::Element| if let uv_edit::Element::Face(f) = e { Some(*f) } else { None };
+                let picked_sides = sides(&mut self.uv_picked.iter().filter_map(face_of));
+                let hover_sides = sides(&mut self.uv_hover.iter().filter(|_| self.uv_drag.is_none()).filter_map(face_of));
+                for (list, colour) in [(picked_sides, pal().accent), (hover_sides, hover)] {
+                    for (a, b) in list {
+                        p.line_segment([pt(a), pt(b)], Stroke::new(4.0, Color32::from_black_alpha(110)));
+                        p.line_segment([pt(a), pt(b)], Stroke::new(2.0, colour));
+                    }
+                }
+            }
+            if let Some(h) = handles {
+                let light = Color32::from_rgb(0xf4, 0xf2, 0xee);
+                let shadow = Stroke::new(3.0, Color32::from_black_alpha(110));
+                p.add(egui::Shape::closed_line(h.corners.to_vec(), shadow));
+                p.add(egui::Shape::closed_line(h.corners.to_vec(), Stroke::new(1.5, light)));
+                p.line_segment([h.top, h.knob], shadow);
+                p.line_segment([h.top, h.knob], Stroke::new(1.5, light));
+                if h.corners_show {
+                    for c in h.corners {
+                        p.rect(Rect::from_center_size(c, Vec2::splat(9.0)), CornerRadius::same(2), light, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Outside);
+                    }
+                }
+                for (i, s) in h.sides.into_iter().enumerate() {
+                    if if i % 2 == 0 { h.top_bottom } else { h.left_right } {
+                        p.rect(Rect::from_center_size(s, Vec2::splat(7.0)), CornerRadius::same(2), light, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Outside);
+                    }
+                }
+                p.circle(h.knob, 6.0, pal().accent, Stroke::new(1.5, Color32::from_black_alpha(160)));
+                p.circle(h.centre, 2.5, light, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            }
+            if let Some((a, b, _, remove)) = self.uv_box {
+                let r = Rect::from_two_pos(a, b);
+                let colour = if remove { Color32::from_rgba_unmultiplied(220, 220, 220, 220) } else { Color32::from_rgba_unmultiplied(255, 220, 120, 230) };
+                p.rect_filled(r, CornerRadius::ZERO, colour.gamma_multiply(0.08));
+                let c = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                p.extend(egui::Shape::dashed_line(&c, Stroke::new(1.5, colour), 6.0, 4.0));
             }
             return;
         }
         let screen = self.to_screen(rect);
+        // Points and edges picked on the model, where they aren't hidden behind it.
+        if self.arranging
+            && self.uv_pick != uv_edit::Pick::Islands
+            && (!self.uv_picked.is_empty() || self.uv_hover.is_some())
+            && let Some(bvh) = self.model_bvh()
+            && let Some(mesh) = self.mesh.as_ref()
+        {
+            let eye = self.camera.eye();
+            let seen = |w: Vec3| {
+                let d = w - eye;
+                let dist = d.length();
+                dist > 0.0 && bvh.nearest(eye, d / dist, dist - (dist * 1e-3).max(1e-5)).is_none()
+            };
+            let pos = |v: u32| Vec3::from(mesh.vertices[v as usize].pos);
+            let hover = Color32::from_rgba_unmultiplied(255, 220, 120, 220);
+            for (e, colour) in self.uv_picked.iter().map(|e| (*e, pal().accent)).chain(self.uv_hover.map(|e| (e, hover))).take(5000) {
+                match e {
+                    uv_edit::Element::Point(v) => {
+                        if let Some(s) = screen(pos(v)).filter(|_| seen(pos(v))) {
+                            p.circle(s, 4.0, colour, Stroke::new(1.0, Color32::from_black_alpha(160)));
+                        }
+                    }
+                    uv_edit::Element::Edge(a, b) => {
+                        if let (Some(sa), Some(sb)) = (screen(pos(a)), screen(pos(b)))
+                            && seen((pos(a) + pos(b)) * 0.5)
+                        {
+                            p.line_segment([sa, sb], Stroke::new(5.0, Color32::from_black_alpha(110)));
+                            p.line_segment([sa, sb], Stroke::new(3.0, colour));
+                        }
+                    }
+                    uv_edit::Element::Face(_) => {}
+                }
+            }
+        }
         let line = |a: [u32; 3], b: [u32; 3]| (screen(Vec3::from(a.map(f32::from_bits))), screen(Vec3::from(b.map(f32::from_bits))));
         for (a, b) in &self.seams {
             if let (Some(a), Some(b)) = line(*a, *b) {
@@ -4779,6 +5053,384 @@ impl UmberApp {
         out
     }
 
+    /// The layout's points, edges and faces, made once per layout.
+    fn uv_topology(&mut self) -> Option<Rc<uv_edit::Topology>> {
+        if let Some((generation, t)) = &self.uv_topology
+            && *generation == self.mesh_generation
+        {
+            return Some(t.clone());
+        }
+        let islands = self.islands()?;
+        let t = Rc::new(uv_edit::Topology::new(self.mesh.as_ref()?, &islands));
+        self.uv_topology = Some((self.mesh_generation, t.clone()));
+        Some(t)
+    }
+
+    /// Which triangles are in the active material.
+    fn uv_active(&mut self) -> Rc<Vec<bool>> {
+        if let Some((generation, set, a)) = &self.uv_active
+            && *generation == self.mesh_generation
+            && *set == self.active_set
+        {
+            return a.clone();
+        }
+        let n = self.mesh.as_ref().map_or(0, Mesh::triangle_count);
+        let mut a = vec![false; n];
+        for t in self.material_triangles() {
+            if t < n {
+                a[t] = true;
+            }
+        }
+        let a = Rc::new(a);
+        self.uv_active = Some((self.mesh_generation, self.active_set, a.clone()));
+        a
+    }
+
+    /// Where `pos` is in the layout, 0 to 1 across the texture, when it's laid flat.
+    fn layout_uv(&self, pos: Pos2, rect: Rect) -> Option<glam::Vec2> {
+        let (offset, across) = self.flat?;
+        let uv = (pos - rect.min - offset) / across;
+        Some(glam::Vec2::new(uv.x, uv.y))
+    }
+
+    /// Texels across the active material's texture.
+    fn texels_across(&self) -> f32 {
+        self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size) as f32
+    }
+
+    /// The point, edge or face under `pos`, in the layout or on the model, in the active
+    /// material.
+    fn uv_element_at(&mut self, pos: Pos2, rect: Rect) -> Option<uv_edit::Element> {
+        let topo = self.uv_topology()?;
+        let active = self.uv_active();
+        let pick = self.uv_pick;
+        if let (Some(uv), Some((_, across))) = (self.layout_uv(pos, rect), self.flat) {
+            let reach = 12.0 / across;
+            let mesh = self.mesh.as_ref()?;
+            return match pick {
+                uv_edit::Pick::Islands => None,
+                uv_edit::Pick::Points => topo.point_near(mesh, &active, uv, reach),
+                uv_edit::Pick::Edges => topo.edge_near(mesh, &active, uv, reach * 0.75),
+                uv_edit::Pick::Faces => self.uv_hit(uv).map(|h| topo.face_of(h.triangle)),
+            };
+        }
+        let hit = self.pick(pos, rect).filter(|h| active.get(h.triangle).copied().unwrap_or(false))?;
+        topo.on_triangle(self.mesh.as_ref()?, pick, hit.triangle, hit.bary)
+    }
+
+    /// The points a move takes all the way: the picked islands', or the picked points, edges
+    /// and faces'.
+    fn uv_moving(&mut self) -> std::collections::BTreeSet<u32> {
+        let Some(topo) = self.uv_topology() else { return Default::default() };
+        if self.uv_pick == uv_edit::Pick::Islands {
+            let tris = self.picked_triangles();
+            let Some(mesh) = self.mesh.as_ref() else { return Default::default() };
+            return tris.iter().flat_map(|t| (0..3).map(move |k| mesh.indices[t * 3 + k])).map(|v| topo.point_of[v as usize]).collect();
+        }
+        let Some(mesh) = self.mesh.as_ref() else { return Default::default() };
+        topo.points(mesh, &self.uv_picked)
+    }
+
+    /// How much each point follows a move of what's picked, worked out again only when the
+    /// pick, the layout or soft pick's reach changes.
+    fn uv_weights(&mut self) -> Rc<Vec<(u32, f32)>> {
+        let islands_mode = self.uv_pick == uv_edit::Pick::Islands;
+        let soft = if self.uv_soft && !islands_mode { self.uv_soft_reach } else { 0.0 };
+        let mut islands: Vec<u32> = if islands_mode { self.picked_islands.iter().copied().collect() } else { Vec::new() };
+        islands.sort_unstable();
+        let picked: Vec<uv_edit::Element> = if islands_mode { Vec::new() } else { self.uv_picked.iter().copied().collect() };
+        let key = (self.mesh_generation, self.active_set, self.uv_pick, picked, islands, soft.to_bits());
+        if let Some((k, w)) = &self.uv_weights
+            && *k == key
+        {
+            return w.clone();
+        }
+        let moving = self.uv_moving();
+        let w = match (self.uv_topology(), self.mesh.as_ref()) {
+            (Some(topo), Some(mesh)) => topo.weights(mesh, &moving, soft),
+            _ => Vec::new(),
+        };
+        let w = Rc::new(w);
+        self.uv_weights = Some((key, w.clone()));
+        w
+    }
+
+    /// The box round the points that move all the way, in the layout, and how many there are.
+    fn uv_bounds(&mut self) -> Option<(glam::Vec2, glam::Vec2, usize)> {
+        let w = self.uv_weights();
+        let topo = self.uv_topology()?;
+        let mesh = self.mesh.as_ref()?;
+        let full: Vec<glam::Vec2> = w.iter().filter(|(_, k)| *k >= 1.0).map(|(p, _)| topo.uv(mesh, *p)).collect();
+        if full.is_empty() {
+            return None;
+        }
+        let (lo, hi) = uv_edit::bounds(&full);
+        Some((lo, hi, full.len()))
+    }
+
+    /// The box round what's picked in the layout as it lands on screen, while there's more
+    /// than one point in it to turn or scale.
+    fn uv_handles(&mut self, rect: Rect) -> Option<UvHandles> {
+        let (offset, across) = self.flat?;
+        let (lo, hi, xf) = match &self.uv_drag {
+            Some(d) if d.boxed => (d.lo, d.hi, d.xf),
+            Some(_) => return None,
+            None => match self.uv_bounds()? {
+                (lo, hi, n) if n >= 2 => (lo, hi, uv_edit::Xform::default()),
+                _ => return None,
+            },
+        };
+        let flat = |q: glam::Vec2| rect.min + offset + Vec2::new(q.x, q.y) * across;
+        let screen = |p: glam::Vec2| flat(xf.apply(p));
+        let corners = uv_edit::corners(lo, hi).map(screen);
+        let sides = uv_edit::sides(lo, hi).map(screen);
+        let centre = screen((lo + hi) * 0.5);
+        let top = sides[0];
+        let out = top - centre;
+        let dir = if out.length() > 1e-3 { out / out.length() } else { Vec2::new(0.0, -1.0) };
+        let size = (hi - lo) * across;
+        Some(UvHandles {
+            corners,
+            sides,
+            knob: top + dir * 26.0,
+            top,
+            centre,
+            corners_show: size.max_element() > 10.0,
+            top_bottom: size.x > 36.0 && size.y > 4.0,
+            left_right: size.y > 36.0 && size.x > 4.0,
+            area: Rect::from_min_max(flat(lo), flat(hi)),
+        })
+    }
+
+    /// A press while arranging: the box's handles first, then whatever's under the pen, then
+    /// the inside of the box, then a box to pick with.
+    fn uv_press(&mut self, o: Pos2, rect: Rect, shift: bool, ctrl: bool) {
+        use uv_edit::{Grip, Pick};
+        let flat = self.flat.is_some();
+        let grip = if flat { self.uv_handles(rect).and_then(|h| h.grip_at(o)) } else { None };
+        if let Some(g) = grip.filter(|g| *g != Grip::Move && !shift && !ctrl) {
+            self.uv_start_drag(g, o, rect);
+            return;
+        }
+        let toggled = shift || ctrl;
+        let inside = flat && grip == Some(Grip::Move) && !toggled;
+        if self.uv_pick == Pick::Islands {
+            match self.island_at(o, rect) {
+                Some(i) if ctrl => {
+                    self.picked_islands.remove(&i);
+                }
+                Some(i) if shift => {
+                    if !self.picked_islands.remove(&i) {
+                        self.picked_islands.insert(i);
+                    }
+                }
+                Some(i) => {
+                    if !self.picked_islands.contains(&i) {
+                        self.picked_islands = [i].into_iter().collect();
+                        self.picked_first = Some(i);
+                    }
+                    if flat {
+                        self.uv_start_drag(Grip::Move, o, rect);
+                    }
+                }
+                None if inside => self.uv_start_drag(Grip::Move, o, rect),
+                None if flat => self.uv_box = Some((o, o, shift, ctrl)),
+                None if !toggled => self.picked_islands.clear(),
+                None => {}
+            }
+            if self.picked_first.is_none_or(|f| !self.picked_islands.contains(&f)) {
+                self.picked_first = self.picked_islands.iter().min().copied();
+            }
+            return;
+        }
+        match self.uv_element_at(o, rect) {
+            Some(e) if ctrl => {
+                self.uv_picked.remove(&e);
+            }
+            Some(e) if shift => {
+                if !self.uv_picked.remove(&e) {
+                    self.uv_picked.insert(e);
+                }
+            }
+            Some(e) => {
+                if !self.uv_picked.contains(&e) {
+                    self.uv_picked = [e].into_iter().collect();
+                }
+                if flat {
+                    self.uv_start_drag(Grip::Move, o, rect);
+                }
+            }
+            None if inside => self.uv_start_drag(Grip::Move, o, rect),
+            None if flat => self.uv_box = Some((o, o, shift, ctrl)),
+            None if !toggled => self.uv_picked.clear(),
+            None => {}
+        }
+    }
+
+    fn uv_start_drag(&mut self, grip: uv_edit::Grip, o: Pos2, rect: Rect) {
+        let (Some(from), Some((lo, hi, n))) = (self.layout_uv(o, rect), self.uv_bounds()) else { return };
+        self.uv_drag = Some(UvDrag { grip, from, lo, hi, pressed: o, boxed: n >= 2, xf: uv_edit::Xform::default(), moved: Vec::new() });
+    }
+
+    /// The pen moved while dragging in the layout: work out where the picked points go now.
+    fn uv_drag_frame(&mut self, now: Option<Pos2>, rect: Rect, shift: bool) {
+        let Some(now) = now else { return };
+        if let Some(b) = self.uv_box.as_mut() {
+            b.1 = now;
+            return;
+        }
+        let Some(to) = self.layout_uv(now, rect) else { return };
+        let size = self.texels_across();
+        let islands = self.uv_pick == uv_edit::Pick::Islands;
+        let snap = self.uv_snap;
+        let w = self.uv_weights();
+        let (Some(topo), Some(d), Some(mesh)) = (self.uv_topology(), self.uv_drag.as_ref(), self.mesh.as_ref()) else { return };
+        let still = d.grip == uv_edit::Grip::Move && (now - d.pressed).length() < 3.0;
+        let mut xf = if still { uv_edit::Xform::default() } else { uv_edit::drag(d.grip, d.lo, d.hi, d.from, to, shift) };
+        if snap && islands && d.grip == uv_edit::Grip::Move {
+            xf.shift = uv_edit::snap_shift(d.lo, xf.shift, size);
+        }
+        let moved = if xf.is_identity() { Vec::new() } else { topo.moved(mesh, &w, &xf, (snap && !islands).then_some(size)) };
+        if let Some(d) = self.uv_drag.as_mut() {
+            d.xf = xf;
+            d.moved = moved;
+        }
+    }
+
+    /// The pen lifted: pick what the box took in, or put the moved points into the layout.
+    fn uv_release(&mut self, rect: Rect) {
+        if let Some((start, end, add, remove)) = self.uv_box.take() {
+            self.uv_box_pick(start, end, add, remove, rect);
+            return;
+        }
+        let Some(d) = self.uv_drag.take() else { return };
+        if d.xf.is_identity() || d.moved.is_empty() {
+            return;
+        }
+        let what = match d.grip {
+            uv_edit::Grip::Move => "Moved",
+            uv_edit::Grip::Turn => "Turned",
+            _ => "Scaled",
+        };
+        self.apply_uv_moves(&d.moved, what);
+    }
+
+    /// Pick what's wholly inside the box dragged from `start` to `end`: add to the pick with
+    /// Shift, take away with Ctrl. A box too small to mean anything is a tap on empty space.
+    fn uv_box_pick(&mut self, start: Pos2, end: Pos2, add: bool, remove: bool, rect: Rect) {
+        let toggled = add || remove;
+        if (end - start).length() < 4.0 {
+            if !toggled {
+                self.picked_islands.clear();
+                self.uv_picked.clear();
+            }
+            return;
+        }
+        let (Some(a), Some(b)) = (self.layout_uv(start, rect), self.layout_uv(end, rect)) else { return };
+        let (lo, hi) = (a.min(b), a.max(b));
+        if self.uv_pick == uv_edit::Pick::Islands {
+            let Some(islands) = self.islands() else { return };
+            let tris = self.material_triangles();
+            let Some(mesh) = self.mesh.as_ref() else { return };
+            let mut whole: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+            for t in tris {
+                let inside = (0..3).all(|k| {
+                    let q = glam::Vec2::from(mesh.vertices[mesh.indices[t * 3 + k] as usize].uv);
+                    q.cmpge(lo).all() && q.cmple(hi).all()
+                });
+                *whole.entry(islands[t]).or_insert(true) &= inside;
+            }
+            if !toggled {
+                self.picked_islands.clear();
+            }
+            for (i, _) in whole.into_iter().filter(|(_, w)| *w) {
+                if remove {
+                    self.picked_islands.remove(&i);
+                } else {
+                    self.picked_islands.insert(i);
+                }
+            }
+            if self.picked_first.is_none_or(|f| !self.picked_islands.contains(&f)) {
+                self.picked_first = self.picked_islands.iter().min().copied();
+            }
+            return;
+        }
+        let (Some(topo), active) = (self.uv_topology(), self.uv_active()) else { return };
+        let Some(mesh) = self.mesh.as_ref() else { return };
+        let got = topo.inside(mesh, &active, self.uv_pick, lo, hi);
+        if !toggled {
+            self.uv_picked.clear();
+        }
+        for e in got {
+            if remove {
+                self.uv_picked.remove(&e);
+            } else {
+                self.uv_picked.insert(e);
+            }
+        }
+    }
+
+    /// Put moved points into the layout, carrying the paint with them, as one undo step.
+    fn apply_uv_moves(&mut self, moved: &[(u32, glam::Vec2)], what: &str) {
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let mut uvs: Vec<glam::Vec2> = mesh.vertices.iter().map(|v| glam::Vec2::from(v.uv)).collect();
+        topo.write(&mut uvs, moved);
+        let old_uv: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.uv).collect();
+        let mut out = mesh;
+        for (v, uv) in out.vertices.iter_mut().zip(&uvs) {
+            v.uv = uv.to_array();
+        }
+        mesh::compute_tangents(&mut out.vertices, &out.indices);
+        let picked = self.uv_pick_summary();
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {picked}."));
+    }
+
+    /// What's picked, in words: "3 islands", "1 point".
+    fn uv_pick_summary(&self) -> String {
+        let (n, one, many) = match self.uv_pick {
+            uv_edit::Pick::Islands => (self.picked_islands.len(), "island", "islands"),
+            uv_edit::Pick::Points => (self.uv_picked.len(), "point", "points"),
+            uv_edit::Pick::Edges => (self.uv_picked.len(), "edge", "edges"),
+            uv_edit::Pick::Faces => (self.uv_picked.len(), "face", "faces"),
+        };
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+
+    fn uv_anything_picked(&self) -> bool {
+        if self.uv_pick == uv_edit::Pick::Islands { !self.picked_islands.is_empty() } else { !self.uv_picked.is_empty() }
+    }
+
+    /// Turn and scale what's picked by the amounts typed in the panel: islands each about their
+    /// own middle, points, edges and faces about the middle of them all.
+    fn uv_turn_scale(&mut self, turn: f32, scale: f32) {
+        if self.uv_pick == uv_edit::Pick::Islands {
+            self.island_op(IslandOp::TurnScale(turn, scale));
+            return;
+        }
+        let what = if scale == 1.0 { "Turned" } else if turn == 0.0 { "Scaled" } else { "Turned and scaled" };
+        let Some((lo, hi, _)) = self.uv_bounds() else { return };
+        let xf = uv_edit::Xform { pivot: (lo + hi) * 0.5, turn, scale: glam::Vec2::splat(scale), ..Default::default() };
+        let size = self.texels_across();
+        let w = self.uv_weights();
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.as_ref()) else { return };
+        let moved = topo.moved(mesh, &w, &xf, self.uv_snap.then_some(size));
+        self.apply_uv_moves(&moved, what);
+    }
+
+    /// Pick islands, points, edges or faces from now on. What was picked of the other kind is
+    /// let go.
+    fn set_uv_pick(&mut self, pick: uv_edit::Pick) {
+        if pick != self.uv_pick {
+            self.uv_pick = pick;
+            self.uv_picked.clear();
+            self.uv_hover = None;
+            self.hover_island = None;
+            self.island_hover_at = None;
+            self.uv_drag = None;
+            self.uv_box = None;
+        }
+    }
+
     /// Move the picked islands' UVs through `f` (given each island's triangles, so it can work
     /// per island) and carry the paint with them.
     fn reshape_islands(&mut self, what: &str, tail: &str, f: impl Fn(&[usize], &Mesh, &mut [glam::Vec2])) {
@@ -4805,6 +5457,67 @@ impl UmberApp {
         self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {n} island{}{tail}.", if n == 1 { "" } else { "s" }));
     }
 
+    /// The part of the UV panel that turns and scales what's picked by typed amounts, with
+    /// snapping, soft pick, and how to work the layout by hand.
+    fn uv_shape_section(&mut self, ui: &mut egui::Ui) {
+        use uv_edit::Pick;
+        let any = self.uv_anything_picked();
+        let mut turn = false;
+        let mut scale = false;
+        ui.add_space(6.0);
+        ui.add_enabled_ui(any, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::button(ui, "Turn", false, 30.0).on_hover_text("Turn what's picked by the angle beside it, clockwise; a minus turns it the other way").clicked() {
+                    turn = true;
+                }
+                ui.add(egui::DragValue::new(&mut self.uv_turn_by).range(-360.0..=360.0).speed(1.0).suffix("°").max_decimals(1));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::DragValue::new(&mut self.uv_scale_by).range(1.0..=1000.0).speed(1.0).suffix("%").max_decimals(1));
+                    if widgets::button(ui, "Scale", false, 30.0).on_hover_text("Scale what's picked to the size beside it: 50% is half as big, 200% twice").clicked() {
+                        scale = true;
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            widgets::chip(ui, "Snap to texels", &mut self.uv_snap).on_hover_text(if self.uv_pick == Pick::Islands {
+                "Moved islands land with their corner on a texel corner, so pixel art and trims stay crisp"
+            } else {
+                "Moved points land on texel corners, so edges line up with the pixels for crisp pixel art and trims"
+            });
+            if self.uv_pick != Pick::Islands {
+                widgets::chip(ui, "Soft", &mut self.uv_soft).on_hover_text("The points round what's picked, in the same island, follow part of the way, less the further off they are");
+                if self.uv_soft {
+                    let mut pct = self.uv_soft_reach * 100.0;
+                    if ui.add(egui::DragValue::new(&mut pct).range(1.0..=50.0).speed(0.2).suffix("%").max_decimals(1)).on_hover_text("How far soft pick reaches, as a share of the texture's width").changed() {
+                        self.uv_soft_reach = pct / 100.0;
+                    }
+                }
+            }
+        });
+        let k = self.uv_pick;
+        let what = match k {
+            Pick::Islands => "an island",
+            Pick::Points => "a point",
+            Pick::Edges => "an edge",
+            Pick::Faces => "a face",
+        };
+        let pinned = if k == Pick::Islands { " Pinned islands, dashed blue, stay put when you Unwrap or Repack." } else { "" };
+        hint(
+            ui,
+            &format!(
+                "Tap {what} on the model or in the texture view to pick it (Shift picks more, Ctrl takes away), or drag a box round several in the texture view. Drag them to move them; the box's corners and sides scale them and its knob turns them (Shift: stretch freely, or turn in steps of 15°).{pinned}"
+            ),
+        );
+        if turn || scale {
+            let t = if turn { self.uv_turn_by.to_radians() } else { 0.0 };
+            let s = if scale { self.uv_scale_by / 100.0 } else { 1.0 };
+            self.uv_turn_scale(t, s);
+        }
+    }
+
     fn island_op(&mut self, op: IslandOp) {
         // Each island's corners, and the middle of their box.
         fn corners(group: &[usize], mesh: &Mesh) -> Vec<usize> {
@@ -4818,11 +5531,17 @@ impl UmberApp {
             (lo + hi) * 0.5
         }
         match op {
-            IslandOp::Move(d) => self.reshape_islands("Moved", "", |group, mesh, uvs| {
-                for v in corners(group, mesh) {
-                    uvs[v] += d;
-                }
-            }),
+            IslandOp::TurnScale(turn, k) => {
+                let what = if k == 1.0 { "Turned" } else if turn == 0.0 { "Scaled" } else { "Turned and scaled" };
+                let r = glam::Vec2::from_angle(turn);
+                self.reshape_islands(what, "", move |group, mesh, uvs| {
+                    let vs = corners(group, mesh);
+                    let c = middle(&vs, uvs);
+                    for v in vs {
+                        uvs[v] = c + r.rotate((uvs[v] - c) * k);
+                    }
+                });
+            }
             IslandOp::Turn => self.reshape_islands("Turned", "", |group, mesh, uvs| {
                 let vs = corners(group, mesh);
                 let c = middle(&vs, uvs);
@@ -4879,6 +5598,18 @@ impl UmberApp {
                 ));
             }
         }
+    }
+
+    /// The model's triangles in a tree for quick ray tests, made once per model.
+    fn model_bvh(&mut self) -> Option<Rc<highpoly::Bvh>> {
+        if let Some((generation, b)) = &self.model_bvh
+            && *generation == self.mesh_generation
+        {
+            return Some(b.clone());
+        }
+        let b = Rc::new(highpoly::Bvh::build(self.mesh.as_ref()?));
+        self.model_bvh = Some((self.mesh_generation, b.clone()));
+        Some(b)
     }
 
     /// The model's edges as a graph, made once per model.
@@ -9076,12 +9807,17 @@ impl UmberApp {
                         if widgets::chip(ui, "Arrange islands", &mut on).on_hover_text(commands::get(Cmd::ArrangeIslands).about).clicked() {
                             self.run(Cmd::ArrangeIslands);
                         }
-                        if !self.picked_islands.is_empty() {
-                            let n = self.picked_islands.len();
-                            ui.label(egui::RichText::new(format!("{n} picked")).color(pal().text_3));
+                        if self.uv_anything_picked() {
+                            ui.label(egui::RichText::new(format!("{} picked", self.uv_pick_summary())).color(pal().text_3));
                         }
                     });
                     if self.arranging {
+                        let mut pick = self.uv_pick;
+                        widgets::segmented(ui, &mut pick, &[(uv_edit::Pick::Islands, "Islands"), (uv_edit::Pick::Points, "Points"), (uv_edit::Pick::Edges, "Edges"), (uv_edit::Pick::Faces, "Faces")], 30.0);
+                        self.set_uv_pick(pick);
+                        ui.add_space(6.0);
+                    }
+                    if self.arranging && self.uv_pick == uv_edit::Pick::Islands {
                         let mut op = None;
                         let mut pack_into = false;
                         ui.add_enabled_ui(!self.picked_islands.is_empty(), |ui| {
@@ -9131,7 +9867,6 @@ impl UmberApp {
                         if let Some(d) = density {
                             op = Some(IslandOp::Density(d));
                         }
-                        hint(ui, "Tap an island on the model or in the texture view to pick it (Shift picks more), and drag it in the texture view to move it. Pinned islands, dashed blue, stay put when you Unwrap or Repack.");
                         if let Some(op) = op {
                             self.island_op(op);
                         }
@@ -9141,6 +9876,9 @@ impl UmberApp {
                         if pack_into {
                             self.pack_into_space();
                         }
+                    }
+                    if self.arranging {
+                        self.uv_shape_section(ui);
                     }
                     if self.marking_seams {
                         widgets::segmented(ui, &mut self.seam_way, &[(SeamWay::Edges, "Edges"), (SeamWay::Loops, "Loops"), (SeamWay::Trace, "Trace")], 30.0);
