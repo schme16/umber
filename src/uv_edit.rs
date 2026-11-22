@@ -23,6 +23,23 @@ pub enum Pick {
     Faces,
 }
 
+/// What a UV brush does to the points it passes over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvBrush {
+    /// Drag them along with the pen, those at the middle furthest.
+    Grab,
+    /// Even them out: each moves toward the middle of its neighbours.
+    Relax,
+    /// Draw them in toward the pen.
+    Pinch,
+}
+
+/// How much of a brush's push reaches a point `d` from its middle, out to the rim at `r`: all
+/// of it in the middle, none at the rim, easing between as soft pick does.
+pub fn brush_falloff(d: f32, r: f32) -> f32 {
+    if r <= 0.0 { 0.0 } else { falloff(d / r) }
+}
+
 /// One picked piece of the layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Element {
@@ -143,6 +160,27 @@ impl Topology {
             }
         }
         Some(self)
+    }
+
+    /// Each point's neighbours along the layout's edges (four-sided faces' diagonals left out).
+    pub fn neighbours(&self) -> Vec<Vec<u32>> {
+        let mut out = vec![Vec::new(); self.point_count()];
+        for e in &self.edges {
+            out[e[0] as usize].push(e[1]);
+            out[e[1] as usize].push(e[0]);
+        }
+        out
+    }
+
+    /// The island point `p` is in.
+    pub fn island(&self, p: u32) -> u32 {
+        self.island[p as usize]
+    }
+
+    /// Where the edge between points `a` and `b` is in [`Topology::edges`], if they make one.
+    pub fn edge_index(&self, a: u32, b: u32) -> Option<usize> {
+        let key = (a.min(b), a.max(b));
+        self.edges.binary_search_by(|e| (e[0], e[1]).cmp(&key)).ok()
     }
 
     pub fn point_count(&self) -> usize {

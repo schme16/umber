@@ -95,6 +95,8 @@ pub struct Applied {
     pub same_shape: bool,
     /// And it was a hand edit, which moves whole points: the layout's points and edges hold.
     pub by_hand: bool,
+    /// The vertices both meshes have are numbered alike.
+    pub keeps_vertices: bool,
 }
 
 /// Every step carries an id, so the state the work is in has a name: the id of the step on
@@ -330,11 +332,11 @@ fn same_opt_rc<T>(a: &Option<std::rc::Rc<T>>, b: &Option<std::rc::Rc<T>>) -> boo
 
 fn apply(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (Applied, Change) {
     let (set, back) = apply_to_sets(change, sets, mesh, device, queue);
-    let (swapped, same_shape, by_hand) = match &back {
-        Change::Mesh { mesh: before, by_hand, .. } => (true, before.same_shape(mesh), *by_hand),
-        _ => (false, false, false),
+    let (swapped, same_shape, by_hand, keeps_vertices) = match &back {
+        Change::Mesh { mesh: before, by_hand, .. } => (true, before.same_shape(mesh), *by_hand, before.keeps_vertices(mesh)),
+        _ => (false, false, false, false),
     };
-    (Applied { set, mesh: swapped, same_shape, by_hand }, back)
+    (Applied { set, mesh: swapped, same_shape, by_hand, keeps_vertices }, back)
 }
 
 fn apply_to_sets(change: Change, sets: &mut [TextureSet], mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> (usize, Change) {

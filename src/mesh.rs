@@ -152,6 +152,12 @@ impl Mesh {
             && self.vertices.iter().zip(&other.vertices).all(|(a, b)| a.pos == b.pos)
     }
 
+    /// Whether the vertices both have are numbered the same way (one may have more on the end),
+    /// so anything kept by vertex number still means the same corner.
+    pub fn keeps_vertices(&self, other: &Mesh) -> bool {
+        self.vertices.iter().zip(&other.vertices).all(|(a, b)| a.pos == b.pos)
+    }
+
     /// An island number for every triangle: triangles joined by corners with the same position
     /// and UV belong to one UV island.
     pub fn uv_islands(&self) -> Vec<u32> {

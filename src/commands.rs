@@ -113,6 +113,12 @@ pub enum Cmd {
     UvStraightenStrip,
     /// Pin the picked points, or unpin them if they all are.
     UvPinPoints,
+    /// Join the picked border edges to the island across their seam.
+    UvStitch,
+    /// Work the layout with the Grab (0), Relax (1) or Pinch (2) brush, or put it down.
+    UvBrush(u8),
+    /// Cut the layout along the picked edges.
+    UvSplit,
     StraightenIslands,
     PinIslands,
     DensityView,
@@ -446,6 +452,11 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::UvRelax, "Relax UVs", G::Uv, &[], "relax smooth stretch minimize minimise even out uv layout arap", "Take the stretch out of what's picked, so the texture lies evenly on the model; pinned points stay put"),
     c(Cmd::UvUnfold, "Unfold UVs", G::Uv, &[], "unfold unwrap again lay flat lscm live unwrap pins island", "Lay the islands of what's picked out again from their seams, as they'd unwrap on their own, keeping pinned points where they are"),
     c(Cmd::UvStraightenStrip, "Straighten UV strip", G::Uv, &[], "straighten strip follow active quads belt trim grid rectangle straight uv", "Lay a run of four-sided faces out as a straight grid, so a trim or tiling texture runs straight along a belt, pipe or edge"),
+    c(Cmd::UvBrush(0), "UV Grab brush", G::Uv, &[], "uv sculpt grab push drag brush layout points pressure", "Drag the layout's points along with the pen, those under the middle of the brush the furthest"),
+    c(Cmd::UvBrush(1), "UV Relax brush", G::Uv, &[], "uv sculpt relax smooth even brush layout points pressure", "Brush over the layout to even its points out where it's bunched or stretched"),
+    c(Cmd::UvBrush(2), "UV Pinch brush", G::Uv, &[], "uv sculpt pinch gather pull brush layout points pressure", "Brush over the layout to draw its points in toward the pen"),
+    c(Cmd::UvStitch, "Stitch UV edges", G::Uv, &[], "stitch join weld sew merge seam uv edge island together", "Bring the island across the picked edges' seam over and join it there, so the texture runs across without a break"),
+    c(Cmd::UvSplit, "Split UV edges", G::Uv, &[], "split cut tear seam rip uv edge island apart", "Cut the layout along the picked edges; a piece that comes away moves clear, and the cut is marked as a seam"),
     c(Cmd::UvPinPoints, "Pin UV points", G::Uv, &[], "pin unpin uv point vertex lock hold unfold relax", "Pin the picked points so Relax and Unfold leave them where they are; again to unpin"),
     c(Cmd::StraightenIslands, "Straighten islands", G::Uv, &[], "straighten align square level uv island rotate", "Turn each picked island so it sits square to the texture, wasting less of it"),
     c(Cmd::PinIslands, "Pin islands", G::Uv, &[], "pin lock keep fix freeze uv island repack", "Keep the picked islands where they are when you Unwrap or Repack; the rest are fitted round them"),
@@ -749,7 +760,10 @@ mod tests {
         ("live unwrap", Cmd::UvUnfold),
         ("follow active quads", Cmd::UvStraightenStrip),
         ("pin uv vertex", Cmd::UvPinPoints),
-        ("pin uv", Cmd::PinIslands),
+        ("sew uv", Cmd::UvStitch),
+        ("uv sculpt", Cmd::UvBrush(0)),
+        ("rip uv", Cmd::UvSplit),
+        ("pin uv island", Cmd::PinIslands),
         ("texel density", Cmd::DensityView),
         ("same resolution", Cmd::MatchDensity),
         ("fit in the gap", Cmd::PackIntoSpace),

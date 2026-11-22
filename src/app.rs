@@ -43,6 +43,7 @@ use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKin
 use crate::theme::{self, *};
 use crate::uv_edit;
 use crate::uv_solve;
+use crate::uv_cut;
 use crate::unwrap::{self, Health};
 use crate::{icons, widgets};
 
@@ -602,6 +603,20 @@ enum Pending {
     Close,
 }
 
+/// A UV brush stroke under way in the layout.
+struct UvBrushStroke {
+    kind: uv_edit::UvBrush,
+    /// Where the pen pressed and where it was last frame, in the layout's 0 to 1.
+    start: glam::Vec2,
+    /// The points it can move (in the material, not pinned) and where they were at the press.
+    points: Vec<(u32, glam::Vec2)>,
+    /// Grab: the points under the brush at the press, and how much of the drag each takes.
+    grab: Vec<(usize, f32)>,
+    /// Where the stroke has taken each point so far.
+    at: std::collections::HashMap<u32, glam::Vec2>,
+    neighbours: Option<Rc<Vec<Vec<u32>>>>,
+}
+
 /// What [`App::uv_solve`] does to what's picked.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Solve {
@@ -681,6 +696,15 @@ impl UvHandles {
             }
         }
         self.area.expand(6.0).contains(p).then_some(uv_edit::Grip::Move)
+    }
+}
+
+/// The brush [`Cmd::UvBrush`] chooses.
+fn uv_brush_of(i: u8) -> uv_edit::UvBrush {
+    match i {
+        0 => uv_edit::UvBrush::Grab,
+        1 => uv_edit::UvBrush::Relax,
+        _ => uv_edit::UvBrush::Pinch,
     }
 }
 
@@ -1072,6 +1096,13 @@ pub struct UmberApp {
     /// numbers the vertices afresh, so it lets them go.
     uv_pins: std::collections::HashSet<u32>,
     solve_job: Option<SolveJob>,
+    /// The UV brush the layout is being worked with, if any, its size on screen and strength.
+    uv_brush: Option<uv_edit::UvBrush>,
+    uv_brush_size: f32,
+    uv_brush_strength: f32,
+    uv_brush_stroke: Option<UvBrushStroke>,
+    /// Each border edge's other side across its seam, made once per layout.
+    uv_twins: Option<(u64, Rc<std::collections::HashMap<usize, usize>>)>,
     /// The typed turn (degrees) and scale (percent) the panel's buttons apply.
     uv_turn_by: f32,
     uv_scale_by: f32,
@@ -1388,6 +1419,11 @@ impl UmberApp {
             uv_soft_reach: 0.08,
             uv_pins: Default::default(),
             solve_job: None,
+            uv_twins: None,
+            uv_brush: None,
+            uv_brush_size: 60.0,
+            uv_brush_strength: 0.5,
+            uv_brush_stroke: None,
             uv_turn_by: 15.0,
             uv_scale_by: 50.0,
             island_outline: None,
@@ -1847,9 +1883,8 @@ impl UmberApp {
             set.bakes = None;
         }
         let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
-        if !by_hand {
-            self.uv_pins.clear();
-        }
+        let keeps = old.keeps_vertices(self.mesh.as_ref().expect("just set"));
+        self.keep_pins(keeps);
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand });
         self.mesh_to_gpu(same_shape, by_hand);
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
@@ -3042,6 +3077,7 @@ impl UmberApp {
             Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
             Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if self.solve_job.is_some() => Some("Already working on it".into()),
             Cmd::UvRelax | Cmd::UvUnfold | Cmd::UvStraightenStrip if !self.arranging || !self.uv_anything_picked() => Some("Pick something first: Arrange UV islands, then tap an island, point, edge or face".into()),
+            Cmd::UvStitch | Cmd::UvSplit if !self.arranging || self.uv_pick != uv_edit::Pick::Edges || self.uv_picked.is_empty() => Some("Pick edges first: Arrange UV islands, Edges, then tap one".into()),
             Cmd::UvPinPoints if !self.arranging || self.uv_pick == uv_edit::Pick::Islands || self.uv_picked.is_empty() => Some("Pick points first: Arrange UV islands, Points, then tap one".into()),
             Cmd::DensityView if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to measure. Unwrap makes them".into()),
             Cmd::Unwrap(_) | Cmd::Repack if model.is_none() => no_model(),
@@ -3071,6 +3107,7 @@ impl UmberApp {
             Cmd::SeamLoops => self.marking_seams && self.seam_way == SeamWay::Loops,
             Cmd::ArrangeIslands => self.arranging,
             Cmd::UvPick(i) => self.arranging && self.uv_pick == uv_pick_of(i),
+            Cmd::UvBrush(i) => self.arranging && self.uv_brush == Some(uv_brush_of(i)),
             Cmd::DensityView => self.density_view,
             Cmd::SeamTrace => self.marking_seams && self.seam_way == SeamWay::Trace,
             Cmd::TextureSize(i) => {
@@ -3208,6 +3245,15 @@ impl UmberApp {
             Cmd::UvUnfold => self.uv_solve(Solve::Unfold),
             Cmd::UvStraightenStrip => self.uv_solve(Solve::Strip),
             Cmd::UvPinPoints => self.pin_uv_points(),
+            Cmd::UvStitch => self.uv_stitch(),
+            Cmd::UvBrush(i) => {
+                if !self.arranging {
+                    self.run(Cmd::ArrangeIslands);
+                }
+                let b = uv_brush_of(i);
+                self.uv_brush = if self.uv_brush == Some(b) { None } else { Some(b) };
+            }
+            Cmd::UvSplit => self.uv_split(),
             Cmd::PinIslands => self.island_op(IslandOp::Pin),
             Cmd::MatchDensity => self.match_density(),
             Cmd::PackIntoSpace => {
@@ -3579,10 +3625,8 @@ impl UmberApp {
 
     fn after_history(&mut self, applied: Option<Applied>) {
         match applied {
-            Some(Applied { mesh: true, same_shape, by_hand, .. }) => {
-                if !by_hand {
-                    self.uv_pins.clear();
-                }
+            Some(Applied { mesh: true, same_shape, by_hand, keeps_vertices, .. }) => {
+                self.keep_pins(keeps_vertices);
                 self.mesh_to_gpu(same_shape, by_hand)
             }
             Some(Applied { set, .. }) => self.active_set = set,
@@ -4353,7 +4397,20 @@ impl UmberApp {
             && let Some(o) = origin
         {
             let ctrl = ui.input(|i| i.modifiers.command);
-            self.uv_press(o, rect, shift, ctrl);
+            if self.uv_brush.is_some() && self.flat.is_some() {
+                self.uv_brush_press(o, rect);
+            } else {
+                self.uv_press(o, rect, shift, ctrl);
+            }
+        }
+        if self.uv_brush_stroke.is_some() {
+            if primary_down && arrange_mode && self.flat.is_some() {
+                self.uv_brush_frame(hover, rect);
+                // Relax and Pinch keep working while the pen holds still.
+                ui.ctx().request_repaint();
+            } else {
+                self.uv_brush_release();
+            }
         }
         if self.uv_drag.is_some() || self.uv_box.is_some() {
             if primary_down && arrange_mode && self.flat.is_some() {
@@ -4622,15 +4679,27 @@ impl UmberApp {
             return;
         }
         if let Some((offset, across)) = self.flat {
+            // A UV brush: its ring under the pen.
+            if self.arranging
+                && self.uv_brush.is_some()
+                && let Some(h) = hover
+            {
+                p.circle_stroke(h, self.uv_brush_size, Stroke::new(3.0, Color32::from_black_alpha(90)));
+                p.circle_stroke(h, self.uv_brush_size, Stroke::new(1.5, pal().accent));
+            }
             let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
             let outline = self.island_outline();
             let elements = self.arranging && self.uv_pick != uv_edit::Pick::Islands;
             let topo = if self.arranging { self.uv_topology() } else { None };
+            let twins = if self.arranging && self.uv_pick == uv_edit::Pick::Edges && !self.uv_picked.is_empty() { self.uv_twins() } else { None };
             let active = elements.then(|| self.uv_active());
             let weights = (elements && self.uv_soft && !self.uv_picked.is_empty()).then(|| self.uv_weights());
             let handles = if self.arranging && self.uv_box.is_none() { self.uv_handles(rect) } else { None };
             // While a drag is under way, the points it moves are drawn where it takes them.
-            let shown: std::collections::HashMap<u32, glam::Vec2> = self.uv_drag.as_ref().map(|d| d.moved.iter().copied().collect()).unwrap_or_default();
+            let mut shown: std::collections::HashMap<u32, glam::Vec2> = self.uv_drag.as_ref().map(|d| d.moved.iter().copied().collect()).unwrap_or_default();
+            if let Some(s) = &self.uv_brush_stroke {
+                shown.extend(s.at.iter().map(|(p, q)| (*p, *q)));
+            }
             let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) else { return };
             let flat = |q: glam::Vec2| rect.min + offset + Vec2::new(q.x, q.y) * across;
             let point_uv = |p: u32| -> glam::Vec2 {
@@ -4695,6 +4764,19 @@ impl UmberApp {
                         if rect.expand(4.0).contains(at) {
                             p.rect_filled(egui::Rect::from_center_size(at, egui::vec2(7.0, 7.0)), 1.0, Color32::from_black_alpha(150));
                             p.rect_filled(egui::Rect::from_center_size(at, egui::vec2(5.0, 5.0)), 1.0, Color32::from_rgb(0x70, 0xb0, 0xe8));
+                        }
+                    }
+                }
+                // A picked edge on an island's outline: its other side across the seam, where a
+                // stitch would bring it from.
+                if let Some(twins) = &twins {
+                    for e in &self.uv_picked {
+                        if let uv_edit::Element::Edge(a, b) = *e
+                            && let Some(i) = t.edge_index(t.point_of[a as usize], t.point_of[b as usize])
+                            && let Some(&j) = twins.get(&i)
+                        {
+                            let ends = [pt(t.edges[j][0]), pt(t.edges[j][1])];
+                            p.extend(egui::Shape::dashed_line(&ends, Stroke::new(3.0, pal().accent.gamma_multiply(0.8)), 5.0, 3.0));
                         }
                     }
                 }
@@ -5385,6 +5467,96 @@ impl UmberApp {
         }
     }
 
+    /// The pen pressed in the layout with a UV brush on: gather the points it can move.
+    fn uv_brush_press(&mut self, o: Pos2, rect: Rect) {
+        let (Some(kind), Some(start)) = (self.uv_brush, self.layout_uv(o, rect)) else { return };
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let active = self.uv_active();
+        let mut can = vec![false; topo.point_count()];
+        for t in 0..mesh.triangle_count() {
+            if active.get(t).copied().unwrap_or(false) {
+                for k in 0..3 {
+                    can[topo.point_of[mesh.indices[t * 3 + k] as usize] as usize] = true;
+                }
+            }
+        }
+        let points: Vec<(u32, glam::Vec2)> = (0..topo.point_count() as u32)
+            .filter(|&p| can[p as usize] && !topo.vertices(p).iter().any(|v| self.uv_pins.contains(v)))
+            .map(|p| (p, topo.uv(&mesh, p)))
+            .collect();
+        let reach = self.uv_brush_size / self.flat.map_or(1.0, |f| f.1);
+        let k = 0.25 + 0.75 * self.pressure();
+        let grab = if kind == uv_edit::UvBrush::Grab {
+            points.iter().enumerate().map(|(i, (_, q))| (i, uv_edit::brush_falloff(q.distance(start), reach) * k)).filter(|(_, w)| *w > 0.0).collect()
+        } else {
+            Vec::new()
+        };
+        let neighbours = (kind == uv_edit::UvBrush::Relax).then(|| Rc::new(topo.neighbours()));
+        self.uv_brush_stroke = Some(UvBrushStroke { kind, start, points, grab, at: Default::default(), neighbours });
+    }
+
+    /// The pen moved, or stayed down, with a UV brush stroke under way.
+    fn uv_brush_frame(&mut self, now: Option<Pos2>, rect: Rect) {
+        let (Some(now), Some(across)) = (now.and_then(|n| self.layout_uv(n, rect)), self.flat.map(|f| f.1)) else { return };
+        let reach = self.uv_brush_size / across;
+        let strength = self.uv_brush_strength * self.pressure();
+        let Some(s) = self.uv_brush_stroke.as_mut() else { return };
+        match s.kind {
+            uv_edit::UvBrush::Grab => {
+                let shift = now - s.start;
+                for &(i, w) in &s.grab {
+                    let (p, q) = s.points[i];
+                    s.at.insert(p, q + shift * w);
+                }
+            }
+            kind => {
+                let cur = |at: &std::collections::HashMap<u32, glam::Vec2>, p: u32, q: glam::Vec2| at.get(&p).copied().unwrap_or(q);
+                let mut next = Vec::new();
+                for &(p, q) in &s.points {
+                    let here = cur(&s.at, p, q);
+                    let w = uv_edit::brush_falloff(here.distance(now), reach) * strength;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let to = if kind == uv_edit::UvBrush::Pinch {
+                        here + (now - here) * (w * 0.08)
+                    } else {
+                        let Some(n) = &s.neighbours else { continue };
+                        let around = &n[p as usize];
+                        if around.is_empty() {
+                            continue;
+                        }
+                        // The neighbours as the stroke has them; those it can't move stay put.
+                        let mid = around
+                            .iter()
+                            .map(|&o| s.at.get(&o).copied().or_else(|| s.points.binary_search_by_key(&o, |e| e.0).ok().map(|i| s.points[i].1)).unwrap_or(here))
+                            .sum::<glam::Vec2>()
+                            / around.len() as f32;
+                        here + (mid - here) * (w * 0.5)
+                    };
+                    next.push((p, to));
+                }
+                s.at.extend(next);
+            }
+        }
+    }
+
+    /// The pen lifted from a UV brush stroke: what it moved goes into the layout.
+    fn uv_brush_release(&mut self) {
+        let Some(s) = self.uv_brush_stroke.take() else { return };
+        let moved: Vec<(u32, glam::Vec2)> = s.at.into_iter().filter(|(p, q)| s.points.binary_search_by_key(p, |e| e.0).ok().is_none_or(|i| s.points[i].1 != *q)).collect();
+        if moved.is_empty() {
+            return;
+        }
+        let what = match s.kind {
+            uv_edit::UvBrush::Grab => "Grab",
+            uv_edit::UvBrush::Relax => "Relax",
+            uv_edit::UvBrush::Pinch => "Pinch",
+        };
+        let n = moved.len();
+        self.apply_uv_moves_said(&moved, format!("{what} brush moved {n} point{}.", if n == 1 { "" } else { "s" }), true);
+    }
+
     /// The pen lifted: pick what the box took in, or put the moved points into the layout.
     fn uv_release(&mut self, rect: Rect) {
         if let Some((start, end, add, remove)) = self.uv_box.take() {
@@ -5460,6 +5632,19 @@ impl UmberApp {
 
     /// Put moved points into the layout, carrying the paint with them, as one undo step.
     fn apply_uv_moves(&mut self, moved: &[(u32, glam::Vec2)], what: &str) {
+        self.apply_uv_moves_as(moved, what, true);
+    }
+
+    /// As [`Self::apply_uv_moves`]; `by_hand` false when points may now meet others (a stitch),
+    /// so the layout's points are worked out again.
+    fn apply_uv_moves_as(&mut self, moved: &[(u32, glam::Vec2)], what: &str, by_hand: bool) {
+        let picked = self.uv_pick_summary();
+        let picked = if picked.starts_with('0') { String::new() } else { format!(" {picked}") };
+        self.apply_uv_moves_said(moved, format!("{what}{picked}."), by_hand);
+    }
+
+    /// As [`Self::apply_uv_moves_as`], saying `said` in the toast and the history.
+    fn apply_uv_moves_said(&mut self, moved: &[(u32, glam::Vec2)], said: String, by_hand: bool) {
         let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
         let mut uvs: Vec<glam::Vec2> = mesh.vertices.iter().map(|v| glam::Vec2::from(v.uv)).collect();
         topo.write(&mut uvs, moved);
@@ -5469,8 +5654,7 @@ impl UmberApp {
             v.uv = uv.to_array();
         }
         mesh::compute_tangents(&mut out.vertices, &out.indices);
-        let picked = self.uv_pick_summary();
-        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("{what} {picked}."), true);
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, said, by_hand);
     }
 
     /// The triangles Relax, Unfold and Straighten strip work on: the picked islands, the picked
@@ -5610,6 +5794,72 @@ impl UmberApp {
         };
         let what = if how == Solve::Strip && straightened > 1 { format!("{what} {straightened} strips in") } else { what.to_owned() };
         self.apply_uv_moves(&moved, &what);
+    }
+
+    /// After the mesh changed: point pins hold while its vertices are numbered as before (those
+    /// still there), and go when an unwrap numbers them afresh.
+    fn keep_pins(&mut self, keeps_vertices: bool) {
+        let n = self.mesh.as_ref().map_or(0, |m| m.vertices.len() as u32);
+        if keeps_vertices {
+            self.uv_pins.retain(|v| *v < n);
+        } else {
+            self.uv_pins.clear();
+        }
+    }
+
+    fn uv_twins(&mut self) -> Option<Rc<std::collections::HashMap<usize, usize>>> {
+        if let Some((generation, t)) = &self.uv_twins
+            && *generation == self.mesh_generation
+        {
+            return Some(t.clone());
+        }
+        let topo = self.uv_topology()?;
+        let t = Rc::new(uv_cut::twins(self.mesh.as_ref()?, &topo));
+        self.uv_twins = Some((self.mesh_generation, t.clone()));
+        Some(t)
+    }
+
+    /// The picked edges, as the layout points at their ends.
+    fn picked_edge_points(&mut self) -> Vec<(u32, u32)> {
+        let Some(topo) = self.uv_topology() else { return Vec::new() };
+        self.uv_picked
+            .iter()
+            .filter_map(|e| if let uv_edit::Element::Edge(a, b) = e { Some((topo.point_of[*a as usize], topo.point_of[*b as usize])) } else { None })
+            .collect()
+    }
+
+    /// Stitch the picked border edges: the island across each seam comes over and joins.
+    fn uv_stitch(&mut self) {
+        let edges = self.picked_edge_points();
+        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.clone(), self.islands()) else { return };
+        let done = uv_cut::stitch(&mesh, &topo, &islands, &edges);
+        if done.moved.is_empty() {
+            self.toast = Some(("Stitch joins an island's edge to the one across its seam: pick an edge on an island's outline.".into(), self.now));
+            return;
+        }
+        for (a, b) in &done.closed {
+            self.seams.remove(&unwrap::edge_key(*a, *b));
+        }
+        self.uv_picked.clear();
+        self.apply_uv_moves_as(&done.moved, "Stitched", false);
+    }
+
+    /// Cut the layout along the picked edges.
+    fn uv_split(&mut self) {
+        let edges = self.picked_edge_points();
+        let size = self.texels_across();
+        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.clone(), self.islands()) else { return };
+        let Some((out, old_uv)) = uv_cut::split(&mesh, &topo, &islands, &edges, 4.0 / size.max(1.0)) else {
+            self.toast = Some(("Split cuts along edges inside an island: pick some that aren't on its outline.".into(), self.now));
+            return;
+        };
+        for &(a, b) in &edges {
+            let pos = |p: u32| mesh.vertices[topo.vertices(p)[0] as usize].pos;
+            self.seams.insert(unwrap::edge_key(pos(a), pos(b)));
+        }
+        let n = edges.len();
+        self.uv_picked.clear();
+        self.apply_layout(unwrap::Unwrapped { mesh: out, old_uv }, format!("Split along {n} edge{}.", if n == 1 { "" } else { "s" }), false);
     }
 
     /// Pin the picked points, or unpin them if they all are.
@@ -5752,6 +6002,7 @@ impl UmberApp {
         ui.add_space(4.0);
         let mut solve = None;
         let mut pin = false;
+        let mut cut = None;
         ui.add_enabled_ui(any, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -5763,6 +6014,14 @@ impl UmberApp {
                 }
                 if widgets::button(ui, "Straighten strip", false, 30.0).on_hover_text(commands::get(Cmd::UvStraightenStrip).about).clicked() {
                     solve = Some(Solve::Strip);
+                }
+                if self.uv_pick == Pick::Edges {
+                    if widgets::button(ui, "Stitch", false, 30.0).on_hover_text(commands::get(Cmd::UvStitch).about).clicked() {
+                        cut = Some(true);
+                    }
+                    if widgets::button(ui, "Split", false, 30.0).on_hover_text(commands::get(Cmd::UvSplit).about).clicked() {
+                        cut = Some(false);
+                    }
                 }
                 if self.uv_pick != Pick::Islands {
                     let all = self.uv_topology().zip(self.mesh.clone()).is_some_and(|(t, m)| {
@@ -5781,6 +6040,34 @@ impl UmberApp {
         if pin {
             self.pin_uv_points();
         }
+        match cut {
+            Some(true) => self.uv_stitch(),
+            Some(false) => self.uv_split(),
+            None => {}
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(egui::RichText::new("Brush").color(pal().text_2)).on_hover_text("Work the layout with the pen instead of picking: drag over it and the points under the brush move, harder the more you press");
+            for (b, label, i) in [(uv_edit::UvBrush::Grab, "Grab", 0u8), (uv_edit::UvBrush::Relax, "Relax", 1), (uv_edit::UvBrush::Pinch, "Pinch", 2)] {
+                let mut on = self.uv_brush == Some(b);
+                if widgets::chip(ui, label, &mut on).on_hover_text(commands::get(Cmd::UvBrush(i)).about).clicked() {
+                    self.uv_brush = on.then_some(b);
+                }
+            }
+        });
+        if self.uv_brush.is_some() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new("Size").color(pal().text_3));
+                ui.add(egui::DragValue::new(&mut self.uv_brush_size).range(8.0..=400.0).speed(1.0).suffix(" px").max_decimals(0)).on_hover_text("How wide the brush is on screen, so it covers the same part of what you see at any zoom");
+                ui.label(egui::RichText::new("Strength").color(pal().text_3));
+                let mut pct = self.uv_brush_strength * 100.0;
+                if ui.add(egui::DragValue::new(&mut pct).range(1.0..=100.0).speed(0.5).suffix("%").max_decimals(0)).on_hover_text("How hard Relax and Pinch work each moment the pen is down").changed() {
+                    self.uv_brush_strength = pct / 100.0;
+                }
+            });
+        }
         let k = self.uv_pick;
         let what = match k {
             Pick::Islands => "an island",
@@ -5789,12 +6076,21 @@ impl UmberApp {
             Pick::Faces => "a face",
         };
         let pinned = if k == Pick::Islands { " Pinned islands, dashed blue, stay put when you Unwrap or Repack." } else { " Pinned points, blue squares, stay put when you Relax or Unfold." };
-        hint(
-            ui,
-            &format!(
-                "Tap {what} on the model or in the texture view to pick it (Shift picks more, Ctrl takes away), or drag a box round several in the texture view. Drag them to move them; the box's corners and sides scale them and its knob turns them (Shift: stretch freely, or turn in steps of 15°).{pinned}"
-            ),
-        );
+        if let Some(b) = self.uv_brush {
+            let does = match b {
+                uv_edit::UvBrush::Grab => "drags the points under it along",
+                uv_edit::UvBrush::Relax => "evens out the points it passes over",
+                uv_edit::UvBrush::Pinch => "draws the points it passes over in toward the pen",
+            };
+            hint(ui, &format!("Drag over the texture view: the brush {does}, more in the middle and the harder you press. Pinned points stay put. Tap the brush again to go back to picking."));
+        } else {
+            hint(
+                ui,
+                &format!(
+                    "Tap {what} on the model or in the texture view to pick it (Shift picks more, Ctrl takes away), or drag a box round several in the texture view. Drag them to move them; the box's corners and sides scale them and its knob turns them (Shift: stretch freely, or turn in steps of 15°).{pinned}"
+                ),
+            );
+        }
         if turn || scale {
             let t = if turn { self.uv_turn_by.to_radians() } else { 0.0 };
             let s = if scale { self.uv_scale_by / 100.0 } else { 1.0 };
