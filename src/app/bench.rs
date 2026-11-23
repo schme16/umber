@@ -36,7 +36,7 @@ enum Step {
     Panels { name: &'static str, set: fn(&mut UmberApp) },
     /// A figure of eight with the brush at `size`; on the lowest paint layer with `under`
     /// (others composited over it), else the selected one.
-    Paint { name: &'static str, size: f32, under: bool },
+    Paint { name: &'static str, size: f32, under: bool, span: f32 },
     /// A command, then frames until whatever it started has finished.
     Run { name: &'static str, cmd: Cmd },
     /// The view drawn again and again off screen, timed as a whole: what a frame costs the
@@ -129,8 +129,8 @@ impl Bench {
                 },
             },
             GpuView("gpu_view"),
-            Paint { name: "paint_2k", size: 64.0, under: false },
-            Paint { name: "paint_2k_big_brush", size: 400.0, under: false },
+            Paint { name: "paint_2k", size: 64.0, under: false, span: 0.22 },
+            Paint { name: "paint_2k_big_brush", size: 400.0, under: false, span: 0.22 },
             Run { name: "smart_material", cmd: Cmd::Smart(0) },
             View { name: "view_turning_smart", orbit: true },
             GpuComposite("gpu_composite_2k_smart"),
@@ -140,9 +140,11 @@ impl Bench {
             // UMBER_BENCH_8K=1: the "4K" steps at 8K instead (about 11 GB of video memory).
             Run { name: "texture_size_4k", cmd: Cmd::TextureSize(if std::env::var_os("UMBER_BENCH_8K").is_some() { 4 } else { 3 }) },
             PaintLayers(8),
-            Paint { name: "paint_4k", size: 64.0, under: false },
-            Paint { name: "paint_4k_big_brush", size: 400.0, under: false },
-            Paint { name: "paint_4k_under_others", size: 64.0, under: true },
+            // A short stroke, as most are: what its copy of the layer takes.
+            Paint { name: "paint_4k_short", size: 64.0, under: false, span: 0.03 },
+            Paint { name: "paint_4k", size: 64.0, under: false, span: 0.22 },
+            Paint { name: "paint_4k_big_brush", size: 400.0, under: false, span: 0.22 },
+            Paint { name: "paint_4k_under_others", size: 64.0, under: true, span: 0.22 },
             View { name: "view_turning_4k_layers", orbit: true },
             GpuComposite("gpu_composite_4k"),
             GpuView("gpu_view_4k_layers"),
@@ -303,9 +305,10 @@ impl Bench {
                     self.next(app);
                 }
             }
-            Step::Paint { name, size, under } => {
+            Step::Paint { name, size, under, span } => {
                 let (rect, _) = app.view;
                 if self.frames == 1 {
+                    app.brush_engine.counts = Default::default();
                     app.brush.size = *size;
                     app.tool = Tool::Brush;
                     if *under
@@ -316,7 +319,7 @@ impl Bench {
                     }
                 }
                 let c = rect.center();
-                let r = rect.width().min(rect.height()) * 0.22;
+                let r = rect.width().min(rect.height()) * *span;
                 // A figure of eight over the middle of the view, a few moves a frame.
                 let at = |k: f32| {
                     let t = k * std::f32::consts::TAU / (STROKE as f32 * MOVES as f32) * 1.5;
@@ -341,6 +344,10 @@ impl Bench {
                     let mut s = app.stats.summary();
                     s["brush_px"] = json!(size);
                     s["texture"] = json!(app.sets.get(app.active_set).map_or(0, |s| s.size));
+                    // How many of the texture's tiles each stroke copied, and painted.
+                    let c = app.brush_engine.counts;
+                    let per = |n: u64| round(n as f32 / c.strokes.max(1) as f32);
+                    s["stroke_tiles"] = json!({ "strokes": c.strokes, "of": c.of, "copied_mean": per(c.copied), "copied_max": c.most_copied, "painted_mean": per(c.painted), "missed": c.missed, "copy_mb_max": c.most_bytes >> 20 });
                     self.report.insert(name.into(), s);
                     self.next(app);
                 }

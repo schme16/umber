@@ -21,82 +21,568 @@ fn tile_count(size: u32) -> usize {
     ((size / TILE).max(1) * (size / TILE).max(1)) as usize
 }
 
+/// Tiles the stroke's copy has room for to begin with; it doubles as a stroke reaches more.
+const START_SLOTS: u32 = 32;
+/// A tile the stroke's copy doesn't hold.
+const NO_SLOT: u32 = u32::MAX;
+
 /// What a stroke needs at the size of the texture it paints: each set has its own, so these
 /// are made again whenever a stroke starts on a set of another size.
 struct Sized {
     size: u32,
+    /// Tiles the stroke has painted, then one more: set when it reached a texel in a tile its
+    /// copy doesn't hold (which it leaves alone; see [`BrushEngine::missed`]).
     tiles: wgpu::Buffer,
     /// Tiles marked since the compositor last looked (see [`BrushEngine::frame_marks`]).
     frame_tiles: wgpu::Buffer,
     tiles_read: wgpu::Buffer,
-    stroke_view: wgpu::TextureView,
-    /// The painted textures as they were when the stroke started: colour (or mask), material,
-    /// coverage...
-    base: [(wgpu::Texture, wgpu::TextureView); 3],
-    /// ...and alpha, effects and anisotropy, made when a stroke first paints a layer with them.
-    base_extras: Option<[(wgpu::Texture, wgpu::TextureView); 3]>,
-    /// A mask as it was, made when a stroke first paints a mask.
-    base_mask: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Where the copy keeps each tile: its slot, or [`NO_SLOT`]. The GPU's, and ours.
+    slots: wgpu::Buffer,
+    slot_of: Vec<u32>,
+    /// The tile in each slot, in order.
+    placed: Vec<u32>,
+    copy: TileCopy,
+    /// The copy couldn't grow, for want of video memory, this stroke.
+    stuck: bool,
 }
 
 impl Sized {
     fn new(device: &wgpu::Device, size: u32) -> Self {
-        let buffer = |label, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (tile_count(size) * 4) as u64, usage, mapped_at_creation: false })
-        };
-        let tiles = buffer("stroke tiles", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
-        let frame_tiles = buffer("stroke tiles this frame", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let tiles_read = buffer("stroke tiles readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        let texture = |label, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let stroke = texture("stroke", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let [cf, mf, vf, ..] = texset::PAINT_FORMATS;
-        let base = [("stroke base colour", cf), ("stroke base material", mf), ("stroke base coverage", vf)].map(|(label, format)| base_texture(device, size, label, format));
-        Self { size, tiles, frame_tiles, tiles_read, stroke_view: stroke.create_view(&Default::default()), base, base_extras: None, base_mask: None }
+        let buffer = |label, len: usize, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (len * 4) as u64, usage, mapped_at_creation: false });
+        let n = tile_count(size);
+        let tiles = buffer("stroke tiles", n + 1, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        let frame_tiles = buffer("stroke tiles this frame", n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let tiles_read = buffer("stroke tiles readback", n + 1, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let slots = buffer("stroke copy slots", n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        Self { size, tiles, frame_tiles, tiles_read, slots, slot_of: vec![NO_SLOT; n], placed: Vec::new(), copy: TileCopy::new(device, size), stuck: false }
     }
 
-    /// The stroke's copy of alpha, effects and anisotropy, made the first time it's needed.
-    fn ensure_extras(&mut self, device: &wgpu::Device) {
-        if self.base_extras.is_none() {
-            let [.., xf, ef, af] = texset::PAINT_FORMATS;
-            let size = self.size;
-            self.base_extras = Some([("stroke base alpha", xf), ("stroke base effects", ef), ("stroke base anisotropy", af)].map(|(label, format)| base_texture(device, size, label, format)));
+    /// Tiles across.
+    fn across(&self) -> u32 {
+        (self.size / TILE).max(1)
+    }
+
+    /// Where `tile` (an index) is in the layer, in tiles.
+    fn tile_at(&self, tile: u32) -> [u32; 2] {
+        [tile % self.across(), tile / self.across()]
+    }
+
+    /// Forget every tile: a new stroke.
+    fn clear(&mut self, queue: &wgpu::Queue) {
+        self.slot_of.fill(NO_SLOT);
+        self.placed.clear();
+        self.stuck = false;
+        queue.write_buffer(&self.slots, 0, bytemuck::cast_slice(&self.slot_of));
+        queue.write_buffer(&self.tiles, 0, &vec![0u8; (tile_count(self.size) + 1) * 4]);
+        queue.write_buffer(&self.frame_tiles, 0, &vec![0u8; tile_count(self.size) * 4]);
+    }
+
+    /// Copy the tiles in `tiles` the stroke hasn't reached before from `targets` (`mask`: a
+    /// mask's one) into the copy, before anything paints them.
+    /// Returns false when there wasn't the video memory to copy them all: the rest are left
+    /// unpainted.
+    fn take(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, targets: &[(wgpu::Texture, u32)], mask: bool, tiles: impl Iterator<Item = u32>) -> bool {
+        let first = self.placed.len();
+        let new: Vec<u32> = tiles.filter(|t| self.slot_of[*t as usize] == NO_SLOT).collect();
+        if new.is_empty() {
+            return true;
         }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke copy") });
+        let need = (first + new.len()) as u32;
+        let room = if self.stuck { self.copy.cols * self.copy.rows } else { self.copy.grow(device, queue, &mut enc, need) };
+        // Out of room once, the stroke doesn't try again on every frame after.
+        self.stuck |= room < need;
+        let fits = (room as usize).saturating_sub(first).min(new.len());
+        for &t in &new[..fits] {
+            self.slot_of[t as usize] = self.placed.len() as u32;
+            self.placed.push(t);
+        }
+        for (slot, &t) in self.placed.iter().enumerate().skip(first) {
+            let at = self.tile_at(t);
+            for ((tex, _), base) in targets.iter().zip(self.copy.bases(targets.len(), mask)) {
+                enc.copy_texture_to_texture(tile_copy(tex, at), tile_copy(base, self.copy.at(slot as u32)), tile_extent());
+            }
+        }
+        queue.write_buffer(&self.slots, 0, bytemuck::cast_slice(&self.slot_of));
+        queue.submit([enc.finish()]);
+        fits == new.len()
+    }
+
+    /// Put every tile the copy holds back into `targets`.
+    fn put_back(&self, enc: &mut wgpu::CommandEncoder, targets: &[(wgpu::Texture, u32)], mask: bool) {
+        for (slot, &t) in self.placed.iter().enumerate() {
+            for ((tex, _), base) in targets.iter().zip(self.copy.bases(targets.len(), mask)) {
+                enc.copy_texture_to_texture(tile_copy(base, self.copy.at(slot as u32)), tile_copy(tex, self.tile_at(t)), tile_extent());
+            }
+        }
+    }
+}
+
+/// The stroke's copy of the tiles it has reached, as they were when it started, packed into
+/// slots `cols` tiles across, row after row; and the stroke's own value for each of their
+/// texels, packed the same way.
+struct TileCopy {
+    cols: u32,
+    rows: u32,
+    stroke: (wgpu::Texture, wgpu::TextureView),
+    /// Colour, material, coverage, alpha, effects and anisotropy, each made when a stroke
+    /// first paints a layer with it.
+    base: [Option<(wgpu::Texture, wgpu::TextureView)>; 6],
+    /// A mask's, made when a stroke first paints a mask.
+    mask: Option<(wgpu::Texture, wgpu::TextureView)>,
+}
+
+impl TileCopy {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
+        let cols = (size / TILE).max(1);
+        Self::with_rows(device, cols, Self::rows_for(cols, 0))
+    }
+
+    fn with_rows(device: &wgpu::Device, cols: u32, rows: u32) -> Self {
+        Self { cols, rows, stroke: Self::stroke_texture(device, cols, rows), base: Default::default(), mask: None }
+    }
+
+    /// Rows enough for `slots`, and never fewer than [`START_SLOTS`] fill.
+    fn rows_for(cols: u32, slots: u32) -> u32 {
+        slots.max(START_SLOTS).div_ceil(cols).clamp(1, cols)
+    }
+
+    fn texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages, cols: u32, rows: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let t = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: cols * TILE, height: rows * TILE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        let v = t.create_view(&Default::default());
+        (t, v)
+    }
+
+    fn stroke_texture(device: &wgpu::Device, cols: u32, rows: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+        Self::texture(device, "stroke", wgpu::TextureFormat::R32Float, usage, cols, rows)
+    }
+
+    const LABELS: [&str; 6] = ["stroke copy colour", "stroke copy material", "stroke copy coverage", "stroke copy alpha", "stroke copy effects", "stroke copy anisotropy"];
+    const USAGE: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST).union(wgpu::TextureUsages::COPY_SRC);
+
+    /// Make the copies `n` targets need (a mask's own when `mask`), if they aren't made yet.
+    /// False when there wasn't the video memory.
+    fn ensure(&mut self, device: &wgpu::Device, n: usize, mask: bool) -> bool {
+        let (cols, rows) = (self.cols, self.rows);
+        let had = self.base.each_ref().map(Option::is_some);
+        let made = in_memory(device, || {
+            if mask {
+                self.mask.get_or_insert_with(|| Self::texture(device, "stroke copy mask", texset::MASK_FORMAT, Self::USAGE, cols, rows));
+                return;
+            }
+            for (i, b) in self.base.iter_mut().enumerate().take(n) {
+                b.get_or_insert_with(|| Self::texture(device, Self::LABELS[i], texset::PAINT_FORMATS[i], Self::USAGE, cols, rows));
+            }
+        });
+        if made.is_none() {
+            // What was just made isn't to be used: made again next time.
+            if mask {
+                self.mask = None;
+            }
+            for (b, was) in self.base.iter_mut().zip(had) {
+                if !was {
+                    *b = None;
+                }
+            }
+        }
+        made.is_some()
     }
 
     /// The copies, as many as `n` targets need (a mask's own when `mask`).
     fn bases(&self, n: usize, mask: bool) -> Vec<&wgpu::Texture> {
         if mask {
-            return self.base_mask.iter().map(|(t, _)| t).collect();
+            return self.mask.iter().map(|(t, _)| t).collect();
         }
-        self.base.iter().chain(self.base_extras.iter().flatten()).take(n).map(|(t, _)| t).collect()
+        self.base.iter().take(n).flatten().map(|(t, _)| t).collect()
+    }
+
+    /// Video memory taken.
+    fn bytes(&self) -> u64 {
+        let texels = (self.cols * self.rows * TILE * TILE) as u64;
+        let held = self.base.iter().zip(texset::PAINT_FORMATS).filter(|(b, _)| b.is_some()).map(|(_, f)| f.block_copy_size(None).unwrap_or(4) as u64);
+        texels * (4 + held.sum::<u64>() + self.mask.is_some() as u64)
+    }
+
+    /// Where `slot` is, in tiles.
+    fn at(&self, slot: u32) -> [u32; 2] {
+        [slot % self.cols, slot / self.cols]
+    }
+
+    /// Make room for `slots`, keeping what's held, and say how many there's room for: fewer
+    /// when there wasn't the video memory. Room doubles up to half the texture, then goes
+    /// straight to the whole of it: a stroke reaching a third of the tiles holds half, not
+    /// all, and while it grows the old copy and the new are both held, never more than one
+    /// and a half whole copies. When even that doesn't fit, a small copy waits in main memory
+    /// while the new one is made.
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, slots: u32) -> u32 {
+        let cols = self.cols;
+        if slots <= cols * self.rows {
+            return cols * self.rows;
+        }
+        let mut rows = self.rows.max(1);
+        while cols * rows < slots && rows < cols {
+            rows = if rows * 2 <= cols / 2 { rows * 2 } else { cols };
+        }
+        // Short of memory, as much room as there is.
+        let tries: Vec<u32> = std::iter::successors(Some(rows), |r| Some(r / 2)).take_while(|r| *r > self.rows).collect();
+        let Some((made, rows)) = tries.iter().find_map(|&r| self.make(device, r).map(|m| (m, r))) else {
+            // Setting a big copy aside would hold up a frame too long: it stays as it is.
+            return if Self::small(cols, self.rows) { self.grow_through_memory(device, queue, &tries) } else { cols * self.rows };
+        };
+        let held = wgpu::Extent3d { width: cols * TILE, height: self.rows * TILE, depth_or_array_layers: 1 };
+        for (old, new) in self.textures().into_iter().zip(&made) {
+            enc.copy_texture_to_texture(old.as_image_copy(), new.0.as_image_copy(), held);
+        }
+        self.put(made, rows);
+        cols * rows
+    }
+
+    /// Whether `rows` is a small copy, an eighth of the texture or 64 tiles: small enough to
+    /// set aside in main memory while it grows.
+    fn small(cols: u32, rows: u32) -> bool {
+        cols * rows <= (cols * cols / 8).max(64)
+    }
+
+    /// Every texture held, the stroke's first.
+    fn textures(&self) -> Vec<&wgpu::Texture> {
+        std::iter::once(&self.stroke).chain(self.base.iter().flatten()).chain(self.mask.iter()).map(|(t, _)| t).collect()
+    }
+
+    /// New textures `rows` high for those held, in the same order, or `None` when there
+    /// isn't the video memory.
+    fn make(&self, device: &wgpu::Device, rows: u32) -> Option<Vec<(wgpu::Texture, wgpu::TextureView)>> {
+        let cols = self.cols;
+        in_memory(device, || {
+            let mut made = vec![Self::stroke_texture(device, cols, rows)];
+            for (i, b) in self.base.iter().enumerate() {
+                if b.is_some() {
+                    made.push(Self::texture(device, Self::LABELS[i], texset::PAINT_FORMATS[i], Self::USAGE, cols, rows));
+                }
+            }
+            if self.mask.is_some() {
+                made.push(Self::texture(device, "stroke copy mask", texset::MASK_FORMAT, Self::USAGE, cols, rows));
+            }
+            made
+        })
+    }
+
+    /// Hold `made` (from [`Self::make`]) in place of what's held.
+    fn put(&mut self, made: Vec<(wgpu::Texture, wgpu::TextureView)>, rows: u32) {
+        let mut made = made.into_iter();
+        self.stroke = made.next().expect("the stroke's first");
+        for b in self.base.iter_mut().filter(|b| b.is_some()) {
+            *b = made.next();
+        }
+        if self.mask.is_some() {
+            self.mask = made.next();
+        }
+        self.rows = rows;
+    }
+
+    /// [`Self::grow`] when the old copy and the new don't both fit: read what's held back,
+    /// let it go, make the new copy (or the old size again, if that doesn't fit either) and
+    /// put it back. Holds up the frame, but only when video memory is that short.
+    fn grow_through_memory(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tries: &[u32]) -> u32 {
+        let (cols, old) = (self.cols, self.rows);
+        let size = |t: &wgpu::Texture| (t.format().block_copy_size(None).unwrap_or(4), cols * TILE);
+        let held = wgpu::Extent3d { width: cols * TILE, height: old * TILE, depth_or_array_layers: 1 };
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke copy aside") });
+        let aside: Vec<(wgpu::Buffer, u32)> = self
+            .textures()
+            .into_iter()
+            .map(|t| {
+                let (bpp, w) = size(t);
+                let row = (w * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stroke copy aside"),
+                    size: row as u64 * (old * TILE) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                enc.copy_texture_to_buffer(
+                    t.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(old * TILE) } },
+                    held,
+                );
+                (buffer, row)
+            })
+            .collect();
+        queue.submit([enc.finish()]);
+        for (b, _) in &aside {
+            b.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let saved: Vec<(Vec<u8>, u32)> = aside.iter().map(|(b, row)| (b.slice(..).get_mapped_range().map(|m| m.to_vec()).unwrap_or_default(), *row)).collect();
+        drop(aside);
+        for t in self.textures() {
+            t.destroy();
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let Some((made, rows)) = tries.iter().chain([&old]).find_map(|&r| self.make(device, r).map(|m| (m, r))) else {
+            log::error!("no video memory for the stroke's copy of the layer, even as it was");
+            return 0;
+        };
+        for ((t, _), (bytes, row)) in made.iter().zip(&saved) {
+            if !bytes.is_empty() {
+                queue.write_texture(t.as_image_copy(), bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*row), rows_per_image: Some(old * TILE) }, held);
+            }
+        }
+        self.put(made, rows);
+        cols * rows
     }
 }
 
-fn base_texture(device: &wgpu::Device, size: u32, label: &str, format: wgpu::TextureFormat) -> (wgpu::Texture, wgpu::TextureView) {
-    let t = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let v = t.create_view(&Default::default());
-    (t, v)
+/// Run `make`, or `None` when the GPU hadn't the video memory for what it made.
+/// (Views of a texture that couldn't be made are invalid too, caught as well.)
+fn in_memory<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> Option<T> {
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let valid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let made = make();
+    let invalid = pollster::block_on(valid.pop());
+    match pollster::block_on(memory.pop()).or(invalid) {
+        Some(e) => {
+            log::warn!("no video memory for the stroke's copy of the layer: {e}");
+            None
+        }
+        None => Some(made),
+    }
 }
+
+fn tile_copy(tex: &wgpu::Texture, t: [u32; 2]) -> wgpu::TexelCopyTextureInfo<'_> {
+    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: t[0] * TILE, y: t[1] * TILE, z: 0 }, aspect: wgpu::TextureAspect::All }
+}
+
+fn tile_extent() -> wgpu::Extent3d {
+    wgpu::Extent3d { width: TILE, height: TILE, depth_or_array_layers: 1 }
+}
+
+/// Where each tile of a texture lies, for working out before a frame of dabs which tiles they
+/// can reach: boxes round the points of the triangles whose UVs reach into the tile, one for
+/// each part of the model they're in (a tile often holds small islands from all over it). Made
+/// once per mesh, set and size, and for stand-ins.
+pub struct TileBoxes {
+    size: u32,
+    /// Tile, then its box, by part of the model.
+    boxes: Vec<(u32, [Vec3; 2])>,
+    /// Each part's boxes, and the box round them, to pass over all of them at once.
+    parts: Vec<([Vec3; 2], Range<usize>)>,
+    /// Tiles some triangle reaches into.
+    used: Vec<bool>,
+}
+
+/// The model is cut into this many parts along each axis, and each tile gets a box for each
+/// part its triangles are in.
+const PARTS: f32 = 8.0;
+
+impl TileBoxes {
+    /// The boxes of `triangles` (three indices each into `vertices`) in a texture `size` square.
+    pub fn new(size: u32, vertices: &[crate::mesh::Vertex], triangles: impl Iterator<Item = [u32; 3]> + Clone) -> Self {
+        let n = (size / TILE).max(1);
+        let corners = |tri: [u32; 3]| -> Option<[&crate::mesh::Vertex; 3]> {
+            let v = [vertices.get(tri[0] as usize)?, vertices.get(tri[1] as usize)?, vertices.get(tri[2] as usize)?];
+            v.iter().all(|c| Vec3::from(c.pos).is_finite() && glam::Vec2::from(c.uv).is_finite()).then_some(v)
+        };
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for v in triangles.clone().filter_map(corners) {
+            for c in v {
+                (lo, hi) = (lo.min(c.pos.into()), hi.max(c.pos.into()));
+            }
+        }
+        let cell = ((hi - lo) / PARTS).max(Vec3::splat(1e-6));
+        let mut found: std::collections::HashMap<(u32, [u32; 3]), [Vec3; 2]> = std::collections::HashMap::new();
+        let mut used = vec![false; (n * n) as usize];
+        // A texel's grace, so a triangle that only grazes a tile still counts in it.
+        let pad = 1.0 / size as f32;
+        for v in triangles.filter_map(corners) {
+            let (mut ulo, mut uhi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
+            let (mut tlo, mut thi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for c in v {
+                (ulo, uhi) = (ulo.min(c.uv.into()), uhi.max(c.uv.into()));
+                (tlo, thi) = (tlo.min(c.pos.into()), thi.max(c.pos.into()));
+            }
+            let first = ((ulo - pad) * n as f32).floor().max(glam::Vec2::ZERO);
+            let last = ((uhi + pad) * n as f32).floor().min(glam::Vec2::splat((n - 1) as f32));
+            if first.x > last.x || first.y > last.y {
+                continue;
+            }
+            let one = first == last;
+            for ty in first.y as u32..=last.y as u32 {
+                for tx in first.x as u32..=last.x as u32 {
+                    // A triangle across several tiles counts in each only the part of it there.
+                    let [plo, phi] = if one {
+                        [tlo, thi]
+                    } else {
+                        let lo_uv = glam::Vec2::new(tx as f32, ty as f32) / n as f32 - pad;
+                        let Some(b) = clipped_box(v.map(|c| (glam::Vec2::from(c.uv), Vec3::from(c.pos))), lo_uv, lo_uv + 1.0 / n as f32 + 2.0 * pad) else { continue };
+                        b
+                    };
+                    let t = ty * n + tx;
+                    used[t as usize] = true;
+                    let part = (((plo + phi) * 0.5 - lo) / cell).floor().clamp(Vec3::ZERO, Vec3::splat(PARTS - 1.0)).as_uvec3().to_array();
+                    found.entry((t, part)).and_modify(|[l, h]| (*l, *h) = (l.min(plo), h.max(phi))).or_insert([plo, phi]);
+                }
+            }
+        }
+        let mut found: Vec<((u32, [u32; 3]), [Vec3; 2])> = found.into_iter().collect();
+        found.sort_by_key(|((t, p), _)| (*p, *t));
+        let mut parts: Vec<([Vec3; 2], Range<usize>)> = Vec::new();
+        for (i, ((_, p), [l, h])) in found.iter().enumerate() {
+            match parts.last_mut() {
+                Some(([pl, ph], r)) if found[r.start].0.1 == *p => {
+                    (*pl, *ph) = (pl.min(*l), ph.max(*h));
+                    r.end = i + 1;
+                }
+                _ => parts.push(([*l, *h], i..i + 1)),
+            }
+        }
+        let boxes = found.into_iter().map(|((t, _), b)| (t, b)).collect();
+        Self { size, boxes, parts, used }
+    }
+
+    /// The boxes of the triangles in `ranges` of `mesh`'s indices.
+    pub fn of_mesh(size: u32, mesh: &crate::mesh::Mesh, ranges: &[Range<u32>]) -> Self {
+        let tris = ranges.iter().flat_map(|r| (r.start / 3..r.end / 3).map(|t| t as usize)).filter_map(|t| mesh.indices.get(t * 3..t * 3 + 3)).map(|i| [i[0], i[1], i[2]]);
+        Self::new(size, &mesh.vertices, tris)
+    }
+
+    /// The boxes of whole triangles, three corners each (stand-ins).
+    pub fn of_corners(size: u32, corners: &[crate::mesh::Vertex]) -> Self {
+        Self::new(size, corners, (0..corners.len() as u32 / 3).map(|t| [t * 3, t * 3 + 1, t * 3 + 2]))
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    fn across(&self) -> u32 {
+        (self.size / TILE).max(1)
+    }
+
+    /// Tiles some triangle reaches into.
+    fn used(&self) -> impl Iterator<Item = u32> + '_ {
+        self.used.iter().enumerate().filter(|(_, u)| **u).map(|(i, _)| i as u32)
+    }
+
+    /// Tiles a dab in `dabs` (screen rectangles) can reach, added to `into`. `flat`: the view
+    /// places UVs, so a tile is its own square. `mirror`: the mirror images reach too.
+    /// `hidden`: leave out boxes behind the surfaces under the dab.
+    fn reached(&self, view: &View, flat: bool, mirror: Option<(u32, [f32; 3])>, hidden: Option<&Hidden<'_>>, dabs: &[[f32; 4]], into: &mut [bool]) {
+        let n = self.across();
+        let all = dabs.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |a, d| [a[0].min(d[0]), a[1].min(d[1]), a[2].max(d[2]), a[3].max(d[3])]);
+        let hits = |[lo, hi]: [Vec3; 2]| match screen_rect(view, lo, hi) {
+            None => true,
+            Some(r) => {
+                overlap(r, all)
+                    && dabs.iter().any(|d| {
+                        let under = [r[0].max(d[0]), r[1].max(d[1]), r[2].min(d[2]), r[3].min(d[3])];
+                        overlap(r, *d) && !hidden.is_some_and(|h| h.behind(lo, hi, under))
+                    })
+            }
+        };
+        if flat {
+            let pad = 1.0 / self.size as f32;
+            for t in self.used() {
+                let at = glam::Vec2::new((t % n) as f32, (t / n) as f32);
+                into[t as usize] = into[t as usize] || hits([((at / n as f32) - pad).extend(0.0), (((at + 1.0) / n as f32) + pad).extend(0.0)]);
+            }
+            return;
+        }
+        // The box, or one of its mirror images.
+        let any = |[lo, hi]: [Vec3; 2]| {
+            hits([lo, hi])
+                || mirror.is_some_and(|(axes, c)| {
+                    (1u32..8).filter(|k| k & axes == *k).any(|k| {
+                        let (mut l, mut h) = (lo, hi);
+                        for a in 0..3 {
+                            if k & (1 << a) != 0 {
+                                (l[a], h[a]) = (2.0 * c[a] - hi[a], 2.0 * c[a] - lo[a]);
+                            }
+                        }
+                        hits([l, h])
+                    })
+                })
+        };
+        for (whole, range) in &self.parts {
+            if !any(*whole) {
+                continue;
+            }
+            for &(t, b) in &self.boxes[range.clone()] {
+                if !into[t as usize] {
+                    into[t as usize] = any(b);
+                }
+            }
+        }
+    }
+}
+
+/// The box round the points of the part of a triangle (UV and point at each corner) whose UVs
+/// lie in the rectangle `lo`..`hi`, or `None` when none do.
+fn clipped_box(tri: [(glam::Vec2, Vec3); 3], lo: glam::Vec2, hi: glam::Vec2) -> Option<[Vec3; 2]> {
+    let mut poly: Vec<(glam::Vec2, Vec3)> = tri.to_vec();
+    // Keep the side of each edge of the rectangle where `inside` is at least zero.
+    let sides: [&dyn Fn(glam::Vec2) -> f32; 4] = [&|p| p.x - lo.x, &|p| hi.x - p.x, &|p| p.y - lo.y, &|p| hi.y - p.y];
+    for inside in sides {
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for (k, &a) in poly.iter().enumerate() {
+            let b = poly[(k + 1) % poly.len()];
+            let (da, db) = (inside(a.0), inside(b.0));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                out.push((a.0.lerp(b.0, t), a.1.lerp(b.1, t)));
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            return None;
+        }
+    }
+    Some(poly.iter().fold([Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)], |[l, h], (_, p)| [l.min(*p), h.max(*p)]))
+}
+
+/// Where the box `lo`..`hi` lands on screen, in viewport pixels, with a little to spare; `None`
+/// when part of it is behind the eye, so it could land anywhere.
+fn screen_rect(view: &View, lo: Vec3, hi: Vec3) -> Option<[f32; 4]> {
+    let spare = (hi - lo) * 1e-4 + Vec3::splat(1e-6);
+    let (lo, hi) = (lo - spare, hi + spare);
+    let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    let size = [view.size[0].max(1) as f32, view.size[1].max(1) as f32];
+    for k in 0..8 {
+        let c = Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
+        let cp = view.view_proj * c.extend(1.0);
+        if cp.w <= 1e-6 || !cp.is_finite() {
+            return None;
+        }
+        let (x, y) = ((cp.x / cp.w * 0.5 + 0.5) * size[0], (0.5 - cp.y / cp.w * 0.5) * size[1]);
+        r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+    }
+    Some(r)
+}
+
+fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+/// The screen rectangle a dab can paint in, with room to spare for the GPU placing texels a
+/// little differently from the CPU. A square one (a stamp's, a decal's) reaches past its
+/// radius into its corners.
+fn dab_rect(d: &Dab, square: bool) -> [f32; 4] {
+    let r = d.radius.max(0.5) * d.squash.max(1.0) * if square { std::f32::consts::SQRT_2 } else { 1.0 } + 2.0;
+    [d.center[0] - r, d.center[1] - r, d.center[0] + r, d.center[1] + r]
+}
+
 const DIST_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -228,6 +714,11 @@ pub struct MeshDraw<'a> {
     /// unhidden and always facing the brush. A decal wrapping over a rounded edge unfolds the
     /// faces past it into its plane; in the flat view, the faces across a seam sit beside it.
     pub stand_ins: Option<(&'a wgpu::Buffer, u32)>,
+    /// Where each tile of the texture lies on the model (see [`TileBoxes::of_mesh`]), so a
+    /// stroke copies only the tiles its dabs can reach. `None` copies every tile.
+    pub reach: Option<&'a TileBoxes>,
+    /// The same for the stand-ins; `None` while there are stand-ins copies every tile.
+    pub stand_in_reach: Option<&'a TileBoxes>,
 }
 
 /// What a stroke paints into.
@@ -260,6 +751,9 @@ struct Uniforms {
     aniso: [f32; 4],
     /// 1 while drawing [`MeshDraw::stand_ins`].
     stand_in: [f32; 4],
+    /// The texture's tiles across, the copy's tiles across, and where in the tile marks the
+    /// missed flag is.
+    copy: [f32; 4],
 }
 
 struct Active {
@@ -277,15 +771,154 @@ struct DistTarget {
     view_proj: [f32; 16],
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
+    /// The farthest distance in each block, worked out from `color` to read back.
+    far: wgpu::Texture,
+    far_bg: wgpu::BindGroup,
+    /// The distances on their way back, for working out which tiles are hidden (with how many
+    /// bytes a row and whether they've arrived), then what's made of them.
+    readback: Option<(wgpu::Buffer, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    farthest: Option<Farthest>,
+}
+
+/// The farthest surface the brush's distance buffer has in each block of the view, for blocks
+/// of 4 pixels and every doubling of that: a box nearer than none of them can't be painted.
+struct Farthest {
+    size: [u32; 2],
+    levels: Vec<([u32; 2], Vec<f32>)>,
+}
+
+/// Pixels along the side of the smallest block, as a power of two.
+const FAR_BLOCK: u32 = 2;
+
+/// The farthest surface in each 4 x 4 block of the brush's distance buffer.
+const FAR_SHADER: &str = "
+@group(0) @binding(0) var dist: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let last = vec2<i32>(textureDimensions(dist)) - vec2<i32>(1);
+    let base = vec2<i32>(floor(at.xy)) * 4;
+    var far = 0.0;
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            far = max(far, textureLoad(dist, min(base + vec2<i32>(x, y), last), 0).r);
+        }
+    }
+    return vec4<f32>(far, 0.0, 0.0, 0.0);
+}
+";
+
+impl Farthest {
+    /// Blocks across and down a view `size` pixels.
+    fn blocks(size: [u32; 2]) -> [u32; 2] {
+        [size[0].div_ceil(1 << FAR_BLOCK), size[1].div_ceil(1 << FAR_BLOCK)]
+    }
+
+    /// From the farthest surface in each smallest block of a view `size` pixels, as the GPU
+    /// worked them out (see `FAR_SHADER`): rows `row` bytes apart.
+    fn new(size: [u32; 2], bytes: &[u8], row: u32) -> Self {
+        let first = Self::blocks(size);
+        let mut base = Vec::with_capacity((first[0] * first[1]) as usize);
+        for y in 0..first[1] {
+            base.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&bytes[(y * row) as usize..(y * row + first[0] * 4) as usize]));
+        }
+        let mut levels = vec![(first, base)];
+        while let Some(([lw, lh], last)) = levels.last().filter(|([lw, lh], _)| *lw > 1 || *lh > 1) {
+            let next = [lw.div_ceil(2), lh.div_ceil(2)];
+            let mut v = vec![0f32; (next[0] * next[1]) as usize];
+            for y in 0..*lh {
+                for x in 0..*lw {
+                    let o = &mut v[((y / 2) * next[0] + x / 2) as usize];
+                    *o = o.max(last[(y * lw + x) as usize]);
+                }
+            }
+            levels.push((next, v));
+        }
+        Self { size, levels }
+    }
+
+    /// The farthest surface in a rectangle of the view (pixels), counting the pixels around it
+    /// the brush looks at too.
+    fn within(&self, r: [f32; 4]) -> f32 {
+        let [w, h] = self.size;
+        let x0 = (r[0] - 2.0).floor().clamp(0.0, (w - 1) as f32) as u32;
+        let y0 = (r[1] - 2.0).floor().clamp(0.0, (h - 1) as f32) as u32;
+        let x1 = (r[2] + 2.0).ceil().clamp(0.0, (w - 1) as f32) as u32;
+        let y1 = (r[3] + 2.0).ceil().clamp(0.0, (h - 1) as f32) as u32;
+        // The finest level where the rectangle spans no more than two blocks each way.
+        for (k, ([lw, _], v)) in self.levels.iter().enumerate() {
+            let shift = FAR_BLOCK + k as u32;
+            let (cx0, cx1, cy0, cy1) = (x0 >> shift, x1 >> shift, y0 >> shift, y1 >> shift);
+            if cx1 - cx0 <= 1 && cy1 - cy0 <= 1 {
+                let mut far = 0f32;
+                for cy in cy0..=cy1 {
+                    for cx in cx0..=cx1 {
+                        far = far.max(v[(cy * lw + cx) as usize]);
+                    }
+                }
+                return far;
+            }
+        }
+        f32::MAX
+    }
+}
+
+/// What hides what from the brush, for leaving out tiles it can't reach.
+struct Hidden<'a> {
+    farthest: &'a Farthest,
+    eye: Vec3,
+    /// A decal's direction towards the eye: distances are along it.
+    along: Option<Vec3>,
+}
+
+impl Hidden<'_> {
+    /// Whether all of the box `lo`..`hi` lies behind the surfaces in the rectangle `r` of the
+    /// view, by more than the brush's own allowance (see `visible` in brush.wgsl).
+    fn behind(&self, lo: Vec3, hi: Vec3, r: [f32; 4]) -> bool {
+        let near = match self.along {
+            Some(a) => (0..8).map(|k| a.dot(self.eye - Vec3::new([lo.x, hi.x][k & 1], [lo.y, hi.y][(k >> 1) & 1], [lo.z, hi.z][k >> 2]))).fold(f32::MAX, f32::min),
+            None => self.eye.distance(self.eye.clamp(lo, hi)),
+        };
+        near * 0.99 - 1e-4 > self.farthest.within(r)
+    }
+}
+
+/// How much strokes have copied, for the benchmark.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyCounts {
+    pub strokes: u32,
+    /// Tiles copied and painted, over all strokes, and the most one stroke copied.
+    pub copied: u64,
+    pub painted: u64,
+    pub most_copied: u32,
+    /// Tiles in the texture the last stroke painted.
+    pub of: u32,
+    /// Strokes that reached a tile they hadn't copied.
+    pub missed: u32,
+    /// The most video memory the copy has taken, with the stroke's own values.
+    pub most_bytes: u64,
 }
 
 pub struct BrushEngine {
+    /// What strokes have copied since this was last reset.
+    pub counts: CopyCounts,
+    /// A stroke couldn't copy all it reached, for want of video memory, so left some of it
+    /// unpainted. For the app to say so (it clears it).
+    pub short_of_memory: bool,
     layout: wgpu::BindGroupLayout,
     layer_pipeline: wgpu::RenderPipeline,
     /// For layers with only colour, material and coverage.
     layer3_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     dist_pipeline: wgpu::RenderPipeline,
+    far_pipeline: wgpu::RenderPipeline,
+    far_layout: wgpu::BindGroupLayout,
     dist_bg: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
     dabs: wgpu::Buffer,
@@ -309,6 +942,8 @@ pub struct BrushEngine {
     active: Option<Active>,
     /// The next composite should cover the whole set (a stroke just started, or was put back).
     whole_next: bool,
+    /// The last stroke reached a texel in a tile it hadn't copied (see [`BrushEngine::missed`]).
+    missed: bool,
     /// Where strokes can reach (see [`BrushEngine::set_selection`]).
     selection: Option<wgpu::TextureView>,
     /// The picture cloning and smudging paint from.
@@ -384,6 +1019,7 @@ impl BrushEngine {
                 tex(6),
                 storage_buffer(7, false),
                 storage_buffer(19, false),
+                storage_buffer(20, true),
                 filterable(8),
                 filterable(9),
                 wgpu::BindGroupLayoutEntry {
@@ -459,6 +1095,22 @@ impl BrushEngine {
         let layer3_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer3", &[out(cf), out(mf), out(vf)], false);
         let mask_pipeline = pipeline("brush mask", &layout, "vs_uv", "fs_mask", &[out(texset::MASK_FORMAT)], false);
         let dist_pipeline = pipeline("brush distance", &dist_layout, "vs_dist", "fs_dist", &[out(DIST_FORMAT)], true);
+        let far_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("brush farthest layout"), entries: &[tex(0)] });
+        let far_pipeline = {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("brush farthest"), source: wgpu::ShaderSource::Wgsl(FAR_SHADER.into()) });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("brush farthest"), bind_group_layouts: &[Some(&far_layout)], ..Default::default() });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("brush farthest"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[out(DIST_FORMAT)] }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("brush uniforms"),
@@ -518,6 +1170,8 @@ impl BrushEngine {
             layer3_pipeline,
             mask_pipeline,
             dist_pipeline,
+            far_pipeline,
+            far_layout,
             dist_bg,
             uniforms,
             dabs,
@@ -535,7 +1189,10 @@ impl BrushEngine {
             source: None,
             sampler,
             edge_sampler,
+            counts: CopyCounts::default(),
+            short_of_memory: false,
             active: None,
+            missed: false,
             whole_next: true,
             stroke_way: [0.0; 2],
             stroke_from: None,
@@ -590,7 +1247,8 @@ impl BrushEngine {
         self.texture_maps
     }
 
-    /// Start a stroke on `target`: remember how it looks now and clear the stroke buffer.
+    /// Start a stroke on `target`. It keeps a copy of each tile of it as it was, taken as the
+    /// stroke first reaches the tile.
     pub fn begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: Target<'_>) {
         let (mask, targets, extras) = match target {
             Target::Layer(p) => (false, p.targets(), Some(p.extras_cell())),
@@ -601,34 +1259,34 @@ impl BrushEngine {
         if self.sized.size != size {
             self.sized = Sized::new(device, size);
         }
-        if targets.len() > 3 {
-            self.sized.ensure_extras(device);
+        if !self.sized.copy.ensure(device, targets.len(), mask) {
+            // No room even to start: the stroke paints nothing.
+            self.short_of_memory = true;
+            self.active = None;
+            return;
         }
-        if mask && self.sized.base_mask.is_none() {
-            self.sized.base_mask = Some(base_texture(device, size, "stroke base mask", texset::MASK_FORMAT));
-        }
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke begin") });
-        for ((tex, _), base) in targets.iter().zip(self.sized.bases(targets.len(), mask)) {
-            enc.copy_texture_to_texture(tex.as_image_copy(), base.as_image_copy(), tex.size());
-        }
+        self.sized.clear(queue);
+        self.clear_stroke(device, queue);
+        self.whole_next = true;
+        let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
+        self.active = Some(Active { mask, extras, targets, views });
+        self.stroke_way = [0.0; 2];
+        self.stroke_from = None;
+    }
+
+    fn clear_stroke(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clear stroke") });
         enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clear stroke"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.sized.stroke_view,
+                view: &self.sized.copy.stroke.1,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
             })],
             ..Default::default()
         });
-        queue.write_buffer(&self.sized.tiles, 0, &vec![0u8; tile_count(size) * 4]);
-        queue.write_buffer(&self.sized.frame_tiles, 0, &vec![0u8; tile_count(size) * 4]);
-        self.whole_next = true;
         queue.submit([enc.finish()]);
-        let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
-        self.active = Some(Active { mask, extras, targets, views });
-        self.stroke_way = [0.0; 2];
-        self.stroke_from = None;
     }
 
     /// Put the target back as it was when the stroke started and clear the stroke, keeping it
@@ -639,26 +1297,35 @@ impl BrushEngine {
         // Everywhere it had painted changes back, not just this frame's tiles.
         self.whole_next = true;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke restart") });
-        for ((tex, _), base) in active.targets.iter().zip(self.sized.bases(active.targets.len(), active.mask)) {
-            enc.copy_texture_to_texture(base.as_image_copy(), tex.as_image_copy(), tex.size());
-        }
-        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear stroke"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.sized.stroke_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })],
-            ..Default::default()
-        });
+        self.sized.put_back(&mut enc, &active.targets, active.mask);
         queue.submit([enc.finish()]);
+        self.clear_stroke(device, queue);
     }
 
     /// Drop the stroke and put the target back as it was, leaving no undo step.
     pub fn cancel(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.restart(device, queue);
         self.active = None;
+        self.shrink(device);
+    }
+
+    /// Once a stroke is over, let go of a copy grown well past what it needed, keeping room
+    /// for a stroke half as big again: growing in the middle of a stroke holds up a frame.
+    fn shrink(&mut self, device: &wgpu::Device) {
+        let copy = &self.sized.copy;
+        self.counts.most_bytes = self.counts.most_bytes.max(copy.bytes());
+        let used = self.sized.placed.len() as u32;
+        let fit = TileCopy::rows_for(copy.cols, used + used / 2);
+        if copy.rows > fit * 2 {
+            self.sized.copy = TileCopy::with_rows(device, copy.cols, fit);
+        }
+    }
+
+    /// Whether the last stroke to end reached a texel in a tile it hadn't copied, so left it
+    /// unpainted. Never, unless the tiles worked out for its dabs missed one.
+    #[cfg(test)]
+    pub fn missed(&self) -> bool {
+        self.missed
     }
 
     /// Give the layer being painted its alpha, effects and anisotropy textures, if it hasn't
@@ -671,11 +1338,18 @@ impl BrushEngine {
         let Some(cell) = &active.extras else { return };
         let size = active.targets[0].0.width();
         let extras = cell.get_or_init(|| texset::Extras::new(device, size));
-        self.sized.ensure_extras(device);
+        if !self.sized.copy.ensure(device, 6, false) {
+            self.short_of_memory = true;
+            return;
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke extras") });
-        for ((tex, bpp), (base, _)) in extras.textures().into_iter().zip(self.sized.base_extras.iter().flatten()) {
-            // New, so empty: that's how the layer was before the stroke.
-            enc.copy_texture_to_texture(tex.as_image_copy(), base.as_image_copy(), tex.size());
+        let sized = &self.sized;
+        for ((tex, bpp), (base, _)) in extras.textures().into_iter().zip(sized.copy.base[3..].iter().flatten()) {
+            // New, so empty: that's how the layer was before the stroke, in the tiles it has
+            // reached so far.
+            for (slot, &t) in sized.placed.iter().enumerate() {
+                enc.copy_texture_to_texture(tile_copy(tex, sized.tile_at(t)), tile_copy(base, sized.copy.at(slot as u32)), tile_extent());
+            }
             active.targets.push((tex.clone(), bpp));
             active.views.push(tex.create_view(&Default::default()));
         }
@@ -693,6 +1367,7 @@ impl BrushEngine {
         if paints_extras && !matches!(paint.mode, Mode::Erase | Mode::Clear) {
             self.add_extras(device, queue);
         }
+        let whole = whole_layer(paint.mode);
         let size = [view.size[0].max(1), view.size[1].max(1)];
         let mut u = Uniforms {
             view_proj: view.view_proj.to_cols_array_2d(),
@@ -752,17 +1427,19 @@ impl BrushEngine {
             },
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
             stand_in: [0.0; 4],
+            copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, 0.0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
-        let whole = matches!(paint.mode, Mode::Fill | Mode::Clear);
         if !whole && !view.flat {
             self.ensure_distance(device, queue, mesh, view, size);
         }
+        self.take_reached(device, queue, mesh, view, paint, dabs, whole);
 
         // A fill never reads the distance buffer, but the bind group still needs a texture there.
         let dist = self.dist.as_ref().map(|d| &d.color).unwrap_or(&self.no_dist);
         let active = self.active.as_ref().expect("checked above");
-        let base_extra = |i: usize| self.sized.base_extras.as_ref().map(|b| &b[i].1).unwrap_or(&self.white);
+        let copy = &self.sized.copy;
+        let base = |i: usize| copy.base[i].as_ref().map_or(&self.white, |b| &b.1);
         let ink = if paint.decal { (&self.decal.0, &self.decal.1) } else { (&self.texture.0, &self.texture.1) };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("brush"),
@@ -771,19 +1448,20 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 0, resource: self.uniforms.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.dabs.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(dist) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sized.stroke_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&copy.stroke.1) },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(match (&self.sized.base_mask, active.mask) {
+                    resource: wgpu::BindingResource::TextureView(match (&copy.mask, active.mask) {
                         (Some((_, v)), true) => v,
-                        _ => &self.sized.base[0].1,
+                        _ => base(0),
                     }),
                 },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.sized.base[1].1) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.sized.base[2].1) },
-                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(base_extra(0)) },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(base_extra(1)) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(base_extra(2)) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(base(1)) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(base(2)) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(base(3)) },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(base(4)) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(base(5)) },
+                wgpu::BindGroupEntry { binding: 20, resource: self.sized.slots.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: self.sized.frame_tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
@@ -899,9 +1577,16 @@ impl BrushEngine {
     /// Finish the stroke. Returns the undo step for it, or `None` when it changed nothing.
     pub fn end(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<TileSnapshot> {
         let active = self.active.take()?;
+        let snap = self.undo_step(device, queue, active);
+        self.shrink(device);
+        snap
+    }
+
+    fn undo_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, active: Active) -> Option<TileSnapshot> {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stroke tiles") });
         let sized = &self.sized;
-        enc.copy_buffer_to_buffer(&sized.tiles, 0, &sized.tiles_read, 0, (tile_count(sized.size) * 4) as u64);
+        let count = tile_count(sized.size);
+        enc.copy_buffer_to_buffer(&sized.tiles, 0, &sized.tiles_read, 0, ((count + 1) * 4) as u64);
         queue.submit([enc.finish()]);
         sized.tiles_read.slice(..).map_async(wgpu::MapMode::Read, |r| {
             if let Err(e) = r {
@@ -917,14 +1602,76 @@ impl BrushEngine {
             bytemuck::cast_slice(&mapped).to_vec()
         };
         sized.tiles_read.unmap();
-        let n = (sized.size / TILE).max(1);
-        let touched: Vec<[u32; 2]> =
-            flags.iter().enumerate().filter(|(_, f)| **f != 0).map(|(i, _)| [i as u32 % n, i as u32 / n]).collect();
+        self.missed = flags[count] != 0;
+        if self.missed {
+            log::warn!("a stroke reached tiles it hadn't copied, and left them unpainted");
+        }
+        // A tile is painted only through its copy, so every painted tile has a slot.
+        let (touched, from): (Vec<[u32; 2]>, Vec<[u32; 2]>) = flags[..count]
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| **f != 0 && sized.slot_of[*i] != NO_SLOT)
+            .map(|(i, _)| (sized.tile_at(i as u32), sized.copy.at(sized.slot_of[i])))
+            .unzip();
+        let c = &mut self.counts;
+        c.strokes += 1;
+        c.copied += sized.placed.len() as u64;
+        c.painted += touched.len() as u64;
+        c.most_copied = c.most_copied.max(sized.placed.len() as u32);
+        c.of = count as u32;
+        c.missed += self.missed as u32;
         if touched.is_empty() {
             return None;
         }
-        let sources = sized.bases(active.targets.len(), active.mask);
-        Some(TileSnapshot::capture_from(device, queue, &sources, active.targets, touched))
+        let sources = sized.copy.bases(active.targets.len(), active.mask);
+        Some(TileSnapshot::capture_from(device, queue, &sources, active.targets, touched, &from))
+    }
+
+    /// Copy the tiles this frame can paint that the stroke hasn't reached before: the tiles
+    /// whose boxes land under a dab (or their mirror images do), or every tile a fill covers.
+    #[allow(clippy::too_many_arguments)]
+    fn take_reached(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshDraw<'_>, view: &View, paint: &Paint, dabs: &[Dab], whole: bool) {
+        let Some(active) = &self.active else { return };
+        let (targets, mask) = (active.targets.clone(), active.mask);
+        let (size, count) = (self.sized.size, tile_count(self.sized.size));
+        // Tiles already copied needn't be looked at again.
+        let mut reached: Vec<bool> = self.sized.slot_of.iter().map(|s| *s != NO_SLOT).collect();
+        let fits = |b: &TileBoxes| b.size() == size;
+        let hidden = if whole || view.flat { None } else { self.hidden(device, view) };
+        let every = if whole {
+            match mesh.reach.filter(|b| fits(b)) {
+                Some(b) => {
+                    b.used().for_each(|t| reached[t as usize] = true);
+                    false
+                }
+                None => true,
+            }
+        } else if dabs.is_empty() {
+            false
+        } else {
+            let square = paint.stamped || paint.decal || paint.square;
+            let rects: Vec<[f32; 4]> = dabs.iter().map(|d| dab_rect(d, square)).collect();
+            let stand_ins = mesh.stand_ins.is_some_and(|(_, n)| n > 0);
+            let real = !mesh.ranges.is_empty() || mesh.only.is_some();
+            let mut every = false;
+            if real {
+                match mesh.reach.filter(|b| fits(b)) {
+                    Some(b) => b.reached(view, view.flat, if view.flat { None } else { paint.mirror }, hidden.as_ref(), &rects, &mut reached),
+                    None => every = true,
+                }
+            }
+            if stand_ins {
+                match mesh.stand_in_reach.filter(|b| fits(b)) {
+                    Some(b) => b.reached(view, false, None, None, &rects, &mut reached),
+                    None => every = true,
+                }
+            }
+            every
+        };
+        let tiles: Vec<u32> = if every { (0..count as u32).collect() } else { (0..count as u32).filter(|&t| reached[t as usize]).collect() };
+        if !self.sized.take(device, queue, &targets, mask, tiles.into_iter()) {
+            self.short_of_memory = true;
+        }
     }
 
     /// Render the camera's distance to the nearest surface, unless the camera hasn't moved.
@@ -935,27 +1682,48 @@ impl BrushEngine {
         }
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
         let make = |label, format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: extent,
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let mut target = match self.dist.take() {
+            Some(d) if d.size == size => DistTarget { view_proj: key, readback: None, farthest: None, ..d },
+            _ => {
+                let color = make("brush distance", DIST_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+                let [bw, bh] = Farthest::blocks(size);
+                let far = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("brush farthest"),
+                    size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
+                    format: DIST_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let target = match self.dist.take() {
-            Some(d) if d.size == size => DistTarget { view_proj: key, ..d },
-            _ => DistTarget {
-                size,
-                view_proj: key,
-                color: make("brush distance", DIST_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING),
-                depth: make("brush depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT),
-            },
+                });
+                let far_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("brush farthest"),
+                    layout: &self.far_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color) }],
+                });
+                DistTarget {
+                    size,
+                    view_proj: key,
+                    color,
+                    depth: make("brush depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()),
+                    far,
+                    far_bg,
+                    readback: None,
+                    farthest: None,
+                }
+            }
         };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("brush distance") });
         let timer = crate::stats::timestamps("Brush depth");
@@ -987,8 +1755,64 @@ impl BrushEngine {
             let count = (mesh.indices.size() / 4) as u32;
             pass.draw_indexed(0..count, 0, 0..1);
         }
+        // The farthest of each block, back to the CPU without waiting, to leave out tiles
+        // behind the nearest surfaces from the frames after this.
+        {
+            let view = target.far.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("brush farthest"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.far_pipeline);
+            pass.set_bind_group(0, &target.far_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let [bw, bh] = Farthest::blocks(size);
+        let row = (bw * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("brush farthest readback"),
+            size: row as u64 * bh as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            target.far.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(bh) } },
+            wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
+        );
         queue.submit([enc.finish()]);
+        let arrived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = arrived.clone();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), std::sync::atomic::Ordering::Release));
+        target.readback = Some((buffer, row, arrived));
         self.dist = Some(target);
+    }
+
+    /// What hides what for `view`, once the distances for it are back.
+    fn hidden(&mut self, device: &wgpu::Device, view: &View) -> Option<Hidden<'_>> {
+        let d = self.dist.as_mut()?;
+        if d.view_proj != view.view_proj.to_cols_array() || d.size != [view.size[0].max(1), view.size[1].max(1)] {
+            return None;
+        }
+        if d.farthest.is_none() {
+            let _ = device.poll(wgpu::PollType::Poll);
+            let (buffer, row, arrived) = d.readback.as_ref()?;
+            if !arrived.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let far = buffer.slice(..).get_mapped_range().ok().map(|bytes| Farthest::new(d.size, &bytes, *row));
+            buffer.unmap();
+            d.readback = None;
+            d.farthest = Some(far?);
+        }
+        let along = view.along.filter(|_| !view.flat).map(|a| a.normalize_or(Vec3::Z));
+        Some(Hidden { farthest: d.farthest.as_ref()?, eye: view.eye, along })
     }
 }
 
@@ -1027,7 +1851,7 @@ mod tests {
         let sb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&stand), usage: wgpu::BufferUsages::VERTEX });
         let corner = (size() as f32 * 0.04) as u32;
         for (with, painted) in [(false, false), (true, true)] {
-            let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: with.then_some((&sb, 3)) };
+            let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: with.then_some((&sb, 3)), reach: None, stand_in_reach: None };
             let pixels = texset::PaintPixels::new(&device, size());
             let mut brush = BrushEngine::new(&device, &queue);
             brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -1043,7 +1867,7 @@ mod tests {
     fn dab_paints_where_the_camera_looks_and_undo_restores() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -1068,7 +1892,7 @@ mod tests {
     fn alpha_textures_are_made_when_first_painted() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -1098,7 +1922,7 @@ mod tests {
     fn paints_masks_and_undo_restores_them() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let mask = texset::Mask::white(&device, &queue, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -1124,7 +1948,7 @@ mod tests {
     fn paints_layers_of_any_size() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let mut brush = BrushEngine::new(&device, &queue);
         for n in [512, 2048, 512] {
             let pixels = texset::PaintPixels::new(&device, n);
@@ -1143,7 +1967,7 @@ mod tests {
     fn stamped_dabs_paint_the_stamp_turned_to_their_angle() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // White on the left half, black on the right.
@@ -1168,7 +1992,7 @@ mod tests {
     fn a_decal_lands_its_picture_and_moving_it_leaves_nothing_behind() {
         let (device, queue) = gpu();
         let (vb, ib, _) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // 8 x 8: the left half opaque red, the right half see-through.
@@ -1212,7 +2036,7 @@ mod tests {
     fn grain_keeps_paint_off_its_low_points_until_pushed() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // All low point.
@@ -1234,7 +2058,7 @@ mod tests {
     fn opacity_caps_overlapping_dabs_and_erase_removes() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let mid = size() / 2;
@@ -1260,7 +2084,7 @@ mod tests {
     fn texture_paints_its_colours_and_skips_see_through_parts() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         // 8 x 8: the left half opaque red, the right half see-through blue.
         let mut rgba = Vec::new();
         for _ in 0..8 {
@@ -1298,7 +2122,7 @@ mod tests {
             contents: bytemuck::cast_slice(&[0u32, 1, 2]),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: Some((&first, 3)), stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: Some((&first, 3)), stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -1320,7 +2144,7 @@ mod tests {
         let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -1342,7 +2166,7 @@ mod tests {
         let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -1388,5 +2212,140 @@ mod tests {
         comp.update(&device, &queue, &mut set);
         let px = read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4);
         assert_eq!(px, vec![10, 200, 30, 0], "outside the island takes the nearest island colour");
+    }
+
+    /// A unit sphere, its UVs spread over the whole texture: rows of latitude down, columns of
+    /// longitude across.
+    fn sphere() -> (Vec<Vertex>, Vec<u32>) {
+        let (rows, cols) = (16u32, 32u32);
+        let mut verts = Vec::new();
+        for i in 0..=rows {
+            for j in 0..=cols {
+                let (th, ph) = (std::f32::consts::PI * i as f32 / rows as f32, std::f32::consts::TAU * j as f32 / cols as f32);
+                let p = [th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin()];
+                verts.push(Vertex { pos: p, normal: p, uv: [j as f32 / cols as f32, i as f32 / rows as f32], tangent: [1.0, 0.0, 0.0, 1.0] });
+            }
+        }
+        let mut idx = Vec::new();
+        for i in 0..rows {
+            for j in 0..cols {
+                let a = i * (cols + 1) + j;
+                let b = a + cols + 1;
+                idx.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        (verts, idx)
+    }
+
+    /// Paints `frames` of dabs twice, copying every tile and then only the tiles the boxes say
+    /// the dabs reach, and checks the layers come out the same and nothing was missed. Returns
+    /// how many tiles the second stroke copied, out of how many.
+    fn same_with_boxes(verts: &[Vertex], idx: &[u32], stand_ins: Option<&[Vertex]>, view: &View, paint: &Paint, frames: &[Vec<Dab>]) -> (usize, usize) {
+        let (device, queue) = gpu();
+        let size = 2048;
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX });
+        let sb = stand_ins.map(|s| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(s), usage: wgpu::BufferUsages::VERTEX }));
+        #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
+        let ranges = vec![0..idx.len() as u32];
+        let boxes = TileBoxes::new(size, verts, idx.chunks(3).map(|t| [t[0], t[1], t[2]]));
+        let stand_boxes = stand_ins.map(|s| TileBoxes::of_corners(size, s));
+        let mut out = Vec::new();
+        let mut copied = (0, 0);
+        for with in [false, true] {
+            let mesh = MeshDraw {
+                vertices: &vb,
+                indices: &ib,
+                ranges: ranges.clone(),
+                only: None,
+                stand_ins: sb.as_ref().zip(stand_ins).map(|(b, s)| (b, s.len() as u32)),
+                reach: with.then_some(&boxes),
+                stand_in_reach: if with { stand_boxes.as_ref() } else { None },
+            };
+            let pixels = texset::PaintPixels::new(&device, size);
+            let mut brush = BrushEngine::new(&device, &queue);
+            brush.begin(&device, &queue, Target::Layer(&pixels));
+            for dabs in frames {
+                brush.paint(&device, &queue, &mesh, view, paint, dabs);
+            }
+            copied = (brush.sized.placed.len(), tile_count(size));
+            brush.end(&device, &queue).expect("the stroke painted");
+            assert!(!brush.missed(), "a dab reached a tile the stroke hadn't copied ({with})");
+            out.push([&pixels.color, &pixels.cov].map(|t| texset::read_level(&device, &queue, t, 0, 4).1));
+        }
+        assert!(out[0] == out[1], "copying only the reached tiles paints the same");
+        copied
+    }
+
+    fn dab_at(x: f32, y: f32, radius: f32) -> Dab {
+        Dab { center: [x, y], axis: [0.6, 0.8], radius, squash: 0.4, strength: 1.0, flow: 1.0, turn: [0.8, 0.6], _pad: [0.0; 2] }
+    }
+
+    #[test]
+    fn a_stroke_copies_only_the_tiles_it_reaches_and_misses_none() {
+        let (verts, idx) = sphere();
+        // Round the side of the sphere seen at a slant, mirrored across x: the mirror images
+        // land round the other side, in tiles of their own.
+        let eye = Vec3::new(1.2, 0.8, 2.6);
+        let view = View { view_proj: Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [256, 256], along: None, flat: false };
+        let frames: Vec<Vec<Dab>> = (0..6).map(|k| (0..8).map(|d| dab_at(70.0 + (k * 8 + d) as f32 * 2.5, 90.0 + (k * 8 + d) as f32 * 1.2, 9.0)).collect()).collect();
+        let mirrored = Paint { mirror: Some((1, [0.0; 3])), ..paint() };
+        let (copied, of) = same_with_boxes(&verts, &idx, None, &view, &mirrored, &frames);
+        assert!(copied > 0 && copied < of, "copied {copied} of {of} tiles");
+        // A short stroke copies a few tiles.
+        let (copied, of) = same_with_boxes(&verts, &idx, None, &view, &paint(), &frames[..1]);
+        assert!(copied > 0 && copied <= of / 4, "copied {copied} of {of} tiles");
+        // Stamps reach past the radius into their corners.
+        let stamped = Paint { stamped: true, ..paint() };
+        same_with_boxes(&verts, &idx, None, &view, &stamped, &frames);
+        // A decal, straight along its direction.
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let decal_view = View { view_proj: Mat4::orthographic_rh(-1.2, 1.2, -1.2, 1.2, 0.1, 10.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [256, 256], along: Some(Vec3::Z), flat: false };
+        let decal = Paint { decal: true, ..paint() };
+        let (copied, of) = same_with_boxes(&verts, &idx, None, &decal_view, &decal, &[vec![Dab { center: [100.0, 140.0], axis: [1.0, 0.0], radius: 40.0, squash: 1.0, strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] }]]);
+        assert!(copied < of / 2, "copied {copied} of {of} tiles");
+    }
+
+    #[test]
+    fn the_flat_view_and_stand_ins_copy_the_tiles_they_reach() {
+        let (verts, idx) = sphere();
+        // The texture laid flat across the view.
+        let flat = View { view_proj: Mat4::orthographic_rh(0.0, 1.0, 1.0, 0.0, -1.0, 1.0), eye: Vec3::Z, size: [256, 256], along: None, flat: true };
+        let frames = vec![vec![dab_at(60.0, 60.0, 12.0), dab_at(200.0, 180.0, 20.0)], vec![dab_at(255.0, 10.0, 8.0)]];
+        let (copied, of) = same_with_boxes(&verts, &idx, None, &flat, &paint(), &frames);
+        assert!(copied < of / 4, "copied {copied} of {of} tiles");
+        // A stand-in standing where the dab is, painting texels in the far corner.
+        let v = |x: f32, y: f32, u: f32, w: f32| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, w], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let stand = [v(0.2, 0.2, 0.9, 0.9), v(0.3, 0.2, 0.99, 0.9), v(0.2, 0.3, 0.9, 0.99)];
+        let (copied, of) = same_with_boxes(&verts, &idx, Some(&stand), &flat, &paint(), &[vec![dab_at(64.0, 64.0, 20.0)]]);
+        assert!(copied < of / 4, "copied {copied} of {of} tiles");
+    }
+
+    #[test]
+    fn a_fill_copies_the_tiles_its_triangles_cover() {
+        let (verts, _) = sphere();
+        // The top cap only: its UVs are the texture's first rows.
+        let idx: Vec<u32> = sphere().1[..32 * 6].to_vec();
+        let (copied, of) = same_with_boxes(&verts, &idx, None, &View { flat: true, ..quad(&gpu().0).2 }, &Paint { mode: Mode::Fill, ..paint() }, &[vec![]]);
+        assert!(copied <= of / 8, "copied {copied} of {of} tiles");
+    }
+
+    #[test]
+    fn a_copy_grown_through_main_memory_keeps_what_it_held() {
+        let (device, queue) = gpu();
+        let mut copy = TileCopy::new(&device, 2048);
+        assert!(copy.ensure(&device, 3, false));
+        let rows = copy.rows;
+        let colour = &copy.base[0].as_ref().expect("made").0;
+        let texel = [10u8, 20, 30, 40];
+        let at = |x: u32, y: u32| wgpu::TexelCopyTextureInfo { texture: colour, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All };
+        let one = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+        queue.write_texture(at(300, rows * TILE - 1), &texel, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None }, one);
+        let room = copy.grow_through_memory(&device, &queue, &[rows * 2]);
+        assert_eq!(room, copy.cols * rows * 2);
+        assert_eq!(copy.rows, rows * 2);
+        let colour = &copy.base[0].as_ref().expect("made again").0;
+        assert_eq!(colour.height(), rows * 2 * TILE);
+        assert_eq!(read_texel(&device, &queue, colour, 300, rows * TILE - 1, 4), texel.to_vec(), "the held texel came back");
     }
 }

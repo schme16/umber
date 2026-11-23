@@ -8,6 +8,9 @@
 // strength at the brush's flow rate, never past it, so overlapping dabs can't exceed the
 // stroke's opacity. The layer is then written as the copy taken when the stroke started
 // (`base_*`) with the stroke laid over it, so repainting a texel never compounds.
+//
+// The copy and the stroke hold only the tiles the stroke can reach, packed into slots (see
+// `slots`); the app copies each tile in before the first frame whose dabs can reach it.
 
 struct Stroke {
     view_proj: mat4x4<f32>,
@@ -44,6 +47,9 @@ struct Stroke {
     // by stand-in positions (unfolded for a wrapping decal, set beside a seam in the flat view),
     // which nothing hides and which always face the brush.
     stand_in: vec4<f32>,
+    // The texture's tiles across, the copy's tiles across, and where in `tiles` to flag a
+    // texel reached in a tile the copy doesn't hold.
+    copy: vec4<f32>,
 };
 
 struct Dab {
@@ -61,10 +67,12 @@ const MODE_FILL: u32 = 2u;
 // Erase everywhere the selection allows, as a fill does: for Cut.
 const MODE_CLEAR: u32 = 3u;
 const TILE: u32 = 256u;
+const NO_SLOT: u32 = 0xffffffffu;
 
 @group(0) @binding(0) var<uniform> s: Stroke;
 @group(0) @binding(1) var<storage, read> dabs: array<Dab>;
 @group(0) @binding(2) var dist: texture_2d<f32>;
+// The stroke so far, and below the copy of the layer, packed by slot like the copy.
 @group(0) @binding(3) var stroke: texture_storage_2d<r32float, read_write>;
 @group(0) @binding(4) var base_color: texture_2d<f32>;
 @group(0) @binding(5) var base_mat: texture_2d<f32>;
@@ -88,6 +96,32 @@ const TILE: u32 = 256u;
 @group(0) @binding(14) var selection: texture_2d<f32>;
 // What the view showed, unlit, for clone and smudge (sRGB bytes, alpha 0 off the model).
 @group(0) @binding(15) var source_view: texture_2d<f32>;
+// Each tile's slot in the copy, row after row, or NO_SLOT.
+@group(0) @binding(20) var<storage, read> slots: array<u32>;
+
+/// Where the copy holds `texel` of the layer, or -1 when it holds none of its tile.
+fn in_copy(texel: vec2<i32>) -> vec2<i32> {
+    let t = vec2<u32>(texel) / TILE;
+    let slot = slots[t.y * u32(s.copy.x) + t.x];
+    if (slot == NO_SLOT) {
+        return vec2<i32>(-1);
+    }
+    let cols = u32(s.copy.y);
+    return vec2<i32>(vec2<u32>(slot % cols, slot / cols) * TILE + vec2<u32>(texel) % TILE);
+}
+
+/// The stroke so far at `at` in the copy: none where it holds nothing.
+fn stroke_at(at: vec2<i32>) -> f32 {
+    if (at.x < 0) {
+        return 0.0;
+    }
+    return textureLoad(stroke, at).r;
+}
+
+/// A dab reached a texel in a tile the copy doesn't hold: flag it, for the app to hear of.
+fn missed() {
+    atomicStore(&tiles[u32(s.copy.z)], 1u);
+}
 
 fn selected(texel: vec2<i32>) -> f32 {
     let last = vec2<i32>(textureDimensions(selection)) - vec2<i32>(1);
@@ -418,11 +452,10 @@ fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32, mirr
     return vec2<f32>(m, select(0.0, 1.0, touched));
 }
 
-/// How much of the brush reaches this texel this frame, as an updated stroke value.
+/// How much of the brush reaches this texel this frame, as an updated stroke value from `m`.
 /// Returns -1 when no dab touches it.
-fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
+fn stroke_value(i: UvOut, m: f32, fp: f32) -> f32 {
     let mode = u32(s.viewport.w);
-    var m = textureLoad(stroke, texel).r;
     if (mode == MODE_FILL || mode == MODE_CLEAR) {
         let t = s.shape.y;
         return select(-1.0, t, t > m);
@@ -456,7 +489,7 @@ fn stroke_value(i: UvOut, texel: vec2<i32>, fp: f32) -> f32 {
 }
 
 fn mark_tile(texel: vec2<i32>) {
-    let n = textureDimensions(stroke).x / TILE;
+    let n = u32(s.copy.x);
     let t = vec2<u32>(texel) / TILE;
     atomicStore(&tiles[t.y * n + t.x], 1u);
     atomicStore(&frame_tiles[t.y * n + t.x], 1u);
@@ -497,28 +530,33 @@ fn layer_out(i: UvOut) -> LayerOut {
     let g = grain(i);
     let grain_way = uv_way(i);
     let texel = vec2<i32>(floor(i.clip.xy));
-    let stroked = stroke_value(i, texel, fp);
+    let at = in_copy(texel);
+    let stroked = stroke_value(i, stroke_at(at), fp);
     if (stroked < 0.0) {
         discard;
     }
-    textureStore(stroke, texel, vec4<f32>(stroked, 0.0, 0.0, 0.0));
+    if (at.x < 0) {
+        missed();
+        discard;
+    }
+    textureStore(stroke, at, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
     let m = through_grain(stroked, g) * selected(texel);
 
-    let bc = textureLoad(base_color, texel, 0);
-    let bm = textureLoad(base_mat, texel, 0);
-    let bv = textureLoad(base_cov, texel, 0);
+    let bc = textureLoad(base_color, at, 0);
+    let bm = textureLoad(base_mat, at, 0);
+    let bv = textureLoad(base_cov, at, 0);
     var o: LayerOut;
     // Glow: its amount in the material's fourth channel, its coverage in the coverage's.
     // Alpha: its value and coverage in the extra texture's red and green.
     let glow_on = s.shift.z;
     let alpha_on = s.shift.w;
-    let bx = textureLoad(base_extra, texel, 0);
-    let be = textureLoad(base_effects, texel, 0);
+    let bx = textureLoad(base_extra, at, 0);
+    let be = textureLoad(base_effects, at, 0);
     let sheen_on = select(0.0, 1.0, s.coat.z >= 0.0);
     let sss_on = select(0.0, 1.0, s.coat.w >= 0.0);
     let aniso_on = select(0.0, 1.0, s.aniso.x >= 0.0);
-    let ba = textureLoad(base_aniso, texel, 0);
+    let ba = textureLoad(base_aniso, at, 0);
     if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
@@ -580,14 +618,19 @@ fn fs_mask(i: UvOut) -> @location(0) vec4<f32> {
     let fp = footprint(i);
     let g = grain(i);
     let texel = vec2<i32>(floor(i.clip.xy));
-    let stroked = stroke_value(i, texel, fp);
+    let at = in_copy(texel);
+    let stroked = stroke_value(i, stroke_at(at), fp);
     if (stroked < 0.0) {
         discard;
     }
-    textureStore(stroke, texel, vec4<f32>(stroked, 0.0, 0.0, 0.0));
+    if (at.x < 0) {
+        missed();
+        discard;
+    }
+    textureStore(stroke, at, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
     let m = through_grain(stroked, g) * selected(texel);
-    let b = textureLoad(base_color, texel, 0).r;
+    let b = textureLoad(base_color, at, 0).r;
     // With a texture, its brightness is the grey, and see-through parts leave the mask alone.
     let grey = select(s.colour.r, dot(k.colour.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), u32(s.tex.x) != 0u);
     var v = mix(b, grey, m * k.colour.a);

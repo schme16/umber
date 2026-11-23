@@ -403,8 +403,18 @@ struct StrokeState {
     pointer: Pos2,
     /// In the flat view: the faces across each seam laid beside it, so the stroke carries on
     /// over the seam into the island it joins on the model.
-    across: Option<(Rc<wgpu::Buffer>, u32)>,
+    across: Option<SeamStandIns>,
 }
+
+/// Tile boxes being made on a thread of their own, or made.
+enum TileBoxesJob {
+    Making(mpsc::Receiver<brush::TileBoxes>),
+    Made(Rc<brush::TileBoxes>),
+}
+
+/// The flat view's stand-ins for painting across seams (see [`App::seam_stand_ins`]): a vertex
+/// buffer of whole triangles, how many corners, and where they paint.
+type SeamStandIns = (Rc<wgpu::Buffer>, u32, Rc<brush::TileBoxes>);
 
 /// The longest the Steady string gets, in points.
 const STEADY_REACH: f32 = 60.0;
@@ -884,7 +894,8 @@ pub struct UmberApp {
     prefs_button: Option<Rect>,
     /// The list of undo steps, under its button beside Undo and Redo.
     history_open: bool,
-    mesh: Option<Mesh>,
+    /// Shared, so work on a thread of its own can read it (see [`Self::tile_boxes`]).
+    mesh: Option<Arc<Mesh>>,
     toast: Option<(String, f64)>,
     /// A button on the toast that went up at this time: the way out of what it warns of.
     toast_button: Option<(&'static str, Cmd, f64)>,
@@ -1151,7 +1162,10 @@ pub struct UmberApp {
     /// The repack under way moved unstacked copies out of the texture by whole two-widths.
     fold_old_uv: bool,
     /// The flat view's stand-ins for painting across seams, by layout and material.
-    seam_stand_ins: Option<(u64, usize, Option<(Rc<wgpu::Buffer>, u32)>)>,
+    seam_stand_ins: Option<(u64, usize, u32, Option<SeamStandIns>)>,
+    /// Where each tile of a material's texture lies on the model, so a stroke copies only the
+    /// tiles it can reach: by layout, material and size.
+    tile_boxes: Vec<(u64, usize, u32, TileBoxesJob)>,
     /// Each border edge's other side across its seam, made once per layout.
     uv_twins: Option<(u64, Rc<std::collections::HashMap<usize, usize>>)>,
     /// The typed turn (degrees) and scale (percent) the panel's buttons apply.
@@ -1480,6 +1494,7 @@ impl UmberApp {
             solve_job: None,
             uv_twins: None,
             seam_stand_ins: None,
+            tile_boxes: Vec::new(),
             uv_brush: None,
             uv_brush_size: 60.0,
             uv_brush_strength: 0.5,
@@ -1765,7 +1780,7 @@ impl UmberApp {
         self.high_poly = None;
         self.high_loading = None;
         self.stroke_end = None;
-        self.mesh = Some(mesh);
+        self.mesh = Some(Arc::new(mesh));
         self.mesh_to_gpu(false, false);
     }
 
@@ -1873,7 +1888,7 @@ impl UmberApp {
         if self.unwrap_job.is_some() {
             return;
         }
-        let Some(mut mesh) = self.mesh.clone() else { return };
+        let Some(mut mesh) = self.mesh.as_deref().cloned() else { return };
         let material = self.active_set;
         let made = udim::move_to_new_tiles(&mut mesh, material, &groups);
         if made.is_empty() {
@@ -1908,7 +1923,7 @@ impl UmberApp {
         if self.unwrap_job.is_some() {
             return;
         }
-        let Some(mut mesh) = self.mesh.clone() else { return };
+        let Some(mut mesh) = self.mesh.as_deref().cloned() else { return };
         self.end_stroke();
         let progress = unwrap::Progress::default();
         let (send, result) = mpsc::channel();
@@ -2063,7 +2078,7 @@ impl UmberApp {
     fn apply_layout_from(&mut self, done: unwrap::Unwrapped, what: String, by_hand: bool, sources: Vec<usize>) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
-        let Some(old) = self.mesh.replace(done.mesh) else { return };
+        let Some(old) = self.mesh.replace(Arc::new(done.mesh)).map(Arc::unwrap_or_clone) else { return };
         self.uv_trouble = None;
         let mesh = self.mesh.as_ref().expect("just set");
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -2295,7 +2310,7 @@ impl UmberApp {
     /// Read the maps back now (it takes a moment on the GPU), then encode and write them on a
     /// worker thread so the window keeps drawing.
     fn start_export(&mut self, dir: PathBuf) {
-        let (Some(plan), Some(mesh)) = (self.export_plan(&dir), self.mesh.clone()) else { return };
+        let (Some(plan), Some(mesh)) = (self.export_plan(&dir), self.mesh.as_deref().cloned()) else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         for set in &mut self.sets {
             self.compositor.update(device, queue, set);
@@ -3869,7 +3884,7 @@ impl UmberApp {
     fn undo(&mut self) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
-        let Some(mesh) = self.mesh.as_mut() else { return };
+        let Some(mesh) = self.mesh.as_mut().map(Arc::make_mut) else { return };
         let tris = mesh.triangle_count();
         let applied = self.history.undo(&mut self.sets, mesh, &self.rs.device, &self.rs.queue);
         self.after_history(applied, tris);
@@ -3878,7 +3893,7 @@ impl UmberApp {
     fn redo(&mut self) {
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
-        let Some(mesh) = self.mesh.as_mut() else { return };
+        let Some(mesh) = self.mesh.as_mut().map(Arc::make_mut) else { return };
         let tris = mesh.triangle_count();
         let applied = self.history.redo(&mut self.sets, mesh, &self.rs.device, &self.rs.queue);
         self.after_history(applied, tris);
@@ -3901,7 +3916,7 @@ impl UmberApp {
                 // Back to (or forward to) another version of the model.
                 if self.mesh.as_ref().is_some_and(|m| m.triangle_count() != tris) {
                     self.forget_triangle_picks();
-                    self.uv_trouble = self.mesh.as_ref().and_then(uv_trouble);
+                    self.uv_trouble = self.mesh.as_deref().and_then(uv_trouble);
                 }
                 self.keep_pins(keeps_vertices);
                 self.mesh_to_gpu(same_shape, by_hand)
@@ -4429,7 +4444,7 @@ impl UmberApp {
     /// Bring the picked islands to the density of the one picked first, or with just one
     /// picked, to the rest of the material's.
     fn match_density(&mut self) {
-        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return };
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.as_deref().cloned()) else { return };
         let picked = self.picked_triangles();
         let target = match self.picked_first.filter(|f| self.picked_islands.contains(f) && self.picked_islands.len() > 1) {
             Some(first) => unwrap::density_of(&mesh, picked.iter().copied().filter(|t| islands[*t] == first)),
@@ -4606,6 +4621,10 @@ impl UmberApp {
         // The brush, fill and picker. Painting happens before compositing, so a dab shows up
         // in the same frame it was laid.
         let in_paint = self.workspace == Workspace::Paint && self.mesh.is_some();
+        if in_paint {
+            // Made ahead on a thread of their own, so the first stroke has them.
+            let _ = self.tile_boxes(self.active_set);
+        }
         let (primary_down, pressed, origin, moves) = ui.input(|i| {
             let moves: Vec<Pos2> =
                 i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
@@ -5562,7 +5581,7 @@ impl UmberApp {
         {
             return a.clone();
         }
-        let n = self.mesh.as_ref().map_or(0, Mesh::triangle_count);
+        let n = self.mesh.as_deref().map_or(0, Mesh::triangle_count);
         let mut a = vec![false; n];
         for t in self.material_triangles() {
             if t < n {
@@ -5788,7 +5807,7 @@ impl UmberApp {
     /// The pen pressed in the layout with a UV brush on: gather the points it can move.
     fn uv_brush_press(&mut self, o: Pos2, rect: Rect) {
         let (Some(kind), Some(start)) = (self.uv_brush, self.layout_uv(o, rect)) else { return };
-        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.as_deref().cloned()) else { return };
         let active = self.uv_active();
         let mut can = vec![false; topo.point_count()];
         for t in 0..mesh.triangle_count() {
@@ -5963,7 +5982,7 @@ impl UmberApp {
 
     /// As [`Self::apply_uv_moves_as`], saying `said` in the toast and the history.
     fn apply_uv_moves_said(&mut self, moved: &[(u32, glam::Vec2)], said: String, by_hand: bool) {
-        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.as_deref().cloned()) else { return };
         let mut uvs: Vec<glam::Vec2> = mesh.vertices.iter().map(|v| glam::Vec2::from(v.uv)).collect();
         topo.write(&mut uvs, moved);
         let old_uv: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.uv).collect();
@@ -5981,7 +6000,7 @@ impl UmberApp {
         if self.uv_pick == uv_edit::Pick::Islands {
             return self.picked_triangles();
         }
-        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return Vec::new() };
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.as_deref().cloned()) else { return Vec::new() };
         let active = self.uv_active();
         let mut out: Vec<usize> = if self.uv_pick == uv_edit::Pick::Faces {
             self.uv_picked.iter().filter_map(|e| if let uv_edit::Element::Face(f) = e { Some(*f as usize) } else { None }).flat_map(|f| topo.face(f).collect::<Vec<_>>()).collect()
@@ -6004,7 +6023,7 @@ impl UmberApp {
     /// carries the paint along.
     fn uv_solve(&mut self, how: Solve) {
         let tris = self.uv_solve_triangles(how == Solve::Unfold);
-        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.clone(), self.islands()) else { return };
+        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.as_deref().cloned(), self.islands()) else { return };
         if tris.is_empty() {
             return;
         }
@@ -6174,7 +6193,7 @@ impl UmberApp {
     /// The picked faces made an island of their own: cut out along their outline, joined across
     /// any seams inside them, and laid flat about where they were.
     fn uv_make_island(&mut self) {
-        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.as_deref().cloned()) else { return };
         let set: std::collections::HashSet<usize> =
             self.uv_picked.iter().filter_map(|e| if let uv_edit::Element::Face(f) = e { Some(*f as usize) } else { None }).flat_map(|f| topo.face(f).collect::<Vec<_>>()).collect();
         if set.is_empty() {
@@ -6234,10 +6253,12 @@ impl UmberApp {
     /// Stand-ins that carry a stroke in the flat view over each seam of material `set`: the
     /// faces across it, laid beside it as far as a tenth of the texture out. Made once per
     /// layout.
-    fn seam_stand_ins(&mut self, set: usize) -> Option<(Rc<wgpu::Buffer>, u32)> {
-        if let Some((generation, s, made)) = &self.seam_stand_ins
+    fn seam_stand_ins(&mut self, set: usize) -> Option<SeamStandIns> {
+        let size = self.sets.get(set)?.size;
+        if let Some((generation, s, n, made)) = &self.seam_stand_ins
             && *generation == self.mesh_generation
             && *s == set
+            && *n == size
         {
             return made.clone();
         }
@@ -6255,10 +6276,34 @@ impl UmberApp {
                 &self.rs.device,
                 &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor { label: Some("across seams"), contents: bytemuck::cast_slice(&corners), usage: eframe::egui_wgpu::wgpu::BufferUsages::VERTEX },
             );
-            (Rc::new(buffer), corners.len() as u32)
+            (Rc::new(buffer), corners.len() as u32, Rc::new(brush::TileBoxes::of_corners(size, &corners)))
         });
-        self.seam_stand_ins = Some((self.mesh_generation, set, made.clone()));
+        self.seam_stand_ins = Some((self.mesh_generation, set, size, made.clone()));
         made
+    }
+
+    /// Where each tile of material `set`'s texture lies on the model (see
+    /// [`brush::TileBoxes`]), made once per layout and size on a thread of its own: `None`
+    /// until then, and strokes copy every tile they paint into.
+    fn tile_boxes(&mut self, set: usize) -> Option<Rc<brush::TileBoxes>> {
+        let size = self.sets.get(set)?.size;
+        let generation = self.mesh_generation;
+        self.tile_boxes.retain(|(g, ..)| *g == generation);
+        if let Some((.., job)) = self.tile_boxes.iter_mut().find(|(_, s, n, _)| *s == set && *n == size) {
+            if let TileBoxesJob::Making(rx) = job {
+                *job = TileBoxesJob::Made(Rc::new(rx.try_recv().ok()?));
+            }
+            let TileBoxesJob::Made(b) = job else { return None };
+            return Some(b.clone());
+        }
+        let mesh = self.mesh.clone()?;
+        let ranges = self.renderer.mesh_draw(set)?.ranges;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(brush::TileBoxes::of_mesh(size, &mesh, &ranges));
+        });
+        self.tile_boxes.push((generation, set, size, TileBoxesJob::Making(rx)));
+        None
     }
 
     /// The picked edges, as the layout points at their ends.
@@ -6273,7 +6318,7 @@ impl UmberApp {
     /// Stitch the picked border edges: the island across each seam comes over and joins.
     fn uv_stitch(&mut self) {
         let edges = self.picked_edge_points();
-        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.clone(), self.islands()) else { return };
+        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.as_deref().cloned(), self.islands()) else { return };
         let done = uv_cut::stitch(&mesh, &topo, &islands, &edges);
         if done.moved.is_empty() {
             self.toast = Some(("Stitch joins an island's edge to the one across its seam: pick an edge on an island's outline.".into(), self.now));
@@ -6290,7 +6335,7 @@ impl UmberApp {
     fn uv_split(&mut self) {
         let edges = self.picked_edge_points();
         let size = self.texels_across();
-        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.clone(), self.islands()) else { return };
+        let (Some(topo), Some(mesh), Some(islands)) = (self.uv_topology(), self.mesh.as_deref().cloned(), self.islands()) else { return };
         let Some((out, old_uv)) = uv_cut::split(&mesh, &topo, &islands, &edges, 4.0 / size.max(1.0)) else {
             self.toast = Some(("Split cuts along edges inside an island: pick some that aren't on its outline.".into(), self.now));
             return;
@@ -6317,7 +6362,7 @@ impl UmberApp {
 
     /// The stacks as they stand, by triangles: each first island's and its stacked copies'.
     fn stacks(&mut self) -> Vec<(Vec<usize>, Vec<Vec<usize>>)> {
-        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return Vec::new() };
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.as_deref().cloned()) else { return Vec::new() };
         let all: std::collections::HashSet<u32> = islands.iter().copied().collect();
         let tris_of = |i: u32| (0..islands.len()).filter(|&t| islands[t] == i).collect::<Vec<_>>();
         uv_stack::alike(&mesh, &islands, &all, None)
@@ -6334,7 +6379,7 @@ impl UmberApp {
     fn stack_islands(&mut self) {
         let which = self.stack_candidates();
         let lead = self.picked_first.filter(|f| self.picked_islands.contains(f));
-        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return };
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.as_deref().cloned()) else { return };
         let groups = uv_stack::alike(&mesh, &islands, &which, lead);
         let (out, old_uv, n) = uv_stack::stack(&mesh, &groups);
         if n == 0 {
@@ -6356,7 +6401,7 @@ impl UmberApp {
     /// had.
     fn unstack_islands(&mut self) {
         let which = self.stack_candidates();
-        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.clone()) else { return };
+        let (Some(islands), Some(mesh)) = (self.islands(), self.mesh.as_deref().cloned()) else { return };
         let copies: std::collections::HashSet<u32> =
             uv_stack::alike(&mesh, &islands, &which, None).iter().flat_map(|g| g[1..].iter().filter(|m| uv_stack::stacked(&mesh, m)).map(|m| m.island)).collect();
         if copies.is_empty() {
@@ -6370,7 +6415,7 @@ impl UmberApp {
 
     /// Pin the picked points, or unpin them if they all are.
     fn pin_uv_points(&mut self) {
-        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.clone()) else { return };
+        let (Some(topo), Some(mesh)) = (self.uv_topology(), self.mesh.as_deref().cloned()) else { return };
         let points = topo.points(&mesh, &self.uv_picked);
         if points.is_empty() {
             return;
@@ -6443,7 +6488,7 @@ impl UmberApp {
     /// per island) and carry the paint with them.
     fn reshape_islands(&mut self, what: &str, tail: &str, f: impl Fn(&[usize], &Mesh, &mut [glam::Vec2])) {
         let tris = self.picked_triangles();
-        let (Some(mesh), Some(islands)) = (self.mesh.clone(), self.islands()) else { return };
+        let (Some(mesh), Some(islands)) = (self.mesh.as_deref().cloned(), self.islands()) else { return };
         if tris.is_empty() {
             return;
         }
@@ -6534,7 +6579,7 @@ impl UmberApp {
                     }
                 }
                 if self.uv_pick != Pick::Islands {
-                    let all = self.uv_topology().zip(self.mesh.clone()).is_some_and(|(t, m)| {
+                    let all = self.uv_topology().zip(self.mesh.as_deref().cloned()).is_some_and(|(t, m)| {
                         let pts = t.points(&m, &self.uv_picked);
                         !pts.is_empty() && pts.iter().all(|&p| t.vertices(p).iter().any(|v| self.uv_pins.contains(v)))
                     });
@@ -7324,6 +7369,8 @@ impl UmberApp {
         let selection = self.sets[set].selection.as_ref().map(|s| s.mask.view());
         self.brush_engine.set_selection(selection);
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
+        // Under way from the first stroke, for the frames after.
+        let _ = self.tile_boxes(set);
         let pressure = self.pressure();
         let one_face = self.brush.stroke_reach == Reach::Face;
         let only = if one_face { self.pick(pos, rect).and_then(|hit| self.face_triangles(hit.triangle, set)) } else { None };
@@ -7513,10 +7560,14 @@ impl UmberApp {
             return;
         }
         let (set, paint) = (st.set, st.paint);
+        let boxes = self.tile_boxes(set);
+        let Some(st) = self.stroke.as_ref() else { return };
         let only = st.only.as_ref().map(|(b, n)| (b, *n));
         if let Some(mut draw) = self.renderer.mesh_draw(set) {
             draw.only = only;
-            draw.stand_ins = st.across.as_ref().map(|(b, n)| (&**b, *n));
+            draw.stand_ins = st.across.as_ref().map(|(b, n, _)| (&**b, *n));
+            draw.stand_in_reach = st.across.as_ref().map(|(.., r)| &**r);
+            draw.reach = boxes.as_deref();
             self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &dabs);
             let layer = self.sets[set].selected;
             self.sets[set].paint_touch(layer);
@@ -7559,10 +7610,13 @@ impl UmberApp {
         let Some((mask, paint)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
         let set = self.active_set;
-        let (Some(mesh), Some(draw)) = (&self.mesh, self.renderer.mesh_draw(set)) else { return };
+        let boxes = self.tile_boxes(set);
+        let (Some(mesh), Some(mut draw)) = (&self.mesh, self.renderer.mesh_draw(set)) else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
+        draw.reach = boxes.as_deref();
 
         let island_buffer;
+        let island_boxes;
         let face_buffer;
         let draw = if whole {
             draw
@@ -7590,8 +7644,9 @@ impl UmberApp {
                     usage: eframe::egui_wgpu::wgpu::BufferUsages::INDEX,
                 },
             );
+            island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
-            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None }
+            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None }
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let target = match (mask, &layer.mask, &layer.pixels) {
@@ -7986,7 +8041,7 @@ impl UmberApp {
     }
 
     fn start_remodel(&mut self, path: PathBuf) {
-        let Some(old) = self.mesh.clone() else { return };
+        let Some(old) = self.mesh.as_deref().cloned() else { return };
         let sizes: Vec<u32> = self.sets.iter().map(|s| s.size).collect();
         let (progress, total) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
         let (tx, rx) = mpsc::channel();
@@ -8095,8 +8150,8 @@ impl UmberApp {
         let dropped: Vec<String> = self.sets.iter().enumerate().filter(|(i, _)| !used.contains(i)).map(|(_, s)| s.name.clone()).collect();
         let rebake = self.sets.iter().any(|s| s.bakes.is_some()) || self.high_poly.is_some();
         let old_sets = std::mem::replace(&mut self.sets, sets);
-        let Some(old) = self.mesh.replace(mesh) else { return };
-        self.uv_trouble = self.mesh.as_ref().and_then(uv_trouble);
+        let Some(old) = self.mesh.replace(Arc::new(mesh)).map(Arc::unwrap_or_clone) else { return };
+        self.uv_trouble = self.mesh.as_deref().and_then(uv_trouble);
         self.forget_triangle_picks();
         // The whole list of sets swaps back on undo, since the materials may not line up.
         self.history.push_as("Updated the model", Change::Mesh { mesh: Box::new(old), stacks: Vec::new(), by_hand: false, tail: old_sets });
@@ -8567,10 +8622,12 @@ impl UmberApp {
     /// Erase everything selected on the selected layer of `set`, as one undo step.
     fn clear_selected(&mut self, set: usize) {
         self.history.record_stack_changes(&mut self.sets);
+        let boxes = self.tile_boxes(set);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(s) = self.sets.get(set) else { return };
         let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
-        let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
+        draw.reach = boxes.as_deref();
         let sel = self.sets[set].selected;
         if let Some(layer) = self.sets[set].layers.get_mut(sel) {
             layer.placed = None;
@@ -8978,7 +9035,9 @@ impl UmberApp {
         let copies = self.decal_row(&placed);
         // Wrapping round edges: each copy paints only through its faces unfolded into its plane.
         let near = if self.brush.decal_wrap { self.model_neighbours() } else { None };
-        if let Some(draw) = self.renderer.mesh_draw(set) {
+        let boxes = self.tile_boxes(set);
+        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+            draw.reach = boxes.as_deref();
             let (device, queue) = (&self.rs.device, &self.rs.queue);
             self.brush_engine.restart(device, queue);
             for copy in copies {
@@ -8991,11 +9050,11 @@ impl UmberApp {
                         device,
                         &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor { label: Some("decal wrapped"), contents: bytemuck::cast_slice(&corners), usage: eframe::egui_wgpu::wgpu::BufferUsages::VERTEX },
                     );
-                    Some((buffer, corners.len() as u32))
+                    Some((buffer, corners.len() as u32, brush::TileBoxes::of_corners(self.sets[set].size, &corners)))
                 });
                 match &wrapped {
-                    Some((buffer, n)) => {
-                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)) };
+                    Some((buffer, n, reach)) => {
+                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach) };
                         self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
                     }
                     None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),
@@ -9253,9 +9312,13 @@ impl UmberApp {
                                     let text = match (on, decal) {
                                         (true, true) => "From the decal",
                                         (true, false) => "From the texture",
-                                        (false, _) => "Off (Rough/Metal in the brush bar)",
+                                        // Short, so it fits beside the label on a narrow panel.
+                                        (false, _) => "Off",
                                     };
-                                    ui.label(egui::RichText::new(text).color(pal().text_3));
+                                    let r = ui.label(egui::RichText::new(text).color(pal().text_3));
+                                    if !on {
+                                        r.on_hover_text(tip);
+                                    }
                                 });
                             });
                             continue;
@@ -10348,8 +10411,10 @@ impl UmberApp {
         let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
         let cam = self.brush_view(rect, size);
         let paint = brush::Paint { mode: brush::Mode::Fill, ..self.paint_values() };
+        let boxes = self.tile_boxes(set);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
+        draw.reach = boxes.as_deref();
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
         self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
         self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
@@ -10469,7 +10534,9 @@ impl UmberApp {
         let Some(s) = self.sets.get(set) else { return };
         let Some(layer) = s.selected_layer() else { return };
         let (Some(placed), Some(pixels)) = (layer.placed.clone(), layer.pixels.clone()) else { return };
-        let Some(draw) = self.renderer.mesh_draw(set) else { return };
+        let boxes = self.tile_boxes(set);
+        let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
+        draw.reach = boxes.as_deref();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let brush_texture = self.brush_engine.texture();
         self.brush_engine.set_texture(&placed.texture);
@@ -13485,7 +13552,8 @@ impl eframe::App for UmberApp {
         self.poll_high_poly(&ctx);
         self.poll_weathering();
         self.previews_this_frame = 0;
-        if GPU_TROUBLE.lock().unwrap_or_else(|p| p.into_inner()).take().is_some() {
+        let stroke_short = std::mem::take(&mut self.brush_engine.short_of_memory);
+        if GPU_TROUBLE.lock().unwrap_or_else(|p| p.into_inner()).take().is_some() || stroke_short {
             self.toast = Some((
                 "Video memory is full, so that last change may not have gone through. Save your work, then a smaller texture size (or fewer layers) will give it room.".into(),
                 now,

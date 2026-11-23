@@ -2028,20 +2028,24 @@ impl TileSnapshot {
     #[cfg(test)]
     pub fn capture(device: &wgpu::Device, queue: &wgpu::Queue, targets: Vec<(wgpu::Texture, u32)>, tiles: Vec<[u32; 2]>) -> Self {
         let sources: Vec<wgpu::Texture> = targets.iter().map(|(t, _)| t.clone()).collect();
-        Self::capture_from(device, queue, &sources.iter().collect::<Vec<_>>(), targets, tiles)
+        let from = tiles.clone();
+        Self::capture_from(device, queue, &sources.iter().collect::<Vec<_>>(), targets, tiles, &from)
     }
 
     /// Save `tiles` of `sources` as the earlier state of `targets` (same formats, one each).
     /// Strokes use this to save the copy they took before painting.
+    /// `from` says where in `sources` each tile is (tile coordinates), one for each of `tiles`:
+    /// a stroke keeps its copy packed.
     pub fn capture_from(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sources: &[&wgpu::Texture],
         targets: Vec<(wgpu::Texture, u32)>,
         tiles: Vec<[u32; 2]>,
+        from: &[[u32; 2]],
     ) -> Self {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tile capture") });
-        let snap = Self::encode_capture(device, &mut enc, sources, targets, tiles);
+        let snap = Self::encode_capture(device, &mut enc, sources, targets, tiles, Some(from));
         queue.submit([enc.finish()]);
         snap
     }
@@ -2052,7 +2056,10 @@ impl TileSnapshot {
         sources: &[&wgpu::Texture],
         targets: Vec<(wgpu::Texture, u32)>,
         tiles: Vec<[u32; 2]>,
+        from: Option<&[[u32; 2]]>,
     ) -> Self {
+        let from = from.unwrap_or(&tiles);
+        debug_assert_eq!(from.len(), tiles.len());
         let mut sections = Vec::with_capacity(targets.len());
         let mut raw = 0;
         for (_, bpp) in &targets {
@@ -2073,7 +2080,7 @@ impl TileSnapshot {
             .collect();
         for ((tex, (_, bpp)), (start, _)) in sources.iter().zip(&targets).zip(&sections) {
             let tile_bytes = (TILE * TILE * bpp) as u64;
-            for (k, t) in tiles.iter().enumerate() {
+            for (k, t) in from.iter().enumerate() {
                 let (c, at) = in_chunk(start + k as u64 * tile_bytes, GPU_CHUNK);
                 enc.copy_texture_to_buffer(tile_copy(tex, *t), tile_buffer(&chunks[c], at, *bpp), tile_extent());
             }
@@ -2200,7 +2207,7 @@ impl TileSnapshot {
         let tiles = self.tiles.clone();
         let sections = self.sections.clone();
         let sources: Vec<wgpu::Texture> = targets.iter().map(|(t, _)| t.clone()).collect();
-        let current = Self::encode_capture(device, &mut enc, &sources.iter().collect::<Vec<_>>(), targets.clone(), tiles.clone());
+        let current = Self::encode_capture(device, &mut enc, &sources.iter().collect::<Vec<_>>(), targets.clone(), tiles.clone(), None);
         // Copied in after the capture above, in the same submit.
         let from = match self.take(device) {
             Ok(chunks) => chunks,
