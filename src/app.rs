@@ -907,6 +907,9 @@ pub struct UmberApp {
     /// Every tool works on the selected layer's mask instead of its paint, and the viewport
     /// shows what the mask hides.
     mask_mode: bool,
+    /// The layer whose name is being typed (set, layer), and the name so far. The name goes
+    /// in on Enter, so a rename is one undo step.
+    renaming: Option<(usize, usize, String)>,
     /// How the mask shows in mask mode: over the paint, or alone.
     mask_alone: bool,
     /// A rectangle or ellipse being dragged out: where the drag started and is now, in points,
@@ -1353,6 +1356,7 @@ impl UmberApp {
             workspace: Workspace::Paint,
             tool: Tool::Brush,
             mask_mode: false,
+            renaming: None,
             mask_alone: false,
             marquee: None,
             quick: None,
@@ -3302,8 +3306,8 @@ impl UmberApp {
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
             Cmd::NewPaintLayer | Cmd::NewFillLayer if set.is_none() => no_model(),
-            Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
-            Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
+            Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
+            Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
                 Some("Select a layer first".into())
             }
             Cmd::AddMask if layer.is_some_and(|l| l.mask.is_some()) => Some("This layer has a mask already".into()),
@@ -3722,6 +3726,13 @@ impl UmberApp {
             Cmd::MaskMode if self.mask_mode => self.mask_mode = false,
             Cmd::MaskMode => self.layer_action(LayerAction::AddMask),
             Cmd::DuplicateLayer => self.layer_action(LayerAction::Duplicate),
+            Cmd::RenameLayer => {
+                if let Some(set) = self.sets.get(self.active_set) {
+                    if let Some(l) = set.selected_layer() {
+                        self.renaming = Some((self.active_set, set.selected, l.name.clone()));
+                    }
+                }
+            }
             Cmd::DeleteLayer => self.layer_action(LayerAction::Delete),
             Cmd::LayerUp => self.layer_action(LayerAction::Up),
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
@@ -10619,6 +10630,11 @@ impl UmberApp {
         };
         let mut select = None;
         let mask_mode = self.mask_mode;
+        let active = self.active_set;
+        let renaming = &mut self.renaming;
+        if renaming.as_ref().is_some_and(|(s, l, _)| *s != active || *l >= set.layers.len()) {
+            *renaming = None;
+        }
         egui::ScrollArea::vertical().id_salt("layer_list").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for i in (0..set.layers.len()).rev() {
@@ -10638,9 +10654,23 @@ impl UmberApp {
                 } else {
                     set.layers[i].kind_label()
                 };
-                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub) {
+                let edit = renaming.as_mut().filter(|(_, l, _)| *l == i).map(|(_, _, name)| name);
+                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub, edit) {
                     RowClick::Row => select = Some((i, false)),
                     RowClick::Mask => select = Some((i, true)),
+                    RowClick::Rename => {
+                        select = Some((i, false));
+                        *renaming = Some((active, i, set.layers[i].name.clone()));
+                    }
+                    RowClick::Renamed => {
+                        if let Some((_, _, name)) = renaming.take() {
+                            let name = name.trim();
+                            if !name.is_empty() {
+                                set.layers[i].name = name.to_owned();
+                            }
+                        }
+                    }
+                    RowClick::KeepName => *renaming = None,
                     RowClick::None => {}
                 }
             }
@@ -13934,10 +13964,18 @@ enum RowClick {
     Row,
     /// Its mask badge: select the layer and paint its mask.
     Mask,
+    /// Double-clicked: start typing its name.
+    Rename,
+    /// Enter, or clicked away: the typed name goes in.
+    Renamed,
+    /// Escape: the name stays as it was.
+    KeepName,
 }
 
 /// One layer in the list. `masking` is set while its mask is being painted.
-fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str) -> RowClick {
+/// `edit` is the name being typed, while this layer is being renamed.
+#[allow(clippy::too_many_arguments)]
+fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str, edit: Option<&mut String>) -> RowClick {
     let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
     if indent {
         // A folder's layers sit in from its heading, with a line down to show what's inside.
@@ -13996,6 +14034,27 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         0.0
     };
     let name_w = rect.right() - 92.0 - badge_w - x;
+    let mut edited = None;
+    if let Some(buf) = edit {
+        let r = Rect::from_min_size(egui::pos2(x - 4.0, rect.top() + 7.0), egui::vec2(name_w + 4.0, 22.0));
+        let id = ui.scope_id().with(("layer_name", index));
+        // A child ui of its own, so the field sits over the row without pushing the rows below down.
+        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        let te = field.add_sized(r.size(), egui::TextEdit::singleline(buf).id(id).font(theme::medium(13.0)).margin(egui::vec2(3.0, 2.0)));
+        if !te.has_focus() && !te.lost_focus() && ui.data(|d| d.get_temp::<bool>(id).is_none()) {
+            // Just started: take the keys, with the whole name chosen so typing replaces it.
+            te.request_focus();
+            ui.data_mut(|d| d.insert_temp(id, true));
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(buf.chars().count()))));
+                st.store(ui.ctx(), id);
+            }
+        }
+        if te.lost_focus() {
+            ui.data_mut(|d| d.remove::<bool>(id));
+            edited = Some(if ui.input(|i| i.key_pressed(egui::Key::Escape)) { RowClick::KeepName } else { RowClick::Renamed });
+        }
+    } else {
     let name = ui.fonts_mut(|f| {
         let galley = f.layout_no_wrap(layer.name.clone(), theme::medium(13.0), name_color);
         if galley.size().x <= name_w { galley } else {
@@ -14005,6 +14064,7 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         }
     });
     p.galley(egui::pos2(x, rect.top() + 18.0 - name.size().y * 0.5), name, name_color);
+    }
     p.text(egui::pos2(x, rect.top() + 36.0), Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), pal().text_3);
 
     let eye_rect = Rect::from_center_size(egui::pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(32.0));
@@ -14021,8 +14081,12 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         theme::mono(12.0),
         pal().text_2,
     );
-    if mask_clicked {
+    if let Some(e) = edited {
+        e
+    } else if mask_clicked {
         RowClick::Mask
+    } else if resp.double_clicked() && !toggled {
+        RowClick::Rename
     } else if resp.clicked() && !toggled {
         RowClick::Row
     } else {
