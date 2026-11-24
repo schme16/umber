@@ -18,6 +18,7 @@ use crate::brush_tip::{self, Grain};
 use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
+use crate::palette;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
@@ -115,7 +116,9 @@ pub(crate) enum Tool {
     Brush,
     Eraser,
     Smudge,
+    Blur,
     Fill,
+    Gradient,
     Clone,
     Decal,
     Select,
@@ -123,15 +126,17 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
-    pub(crate) const ALL: [Tool; 8] =
-        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Fill, Tool::Clone, Tool::Decal, Tool::Select, Tool::Picker];
+    pub(crate) const ALL: [Tool; 10] =
+        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Blur, Tool::Fill, Tool::Gradient, Tool::Clone, Tool::Decal, Tool::Select, Tool::Picker];
 
     fn icon(self) -> char {
         match self {
             Tool::Brush => icons::BRUSH,
             Tool::Eraser => icons::ERASER,
             Tool::Smudge => icons::SMUDGE,
+            Tool::Blur => icons::BLUR,
             Tool::Fill => icons::FILL,
+            Tool::Gradient => icons::GRADIENT,
             Tool::Clone => icons::CLONE,
             Tool::Decal => icons::DECAL,
             Tool::Select => icons::SELECT,
@@ -145,17 +150,17 @@ impl Tool {
     }
 
     fn shows_brush_cursor(self) -> bool {
-        !matches!(self, Tool::Fill | Tool::Picker | Tool::Decal | Tool::Select)
+        !matches!(self, Tool::Fill | Tool::Gradient | Tool::Picker | Tool::Decal | Tool::Select)
     }
 
     /// Tools that paint strokes.
     fn strokes(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Blur | Tool::Clone)
     }
 
-    /// Tools that work in mask mode.
+    /// Tools that work in mask mode (Blur softens what the view shows, which a mask isn't).
     fn paints_masks(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal | Tool::Select | Tool::Picker)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Select | Tool::Picker)
     }
 
     /// Tools on the rail that don't work yet.
@@ -173,6 +178,12 @@ pub(crate) enum Reach {
     /// Only the face the stroke starts on: triangles that bend less than the edge angle from
     /// their neighbours.
     Face,
+}
+
+/// How wide the Blur tool's softening reaches, in points, for its 0 to 1 slider: it grows
+/// faster towards the top, so the small blurs that matter most are easy to dial in.
+fn blur_radius(amount: f32) -> f32 {
+    1.0 + amount.clamp(0.0, 1.0).powi(2) * 23.0
 }
 
 /// The closest dabs may sit, as a fraction of the brush's diameter, so a tiny gap can't flood
@@ -300,6 +311,17 @@ struct BrushSettings {
     similarity: f32,
     /// The wand takes only the area joined to where you click, not that colour everywhere.
     contiguous: bool,
+    /// How far the Blur tool softens, 0 (a hair) to 1 (a wide smear).
+    blur: f32,
+    /// The Gradient tool: rings out from where you press rather than a band across, and
+    /// ending in see-through rather than the back colour.
+    gradient_radial: bool,
+    gradient_fade: bool,
+    /// Colours kept to paint with again, front to back as they were added. `None` in a file
+    /// from before palettes, so opening it leaves the palette as it is.
+    palette: Option<Vec<[u8; 3]>>,
+    /// The palette strip under the brush bar is showing.
+    palette_shown: bool,
 }
 
 /// The brush the last session left, else the default one. A project opened later brings its own.
@@ -373,6 +395,11 @@ impl Default for BrushSettings {
             feather: 0.0,
             similarity: 0.85,
             contiguous: true,
+            blur: 0.6,
+            gradient_radial: false,
+            gradient_fade: false,
+            palette: None,
+            palette_shown: true,
         }
     }
 }
@@ -933,6 +960,10 @@ pub struct UmberApp {
     primary: Color32,
     secondary: Color32,
     colour_open: bool,
+    /// Where the brush bar was drawn last frame, for the colour strip to sit under.
+    brush_bar_rect: Rect,
+    /// How far across the tool rail reaches, in points from the window's left: it's two tools wide on a short screen, and the bars sit beside it.
+    rail_right: f32,
 
     compositor: Compositor,
     brush_engine: BrushEngine,
@@ -1371,6 +1402,8 @@ impl UmberApp {
             primary: Color32::from_rgb(0x3b, 0x2a, 0x1a),
             secondary: Color32::from_rgb(0xe8, 0xcf, 0xa4),
             colour_open: false,
+            brush_bar_rect: Rect::NOTHING,
+            rail_right: 78.0,
             compositor,
             brush_engine,
             brush_texture: None,
@@ -2742,6 +2775,10 @@ impl UmberApp {
         }
         if let Ok(mut brush) = serde_json::from_value::<BrushSettings>(s.brush) {
             brush.curve = self.brush.curve;
+            // A project from before palettes has none of its own: your colours stay put.
+            if brush.palette.is_none() {
+                brush.palette = self.brush.palette.take();
+            }
             self.brush = brush;
         }
         let colour = |c: [u8; 4]| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]);
@@ -3286,6 +3323,14 @@ impl UmberApp {
         let set = self.sets.get(self.active_set);
         let layer = set.and_then(|s| s.layers.get(s.selected));
         match cmd {
+            Cmd::Tool(Tool::Blur) if self.mask_mode => Some("Blur softens paint: leave Mask mode first".into()),
+            Cmd::SaveColour if self.brush.palette.as_ref().is_some_and(|l| l.contains(&[self.primary.r(), self.primary.g(), self.primary.b()])) => {
+                Some("This colour is already in your colours".into())
+            }
+            Cmd::SaveColour if self.brush.palette.as_ref().is_some_and(|l| l.len() >= palette::MAX) => Some("Your colours are full: drop one first".into()),
+            Cmd::ForgetColour if !self.brush.palette.as_ref().is_some_and(|l| l.contains(&[self.primary.r(), self.primary.g(), self.primary.b()])) => {
+                Some("This colour isn't in your colours: tap one in the strip first".into())
+            }
             Cmd::Save | Cmd::SaveAs if model.is_none() => no_model(),
             Cmd::Save | Cmd::SaveAs if self.save_job.is_some() => Some("Already saving".into()),
             Cmd::Export if model.is_none() => no_model(),
@@ -3415,6 +3460,7 @@ impl UmberApp {
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
             Cmd::Stats => self.stats.open,
+            Cmd::YourColours => b.palette_shown,
             Cmd::TurnAbout(p) => self.cam_prefs.pivot == p,
             Cmd::Turning(t) => self.cam_prefs.turning == t,
             Cmd::ZoomToCursor => self.cam_prefs.zoom_to_cursor,
@@ -3457,6 +3503,9 @@ impl UmberApp {
                 | Cmd::SpinOnFlick
                 | Cmd::View(_)
                 | Cmd::Stats
+                | Cmd::YourColours
+                | Cmd::SaveColour
+                | Cmd::ForgetColour
                 | Cmd::Palette
                 | Cmd::Shortcuts
         );
@@ -3650,7 +3699,16 @@ impl UmberApp {
             Cmd::Undo if self.decal.is_some() => self.remove_decal(),
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
-            Cmd::Tool(t) => self.tool = t,
+            Cmd::Tool(t) => match self.unavailable(cmd) {
+                Some(why) if t == Tool::Blur => self.toast = Some((why, self.now)),
+                _ => self.tool = t,
+            },
+            Cmd::YourColours => self.brush.palette_shown = !self.brush.palette_shown,
+            Cmd::SaveColour => self.keep_colour(),
+            Cmd::ForgetColour => {
+                let c = [self.primary.r(), self.primary.g(), self.primary.b()];
+                self.drop_colour(c);
+            }
             Cmd::SelectShape(shape) => {
                 self.tool = Tool::Select;
                 self.brush.select_shape = shape;
@@ -4704,6 +4762,11 @@ impl UmberApp {
                         }
                     }
                     Tool::Fill => self.fill_at(origin, rect, shift, &cam),
+                    Tool::Gradient => {
+                        if self.begin_stroke(origin, rect) {
+                            self.stroke_frame(&[origin], rect, ppp, &cam);
+                        }
+                    }
                     Tool::Picker => self.pick_at(origin, rect),
                     Tool::Decal if self.flat.is_some() => {
                         self.toast = Some(("Decals go on the model: Tab stands it back up.".into(), self.now));
@@ -5000,6 +5063,9 @@ impl UmberApp {
                 Some(decal::Grip::Turn) => if primary_down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab },
                 None => egui::CursorIcon::Crosshair,
             });
+        }
+        if self.workspace == Workspace::Paint && self.tool == Tool::Gradient {
+            self.gradient_overlay(ui.painter());
         }
         if self.workspace == Workspace::Paint && self.tool == Tool::Decal && self.mesh.is_some() && self.flat.is_none() {
             let ghost_at = if hand || nav_drag || !response.hovered() || self.decal_open { None } else { hover };
@@ -5473,6 +5539,8 @@ impl UmberApp {
             square: false,
             source: None,
             smear: false,
+            blur: None,
+            gradient: None,
             mirror: (self.mirror_mask() != 0).then(|| (self.mirror_mask() as u32, self.mirror_centre().to_array())),
         }
     }
@@ -7306,7 +7374,7 @@ impl UmberApp {
             return match self.tool {
                 // On a mask the eraser hides, as it does everywhere else.
                 Tool::Eraser => Some((true, brush::Paint { colour: [0.0; 3], texture: None, ..base })),
-                Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal => {
+                Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal => {
                     let grey = 0.2126 * base.colour[0] + 0.7152 * base.colour[1] + 0.0722 * base.colour[2];
                     Some((true, brush::Paint { colour: [grey; 3], ..base }))
                 }
@@ -7315,7 +7383,7 @@ impl UmberApp {
         }
         // Painted on now, so its texture can't be laid again without wiping that.
         if is_paint
-            && matches!(self.tool, Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal | Tool::Eraser)
+            && matches!(self.tool, Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Eraser)
             && let Some(layer) = set.layers.get_mut(set.selected)
         {
             layer.placed = None;
@@ -7323,7 +7391,7 @@ impl UmberApp {
         match self.tool {
             // A fill layer or a folder has no paint of its own: say so and offer a paint layer,
             // rather than making one the person didn't ask for.
-            Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal if !is_paint => {
+            Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal if !is_paint => {
                 let msg = if was_folder {
                     format!("{folder_name} is a folder, which holds layers rather than paint. Pick a paint layer, or add one.")
                 } else {
@@ -7334,7 +7402,7 @@ impl UmberApp {
                 self.toast_button = Some(("New paint layer", Cmd::NewPaintLayer, now));
                 None
             }
-            Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Decal => Some((false, base)),
+            Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal => Some((false, base)),
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
             Tool::Eraser => {
                 ensure_mask(set)?;
@@ -7363,7 +7431,7 @@ impl UmberApp {
         self.history.record_stack_changes(&mut self.sets);
         // Clone and smudge paint what the view shows, unlit; clone from where Ctrl+click
         // chose, smudge from just behind the brush as it moves.
-        if matches!(self.tool, Tool::Clone | Tool::Smudge) {
+        if matches!(self.tool, Tool::Clone | Tool::Smudge | Tool::Blur) {
             let source = self.source_view(rect);
             self.brush_engine.set_source(Some(&source));
             let ppp = self.view.1;
@@ -7371,7 +7439,9 @@ impl UmberApp {
                 (Tool::Clone, Some(from)) => (pos - from) * ppp,
                 _ => Vec2::ZERO,
             };
-            paint = brush::Paint { source: Some([offset.x, offset.y]), smear: self.tool == Tool::Smudge, texture: None, channels: [true, false, false, false], ..paint };
+            // Blur is the same picture, averaged round each point, as wide as its slider says.
+            let blur = (self.tool == Tool::Blur).then(|| blur_radius(self.brush.blur) * ppp);
+            paint = brush::Paint { source: Some([offset.x, offset.y]), smear: self.tool == Tool::Smudge, blur, texture: None, channels: [true, false, false, false], ..paint };
         }
 
         let set = self.active_set;
@@ -7447,8 +7517,92 @@ impl UmberApp {
         if pen.active { self.brush.curve.apply(pen.sample.pressure) } else { 1.0 }
     }
 
+    /// The gradient the pointer has dragged out so far, from where it went down.
+    fn gradient_paint(&self, rect: Rect, ppp: f32) -> Option<brush::Paint> {
+        let st = self.stroke.as_ref()?;
+        let to_view = |p: Pos2| [(p.x - rect.left()) * ppp, (p.y - rect.top()) * ppp];
+        let colour = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+        let mut colour_to = colour(self.secondary);
+        if st.mask {
+            // A mask takes the grey of each end.
+            colour_to = [0.2126 * colour_to[0] + 0.7152 * colour_to[1] + 0.0722 * colour_to[2]; 3];
+        }
+        let gradient = brush::Gradient {
+            from: to_view(st.last),
+            to: to_view(st.pointer),
+            radial: self.brush.gradient_radial,
+            colour_to,
+            fade: self.brush.gradient_fade,
+        };
+        Some(brush::Paint { gradient: Some(gradient), stamped: false, grain: None, texture: None, mirror: None, channels: [self.brush.paint_colour, false, false, false], ..st.paint })
+    }
+
+    /// Drag the gradient's far end to the pointer: the whole view's worth is laid afresh each
+    /// time (one dab as big as the view, so the tiles it paints are the ones in sight), so you
+    /// see it as it will be, and lifting the pen keeps it as one step.
+    fn gradient_frame(&mut self, points: &[Pos2], rect: Rect, ppp: f32, cam: &brush::View) {
+        let Some(&end) = points.last() else { return };
+        let Some(st) = self.stroke.as_mut() else { return };
+        if end == st.pointer && st.next > 0.0 {
+            return;
+        }
+        st.pointer = end;
+        // Not far enough from where it went down to say which way it runs.
+        if (end - st.last).length() < 2.0 {
+            return;
+        }
+        st.next = 1.0;
+        let Some(paint) = self.gradient_paint(rect, ppp) else { return };
+        let Some(st) = self.stroke.as_ref() else { return };
+        let set = st.set;
+        let diagonal = (rect.width().powi(2) + rect.height().powi(2)).sqrt() * ppp;
+        let dab = brush::Dab {
+            center: [rect.width() * 0.5 * ppp, rect.height() * 0.5 * ppp],
+            axis: [1.0, 0.0],
+            radius: diagonal,
+            squash: 1.0,
+            strength: self.brush.opacity,
+            flow: 1.0,
+            turn: [1.0, 0.0],
+            _pad: [0.0; 2],
+        };
+        let boxes = self.tile_boxes(set);
+        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+            draw.reach = boxes.as_deref();
+            self.brush_engine.restart(&self.rs.device, &self.rs.queue);
+            self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &[dab]);
+            let layer = self.sets[set].selected;
+            self.sets[set].paint_touch(layer);
+        }
+    }
+
+    /// While a gradient is being dragged: its line from where it went down, and a ring round
+    /// that point out to the far end when it runs in rings.
+    fn gradient_overlay(&self, painter: &egui::Painter) {
+        let Some(st) = self.stroke.as_ref().filter(|_| self.tool == Tool::Gradient) else { return };
+        if (st.pointer - st.last).length() < 2.0 {
+            return;
+        }
+        let (a, b) = (st.last, st.pointer);
+        let halo = Stroke::new(3.5, Color32::from_black_alpha(150));
+        let line = Stroke::new(1.5, Color32::WHITE);
+        if self.brush.gradient_radial {
+            painter.circle_stroke(a, (b - a).length(), Stroke::new(1.0, Color32::from_white_alpha(120)));
+        }
+        painter.line_segment([a, b], halo);
+        painter.line_segment([a, b], line);
+        for (at, colour) in [(a, self.primary), (b, if self.brush.gradient_fade { Color32::TRANSPARENT } else { self.secondary })] {
+            painter.circle_filled(at, 7.0, Color32::from_black_alpha(150));
+            painter.circle_filled(at, 5.5, Color32::WHITE);
+            painter.circle_filled(at, 4.0, colour);
+        }
+    }
+
     /// Lay dabs along the pointer's path since last frame.
     fn stroke_frame(&mut self, points: &[Pos2], rect: Rect, ppp: f32, cam: &brush::View) {
+        if self.tool == Tool::Gradient {
+            return self.gradient_frame(points, rect, ppp, cam);
+        }
         // Steady: the brush follows the pen on a string, moving only once the pen pulls it
         // taut, so a wobble shorter than the string never reaches the paint.
         let reach = self.brush.steady.clamp(0.0, 1.0) * STEADY_REACH;
@@ -7595,6 +7749,11 @@ impl UmberApp {
     /// Finish the stroke and keep it as one undo step.
     fn end_stroke(&mut self) {
         let Some(st) = self.stroke.take() else { return };
+        // A gradient that was only tapped never ran anywhere: nothing to keep.
+        if self.tool == Tool::Gradient && st.next == 0.0 {
+            self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+            return;
+        }
         if let Some(p) = &mut self.practice {
             p.saw(practice::Done::Stroke);
         }
@@ -7785,6 +7944,8 @@ impl UmberApp {
             square: self.brush.select_shape == Shape::Rectangle,
             source: None,
             smear: false,
+            blur: None,
+            gradient: None,
             mirror: None,
         };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -9238,13 +9399,28 @@ impl UmberApp {
             theme::panel_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.vertical_centered(|ui| {
-                    for tool in Tool::ALL {
-                        let tip = format!("{}\n{}", commands::tip(Cmd::Tool(tool)), commands::get(Cmd::Tool(tool)).about);
-                        // On press, not release: a pen tap that slides a little still lands.
-                        if widgets::tapped(&widgets::icon_button(ui, tool.icon(), self.tool == tool, 44.0, &tip)) {
-                            self.tool = tool;
+                    // On a short screen (an 8 inch tablet) the tools go two across, so the rail
+                    // never runs off the bottom.
+                    let room = vp.height() - 32.0 - 140.0;
+                    let fit = ((room / 48.0).floor() as usize).clamp(5, Tool::ALL.len());
+                    let rows = Tool::ALL.len().div_ceil(Tool::ALL.len().div_ceil(fit));
+                    ui.horizontal_top(|ui| {
+                        for column in Tool::ALL.chunks(rows) {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for &tool in column {
+                                    let tip = format!("{}\n{}", commands::tip(Cmd::Tool(tool)), commands::get(Cmd::Tool(tool)).about);
+                                    // On press, not release: a pen tap that slides a little still lands.
+                                    if widgets::tapped(&widgets::icon_button(ui, tool.icon(), self.tool == tool, 44.0, &tip)) {
+                                        match self.unavailable(Cmd::Tool(tool)) {
+                                            Some(why) if tool == Tool::Blur => self.toast = Some((why, self.now)),
+                                            _ => self.tool = tool,
+                                        }
+                                    }
+                                }
+                            });
                         }
-                    }
+                    });
                     ui.add_space(4.0);
                     let (line, _) = ui.allocate_exact_size(egui::vec2(32.0, 1.0), Sense::hover());
                     ui.painter().rect_filled(line, CornerRadius::ZERO, pal().panel_line);
@@ -9270,6 +9446,7 @@ impl UmberApp {
                 });
             });
         });
+        self.rail_right = resp.response.rect.right() - vp.left();
         if self.colour_open {
             // Beside the rail, just under the brush bar (which can be two rows tall).
             let pos = egui::pos2(resp.response.rect.right() + 8.0, vp.top() + 120.0);
@@ -9525,10 +9702,97 @@ impl UmberApp {
         labelled_slider(ui, "Turn", &mut self.brush.texture_turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°"));
     }
 
+    /// Your colours: a strip of swatches under the brush bar that stays put while you paint.
+    /// A tap picks one to paint with (Shift, or the pen's barrel button, sets the back colour
+    /// the gradient ends on instead), and the button at the end keeps the colour you're on, or
+    /// drops it when it's already there.
+    fn colour_strip(&mut self, ctx: &egui::Context, vp: Rect) {
+        if !self.brush.palette_shown {
+            return;
+        }
+        let bar = self.brush_bar_rect;
+        let (left, top, width) = if bar.is_positive() { (bar.left(), bar.bottom() + 6.0, bar.width()) } else { (vp.left() + (self.rail_right + 14.0).max(92.0), vp.top() + 100.0, 420.0) };
+        let list = self.brush.palette.clone().unwrap_or_default();
+        let now = [self.primary.r(), self.primary.g(), self.primary.b()];
+        let (mut pick, mut back, mut drop, mut toggle) = (None, None, None, false);
+        egui::Area::new(egui::Id::unique("colour_strip")).order(Order::Foreground).fixed_pos(egui::pos2(left, top)).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_max_width(width);
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(icons::PALETTE.to_string()).font(theme::icon_font(15.0)).color(pal().text_3));
+                    if list.is_empty() {
+                        hint(ui, "Keep colours here to paint with again");
+                    }
+                    for &c in &list {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(c[0], c[1], c[2]));
+                        let (ring, w) = if c == now { (pal().accent, 2.0) } else if resp.hovered() { (pal().text, 1.5) } else { (pal().swatch_ring, 1.0) };
+                        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(w, ring), egui::StrokeKind::Inside);
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        if widgets::tapped(&resp) {
+                            if shift { back = Some(c) } else { pick = Some(c) }
+                        }
+                        if resp.secondary_clicked() {
+                            drop = Some(c);
+                        }
+                        resp.on_hover_text(format!("{}\nTap to paint with it; Shift+tap sets the back colour; right-click drops it", palette::hex(c)));
+                    }
+                    let kept = list.contains(&now);
+                    let (icon, tip) = if kept {
+                        (icons::MINUS, "Drop this colour from your colours")
+                    } else if list.len() >= palette::MAX {
+                        (icons::PLUS, "Your colours are full: drop one first (right-click it)")
+                    } else {
+                        (icons::PLUS, "Keep this colour in your colours")
+                    };
+                    if widgets::tapped(&widgets::icon_button(ui, icon, false, 26.0, tip)) {
+                        toggle = true;
+                    }
+                });
+            });
+        });
+        if let Some(c) = pick {
+            self.primary = Color32::from_rgb(c[0], c[1], c[2]);
+            // Picking a colour means painting with it, not with a texture.
+            self.brush.use_texture = false;
+        }
+        if let Some(c) = back {
+            self.secondary = Color32::from_rgb(c[0], c[1], c[2]);
+        }
+        if let Some(c) = drop {
+            self.drop_colour(c);
+        }
+        if toggle {
+            self.run(if list.contains(&now) { Cmd::ForgetColour } else { Cmd::SaveColour });
+        }
+    }
+
+    /// Keep the colour being painted with in your colours.
+    fn keep_colour(&mut self) {
+        let c = [self.primary.r(), self.primary.g(), self.primary.b()];
+        let list = self.brush.palette.get_or_insert_with(Vec::new);
+        if palette::add(list, c) {
+            self.toast = Some((format!("Kept {} in your colours", palette::hex(c)), self.now));
+        } else if list.contains(&c) {
+            self.toast = Some(("That colour is already in your colours".into(), self.now));
+        } else {
+            self.toast = Some(("Your colours are full: right-click one to drop it first".into(), self.now));
+        }
+    }
+
+    fn drop_colour(&mut self, colour: palette::Colour) {
+        if let Some(list) = self.brush.palette.as_mut() {
+            palette::remove(list, colour);
+        }
+    }
+
     fn brush_bar(&mut self, ctx: &egui::Context, vp: Rect) {
         // Fits between the tool rail and the layers panel.
-        let max_w = (vp.width() - 92.0 - 352.0 - 16.0 - 28.0).max(240.0);
-        egui::Area::new(egui::Id::unique("brush_bar")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
+        let left = (self.rail_right + 14.0).max(92.0);
+        let max_w = (vp.width() - left - 352.0 - 16.0 - 28.0).max(240.0);
+        let bar = egui::Area::new(egui::Id::unique("brush_bar")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(left, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
                 // One row when it fits, otherwise the pen and channel toggles drop to a second row,
                 // and on a small screen each row wraps rather than running under the layers panel.
@@ -9560,6 +9824,9 @@ impl UmberApp {
                                 widgets::vdivider(ui, 24.0);
                                 hint(ui, "Drags the paint along; flow sets how far it carries");
                             }
+                            if t == Tool::Blur {
+                                slider_with_value(ui, "Soften", &mut self.brush.blur, BrushSettings::default().blur, 0.0..=1.0, 80.0, pct, "");
+                            }
                             if one_row {
                                 widgets::vdivider(ui, 24.0);
                                 self.brush_toggles(ui);
@@ -9574,6 +9841,7 @@ impl UmberApp {
                             widgets::vdivider(ui, 24.0);
                             hint(ui, "Shift+click fills the whole material");
                         }
+                        Tool::Gradient => self.gradient_controls(ui),
                         Tool::Picker => hint(ui, "Click the model to pick up its colour and material"),
                         Tool::Decal => self.decal_controls(ui, one_row),
                         Tool::Select => {
@@ -9597,6 +9865,36 @@ impl UmberApp {
                 }
             });
         });
+        self.brush_bar_rect = bar.response.rect;
+    }
+
+    /// The Gradient tool: a band or rings, to the back colour or out to nothing, how strong.
+    fn gradient_controls(&mut self, ui: &mut egui::Ui) {
+        let shapes = [(false, "Band"), (true, "Rings")];
+        widgets::segmented(ui, &mut self.brush.gradient_radial, &shapes, 28.0);
+        // What it will look like, front colour to back (or to nothing), on a checker so a
+        // fade shows.
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(72.0, 20.0), Sense::hover());
+        let p = ui.painter_at(rect);
+        let steps = 24;
+        let (a, z) = (self.primary, self.secondary);
+        let lerp = |x: u8, y: u8, t: f32| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) / steps as f32;
+            let cell = Rect::from_min_max(egui::pos2(rect.left() + rect.width() * i as f32 / steps as f32, rect.top()), egui::pos2(rect.left() + rect.width() * (i + 1) as f32 / steps as f32, rect.bottom()));
+            if self.brush.gradient_fade {
+                let back = if (i / 2) % 2 == 0 { Color32::from_gray(70) } else { Color32::from_gray(110) };
+                p.rect_filled(cell, CornerRadius::ZERO, back);
+                p.rect_filled(cell, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), ((1.0 - t) * 255.0) as u8));
+            } else {
+                p.rect_filled(cell, CornerRadius::ZERO, Color32::from_rgb(lerp(a.r(), z.r(), t), lerp(a.g(), z.g(), t), lerp(a.b(), z.b(), t)));
+            }
+        }
+        p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, pal().swatch_ring), egui::StrokeKind::Inside);
+        widgets::chip(ui, "Fade out", &mut self.brush.gradient_fade).on_hover_text("End in see-through paint instead of the back colour");
+        slider_with_value(ui, "Opacity", &mut self.brush.opacity, BrushSettings::default().opacity, 0.0..=1.0, 80.0, pct, "");
+        widgets::vdivider(ui, 24.0);
+        hint(ui, "Drag across the model, front colour to back");
     }
 
     /// The Select tool's shapes, and what a new pick does to the selection.
@@ -13683,8 +13981,12 @@ impl eframe::App for UmberApp {
             .show(ui, |ui| self.viewport(ui))
             .inner;
 
-        self.tool_rail(&ctx, vp);
         let panels = !self.tips.panels_hidden();
+        // Under the rail's colour popover, which opens over it.
+        if self.workspace == Workspace::Paint && panels && self.mesh.is_some() {
+            self.colour_strip(&ctx, vp);
+        }
+        self.tool_rail(&ctx, vp);
         if self.workspace == Workspace::Paint && panels {
             self.brush_bar(&ctx, vp);
         }
@@ -14313,4 +14615,30 @@ fn bundled_environments() -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("environments")));
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/environments");
     beside.filter(|d| d.is_dir()).or_else(|| source.is_dir().then_some(source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Your colours go into the project and the preferences with the rest of the brush, come
+    /// back as they were, and a brush written before palettes reads as having none, so opening
+    /// such a project leaves yours as it is.
+    #[test]
+    fn your_colours_are_kept_with_the_brush() {
+        let mut brush = BrushSettings::default();
+        assert!(brush.palette.is_none() && brush.palette_shown);
+        brush.palette = Some(vec![[255, 128, 0], [0, 0, 64]]);
+        brush.gradient_radial = true;
+        brush.blur = 0.25;
+        let json = serde_json::to_value(&brush).unwrap();
+        let back: BrushSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(back.palette, Some(vec![[255, 128, 0], [0, 0, 64]]));
+        assert!(back.gradient_radial && (back.blur - 0.25).abs() < 1e-6);
+
+        let old = serde_json::json!({ "size": 30.0, "opacity": 0.5 });
+        let old: BrushSettings = serde_json::from_value(old).unwrap();
+        assert!(old.palette.is_none(), "no palette key means keep the one you have");
+        assert!((old.size - 30.0).abs() < 1e-6);
+    }
 }

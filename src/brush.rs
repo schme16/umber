@@ -660,9 +660,28 @@ pub struct Paint {
     pub source: Option<[f32; 2]>,
     /// Smear the source along `source` rather than copying it from there.
     pub smear: bool,
+    /// Soften what the view showed (see [`BrushEngine::set_source`]): the radius, in viewport
+    /// pixels, of the blur laid down in place of the brush's colour.
+    pub blur: Option<f32>,
+    /// A gradient across the view in place of the colour: every texel takes the colour at its
+    /// place on screen. Lay with one dab as big as the view.
+    pub gradient: Option<Gradient>,
     /// Paint the mirror images too: across each axis in the mask (x 1, y 2, z 4) through the
     /// point given, and every combination of them, so x and z together paint four ways.
     pub mirror: Option<(u32, [f32; 3])>,
+}
+
+/// A gradient laid across the view, from `from` to `to` (viewport pixels): from the paint's
+/// colour to `colour_to`, or out to nothing with `fade`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gradient {
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+    /// Rings round `from`, out to `to`, rather than a band across.
+    pub radial: bool,
+    pub colour_to: [f32; 3],
+    /// The far end is see-through rather than `colour_to`.
+    pub fade: bool,
 }
 
 /// How the grain is laid on.
@@ -754,6 +773,9 @@ struct Uniforms {
     /// The texture's tiles across, the copy's tiles across, and where in the tile marks the
     /// missed flag is.
     copy: [f32; 4],
+    /// A gradient's two ends in viewport pixels, and its far colour.
+    gradient: [f32; 4],
+    gradient_to: [f32; 4],
 }
 
 struct Active {
@@ -1387,6 +1409,11 @@ impl BrushEngine {
                 [paint.hardness, paint.fill_opacity, maps[0] as u32 as f32, maps[1] as u32 as f32]
             },
             tex: match paint.texture {
+                _ if paint.gradient.is_some() => {
+                    let g = paint.gradient.unwrap_or_else(|| unreachable!());
+                    [8.0, 1.0, g.radial as u32 as f32, g.fade as u32 as f32]
+                }
+                _ if paint.blur.is_some() && paint.source.is_some() => [7.0, 1.0, paint.blur.unwrap_or(1.0), 0.0],
                 _ if paint.source.is_some() => {
                     let [x, y] = paint.source.unwrap_or_default();
                     [if paint.smear { 6.0 } else { 5.0 }, 1.0, x, y]
@@ -1428,6 +1455,8 @@ impl BrushEngine {
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
             stand_in: [0.0; 4],
             copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, 0.0],
+            gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
+            gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         if !whole && !view.flat {
@@ -1837,7 +1866,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, aniso: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, mirror: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, aniso: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, blur: None, gradient: None, mirror: None }
     }
 
     #[test]
@@ -1861,6 +1890,87 @@ mod tests {
             assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 255, "the real face under the dab painted");
             assert_eq!(read_texel(&device, &queue, &pixels.color, corner, corner, 4)[3] > 0, painted, "corner painted only through the stand-in ({with})");
         }
+    }
+
+    /// A dab as big as the view, as the Gradient tool lays.
+    fn whole_view() -> Dab {
+        Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() }
+    }
+
+    #[test]
+    fn a_gradient_runs_from_one_colour_to_the_other_across_the_view() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
+        let n = size();
+        let at = |u: f32| (n as f32 * u) as u32;
+        let band = Gradient { from: [27.0, 128.0], to: [229.0, 128.0], radial: false, colour_to: [0.0, 0.0, 1.0], fade: false };
+        for radial in [false, true] {
+            let pixels = texset::PaintPixels::new(&device, n);
+            let mut brush = BrushEngine::new(&device, &queue);
+            brush.begin(&device, &queue, Target::Layer(&pixels));
+            let gradient = if radial { Gradient { from: [128.0, 128.0], to: [229.0, 128.0], radial, ..band } } else { band };
+            brush.paint(&device, &queue, &mesh, &view, &Paint { gradient: Some(gradient), channels: [true, false, false, false], ..paint() }, &[whole_view()]);
+            let left = read_texel(&device, &queue, &pixels.color, at(0.1), at(0.5), 4);
+            let middle = read_texel(&device, &queue, &pixels.color, at(0.5), at(0.5), 4);
+            let right = read_texel(&device, &queue, &pixels.color, at(0.9), at(0.5), 4);
+            assert!(left[3] == 255 && middle[3] == 255 && right[3] == 255, "it paints everything in view");
+            if radial {
+                // Rings round the middle: the middle is the near colour, the far side the far one.
+                assert!(middle[0] > 240 && middle[2] < 15, "red at the centre, got {middle:?}");
+                assert!(right[2] > 150 && right[0] < 100, "blue by the edge, got {right:?}");
+            } else {
+                assert!(left[0] > 200 && left[2] < 60, "red at the near end, got {left:?}");
+                assert!(right[2] > 200 && right[0] < 60, "blue at the far end, got {right:?}");
+                assert!(middle[0] > 90 && middle[0] < 170 && middle[2] > 90 && middle[2] < 170, "halfway between, got {middle:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gradient_that_fades_ends_in_nothing() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
+        let n = size();
+        let pixels = texset::PaintPixels::new(&device, n);
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        let fade = Gradient { from: [27.0, 128.0], to: [229.0, 128.0], radial: false, colour_to: [0.0; 3], fade: true };
+        brush.paint(&device, &queue, &mesh, &view, &Paint { gradient: Some(fade), channels: [true, false, false, false], ..paint() }, &[whole_view()]);
+        let near = read_texel(&device, &queue, &pixels.color, (n as f32 * 0.1) as u32, n / 2, 4);
+        let far = read_texel(&device, &queue, &pixels.color, (n as f32 * 0.9) as u32, n / 2, 4);
+        assert!(near[3] > 200, "solid at the near end, got {near:?}");
+        assert!(far[3] < 55, "nearly gone at the far end, got {far:?}");
+    }
+
+    #[test]
+    fn blur_softens_an_edge_and_leaves_what_is_far_from_it() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
+        // What the view shows: red to the left of the middle, black to the right.
+        let mut rgba = Vec::new();
+        for _ in 0..256 {
+            for x in 0..256 {
+                rgba.extend_from_slice(if x < 128 { &[255, 0, 0, 255] } else { &[0, 0, 0, 255] });
+            }
+        }
+        let picture = crate::brush_texture::upload(&device, &queue, "edge", &crate::mesh::Image { width: 256, height: 256, rgba });
+        let n = size();
+        let at = |u: f32| (n as f32 * u) as u32;
+        let pixels = texset::PaintPixels::new(&device, n);
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.set_source(Some(&picture));
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        let blur = Paint { source: Some([0.0, 0.0]), blur: Some(12.0), channels: [true, false, false, false], ..paint() };
+        brush.paint(&device, &queue, &mesh, &view, &blur, &[whole_view()]);
+        let on_edge = read_texel(&device, &queue, &pixels.color, at(0.5), at(0.5), 4);
+        let far_red = read_texel(&device, &queue, &pixels.color, at(0.15), at(0.5), 4);
+        let far_black = read_texel(&device, &queue, &pixels.color, at(0.85), at(0.5), 4);
+        assert!(on_edge[0] > 80 && on_edge[0] < 190, "the edge is half way, got {on_edge:?}");
+        assert!(far_red[0] > 240, "well inside the red nothing changes, got {far_red:?}");
+        assert!(far_black[0] < 15, "nor does the black, got {far_black:?}");
     }
 
     #[test]
