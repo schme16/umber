@@ -59,17 +59,20 @@ const ANISO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const PAINT_FORMATS: [wgpu::TextureFormat; 6] = [COLOR_FORMAT, MAT_FORMAT, COV_FORMAT, EXTRA_FORMAT, EFFECTS_FORMAT, ANISO_FORMAT];
 
 /// The brush writes all of a paint layer's textures at once, which counts 44 bytes a pixel
-/// against WebGPU's default limit of 32, and compositing writes six storage textures a pass
-/// against its default of four. Desktop GPUs allow far more; ask for what the adapter has.
+/// against WebGPU's default limit of 32, compositing writes six storage textures a pass
+/// against its default of four, and a layer blend under a warp reads 18 textures against its
+/// default of 16. Desktop GPUs allow far more; ask for what the adapter has.
 pub fn raise_limits(adapter: &wgpu::Adapter, limits: &mut wgpu::Limits) {
     let has = adapter.limits();
-    if has.max_color_attachment_bytes_per_sample < 44 || has.max_storage_textures_per_shader_stage < 6 {
+    if has.max_color_attachment_bytes_per_sample < 44 || has.max_storage_textures_per_shader_stage < 6 || has.max_sampled_textures_per_shader_stage < 18 {
         log::warn!(
-            "this GPU allows {} bytes of colour targets a pixel and {} storage textures a pass; painting needs 44 and 6",
+            "this GPU allows {} bytes of colour targets a pixel, {} storage textures and {} textures read a pass; painting needs 44, 6 and 18",
             has.max_color_attachment_bytes_per_sample,
-            has.max_storage_textures_per_shader_stage
+            has.max_storage_textures_per_shader_stage,
+            has.max_sampled_textures_per_shader_stage
         );
     }
+    limits.max_sampled_textures_per_shader_stage = limits.max_sampled_textures_per_shader_stage.max(has.max_sampled_textures_per_shader_stage);
     limits.max_color_attachment_bytes_per_sample = limits.max_color_attachment_bytes_per_sample.max(has.max_color_attachment_bytes_per_sample);
     limits.max_storage_textures_per_shader_stage = limits.max_storage_textures_per_shader_stage.max(has.max_storage_textures_per_shader_stage);
     // Reading a whole 8K material map back takes a 512 MB buffer; WebGPU's default allows 256.
@@ -230,6 +233,9 @@ pub struct Filter {
     pub seed: u32,
     /// Warp along the slopes of the height under it, rather than by a noise.
     pub by_height: bool,
+    /// Warp: push the masks about with the paint. Off, each layer's paint moves and its mask
+    /// stays, so a worn edge stays where the edge is and only what's painted wobbles.
+    pub masks_too: bool,
     /// Levels: shadows, highlights, midtones (as 1/gamma: above 1 lifts them).
     pub levels: [f32; 3],
     /// Hue (turns, -0.5..0.5), saturation (0 grey, 1 as it was, 2 twice), brightness (added).
@@ -238,7 +244,7 @@ pub struct Filter {
 
 impl Default for Filter {
     fn default() -> Self {
-        Filter { kind: FilterKind::Blur, channels: Channels::ALL, radius: 8.0, amount: 1.0, scale: 8.0, seed: 1, by_height: false, levels: [0.0, 1.0, 1.0], hsv: [0.0, 1.0, 0.0] }
+        Filter { kind: FilterKind::Blur, channels: Channels::ALL, radius: 8.0, amount: 1.0, scale: 8.0, seed: 1, by_height: false, masks_too: false, levels: [0.0, 1.0, 1.0], hsv: [0.0, 1.0, 0.0] }
     }
 }
 
@@ -251,6 +257,11 @@ impl Filter {
             FilterKind::HueSaturation => Filter { kind, channels: Channels { colour: true, rough: false, metal: false, height: false }, ..Default::default() },
             _ => Filter { kind, ..Default::default() },
         }
+    }
+
+    /// A warp that moves each layer's paint under it and leaves the masks where they are.
+    pub fn moves_paint(&self) -> bool {
+        self.kind == FilterKind::Warp && !self.masks_too
     }
 
     /// How far from a texel it reads the stack under it, in texels of a set `texel_scale` times
@@ -1131,7 +1142,16 @@ struct LayerParams {
     group: u32,
     /// 1: the layer has alpha, effects and anisotropy textures; 2: the stack keeps them.
     extras: u32,
-    _pad: u32,
+    /// A warp over it that moves paint, not masks: 0 none, 1 by noise, 2 along the height.
+    warp: u32,
+    /// Its amount (texels), noise blobs across, opacity, unused.
+    warp_push: [f32; 4],
+    /// Which channels it moves.
+    warp_channels: [f32; 4],
+    warp_seed: u32,
+    warp_mask_invert: u32,
+    warp_folder_mask_invert: u32,
+    _pad3: u32,
 }
 
 /// A filter step's settings (see `shaders/filter.wgsl`).
@@ -1246,7 +1266,7 @@ impl Compositor {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/warp.wgsl"), include_str!("shaders/composite.wgsl")).into()),
         });
         let pipeline = |module: &wgpu::ShaderModule, entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1261,7 +1281,7 @@ impl Compositor {
         let blend = pipeline(&module, "blend_layer");
         let filter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("filter"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/filter.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/warp.wgsl"), include_str!("shaders/filter.wgsl")).into()),
         });
         let filter_across = pipeline(&filter_module, "blur_across");
         let filter_apply = pipeline(&filter_module, "apply");
@@ -1887,6 +1907,48 @@ impl Compositor {
             }
         }
 
+        // A warp that moves paint, not masks, works through the layers under it in its folder
+        // (or the stack): each reads its own paint from where the warp pushes, and its mask
+        // where it is. The lowest such warp in each does; any others over it warp all of it.
+        let mut region = vec![0usize; steps.len()];
+        let mut regions = 1;
+        for (i, st) in steps.iter().enumerate() {
+            region[i] = match st {
+                Step::Clear(true) => {
+                    regions += 1;
+                    regions - 1
+                }
+                Step::Layer(_, _, true) => region[i - 1],
+                _ => 0,
+            };
+        }
+        let mut lowest_warp: Vec<Option<usize>> = vec![None; regions];
+        for (i, st) in steps.iter().enumerate() {
+            if let Step::Layer(l, ..) = st
+                && l.filter_settings().is_some_and(|f| f.moves_paint())
+                && lowest_warp[region[i]].is_none()
+            {
+                lowest_warp[region[i]] = Some(i);
+            }
+        }
+        let warp_over: Vec<Option<usize>> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let w = lowest_warp[region[i]].filter(|&w| i < w)?;
+                let paint = match st {
+                    Step::Layer(l, ..) => l.filter_settings().is_none() && !matches!(l.kind, LayerKind::Fill(_)),
+                    Step::Folder(_) => true,
+                    Step::Clear(_) => false,
+                };
+                paint.then_some(w)
+            })
+            .collect();
+        let warp_of = |w: usize| match steps[w] {
+            Step::Layer(l, f, _) => (l, f, l.filter_settings().expect("a warp")),
+            _ => unreachable!("warps are layers"),
+        };
+
         // Which layer the top step blends, when it goes straight onto the stack (on its own or
         // through a pass-through folder, whose opacity and mask are part of the stack).
         let top_layer = match steps.last() {
@@ -1926,10 +1988,14 @@ impl Compositor {
         // last worked on, so the steps under it work that much further out again: each step its
         // own ring of tiles round the stroke, widest at the bottom. Blending only the top keeps
         // the stack under it whole, so the tiles round the stroke are enough.
+        // A folder under a warp that moves paint reads what it built from where the warp pushes,
+        // so the folder's layers work that much further out too.
         let reach: Vec<u32> = steps
             .iter()
-            .map(|st| match st {
+            .enumerate()
+            .map(|(i, st)| match st {
                 Step::Layer(l, ..) if !only_top => l.filter_settings().map_or(0, |f| f.reach(texel_scale).ceil() as u32),
+                Step::Folder(_) if !only_top => warp_over[i].map_or(0, |w| warp_of(w).2.reach(texel_scale).ceil() as u32),
                 _ => 0,
             })
             .collect();
@@ -1969,7 +2035,7 @@ impl Compositor {
         };
         let (list, args) = list_for(ring);
         let stack_bit = if stack_extras { 2 } else { 0 };
-        let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool| {
+        let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool, warp: Option<usize>| {
             let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
             let mut p = LayerParams {
                 extras: stack_bit | has as u32,
@@ -1983,6 +2049,15 @@ impl Compositor {
                 levels: [layer.adjust.shadows, layer.adjust.highlights.max(layer.adjust.shadows + 0.01), layer.adjust.midtones, 0.0],
                 ..Default::default()
             };
+            if let Some(w) = warp {
+                let (wl, wf, f) = warp_of(w);
+                p.warp = if f.by_height { 2 } else { 1 };
+                p.warp_push = [f.amount * texel_scale, f.scale, (wl.opacity * wf.map_or(1.0, |x| x.opacity)).clamp(0.0, 1.0), 0.0];
+                p.warp_channels = f.channels.as_vec4();
+                p.warp_seed = f.seed;
+                p.warp_mask_invert = wl.mask_invert as u32;
+                p.warp_folder_mask_invert = wf.is_some_and(|x| x.mask_invert) as u32;
+            }
             if let LayerKind::Fill(f) = &layer.kind {
                 p.kind = 2;
                 // Alpha is how much glow the fill lays down: none, so glow under it shows.
@@ -2012,15 +2087,19 @@ impl Compositor {
         // Each step's settings: a layer's blend, or a filter's.
         let params: Vec<Vec<u8>> = steps
             .iter()
-            .map(|st| match st {
+            .enumerate()
+            .map(|(i, st)| match st {
                 Step::Clear(group) => bytemuck::bytes_of(&LayerParams { group: *group as u32, extras: stack_bit, ..Default::default() }).to_vec(),
                 Step::Layer(l, f, group) => match l.filter_settings() {
+                    // A warp that moves the paint under it has done its work there: it passes
+                    // the stack on as it is.
+                    Some(filter) if lowest_warp.contains(&Some(i)) => bytemuck::bytes_of(&FilterParams { opacity: 0.0, ..filter_params(l, filter, *f, *group) }).to_vec(),
                     Some(filter) => bytemuck::bytes_of(&filter_params(l, filter, *f, *group)).to_vec(),
-                    None => bytemuck::bytes_of(&layer_params(l, *f, *group)).to_vec(),
+                    None => bytemuck::bytes_of(&layer_params(l, *f, *group, warp_over[i])).to_vec(),
                 },
                 // The folder built, laid on like one layer, with the folder's own colour
                 // adjustments over all of it (and its alpha, effects and anisotropy, if kept).
-                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false) }).to_vec(),
+                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false, warp_over[i]) }).to_vec(),
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -2196,6 +2275,11 @@ impl Compositor {
                 groups.push((Pass::Filter(across.map(|a| (a, below_args)), apply), args));
                 continue;
             }
+            // The masks of a warp over it that moves paint, which scale its push.
+            let (warp_mask, warp_folder_mask) = warp_over[i].map_or((&self.white, &self.white), |w| {
+                let (wl, wf, _) = warp_of(w);
+                (wl.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), wf.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white))
+            });
             groups.push((Pass::Blend(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blend layer"),
                 layout: &layout,
@@ -2228,6 +2312,10 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 30, resource: view(aniso) },
                     wgpu::BindGroupEntry { binding: 31, resource: view(src.4) },
                     wgpu::BindGroupEntry { binding: 32, resource: view(dst.4) },
+                    wgpu::BindGroupEntry { binding: 13, resource: view(padding) },
+                    wgpu::BindGroupEntry { binding: 35, resource: view(warp_mask) },
+                    wgpu::BindGroupEntry { binding: 36, resource: view(warp_folder_mask) },
+                    wgpu::BindGroupEntry { binding: 37, resource: view(islands) },
                     wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                 ],
             })), args));
@@ -3194,6 +3282,39 @@ pub(crate) mod tests {
         let column = |x| (0..2048).map(|y| read_texel(&device, &queue, set.output_textures()[0], x, y, 4)[0]).collect::<Vec<u8>>();
         assert!(column(1023 - 8).iter().all(|&r| r == 255), "the red island keeps its red");
         assert!(column(1024 + 8).iter().all(|&r| r == 0), "the black island keeps its black");
+    }
+
+    #[test]
+    fn warp_moves_paint_and_leaves_masks_be() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 2048;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        // Blue and green stripes across the texture, shown only on the left half by a mask,
+        // over white.
+        let mut paint = Layer::paint(&device, "stripes", n);
+        let px: Vec<u8> = (0..n * n).flat_map(|i| if (i / n) % 64 < 32 { [0, 0, 255, 255] } else { [0, 255, 0, 255] }).collect();
+        write_full(&queue, &paint.pixels.as_ref().unwrap().color, &px, 4);
+        let half: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 { 255 } else { 0 }).collect();
+        paint.mask = Some(Rc::new(Mask::upload_grey(&device, &queue, n, &half)));
+        let mut warp = Filter::new(FilterKind::Warp);
+        warp.amount = 32.0;
+        set.layers = vec![Layer::fill("white", fill(Color32::WHITE)), paint, Layer::filter(warp)];
+        comp.update(&device, &queue, &mut set);
+        let column = |set: &TextureSet, x| (0..n).map(|y| read_texel(&device, &queue, set.output_textures()[0], x, y, 4)).collect::<Vec<_>>();
+        let white = |t: &Vec<u8>| t[0] > 200 && t[1] > 200 && t[2] > 200;
+        assert!(column(&set, n / 2 + 4).iter().all(white), "right of the mask's edge stays white");
+        assert!(!column(&set, n / 2 - 4).iter().any(white), "left of it stays painted");
+        let stripes = column(&set, 600);
+        let moved = (0..n as usize).filter(|&y| (stripes[y][2] > 128) != ((y as u32 / 32) % 2 == 0)).count();
+        assert!(moved > 100, "the stripes wobble: {moved} texels moved");
+
+        if let LayerKind::Filter(f) = &mut set.layers[2].kind {
+            f.masks_too = true;
+        }
+        comp.update(&device, &queue, &mut set);
+        let right = column(&set, n / 2 + 4);
+        assert!(right.iter().any(|t| !white(t)), "with the masks too, the edge wobbles");
     }
 
     /// The practice barrel's rims are thin islands of their own: a strong warp over a blue body

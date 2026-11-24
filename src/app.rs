@@ -14375,6 +14375,18 @@ fn filter_settings(ui: &mut egui::Ui, f: &mut texset::Filter, w: f32) {
             if !f.by_height {
                 labelled_slider(ui, "Size", &mut f.scale, 8.0, 1.0..=64.0, w, |v| format!("{v:.0}")).on_hover_text("How many blobs across the texture: more makes a finer wobble");
             }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut paint = !f.masks_too;
+                if widgets::chip(ui, "Paint only", &mut paint).on_hover_text("Each layer's paint moves and its mask stays, so worn edges and grime stay where they are").clicked() {
+                    f.masks_too = false;
+                }
+                let mut all = f.masks_too;
+                if widgets::chip(ui, "Masks too", &mut all).on_hover_text("Everything under it moves, masks and all").clicked() {
+                    f.masks_too = true;
+                }
+            });
         }
     }
 }

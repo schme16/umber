@@ -24,7 +24,16 @@ struct LayerParams {
     // Bit 2: some layer in the stack has, so the stack keeps them; otherwise the textures for
     // them are 1x1 stand-ins, never read or written.
     extras: u32,
-    _pad2: u32,
+    // A Warp filter over the layer that moves paint and leaves masks be: 0 none, 1 by noise,
+    // 2 along the height of the stack so far. The layer's paint is read from where it pushes;
+    // its mask stays where it is.
+    warp: u32,
+    warp_push: vec4<f32>,      // amount (texels), noise blobs across, the filter's opacity, unused
+    warp_channels: vec4<f32>,  // colour, rough, metal, height moved (0 or 1)
+    warp_seed: u32,
+    warp_mask_invert: u32,
+    warp_folder_mask_invert: u32,
+    _pad3: u32,
 };
 
 fn layer_extras() -> bool {
@@ -84,6 +93,110 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(30) var layer_aniso: texture_2d<f32>;
 @group(0) @binding(31) var src_aniso: texture_2d<f32>;
 @group(0) @binding(32) var dst_aniso: texture_storage_2d<rgba8unorm, write>;
+// The warp's own mask and its folder's (1x1 white without), and which UV island covers each
+// texel (1x1 without), so a pushed read keeps to its island.
+@group(0) @binding(35) var warp_mask: texture_2d<f32>;
+@group(0) @binding(36) var warp_folder_mask: texture_2d<f32>;
+@group(0) @binding(37) var islands: texture_2d<u32>;
+
+fn island(q: vec2<i32>, dims: vec2<i32>) -> u32 {
+    if (any(vec2<i32>(textureDimensions(islands)) != dims)) {
+        return 0u;
+    }
+    return textureLoad(islands, q, 0).r;
+}
+
+// A texel of the layer being laid on: colour (coverage in alpha), material (glow in w),
+// coverage of rough, metal, height and glow, and its alpha, effects and anisotropy.
+struct Lpx {
+    col: vec4<f32>,
+    mat: vec4<f32>,
+    cov: vec4<f32>,
+    x: vec4<f32>,
+    fx: vec4<f32>,
+    an: vec4<f32>,
+};
+
+fn load_layer(q: vec2<i32>) -> Lpx {
+    var l: Lpx;
+    l.col = textureLoad(layer_color, q, 0);
+    l.mat = textureLoad(layer_mat, q, 0);
+    l.cov = textureLoad(layer_cov, q, 0);
+    l.x = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    l.fx = vec4<f32>(0.0);
+    l.an = vec4<f32>(0.0, 0.5, 0.5, 0.0);
+    if (layer_extras()) {
+        l.x = textureLoad(layer_extra, q, 0);
+        l.fx = textureLoad(layer_effects, q, 0);
+        l.an = textureLoad(layer_aniso, q, 0);
+    }
+    return l;
+}
+
+// The layer between texels, from the four round the point that are on island `own`.
+fn layer_between(at: vec2<f32>, dims: vec2<i32>, own: u32) -> Lpx {
+    let x = at - vec2<f32>(0.5);
+    let i = vec2<i32>(floor(x));
+    let f = fract(x);
+    var s: Lpx;
+    var total = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1u);
+        let q = padded(i + o, dims);
+        if (island(q, dims) != own) {
+            continue;
+        }
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let t = load_layer(q);
+        s.col += w * t.col;
+        s.mat += w * t.mat;
+        s.cov += w * t.cov;
+        s.x += w * t.x;
+        s.fx += w * t.fx;
+        s.an += w * t.an;
+        total += w;
+    }
+    if (total <= 0.0) {
+        return load_layer(padded(vec2<i32>(floor(at)), dims));
+    }
+    s.col /= total;
+    s.mat /= total;
+    s.cov /= total;
+    s.x /= total;
+    s.fx /= total;
+    s.an /= total;
+    return s;
+}
+
+// How far the warp over this layer pushes where its paint is read, in texels.
+fn paint_push(c: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
+    let ud = vec2<u32>(dims);
+    let wd = textureDimensions(warp_mask);
+    var m = textureLoad(warp_mask, vec2<i32>(vec2<u32>(c) * wd / ud), 0).r;
+    if (p.warp_mask_invert != 0u) {
+        m = 1.0 - m;
+    }
+    let fd = textureDimensions(warp_folder_mask);
+    var fm = textureLoad(warp_folder_mask, vec2<i32>(vec2<u32>(c) * fd / ud), 0).r;
+    if (p.warp_folder_mask_invert != 0u) {
+        fm = 1.0 - fm;
+    }
+    let t = clamp(p.warp_push.z * m * fm, 0.0, 1.0);
+    if (t <= 0.0) {
+        return vec2<f32>(0.0);
+    }
+    var push: vec2<f32>;
+    if (p.warp == 2u) {
+        // Downhill along the height of the stack so far, as the filter does with what's under it.
+        let e = max(i32(round(f32(dims.x) / 1024.0)), 1);
+        let hx = textureLoad(src_mat, padded(c + vec2<i32>(e, 0), dims), 0).z - textureLoad(src_mat, padded(c - vec2<i32>(e, 0), dims), 0).z;
+        let hy = textureLoad(src_mat, padded(c + vec2<i32>(0, e), dims), 0).z - textureLoad(src_mat, padded(c - vec2<i32>(0, e), dims), 0).z;
+        push = clamp(vec2<f32>(hx, hy) * 5.0, vec2<f32>(-1.0), vec2<f32>(1.0));
+    } else {
+        push = warp_by_noise(c, dims, p.warp_push.y, p.warp_seed);
+    }
+    return keep_to_island(c, push * p.warp_push.x * t, dims);
+}
 
 fn blend(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     switch mode {
@@ -163,18 +276,38 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     var le = vec4<f32>(0.0);
     var lan = vec4<f32>(0.0, 0.5, 0.5, 0.0);
     if (p.kind == 1u) {
-        if (layer_extras()) {
-            lan = textureLoad(layer_aniso, c, 0);
-            le = textureLoad(layer_effects, c, 0);
-            let lx = textureLoad(layer_extra, c, 0);
-            sx = lx.r;
-            xcov = lx.g;
-            sk = lx.b;
-            kcov = lx.a;
+        var l = load_layer(c);
+        if (p.warp != 0u) {
+            let di = vec2<i32>(dims);
+            let push = paint_push(c, di);
+            if (any(push != vec2<f32>(0.0))) {
+                // Each channel moved comes from where the warp looks; alpha, glow, effects and
+                // anisotropy go with the colour.
+                let w = layer_between(vec2<f32>(c) + vec2<f32>(0.5) + push, di, island(padded(c, di), di));
+                let ch = p.warp_channels > vec4<f32>(0.0);
+                if (ch.x) {
+                    l.col = w.col;
+                    l.mat.w = w.mat.w;
+                    l.cov.w = w.cov.w;
+                    l.x = w.x;
+                    l.fx = w.fx;
+                    l.an = w.an;
+                }
+                l.mat = vec4<f32>(select(l.mat.xyz, w.mat.xyz, ch.yzw), l.mat.w);
+                l.cov = vec4<f32>(select(l.cov.xyz, w.cov.xyz, ch.yzw), l.cov.w);
+            }
         }
-        let lc = textureLoad(layer_color, c, 0);
-        let lm = textureLoad(layer_mat, c, 0);
-        let lv = textureLoad(layer_cov, c, 0);
+        if (layer_extras()) {
+            lan = l.an;
+            le = l.fx;
+            sx = l.x.r;
+            xcov = l.x.g;
+            sk = l.x.b;
+            kcov = l.x.a;
+        }
+        let lc = l.col;
+        let lm = l.mat;
+        let lv = l.cov;
         sc = lc.rgb;
         sm = lm.xyz;
         cov = vec4<f32>(lc.a, lv.xyz);
