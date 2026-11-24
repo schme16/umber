@@ -33,6 +33,7 @@ mod practice;
 mod project;
 mod psd;
 mod psd_stack;
+mod render_out;
 mod renderer;
 mod selection;
 mod smart;

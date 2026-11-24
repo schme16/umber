@@ -23,6 +23,8 @@ pub enum Cmd {
     ExportPsd(crate::psd_stack::Map),
     /// Layers from a Photoshop file, onto the selected material's one map.
     ImportPsd(crate::psd_stack::Map),
+    SaveImage,
+    SaveVideo,
     Bake,
     BakeHighPoly,
     Quit,
@@ -329,6 +331,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::ImportPsd(PM::Rough), "Import layers from PSD: Roughness…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load roughness map material set edit another program", "Add the layers of a Photoshop file to the selected material's roughness (how rough or glossy it is, as grey), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
     c(Cmd::ImportPsd(PM::Metal), "Import layers from PSD: Metal…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load metal map material set edit another program", "Add the layers of a Photoshop file to the selected material's metal (how metal it is, as grey), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
     c(Cmd::ImportPsd(PM::Height), "Import layers from PSD: Height…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load height map material set edit another program", "Add the layers of a Photoshop file to the selected material's height (how high it stands, as grey), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
+    c(Cmd::SaveImage, "Save image…", G::File, &[], "render picture png screenshot portfolio transparent background clear size 4k print review share", "Save the 3D view as a picture at any size, without the panels, with a clear, flat or environment background"),
+    c(Cmd::SaveVideo, "Save turntable video…", G::File, &[], "render spin video mp4 gif movie animation portfolio review share loop ffmpeg", "Save one full turn round the model as an MP4 or a GIF, at the length and size you choose"),
     c(Cmd::ExportGraphShader, "Export material graph as Godot shader…", G::File, &[], "gdshader shader godot material graph nodes uniforms", "Write the material graph as a Godot shader and material, its colours and levels as settings to change in Godot"),
     c(Cmd::SaveMaterial, "Save material to library…", G::File, &[], "my own custom keep reuse preset shelf graph material library", "Keep the material graph on the Materials shelf under a name, in every project"),
     c(Cmd::ImportMaterial, "Import material…", G::File, &[], "umbermat share shared friend download add load material library material maker ptex texture set maps substance", "Add a material to your materials, for every project: a shared .umbermat, a Material Maker .ptex (Material Maker draws it), or any texture set's maps. Dropping one on Umber does the same"),
@@ -780,7 +784,7 @@ mod tests {
         ("orbit around the center", Cmd::TurnAbout(Pivot::Centre)),
         ("rotate around pivot", Cmd::TurnAbout(Pivot::Cursor)),
         ("trackball", Cmd::Turning(Turning::Free)),
-        ("turntable", Cmd::Turning(Turning::Turntable)),
+        ("turntable keeps up up", Cmd::Turning(Turning::Turntable)),
         ("camera options", Cmd::CameraSettings),
         ("stop the model spinning", Cmd::SpinOnFlick),
         ("rubber", Cmd::Tool(Tool::Eraser)),
@@ -967,6 +971,14 @@ mod tests {
         ("import psd", Cmd::ImportPsd(PM::Colour)),
         ("quit", Cmd::Quit),
         ("exit", Cmd::Quit),
+        ("save image", Cmd::SaveImage),
+        ("render a picture", Cmd::SaveImage),
+        ("transparent png", Cmd::SaveImage),
+        ("screenshot", Cmd::SaveImage),
+        ("turntable video", Cmd::SaveVideo),
+        ("turntable gif", Cmd::SaveVideo),
+        ("render a movie", Cmd::SaveVideo),
+        ("mp4", Cmd::SaveVideo),
     ];
 
     #[test]

@@ -37,6 +37,7 @@ Linux only for now. You need a Vulkan driver.
 | Swap colours | | X |
 | Undo, redo | | Ctrl+Z, Ctrl+Shift+Z |
 | Texture maps for Unity, Unreal or anything | **Export maps…** in the Export workspace: packed for Godot, Unity URP or HDRP, Unreal, or as separate maps; PNG, TGA or EXR; file names from a template | |
+| A picture or a turntable video for a portfolio or a review | **Save image…** and **Save turntable video…** in the palette: the 3D view drawn at the size you pick, without the panels, on a transparent, flat colour or environment background; the video is one full turn as an MP4 (needs ffmpeg) or a GIF | Ctrl+K |
 | Paint on the texture laid flat | **Flat** on the view bar: the brush, eraser, fill and the Select tool work on the texture; right-drag slides it, scrolling zooms | Tab |
 | Blur | The **Blur** tool softens what's under the brush, so a hard edge or a rough patch melts into its neighbours; **Soften** in the brush bar sets how far. It works on paint, not masks | R |
 | Gradient | The **Gradient** tool: drag across the model or the flat texture to lay your front colour fading into the back one, in a **Band** or in **Rings**, or out to nothing with **Fade out**. It paints the layer you're on, stays inside a selection, and lifting the pen keeps it as one undo step | H |

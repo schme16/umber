@@ -43,6 +43,16 @@ Texture maps on their own (Export maps) take `UMBER_MAPS_DIR` the same way:
 UMBER_MAPS_DIR=$PWD/target/maps-test scripts/capture.sh scripts/captures/maps-export.sh
 ```
 
+Save image and Save turntable video ask for a file, so `UMBER_RENDER_DIR` presets the folder (the
+files are named after the model) and `UMBER_RENDER_SIZE=WxH` the size, since the dialog's number
+boxes are fiddly to drive. The dialog is clicked through at 1600x1000; check what came out with
+`file` and `ffprobe`:
+
+```bash
+UMBER_RENDER_DIR=$PWD/target/render-test UMBER_RENDER_SIZE=1280x720 scripts/capture.sh scripts/captures/render-out.sh
+UMBER_ENV_FILE=$PWD/assets/environments/studio.hdr UMBER_RENDER_DIR=$PWD/target/render-test UMBER_RENDER_SIZE=640x480 scripts/capture.sh scripts/captures/render-out-env.sh
+```
+
 An HDR panorama for lighting (Load HDRI) is preset with `UMBER_ENV_FILE`:
 
 ```bash
