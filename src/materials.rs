@@ -247,11 +247,11 @@ impl<'de> serde::Deserialize<'de> for Starter {
 }
 
 /// A surface's colour (sRGB), roughness and metalness.
-#[derive(Clone, Copy)]
-struct Look {
-    colour: [f32; 3],
-    rough: f32,
-    metal: f32,
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Look {
+    pub colour: [f32; 3],
+    pub rough: f32,
+    pub metal: f32,
 }
 
 const fn look(colour: [f32; 3], rough: f32, metal: f32) -> Look {
@@ -263,38 +263,38 @@ const BARE_STEEL: Look = look([0.58, 0.58, 0.6], 0.3, 1.0);
 const LICHEN: Look = look([0.6, 0.62, 0.47], 0.92, 0.0);
 const SOIL: Look = look([0.29, 0.23, 0.17], 0.95, 0.0);
 
-/// How a material ages and wears.
-#[derive(Clone, Copy)]
-struct Weathering {
+/// How a material ages and wears: the rules a Weather node in a graph carries.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Weathering {
     /// With age, all over: this colour multiplied in, unevenly, and this much rougher.
-    tone: [f32; 3],
-    dull: f32,
+    pub tone: [f32; 3],
+    pub dull: f32,
     /// Bleached towards a pale, chalky grey, as sun does to paint, plastic, cloth and timber.
-    fade: f32,
+    pub fade: f32,
     /// A film that creeps out of the low spots in patches: tarnish, patina, rust, lichen, a
     /// dried or dirtied top.
-    film: Option<Look>,
+    pub film: Option<Look>,
     /// How far the film gets at full age, 0..1, and how big its patches are (across the picture).
-    reach: f32,
-    patches: i32,
+    pub reach: f32,
+    pub patches: i32,
     /// Dirt settling in the cracks and running down in streaks.
-    grime: f32,
+    pub grime: f32,
     /// A coat that wears through to this at its edges, chips and scratches.
-    under: Option<Look>,
+    pub under: Option<Look>,
     /// What's under the coat rusts where it shows, with age.
-    under_rusts: bool,
+    pub under_rusts: bool,
     /// What a scuff or scratch shows when there's no coat: fresh wood, broken stone. `None`:
     /// metal brightens, anything else goes a little paler.
-    scuff: Option<Look>,
+    pub scuff: Option<Look>,
     /// High spots rubbed smooth and bright (and clean of the film).
-    polish: f32,
+    pub polish: f32,
     /// Chips knocked out, this many cells across (0: none).
-    chips: i32,
+    pub chips: i32,
     /// Trodden or worn flat.
-    flatten: f32,
+    pub flatten: f32,
 }
 
-const AGES: Weathering = Weathering {
+pub const AGES: Weathering = Weathering {
     tone: [1.0; 3],
     dull: 0.1,
     fade: 0.0,
@@ -311,7 +311,7 @@ const AGES: Weathering = Weathering {
 };
 
 /// What each material turns into with age, and what wear shows.
-fn weathering(m: Material) -> Weathering {
+pub fn weathering(m: Material) -> Weathering {
     match m {
         Material::Steel => Weathering { tone: [0.9, 0.88, 0.86], dull: 0.15, film: Some(RUST), reach: 0.8, polish: 0.7, ..AGES },
         Material::BrushedSteel => Weathering { tone: [0.94, 0.92, 0.9], film: Some(look([0.52, 0.35, 0.2], 0.6, 0.3)), reach: 0.6, patches: 6, polish: 0.5, ..AGES },
@@ -530,7 +530,7 @@ fn weather_noise(m: Material, n: u32) -> std::sync::Arc<Vec<WeatherNoise>> {
         return f.clone();
     }
     let w = weathering(m);
-    let seed = m as u32 * 6151 + 101;
+    let seed = weather_seed(m);
     let mut f = vec![WeatherNoise::default(); (n * n) as usize];
     by_rows(&mut f, n, |f, x, y| *f = weather_noise_at(&w, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32), seed));
     let f = Arc::new(f);
@@ -633,8 +633,18 @@ fn weather(w: &Weathering, t: &mut Texel, nz: &WeatherNoise, soft: f32, age: f32
 
 /// Heights averaged over about 1% of the picture (a box, twice each way, wrapping).
 fn soften(t: &[Texel], n: u32) -> Vec<f32> {
+    let heights: Vec<f32> = t.iter().map(|t| t.height).collect();
+    soften_heights(&heights, n, (n / 96).max(2) as usize)
+}
+
+/// How wide, in texels, a Soften of `radius` (a fraction of the picture) averages at size `n`.
+pub(crate) fn soften_reach(radius: f32, n: u32) -> usize {
+    ((radius.clamp(0.0, 0.2) * n as f32) as usize).max(2)
+}
+
+/// `heights` (`n` across) averaged by a box `2r + 1` wide, twice each way, wrapping.
+pub(crate) fn soften_heights(heights: &[f32], n: u32, r: usize) -> Vec<f32> {
     let n = n as usize;
-    let r = (n / 96).max(2);
     let w = (2 * r + 1) as f32;
     // One pass along rows of `src`, written transposed, so two passes cover both ways. A band
     // of rows per core, each writing its own band of columns, stitched together after.
@@ -651,10 +661,10 @@ fn soften(t: &[Texel], n: u32) -> Vec<f32> {
                         let mut part = vec![0.0; rows * n];
                         for (j, y) in (y0..y0 + rows).enumerate() {
                             let row = &src[y * n..(y + 1) * n];
-                            let mut sum: f32 = (0..=2 * r).map(|k| row[(k + n - r) % n]).sum();
+                            let mut sum: f32 = (0..=2 * r).map(|k| row[(k + n * 8 - r) % n]).sum();
                             for x in 0..n {
                                 part[x * rows + j] = sum / w;
-                                sum += row[(x + r + 1) % n] - row[(x + n - r) % n];
+                                sum += row[(x + r + 1) % n] - row[(x + n * 8 - r) % n];
                             }
                         }
                         (y0, part)
@@ -672,8 +682,7 @@ fn soften(t: &[Texel], n: u32) -> Vec<f32> {
         }
         out
     };
-    let heights: Vec<f32> = t.iter().map(|t| t.height).collect();
-    pass(&pass(&pass(&pass(&heights))))
+    pass(&pass(&pass(&pass(heights))))
 }
 
 /// One texel: sRGB colour, height (0.5 flat), roughness, metalness.
@@ -1280,32 +1289,57 @@ fn texel(m: Material, p: Vec2) -> Texel {
 /// roughness grain at a scale of its own, a tint of micro-occlusion in the cracks (from the
 /// height against its own blur), and albedo kept in the range real surfaces have.
 fn finish(m: Material, t: &mut [Texel], n: u32) {
-    let seed = m as u32 * 7919 + 17;
+    let seed = finish_seed(m);
     let at = |x: u32, y: u32| Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
     // What's below the height around it is a crack or a gap, and light reaches it less.
     let soft = soften(t, n);
-    by_rows(t, n, |texel, x, y| {
-        {
-            let i = (y * n + x) as usize;
-            let p = at(x, y);
-            let metal = texel.metal > 0.5;
-            // Broad drift: a few blotches across the picture.
-            let drift = noise(p, 3, 3, seed) - 0.5;
-            let drift_rough = noise(p, 4, 3, seed + 3) - 0.5;
-            let tone = 1.0 + drift * if metal { 0.08 } else { 0.14 };
-            // Fine grain in roughness only, apart from the colour.
-            let grain = noise(p, 96, 2, seed + 5) - 0.5;
-            texel.rough = (texel.rough + drift_rough * 0.1 + grain * 0.06).clamp(0.02, 1.0);
-            // Micro-occlusion: a tint, not a stain.
-            let cavity = ((soft[i] - texel.height) * 12.0).clamp(0.0, 1.0);
-            let occlusion = 1.0 - cavity * if metal { 0.18 } else { 0.32 };
-            texel.colour = texel.colour.map(|c| c * tone * occlusion);
-            if !metal {
-                // Real dielectrics don't go darker than about 30 sRGB or lighter than 240.
-                texel.colour = texel.colour.map(|c| c.clamp(0.12, 0.94));
-            }
-        }
-    });
+    by_rows(t, n, |texel, x, y| finish_texel(seed, texel, at(x, y), soft[(y * n + x) as usize]));
+}
+
+/// The seed a material's finish pass draws its drift and grain with.
+pub(crate) fn finish_seed(m: Material) -> u32 {
+    m as u32 * 7919 + 17
+}
+
+/// The seed a material's age and wear draw their noise with.
+pub(crate) fn weather_seed(m: Material) -> u32 {
+    m as u32 * 6151 + 101
+}
+
+/// The finish pass on one texel at `p`, `soft` being the height around it.
+fn finish_texel(seed: u32, texel: &mut Texel, p: Vec2, soft: f32) {
+    let metal = texel.metal > 0.5;
+    // Broad drift: a few blotches across the picture.
+    let drift = noise(p, 3, 3, seed) - 0.5;
+    let drift_rough = noise(p, 4, 3, seed + 3) - 0.5;
+    let tone = 1.0 + drift * if metal { 0.08 } else { 0.14 };
+    // Fine grain in roughness only, apart from the colour.
+    let grain = noise(p, 96, 2, seed + 5) - 0.5;
+    texel.rough = (texel.rough + drift_rough * 0.1 + grain * 0.06).clamp(0.02, 1.0);
+    // Micro-occlusion: a tint, not a stain.
+    let cavity = ((soft - texel.height) * 12.0).clamp(0.0, 1.0);
+    let occlusion = 1.0 - cavity * if metal { 0.18 } else { 0.32 };
+    texel.colour = texel.colour.map(|c| c * tone * occlusion);
+    if !metal {
+        // Real dielectrics don't go darker than about 30 sRGB or lighter than 240.
+        texel.colour = texel.colour.map(|c| c.clamp(0.12, 0.94));
+    }
+}
+
+/// A Finish node's sums on one texel: (colour, roughness, metal, height).
+pub(crate) fn finish_values(seed: u32, colour: [f32; 3], rough: f32, metal: f32, height: f32, p: Vec2, soft: f32) -> ([f32; 3], f32, f32, f32) {
+    let mut t = Texel { colour, height, rough, metal };
+    finish_texel(seed, &mut t, p, soft);
+    (t.colour, t.rough, t.metal, t.height)
+}
+
+/// A Weather node's sums on one texel: (colour, roughness, metal, height).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn weather_values(w: &Weathering, seed: u32, colour: [f32; 3], rough: f32, metal: f32, height: f32, p: Vec2, soft: f32, age: f32, wear: f32) -> ([f32; 3], f32, f32, f32) {
+    let mut t = Texel { colour, height, rough, metal };
+    let nz = weather_noise_at(w, p, seed);
+    weather(w, &mut t, &nz, soft, age.clamp(0.0, 1.0), wear.clamp(0.0, 1.0));
+    (t.colour, t.rough, t.metal, t.height)
 }
 
 /// A material at an age and wear, each in percent.
@@ -1490,6 +1524,34 @@ pub fn pixels(s: impl Into<Starter>) -> Pixels {
     }
     keep(s, &px);
     px
+}
+
+/// A material drawn straight at `n` across, not kept and not read from the disk: how the
+/// starters as graphs are held to account.
+#[cfg(test)]
+pub(crate) fn pixels_at(s: impl Into<Starter>, n: u32) -> Pixels {
+    let s = s.into();
+    let m = s.material;
+    let mut texels: Vec<Texel> = (0..n * n).map(|i| texel_at(m, i % n, i / n, n)).collect();
+    if !s.fresh() {
+        let soft = soften(&texels, n);
+        let w = weathering(m);
+        let seed = weather_seed(m);
+        let (age, wear) = (s.age.clamp(0.0, 1.0), s.wear.clamp(0.0, 1.0));
+        for (i, t) in texels.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % n, i as u32 / n);
+            let nz = weather_noise_at(&w, Vec2::new((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32), seed);
+            weather(&w, t, &nz, soft[i], age, wear);
+        }
+    }
+    finish(m, &mut texels, n);
+    let mut colour = Vec::new();
+    let mut surface = Vec::new();
+    for t in &texels {
+        colour.extend_from_slice(&[to8(t.colour[0]), to8(t.colour[1]), to8(t.colour[2]), 255]);
+        surface.extend_from_slice(&[to8(t.height), to8(t.rough), to8(t.metal), 255]);
+    }
+    maps(colour, surface, n)
 }
 
 #[cfg(test)]
