@@ -245,6 +245,18 @@ with the pen, see it lit, export to Godot.
   within 30 to 240 sRGB. Wood, Fabric (denim twill), Concrete, Marble, Slate, Rubber, Plaster
   and Dirt are redrawn with detail at several scales. `UMBER_PREVIEW_SHEET=out.png` renders
   every starter as a ball into one picture, to look them over.
+- **Starter materials as graphs.** Done 2026-11-24. All 38 starters are `.umbermat` graphs in
+  `assets/starters`, made of the graph's own nodes, so a starter and one of your own are the same
+  kind of thing: right-click a starter on the shelf (or press **Edit in graph** on a layer filled
+  with one), change how it's made, and save your own copy under Yours. Ten nodes came with it,
+  each in the Add node menu for everyone: Maths, Smoothstep, Sum, Lines, Cells, Waves, Twill,
+  Soften, Weather (age and wear by a material's rules) and Finish. Age and Wear are the settings
+  a Weather node carries, and a layer filled from any graph with one offers them as sliders.
+  Starters are drawn from their graphs on the GPU at 2048 (17 to 100 ms) and match the Rust
+  drawing to within a step or two; `src/starter_build` writes the files from code that follows
+  `materials::texel` line by line, and a test keeps them in step. The Rust drawing stays as the
+  reference (and the fallback when the GPU can't draw a graph). `UMBER_PREVIEW_SHEET` now draws
+  each starter twice, Rust then graph, side by side.
 - **Painting clear coat.** Done 2026-11-21. **Coat** beside Alpha in the brush bar, with a Coat
   amount: a smooth varnish over the surface (car paint, lacquered wood, wet plastic), in the
   alpha texture's spare channels, built through layers and folders. The view gives it its own

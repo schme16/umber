@@ -11544,8 +11544,13 @@ impl UmberApp {
             self.weathering = Some((self.active_set, i, st));
             self.poll_weathering();
         }
-        if graph_aged_new.is_some() {
-            self.graph_aged = graph_aged_new;
+        if let Some(g) = graph_aged_new {
+            // With the graph open on this layer, the open graph is what's laid, so the change goes there.
+            if self.graph_open && self.live_layer {
+                self.graph = g;
+            } else {
+                self.graph_aged = Some(g);
+            }
         }
         if let Some(g) = self.graph_aged.clone() {
             if self.relay_from(Source::Graph(g)) {
@@ -11560,6 +11565,16 @@ impl UmberApp {
                 self.live_layer = true;
             }
             Some(Source::Graph(g)) => {
+                // A layer filled with a starter becomes one filled from its graph, keeping its name.
+                if !matches!(self.placed_source(), Some(Source::Graph(_))) {
+                    let name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone());
+                    self.relay_from(Source::Graph(g.clone()));
+                    if let Some(set) = self.sets.get_mut(self.active_set)
+                        && let (Some(name), Some(layer)) = (name, set.layers.get_mut(set.selected))
+                    {
+                        layer.name = name;
+                    }
+                }
                 self.graph = g;
                 self.graph_open = true;
                 self.workspace = Workspace::Materials;
@@ -13127,8 +13142,10 @@ impl UmberApp {
                 }
                 ui.data_mut(|d| d.insert_temp(pan_id, pan));
                 let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0) + pan;
-                let outside = ui.clip_rect();
-                ui.set_clip_rect(canvas.intersect(outside));
+                // The nodes live in a ui of their own over the canvas, so a graph bigger than it
+                // doesn't make the panel bigger.
+                let mut nodes_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
+                nodes_ui.set_clip_rect(canvas.intersect(ui.clip_rect()));
                 // Socket positions as laid out this frame: (node, slot, is_output) -> point.
                 let mut sockets: Vec<((usize, usize, bool), Pos2, graph::Kind)> = Vec::new();
                 let hover = ui.input(|i| i.pointer.hover_pos());
@@ -13136,7 +13153,7 @@ impl UmberApp {
                     let at = Pos2::new(self.graph.nodes[i].at[0], self.graph.nodes[i].at[1]) + origin;
                     let w = 170.0;
                     let node = self.graph.nodes[i].node.clone();
-                    let body = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
+                    let body = nodes_ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
                         ui.set_width(w);
                         egui::Frame::new().fill(pal().panel).stroke(Stroke::new(1.0, if node == graph::Node::Output { pal().accent_soft_line } else { pal().panel_line })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(w - 20.0);
@@ -13383,7 +13400,6 @@ impl UmberApp {
                     });
                     let _ = body;
                 }
-                ui.set_clip_rect(outside);
                 // Sockets and wires.
                 let p = ui.painter_at(canvas);
                 let wire = |a: Pos2, b: Pos2, c: Color32| {

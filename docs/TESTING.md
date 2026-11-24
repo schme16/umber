@@ -150,6 +150,13 @@ Graphs draw on the GPU for fills (`graph_gpu.rs`), checked against the CPU drawi
 `UMBER_GRAPH_GPU_SHEET=out.png cargo test --release graph_gpu_sheet -- --ignored` draws a
 corner of two graphs both ways, and `graph_gpu_timing` (with `--nocapture`) times them.
 
+The starter materials are graphs too (`assets/starters`, written by `src/starter_build`). Their
+files are checked against the builder by a test; to change one, edit `starter_build` and run
+`cargo test write_starter_files -- --ignored`. `starters_draw_the_same_on_the_gpu` holds the GPU
+to the CPU for all 38, fresh and aged, and prints what 2048 costs with `--nocapture`;
+`UMBER_ONLY=Rust,Wood UMBER_WEATHER=0.8,0.7 cargo test starters_match -- --ignored --nocapture`
+prints how far each graph strays from the Rust drawing, per map.
+
 Project files need the same for the save dialog, and a recovery folder of their own so a run
 never offers your real unsaved work back (or throws it away). `UMBER_SAVE_PATH` and
 `UMBER_RECOVERY_DIR` preset them. Ctrl+Q stands in for the window's close button, since Xvfb has

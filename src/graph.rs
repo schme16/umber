@@ -397,15 +397,18 @@ impl Node {
     /// About how tall its box is on the canvas, in points.
     pub fn height_estimate(&self) -> f32 {
         let rows = (self.inputs().len() + self.outputs().len()) as f32 * 18.0;
+        // Rows of settings under the sockets.
         let settings = match self {
             Node::Output => 4.0,
-            Node::Mix | Node::Invert | Node::Colour(_) | Node::Value(_) | Node::Material(_) | Node::Blur { .. } | Node::Warp { .. } | Node::Edges { .. } | Node::SlopeBlur { .. } | Node::Soften { .. } | Node::Emboss { .. } | Node::NormalMap { .. } | Node::HeightBlend { .. } | Node::Smoothstep { .. } | Node::Blend(_) | Node::Colourise { .. } => 1.0,
-            Node::Maths { .. } | Node::Cells { .. } | Node::Waves { .. } | Node::Finish { .. } | Node::Voronoi { .. } | Node::Weave { .. } | Node::Sum { .. } => 2.0,
-            Node::Weather { .. } => 4.0,
-            Node::Twill { .. } | Node::Lines { .. } => 4.0,
-            _ => 3.0,
+            Node::Mix | Node::Invert => 0.0,
+            Node::Value(_) | Node::Material(_) | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::Emboss { .. } | Node::NormalMap { .. } | Node::HeightBlend { .. } | Node::SlopeBlur { .. } | Node::Edges { .. } | Node::Soften { .. } | Node::Finish { .. } => 1.3,
+            Node::Colour(_) | Node::Colourise { .. } | Node::Smoothstep { .. } | Node::Pattern(_) | Node::Voronoi { .. } | Node::Weave { .. } | Node::Maths { .. } | Node::Cells { .. } => 2.0,
+            Node::Weather { .. } | Node::Waves { .. } | Node::Noise { .. } | Node::Levels { .. } | Node::Scratches { .. } | Node::Truchet { .. } | Node::Fibres { .. } => 3.3,
+            Node::Streaks { .. } | Node::Scatter { .. } => 4.6,
+            Node::Sum { .. } => 8.0,
+            Node::Lines { .. } | Node::Twill { .. } => 5.6,
         };
-        42.0 + rows + settings * 26.0
+        40.0 + rows + settings * 30.0
     }
 
     /// What an input reads with nothing plugged in.
@@ -552,7 +555,7 @@ impl Graph {
             let col = depth[k];
             let want = self.links.iter().filter(|l| l.to.0 == k).map(|l| self.nodes[l.from.0].at[1]).fold(f32::MAX, f32::min);
             let top = if want == f32::MAX { y[col] } else { y[col].max(want) };
-            self.nodes[k].at = [10.0 + col as f32 * 190.0, top];
+            self.nodes[k].at = [10.0 + col as f32 * 235.0, top];
             y[col] = top + self.nodes[k].node.height_estimate() + 10.0;
         }
     }
