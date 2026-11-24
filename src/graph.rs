@@ -72,6 +72,103 @@ pub enum Node {
     SlopeBlur { length: f32 },
     /// Where In changes sharply: its edges, `width` wide. After Material Maker's edge detect.
     Edges { width: f32 },
+    /// A and B added, multiplied, compared and so on, as numbers (B is `b` when nothing is
+    /// plugged in).
+    Maths { op: MathOp, b: f32 },
+    /// In eased from 0 at `from` to 1 at `to` (swap them to run it the other way).
+    Smoothstep { from: f32, to: f32 },
+    /// `base` plus each input times its weight: the layered adds and takes of a material's
+    /// colour, roughness or height in one node.
+    Sum { base: f32, weights: [f32; 6] },
+    /// Lines of smooth noise: it changes only across the lines, `cells` of them, wandering by
+    /// `wobble`. `turn` lays the picture over first (`x' = a x + b y`, `y' = c x + d y`, with
+    /// `[a, b, c, d]`), and Shift moves the lines across.
+    Lines { cells: u32, wobble: f32, seed: u32, turn: [f32; 4] },
+    /// Scattered cells that tile, `scale` across: how near the nearest centre is, how much
+    /// nearer than the next, and a number for each cell. Shift moves the cells about.
+    Cells { scale: u32, seed: u32 },
+    /// Stripes or ramps: `across` waves (or ramps, with `ramp`) over the width, `down` over
+    /// the height. Shift moves them along, in whole waves.
+    Waves { ramp: bool, across: f32, down: f32 },
+    /// Cloth woven in a twill: threads going over `over` and under `under`, `count` across.
+    Twill { count: u32, over: u32, under: u32, flip: bool, seed: u32 },
+    /// In averaged over `radius` of the picture (at most a fifth), the height around a point,
+    /// for the nodes that tell a crack from a bump.
+    Soften { radius: f32 },
+    /// Age and wear laid over a surface: the tarnish, rust, fading and grime of age, and the
+    /// scratches, chips and rubbed edges of wear, by the rules of `rules`.
+    Weather { rules: crate::materials::Weathering, seed: u32, age: f32, wear: f32 },
+    /// The last touches on a surface: broad drift in colour and roughness, fine grain, a tint of
+    /// occlusion in the cracks, and albedo kept in the range real things have.
+    Finish { seed: u32 },
+}
+
+/// What Maths does with A and B.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum MathOp {
+    Add,
+    Subtract,
+    Multiply,
+    Lowest,
+    Highest,
+    Power,
+    Difference,
+    /// 1 where A is above B, else 0.
+    Greater,
+    /// The part of A after the point.
+    Fraction,
+    /// A number between 0 and 1 for each whole number A reaches; B picks which.
+    Random,
+}
+
+impl MathOp {
+    pub const ALL: [MathOp; 10] = [MathOp::Add, MathOp::Subtract, MathOp::Multiply, MathOp::Lowest, MathOp::Highest, MathOp::Power, MathOp::Difference, MathOp::Greater, MathOp::Fraction, MathOp::Random];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MathOp::Add => "Add",
+            MathOp::Subtract => "Subtract",
+            MathOp::Multiply => "Multiply",
+            MathOp::Lowest => "Lowest",
+            MathOp::Highest => "Highest",
+            MathOp::Power => "Power",
+            MathOp::Difference => "Difference",
+            MathOp::Greater => "Greater than",
+            MathOp::Fraction => "Fraction",
+            MathOp::Random => "Random",
+        }
+    }
+
+    pub(crate) fn apply(self, a: f32, b: f32) -> f32 {
+        match self {
+            MathOp::Add => a + b,
+            MathOp::Subtract => a - b,
+            MathOp::Multiply => a * b,
+            MathOp::Lowest => a.min(b),
+            MathOp::Highest => a.max(b),
+            MathOp::Power => a.max(0.0).powf(b),
+            MathOp::Difference => (a - b).abs(),
+            MathOp::Greater => (a > b) as u8 as f32,
+            MathOp::Fraction => a - a.floor(),
+            MathOp::Random => crate::brush_texture::hash(a.floor() as i32, 0, b.max(0.0) as u32),
+        }
+    }
+
+    /// The same in WGSL, of floats `a` and `b`.
+    pub(crate) fn wgsl(self, a: &str, b: &str) -> String {
+        match self {
+            MathOp::Add => format!("{a} + {b}"),
+            MathOp::Subtract => format!("{a} - {b}"),
+            MathOp::Multiply => format!("{a} * {b}"),
+            MathOp::Lowest => format!("min({a}, {b})"),
+            MathOp::Highest => format!("max({a}, {b})"),
+            MathOp::Power => format!("pow(max({a}, 0.0), {b})"),
+            MathOp::Difference => format!("abs({a} - {b})"),
+            MathOp::Greater => format!("select(0.0, 1.0, {a} > {b})"),
+            MathOp::Fraction => format!("({a} - floor({a}))"),
+            MathOp::Random => format!("hash(i32(floor({a})), 0, u32(max({b}, 0.0)))"),
+        }
+    }
 }
 
 fn one() -> f32 {
@@ -163,6 +260,16 @@ impl Node {
             Node::Fibres { count: 120, length: 0.5, seed: 1 },
             Node::SlopeBlur { length: 0.05 },
             Node::Edges { width: 0.01 },
+            Node::Maths { op: MathOp::Multiply, b: 0.5 },
+            Node::Smoothstep { from: 0.3, to: 0.7 },
+            Node::Sum { base: 0.0, weights: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0] },
+            Node::Lines { cells: 24, wobble: 0.05, seed: 1, turn: [1.0, 0.0, 0.0, 1.0] },
+            Node::Cells { scale: 8, seed: 1 },
+            Node::Waves { ramp: false, across: 8.0, down: 0.0 },
+            Node::Twill { count: 32, over: 2, under: 1, flip: false, seed: 1 },
+            Node::Soften { radius: 0.0105 },
+            Node::Weather { rules: crate::materials::AGES, seed: 101, age: 0.0, wear: 0.0 },
+            Node::Finish { seed: 17 },
         ]
     }
 
@@ -177,6 +284,10 @@ impl Node {
             | Node::Weave { .. }
             | Node::Truchet { .. }
             | Node::Fibres { .. }
+            | Node::Lines { .. }
+            | Node::Cells { .. }
+            | Node::Waves { .. }
+            | Node::Twill { .. }
             | Node::Pattern(_)
             | Node::Material(_) => "Generators",
             Node::Levels { .. }
@@ -189,6 +300,8 @@ impl Node {
             | Node::Emboss { .. }
             | Node::NormalMap { .. } => "Adjust",
             Node::Mix | Node::Blend(_) | Node::Scatter { .. } | Node::HeightBlend { .. } => "Combine",
+            Node::Maths { .. } | Node::Smoothstep { .. } | Node::Sum { .. } => "Maths",
+            Node::Soften { .. } | Node::Weather { .. } | Node::Finish { .. } => "Surface",
         }
     }
 
@@ -219,6 +332,16 @@ impl Node {
             Node::Fibres { .. } => "Fibres".into(),
             Node::SlopeBlur { .. } => "Slope blur".into(),
             Node::Edges { .. } => "Edges".into(),
+            Node::Maths { op, .. } => format!("Maths: {}", op.name()),
+            Node::Smoothstep { .. } => "Smoothstep".into(),
+            Node::Sum { .. } => "Sum".into(),
+            Node::Lines { .. } => "Lines".into(),
+            Node::Cells { .. } => "Cells".into(),
+            Node::Waves { ramp, .. } => if *ramp { "Ramps" } else { "Waves" }.into(),
+            Node::Twill { .. } => "Twill".into(),
+            Node::Soften { .. } => "Soften".into(),
+            Node::Weather { .. } => "Weather".into(),
+            Node::Finish { .. } => "Finish".into(),
         }
     }
 
@@ -233,6 +356,12 @@ impl Node {
             Node::Blur { .. } | Node::Scatter { .. } => &[("In", Kind::Colour)],
             Node::Emboss { .. } | Node::NormalMap { .. } => &[("Height", Kind::Value)],
             Node::HeightBlend { .. } => &[("A", Kind::Colour), ("A height", Kind::Value), ("B", Kind::Colour), ("B height", Kind::Value)],
+            Node::Maths { .. } => &[("A", Kind::Value), ("B", Kind::Value)],
+            Node::Smoothstep { .. } | Node::Soften { .. } => &[("In", Kind::Value)],
+            Node::Sum { .. } => &[("A", Kind::Value), ("B", Kind::Value), ("C", Kind::Value), ("D", Kind::Value), ("E", Kind::Value), ("F", Kind::Value)],
+            Node::Lines { .. } | Node::Waves { .. } => &[("Shift", Kind::Value)],
+            Node::Cells { .. } => &[("Shift x", Kind::Value), ("Shift y", Kind::Value)],
+            Node::Weather { .. } | Node::Finish { .. } => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value), ("Soft height", Kind::Value)],
             _ => &[],
         }
     }
@@ -247,10 +376,39 @@ impl Node {
             Node::Streaks { .. } | Node::Scratches { .. } | Node::Emboss { .. } => &[("Value", Kind::Value)],
             Node::NormalMap { .. } => &[("Normal", Kind::Colour)],
             Node::HeightBlend { .. } => &[("Colour", Kind::Colour), ("Height", Kind::Value)],
-            Node::Value(_) | Node::Noise { .. } | Node::Levels { .. } | Node::Invert => &[("Value", Kind::Value)],
+            Node::Value(_)
+            | Node::Noise { .. }
+            | Node::Levels { .. }
+            | Node::Invert
+            | Node::Maths { .. }
+            | Node::Smoothstep { .. }
+            | Node::Sum { .. }
+            | Node::Lines { .. }
+            | Node::Waves { .. }
+            | Node::Soften { .. } => &[("Value", Kind::Value)],
+            Node::Cells { .. } => &[("Nearest", Kind::Value), ("Gap", Kind::Value), ("Cell", Kind::Value)],
+            Node::Twill { .. } => &[("Over", Kind::Value), ("Round", Kind::Value), ("Thread", Kind::Value), ("Along", Kind::Value)],
+            Node::Weather { .. } | Node::Finish { .. } => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
             Node::Pattern(_) => &[("Colour", Kind::Colour), ("Height", Kind::Value), ("Roughness", Kind::Value)],
             Node::Material(_) => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
         }
+    }
+
+    /// About how tall its box is on the canvas, in points.
+    pub fn height_estimate(&self) -> f32 {
+        let rows = (self.inputs().len() + self.outputs().len()) as f32 * 18.0;
+        // Rows of settings under the sockets.
+        let settings = match self {
+            Node::Output => 4.0,
+            Node::Mix | Node::Invert => 0.0,
+            Node::Value(_) | Node::Material(_) | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::Emboss { .. } | Node::NormalMap { .. } | Node::HeightBlend { .. } | Node::SlopeBlur { .. } | Node::Edges { .. } | Node::Soften { .. } | Node::Finish { .. } => 1.3,
+            Node::Colour(_) | Node::Colourise { .. } | Node::Smoothstep { .. } | Node::Pattern(_) | Node::Voronoi { .. } | Node::Weave { .. } | Node::Maths { .. } | Node::Cells { .. } => 2.0,
+            Node::Weather { .. } | Node::Waves { .. } | Node::Noise { .. } | Node::Levels { .. } | Node::Scratches { .. } | Node::Truchet { .. } | Node::Fibres { .. } => 3.3,
+            Node::Streaks { .. } | Node::Scatter { .. } => 4.6,
+            Node::Sum { .. } => 8.0,
+            Node::Lines { .. } | Node::Twill { .. } => 5.6,
+        };
+        40.0 + rows + settings * 30.0
     }
 
     /// What an input reads with nothing plugged in.
@@ -267,6 +425,10 @@ impl Node {
             (Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Scatter { .. }, 0) => Val::C([0.5; 3]),
             (Node::HeightBlend { .. }, 0) => Val::C([0.2; 3]),
             (Node::HeightBlend { .. }, 2) => Val::C([0.8; 3]),
+            (Node::Maths { b, .. }, 1) => Val::V(*b),
+            (Node::Sum { .. } | Node::Lines { .. } | Node::Cells { .. } | Node::Waves { .. }, _) => Val::V(0.0),
+            (Node::Weather { .. } | Node::Finish { .. }, 0) => Val::C([0.5; 3]),
+            (Node::Weather { .. } | Node::Finish { .. }, 2) => Val::V(0.0),
             _ => Val::V(0.5),
         }
     }
@@ -318,6 +480,29 @@ impl Default for Graph {
     }
 }
 
+/// What a drawing's nodes read besides each other: the pictures of patterns and materials, and
+/// what each Soften node's input averages to.
+pub(crate) struct Shared<'a> {
+    pub(crate) sources: &'a [Option<Pixels>],
+    pub(crate) softs: &'a [Option<Vec<f32>>],
+    pub(crate) size: usize,
+}
+
+/// One thread's drawing: the shared pictures, and what's been worked out at the texel it's on.
+pub(crate) struct Cx<'a> {
+    pub(crate) sh: &'a Shared<'a>,
+    memo: std::cell::RefCell<Vec<Option<[Val; 4]>>>,
+    base: std::cell::Cell<Vec2>,
+}
+
+impl<'a> Cx<'a> {
+    /// A drawing of nothing but `sources`, for trying a node out.
+    #[cfg(test)]
+    pub(crate) fn bare(sh: &'a Shared<'a>, nodes: usize) -> Self {
+        Cx { sh, memo: std::cell::RefCell::new(vec![None; nodes]), base: std::cell::Cell::new(Vec2::NAN) }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Val {
     C([f32; 3]),
@@ -341,11 +526,38 @@ impl Val {
 }
 
 impl Graph {
-    /// A starter material on its own, wired straight into the output: how one is shared.
-    pub fn of_material(m: crate::materials::Material) -> Graph {
-        Graph {
-            nodes: vec![Placed { node: Node::Material(m), at: [10.0, 10.0] }, Placed { node: Node::Output, at: [260.0, 10.0] }],
-            links: (0..4).map(|k| Link { from: (0, k), to: (1, k) }).collect(),
+    /// Lay the nodes out in columns, each to the right of everything that feeds it, tallest
+    /// chains first, with the output last.
+    pub fn arrange(&mut self) {
+        let n = self.nodes.len();
+        let mut depth = vec![0usize; n];
+        // Longest wire back to a node with nothing feeding it.
+        for _ in 0..n {
+            let mut changed = false;
+            for l in &self.links {
+                if depth[l.to.0] < depth[l.from.0] + 1 {
+                    depth[l.to.0] = depth[l.from.0] + 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if let Some(o) = self.output() {
+            depth[o] = depth.iter().copied().max().unwrap_or(0);
+        }
+        let columns = depth.iter().copied().max().unwrap_or(0) + 1;
+        let mut y = vec![10.0f32; columns];
+        let mut order: Vec<usize> = (0..n).collect();
+        // Keep a node level with what it reads, roughly: by where its first input sits.
+        order.sort_by_key(|&k| depth[k]);
+        for k in order {
+            let col = depth[k];
+            let want = self.links.iter().filter(|l| l.to.0 == k).map(|l| self.nodes[l.from.0].at[1]).fold(f32::MAX, f32::min);
+            let top = if want == f32::MAX { y[col] } else { y[col].max(want) };
+            self.nodes[k].at = [10.0 + col as f32 * 235.0, top];
+            y[col] = top + self.nodes[k].node.height_estimate() + 10.0;
         }
     }
 
@@ -364,7 +576,7 @@ impl Graph {
     }
 
     /// Whether node `a` feeds node `b`, directly or not.
-    fn feeds(&self, a: usize, b: usize) -> bool {
+    pub(crate) fn feeds(&self, a: usize, b: usize) -> bool {
         let mut stack = vec![a];
         let mut seen = vec![false; self.nodes.len()];
         while let Some(n) = stack.pop() {
@@ -407,32 +619,36 @@ impl Graph {
                 _ => None,
             })
             .collect();
+        // Soften nodes read the picture round a point, so what feeds each is drawn over the
+        // whole square first, earlier ones before the ones that read them.
+        let mut softs: Vec<Option<Vec<f32>>> = vec![None; self.nodes.len()];
+        let mut todo: Vec<usize> = (0..self.nodes.len()).filter(|&k| matches!(self.nodes[k].node, Node::Soften { .. })).collect();
+        while !todo.is_empty() {
+            // One that nothing else waiting feeds.
+            let pick = todo.iter().position(|&k| todo.iter().all(|&j| j == k || !self.feeds(j, k))).unwrap_or(0);
+            let k = todo.remove(pick);
+            let Node::Soften { radius } = self.nodes[k].node else { continue };
+            let sh = Shared { sources: &sources, softs: &softs, size: size as usize };
+            let mut grid = vec![0.0f32; (size * size) as usize];
+            self.par_texels(&mut grid, size, &sh, |cx, p, v| *v = self.input(k, 0, p, cx, 0).value());
+            softs[k] = Some(crate::materials::soften_heights(&grid, size, crate::materials::soften_reach(radius, size)));
+        }
+        let sh = Shared { sources: &sources, softs: &softs, size: size as usize };
         let out = self.output();
-        let n = (size * size * 4) as usize;
-        let (mut colour, mut surface) = (vec![0u8; n], vec![0u8; n]);
-        // Rows shared out over every core: each texel is worked out on its own.
-        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
-        let rows_each = (size as usize).div_ceil(threads);
-        let row_bytes = size as usize * 4;
-        std::thread::scope(|scope| {
-            for (k, (cs, ss)) in colour.chunks_mut(rows_each * row_bytes).zip(surface.chunks_mut(rows_each * row_bytes)).enumerate() {
-                let sources = &sources;
-                scope.spawn(move || {
-                    for (i, (c8, s8)) in cs.chunks_exact_mut(4).zip(ss.chunks_exact_mut(4)).enumerate() {
-                        let texel = k * rows_each * size as usize + i;
-                        let (x, y) = (texel % size as usize, texel / size as usize);
-                        let p = Vec2::new((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
-                        let input = |i: usize| out.map_or(Node::Output.default_input(i), |o| self.input(o, i, p, sources, 0));
-                        let c = input(0).colour();
-                        let (r, m, h, t) = (input(1).value(), input(2).value(), input(3).value(), input(4).value());
-                        c8.copy_from_slice(&[to8(c[0]), to8(c[1]), to8(c[2]), 255]);
-                        // The surface's alpha is how solid it is, so nothing plugged in leaves
-                        // it opaque as it always was.
-                        s8.copy_from_slice(&[to8(h), to8(r), to8(m), 255 - to8(t)]);
-                    }
-                });
-            }
+        let mut texels = vec![[0u8; 8]; (size * size) as usize];
+        self.par_texels(&mut texels, size, &sh, |cx, p, t| {
+            let input = |i: usize| out.map_or(Node::Output.default_input(i), |o| self.input(o, i, p, cx, 0));
+            let c = input(0).colour();
+            let (r, m, h, tr) = (input(1).value(), input(2).value(), input(3).value(), input(4).value());
+            // The surface's alpha is how solid it is, so nothing plugged in leaves it opaque as
+            // it always was.
+            *t = [to8(c[0]), to8(c[1]), to8(c[2]), 255, to8(h), to8(r), to8(m), 255 - to8(tr)];
         });
+        let (mut colour, mut surface) = (Vec::with_capacity(texels.len() * 4), Vec::with_capacity(texels.len() * 4));
+        for t in &texels {
+            colour.extend_from_slice(&t[..4]);
+            surface.extend_from_slice(&t[4..]);
+        }
         Pixels {
             colour: Image { width: size, height: size, rgba: colour },
             height: Image { width: size, height: size, rgba: surface },
@@ -451,24 +667,84 @@ impl Graph {
         found
     }
 
-    fn input(&self, node: usize, input: usize, p: Vec2, sources: &[Option<Pixels>], depth: u32) -> Val {
+    /// `f` on every texel of a `size` square, rows shared out over every core: each texel is
+    /// worked out on its own, with what it works out kept for the texel's other nodes.
+    fn par_texels<T: Send>(&self, out: &mut [T], size: u32, sh: &Shared, f: impl Fn(&Cx, Vec2, &mut T) + Sync) {
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
+        let rows_each = (size as usize).div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (k, chunk) in out.chunks_mut(rows_each * size as usize).enumerate() {
+                let f = &f;
+                scope.spawn(move || {
+                    let cx = Cx { sh, memo: std::cell::RefCell::new(vec![None; self.nodes.len()]), base: std::cell::Cell::new(Vec2::NAN) };
+                    for (i, t) in chunk.iter_mut().enumerate() {
+                        let texel = k * rows_each * size as usize + i;
+                        let (x, y) = (texel % size as usize, texel / size as usize);
+                        let p = Vec2::new((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+                        cx.base.set(p);
+                        cx.memo.borrow_mut().iter_mut().for_each(|m| *m = None);
+                        f(&cx, p, t);
+                    }
+                });
+            }
+        });
+    }
+
+    fn input(&self, node: usize, input: usize, p: Vec2, cx: &Cx, depth: u32) -> Val {
         match self.links.iter().find(|l| l.to == (node, input)) {
-            Some(l) if depth < 64 => self.eval(l.from.0, l.from.1, p, sources, depth + 1),
+            Some(l) if depth < 64 => self.eval(l.from.0, l.from.1, p, cx, depth + 1),
             _ => self.nodes[node].node.default_input(input),
         }
     }
 
-    fn eval(&self, node: usize, out: usize, p: Vec2, sources: &[Option<Pixels>], depth: u32) -> Val {
-        let input = |i: usize| self.input(node, i, p, sources, depth);
+    /// One output of a node at `p`. At the texel being drawn, a node's outputs are worked out
+    /// once and kept, however many nodes read them.
+    fn eval(&self, node: usize, out: usize, p: Vec2, cx: &Cx, depth: u32) -> Val {
+        if p != cx.base.get() {
+            return self.eval_raw(node, out, p, cx, depth);
+        }
+        if let Some(all) = cx.memo.borrow()[node] {
+            return all[out];
+        }
+        let count = self.nodes[node].node.outputs().len();
+        let mut all = [Val::V(0.0); 4];
+        match &self.nodes[node].node {
+            Node::Weather { .. } | Node::Finish { .. } => all = self.surface(node, p, cx, depth),
+            _ => {
+                for (k, v) in all.iter_mut().enumerate().take(count) {
+                    *v = self.eval_raw(node, k, p, cx, depth);
+                }
+            }
+        }
+        cx.memo.borrow_mut()[node] = Some(all);
+        all[out]
+    }
+
+    /// A Weather or Finish node's four outputs at `p`.
+    fn surface(&self, node: usize, p: Vec2, cx: &Cx, depth: u32) -> [Val; 4] {
+        let input = |i: usize| self.input(node, i, p, cx, depth);
+        let (c, r, m, h) = (input(0).colour(), input(1).value(), input(2).value(), input(3).value());
+        // Without a Soften plugged in, the height round it is its own.
+        let soft = if self.links.iter().any(|l| l.to == (node, 4)) { input(4).value() } else { h };
+        let (c, r, m, h) = match &self.nodes[node].node {
+            Node::Weather { rules, seed, age, wear } => crate::materials::weather_values(rules, *seed, c, r, m, h, p, soft, *age, *wear),
+            Node::Finish { seed } => crate::materials::finish_values(*seed, c, r, m, h, p, soft),
+            _ => (c, r, m, h),
+        };
+        [Val::C(c), Val::V(r), Val::V(m), Val::V(h)]
+    }
+
+    fn eval_raw(&self, node: usize, out: usize, p: Vec2, cx: &Cx, depth: u32) -> Val {
+        let input = |i: usize| self.input(node, i, p, cx, depth);
         // An input read somewhere else, for nodes that move or soften what comes in.
-        let input_at = |i: usize, q: Vec2| self.input(node, i, Vec2::new(q.x.rem_euclid(1.0), q.y.rem_euclid(1.0)), sources, depth);
+        let input_at = |i: usize, q: Vec2| self.input(node, i, Vec2::new(q.x.rem_euclid(1.0), q.y.rem_euclid(1.0)), cx, depth);
         match &self.nodes[node].node {
             Node::Output => Val::V(0.0),
             Node::Colour(c) => Val::C(c.map(|v| v as f32 / 255.0)),
             Node::Value(v) => Val::V(*v),
             Node::Noise { scale, detail, seed } => Val::V(fbm(p.x, p.y, (*scale).max(1) as i32, (*detail).clamp(1, 8), *seed)),
             Node::Pattern(_) | Node::Material(_) => {
-                let Some(px) = &sources[node] else { return Val::V(0.0) };
+                let Some(px) = &cx.sh.sources[node] else { return Val::V(0.0) };
                 let n = px.colour.width as usize;
                 let (x, y) = (((p.x * n as f32) as usize).min(n - 1), ((p.y * n as f32) as usize).min(n - 1));
                 let at = |img: &Image, k: usize| img.rgba[(y * n + x) * 4 + k] as f32 / 255.0;
@@ -703,6 +979,51 @@ impl Graph {
                 }
                 Val::V((most * 4.0).min(1.0))
             }
+            Node::Maths { op, .. } => Val::V(op.apply(input(0).value(), input(1).value())),
+            Node::Smoothstep { from, to } => Val::V(crate::brush_texture::smoothstep(*from, *to, input(0).value())),
+            Node::Sum { base, weights } => Val::V((0..6).fold(*base, |sum, k| sum + weights[k] * input(k).value())),
+            Node::Lines { cells, wobble, seed, turn } => {
+                let q = Vec2::new(turn[0] * p.x + turn[1] * p.y, turn[2] * p.x + turn[3] * p.y + input(0).value());
+                let c = (*cells).max(1) as i32;
+                let wob = wobble * fbm(q.x, q.y, 4, 2, seed.wrapping_add(1));
+                Val::V(noise2(0.5, (q.y + wob).rem_euclid(1.0) * c as f32, c, c, *seed))
+            }
+            Node::Cells { scale, seed } => {
+                let (f1, f2, id) = cells(p + Vec2::new(input(0).value(), input(1).value()), (*scale).max(1) as i32, *seed);
+                Val::V(match out {
+                    0 => f1,
+                    1 => f2 - f1,
+                    _ => id,
+                })
+            }
+            Node::Waves { ramp, across, down } => {
+                let phase = across * p.x + down * p.y + input(0).value();
+                Val::V(if *ramp { phase - phase.floor() } else { 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin() })
+            }
+            Node::Twill { count, over, under, flip, seed } => {
+                let n = (*count).max(1) as f32;
+                let (u, v) = (p.x * n, p.y * n);
+                let (ui, vi) = (u.floor() as i32, v.floor() as i32);
+                let period = ((*over + *under).max(1)) as i32;
+                let d = if *flip { ui + vi } else { ui - vi };
+                let up = d.rem_euclid(period) < (*over as i32);
+                let across = if up { u - u.floor() } else { v - v.floor() };
+                Val::V(match out {
+                    0 => up as u8 as f32,
+                    1 => (across * std::f32::consts::PI).sin(),
+                    2 => crate::brush_texture::hash(ui, if up { 0 } else { vi }, *seed),
+                    _ => (across * std::f32::consts::TAU).sin().abs(),
+                })
+            }
+            Node::Soften { .. } => match &cx.sh.softs[node] {
+                Some(grid) => {
+                    let n = cx.sh.size;
+                    let (x, y) = (((p.x * n as f32) as usize).min(n - 1), ((p.y * n as f32) as usize).min(n - 1));
+                    Val::V(grid[y * n + x])
+                }
+                None => Val::V(input(0).value()),
+            },
+            Node::Weather { .. } | Node::Finish { .. } => self.surface(node, p, cx, depth)[out],
             Node::HeightBlend { contrast } => {
                 let (ha, hb) = (input(1).value(), input(3).value());
                 let c = contrast.max(0.005);
@@ -813,6 +1134,12 @@ impl Graph {
         }
         let mut order = Vec::new();
         visit(self, out, &mut done, &mut order);
+        // A graph with a lot of nodes the shader can't redo (a starter material's, say) goes
+        // as one baked texture set instead of a picture for each.
+        let heavy = order.iter().filter(|&&n| !matches!(self.nodes[n].node, Node::Output | Node::Colour(_) | Node::Value(_) | Node::Mix | Node::Levels { .. } | Node::Invert | Node::Blend(_) | Node::Colourise { .. } | Node::HeightBlend { .. } | Node::Maths { .. } | Node::Smoothstep { .. } | Node::Sum { .. })).count();
+        if heavy > 8 {
+            return self.write_baked_shader(dir, &base);
+        }
         let input = |n: usize, i: usize, want: Kind| -> String {
             match self.links.iter().find(|l| l.to == (n, i)) {
                 Some(l) => {
@@ -913,7 +1240,27 @@ impl Graph {
                     let _ = writeln!(body, "\tfloat t{n} = smoothstep(0.0, 1.0, clamp(({hb} - {ha}) / max(contrast_{n}, 0.005) * 0.5 + 0.5, 0.0, 1.0));");
                     let _ = writeln!(body, "\tvec3 n{n}_0 = mix({}, {}, t{n});\n\tfloat n{n}_1 = mix({ha}, {hb}, t{n});", input(n, 0, Kind::Colour), input(n, 2, Kind::Colour));
                 }
+                Node::Maths { op, b } => {
+                    let _ = writeln!(uniforms, "uniform float b_{n} = {b:.3};");
+                    let bb = if self.links.iter().any(|l| l.to == (n, 1)) { input(n, 1, Kind::Value) } else { format!("b_{n}") };
+                    let glsl = op.wgsl(&input(n, 0, Kind::Value), &bb).replace("hash(i32(floor(", "hash_(int(floor(").replace("u32(max(", "uint(max(").replace("select(0.0, 1.0, ", "step_(");
+                    let _ = writeln!(body, "\tfloat n{n}_0 = {glsl};");
+                }
+                Node::Smoothstep { from, to } => {
+                    let _ = writeln!(body, "\tfloat n{n}_0 = smoothstep_({from:.4}, {to:.4}, {});", input(n, 0, Kind::Value));
+                }
+                Node::Sum { base: b, weights } => {
+                    let terms: String = (0..6).filter(|&k| weights[k] != 0.0).map(|k| format!(" + {:.4} * {}", weights[k], input(n, k, Kind::Value))).collect();
+                    let _ = writeln!(body, "\tfloat n{n}_0 = {b:.4}{terms};");
+                }
                 Node::Voronoi { .. }
+                | Node::Lines { .. }
+                | Node::Cells { .. }
+                | Node::Waves { .. }
+                | Node::Twill { .. }
+                | Node::Soften { .. }
+                | Node::Weather { .. }
+                | Node::Finish { .. }
                 | Node::Warp { .. }
                 | Node::Blur { .. }
                 | Node::Scatter { .. }
@@ -931,8 +1278,8 @@ impl Graph {
                     let mut sub = self.clone();
                     sub.links.retain(|l| l.to.0 != out);
                     let outputs = node.outputs();
-                    for (k, (_, kind)) in outputs.iter().enumerate() {
-                        let to = if *kind == Kind::Colour { 0 } else { [0, 1, 2][k.min(2)] };
+                    for (k, _) in outputs.iter().enumerate() {
+                        let to = k.min(3);
                         sub.links.push(Link { from: (n, k), to: (out, to) });
                     }
                     let px = sub.render(size);
@@ -943,13 +1290,17 @@ impl Graph {
                     files.push(dir.join(&file));
                     files.push(dir.join(&surface_file));
                     let _ = writeln!(uniforms, "uniform sampler2D baked_{n} : source_color, repeat_enable, filter_linear_mipmap;\nuniform sampler2D baked_surface_{n} : repeat_enable, filter_linear_mipmap;");
-                    if outputs.len() == 1 && outputs[0].1 == Kind::Colour {
-                        let _ = writeln!(body, "\tvec3 n{n}_0 = texture(baked_{n}, uv).rgb;");
-                    } else if outputs.len() == 1 {
-                        let _ = writeln!(body, "\tfloat n{n}_0 = texture(baked_{n}, uv).r;");
-                    } else {
-                        // Distance in colour, edges in roughness, cells in metal.
-                        let _ = writeln!(body, "\tfloat n{n}_0 = texture(baked_{n}, uv).r;\n\tfloat n{n}_1 = texture(baked_surface_{n}, uv).g;\n\tfloat n{n}_2 = texture(baked_surface_{n}, uv).b;");
+                    // The first value in the colour picture's red, then roughness, metal and height
+                    // from the surface picture.
+                    for (k, (_, kind)) in outputs.iter().enumerate() {
+                        let read = match (kind, k) {
+                            (Kind::Colour, _) => "vec3 n{n}_{k} = texture(baked_{n}, uv).rgb;",
+                            (_, 0) => "float n{n}_{k} = texture(baked_{n}, uv).r;",
+                            (_, 1) => "float n{n}_{k} = texture(baked_surface_{n}, uv).g;",
+                            (_, 2) => "float n{n}_{k} = texture(baked_surface_{n}, uv).b;",
+                            _ => "float n{n}_{k} = texture(baked_surface_{n}, uv).r;",
+                        };
+                        let _ = writeln!(body, "\t{}", read.replace("{n}", &n.to_string()).replace("{k}", &k.to_string()));
                     }
                     for (param, f) in [(format!("baked_{n}"), &file), (format!("baked_surface_{n}"), &surface_file)] {
                         let _ = writeln!(tres_ext, "[ext_resource type=\"Texture2D\" path=\"{f}\" id=\"{ext_id}\"]");
@@ -960,7 +1311,7 @@ impl Graph {
             }
         }
         let shader = format!(
-            "// Made in Umber from a material graph. The colours, values and levels are uniforms:\n// change them in the material's Shader Parameters.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\n{uniforms}\nvoid fragment() {{\n\tvec2 uv = UV * tiling;\n{body}\tALBEDO = {};\n\tROUGHNESS = clamp({}, 0.0, 1.0);\n\tMETALLIC = clamp({}, 0.0, 1.0);\n{}}}\n",
+            "// Made in Umber from a material graph. The colours, values and levels are uniforms:\n// change them in the material's Shader Parameters.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\n{uniforms}\nfloat smoothstep_(float e0, float e1, float x) {{\n\tfloat t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);\n\treturn t * t * (3.0 - 2.0 * t);\n}}\n\nfloat step_(bool c) {{\n\treturn c ? 1.0 : 0.0;\n}}\n\nfloat hash_(int x, int y, uint seed) {{\n\tuint h = (uint(x) * 0x27d4eb2du) ^ (uint(y) * 0x165667b1u) ^ (seed * 0x9e3779b9u);\n\th = (h ^ (h >> 15u)) * 0x85ebca6bu;\n\th = (h ^ (h >> 13u)) * 0xc2b2ae35u;\n\th = h ^ (h >> 16u);\n\treturn float(h & 0xffffffu) / 16777215.0;\n}}\n\nvoid fragment() {{\n\tvec2 uv = UV * tiling;\n{body}\tALBEDO = {};\n\tROUGHNESS = clamp({}, 0.0, 1.0);\n\tMETALLIC = clamp({}, 0.0, 1.0);\n{}}}\n",
             input(out, 0, Kind::Colour),
             input(out, 1, Kind::Value),
             input(out, 2, Kind::Value),
@@ -979,6 +1330,28 @@ impl Graph {
         std::fs::write(dir.join(&tres_file), tres)?;
         files.push(dir.join(&tres_file));
         Ok(files)
+    }
+}
+
+impl Graph {
+    /// The whole graph drawn once into a colour picture and a surface picture (height,
+    /// roughness and metal), with a Godot 4 shader that reads them: for graphs of more nodes
+    /// than a shader can redo, like the starter materials'.
+    fn write_baked_shader(&self, dir: &std::path::Path, base: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let size = 1024;
+        let px = self.render(size);
+        let (colour_file, surface_file) = (format!("{base}_colour.png"), format!("{base}_surface.png"));
+        image::RgbaImage::from_raw(size, size, px.colour.rgba).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&colour_file))?;
+        image::RgbaImage::from_raw(size, size, px.height.rgba).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&surface_file))?;
+        let shader = "// Made in Umber from a material graph, drawn into two pictures: colour, and height,\n// roughness and metal in red, green and blue.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\nuniform sampler2D colour_tex : source_color, repeat_enable, filter_linear_mipmap;\nuniform sampler2D surface_tex : repeat_enable, filter_linear_mipmap;\n\nvoid fragment() {\n\tvec2 uv = UV * tiling;\n\tALBEDO = texture(colour_tex, uv).rgb;\n\tvec3 s = texture(surface_tex, uv).rgb;\n\tROUGHNESS = s.g;\n\tMETALLIC = s.b;\n}\n";
+        let shader_file = format!("{base}.gdshader");
+        std::fs::write(dir.join(&shader_file), shader)?;
+        let tres = format!(
+            "[gd_resource type=\"ShaderMaterial\" load_steps=4 format=3]\n\n[ext_resource type=\"Shader\" path=\"{shader_file}\" id=\"1\"]\n[ext_resource type=\"Texture2D\" path=\"{colour_file}\" id=\"2\"]\n[ext_resource type=\"Texture2D\" path=\"{surface_file}\" id=\"3\"]\n\n[resource]\nshader = ExtResource(\"1\")\nshader_parameter/colour_tex = ExtResource(\"2\")\nshader_parameter/surface_tex = ExtResource(\"3\")\n"
+        );
+        let tres_file = format!("{base}.tres");
+        std::fs::write(dir.join(&tres_file), tres)?;
+        Ok([colour_file, surface_file, shader_file, tres_file].iter().map(|f| dir.join(f)).collect())
     }
 }
 
@@ -1096,11 +1469,13 @@ mod new_node_tests {
             Node::Fibres { count: 60, length: 0.6, seed: 4 },
         ] {
             let g = chain(vec![node], vec![((0, 0), (1, 3))]);
+            let sh = Shared { sources: &[None, None], softs: &[None, None], size: 1 };
+            let cx = Cx::bare(&sh, 2);
             for i in 0..50 {
                 let p = Vec2::new(crate::brush_texture::hash(i, 0, 9), crate::brush_texture::hash(i, 1, 9));
                 for step in [Vec2::X, Vec2::Y] {
-                    let a = g.eval(0, 0, p, &[None, None], 0).value();
-                    let b = g.eval(0, 0, p + step, &[None, None], 0).value();
+                    let a = g.eval(0, 0, p, &cx, 0).value();
+                    let b = g.eval(0, 0, p + step, &cx, 0).value();
                     assert!((a - b).abs() < 1e-3, "{:?} at {p}: {a} vs {b}", g.nodes[0].node);
                 }
             }

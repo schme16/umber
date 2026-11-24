@@ -38,6 +38,9 @@ mod renderer;
 mod selection;
 mod smart;
 mod ssao;
+mod starters;
+#[cfg(test)]
+mod starter_build;
 mod stats;
 mod texset;
 mod texture_set;

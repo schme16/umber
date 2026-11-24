@@ -1140,6 +1140,8 @@ pub struct UmberApp {
     /// What was asked for on the way there, oldest first: whichever is drawn is laid while the
     /// newest is still drawing, so dragging shows the change as it goes.
     weathering_asked: Vec<materials::Starter>,
+    /// A graph filled onto the selected layer at a new age or wear, waiting to be laid.
+    graph_aged: Option<graph::Graph>,
     focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
@@ -1517,6 +1519,7 @@ impl UmberApp {
             live_relaid: 0.0,
             weathering: None,
             weathering_asked: Vec::new(),
+            graph_aged: None,
             focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
@@ -7218,11 +7221,27 @@ impl UmberApp {
         })
     }
 
+    /// A starter material's maps: its graph drawn on the GPU at 2048, the same as any graph;
+    /// drawn the old way on the CPU if the GPU can't.
+    fn starter_pixels(&self, st: materials::Starter) -> brush_texture::Pixels {
+        if self.starters_on_gpu()
+            && let Some(px) = self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, &crate::starters::aged(st), 2048)
+        {
+            return px;
+        }
+        materials::pixels(st)
+    }
+
+    /// Whether starters are drawn from their graphs on the GPU (`UMBER_GRAPH_CPU=1` says no).
+    fn starters_on_gpu(&self) -> bool {
+        std::env::var_os("UMBER_GRAPH_CPU").is_none()
+    }
+
     /// The pixels of a brush texture source.
     fn texture_pixels(&self, source: &Source) -> anyhow::Result<brush_texture::Pixels> {
         match source {
             Source::Pattern(p) => Ok(brush_texture::pattern(*p)),
-            Source::Material(m) => Ok(materials::pixels(*m)),
+            Source::Material(m) => Ok(self.starter_pixels(*m)),
             Source::Generated(g) => Ok(generators::pixels(g)),
             // Drawn on the GPU at 2048, sharp up close; on the CPU at 512 if it can't be.
             // UMBER_GRAPH_CPU=1 draws on the CPU, to compare.
@@ -7402,22 +7421,28 @@ impl UmberApp {
 
     /// The picker's thumbnail for `source`, made the first time it's asked for.
     fn preview_sheet(&mut self, out: &str) {
-        let (cell, cols) = (256u32, 8u32);
+        // Each starter twice: drawn by its Rust code, then from its graph on the GPU, so any
+        // that drift show up side by side.
+        let (cell, cols) = (192u32, 8u32);
         let all = materials::Material::ALL;
-        let rows = (all.len() as u32).div_ceil(cols);
+        let rows = (all.len() as u32 * 2).div_ceil(cols);
         let mut sheet = image::RgbaImage::from_pixel(cell * cols, (cell + 20) * rows, image::Rgba([30, 27, 24, 255]));
         let light = self.lighting();
         for (i, m) in all.iter().enumerate() {
-            let px = materials::pixels(*m);
-            let img = self.renderer.render_preview(&self.rs, &px, &light, cell);
-            let (ox, oy) = ((i as u32 % cols) * cell, (i as u32 / cols) * (cell + 20));
-            for y in 0..cell {
-                for x in 0..cell {
-                    let c = img.pixels[(y * cell + x) as usize];
-                    let a = c.a() as u32;
-                    let bg = [30u32, 27, 24];
-                    let mix = |k: usize, v: u8| ((v as u32 * 255 + bg[k] * (255 - a)) / 255).min(255) as u8;
-                    sheet.put_pixel(ox + x, oy + y, image::Rgba([mix(0, c.r()), mix(1, c.g()), mix(2, c.b()), 255]));
+            let rust = materials::pixels(*m);
+            let graph = self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, &crate::starters::graph(*m), 2048).unwrap_or_else(|| rust.clone());
+            for (k, px) in [rust, graph].iter().enumerate() {
+                let img = self.renderer.render_preview(&self.rs, px, &light, cell);
+                let n = i as u32 * 2 + k as u32;
+                let (ox, oy) = ((n % cols) * cell, (n / cols) * (cell + 20));
+                for y in 0..cell {
+                    for x in 0..cell {
+                        let c = img.pixels[(y * cell + x) as usize];
+                        let a = c.a() as u32;
+                        let bg = [30u32, 27, 24];
+                        let mix = |k: usize, v: u8| ((v as u32 * 255 + bg[k] * (255 - a)) / 255).min(255) as u8;
+                        sheet.put_pixel(ox + x, oy + y, image::Rgba([mix(0, c.r()), mix(1, c.g()), mix(2, c.b()), 255]));
+                    }
                 }
             }
         }
@@ -11040,7 +11065,7 @@ impl UmberApp {
         if self.weathering_asked.last() != Some(&starter) {
             self.weathering_asked.push(starter);
         }
-        if materials::ready(starter) {
+        if self.starters_on_gpu() || materials::ready(starter) {
             if self.relay_from(Source::Material(starter)) {
                 self.weathering = None;
                 self.weathering_asked.clear();
@@ -11302,6 +11327,8 @@ impl UmberApp {
     fn layer_properties(&mut self, ui: &mut egui::Ui) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let asked = self.weathering;
+        let graph_asked = self.graph_aged.clone();
+        let mut graph_aged_new: Option<graph::Graph> = None;
         let set_index = self.active_set;
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let i = set.selected;
@@ -11423,6 +11450,7 @@ impl UmberApp {
                     });
                 }
                 Source::Graph(g) => {
+                    let g = graph_asked.clone().unwrap_or(g);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Filled from the material graph").color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -11431,6 +11459,17 @@ impl UmberApp {
                             }
                         });
                     });
+                    // A graph with a Weather node in it (every starter's has one) offers its age and wear here.
+                    if let Some((age, wear)) = crate::starters::weather_of(&g) {
+                        let (mut a, mut wr) = (age, wear);
+                        row_slider(ui, "Age", &mut a, 0.0, 0.0..=1.0, w, pct).on_hover_text("How old it is: tarnish, rust, patina, lichen, fading and grime creep in from the low spots");
+                        row_slider(ui, "Wear", &mut wr, 0.0, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
+                        if (a, wr) != (age, wear) {
+                            let mut aged = g.clone();
+                            crate::starters::set_weather(&mut aged, a, wr);
+                            graph_aged_new = Some(aged);
+                        }
+                    }
                 }
                 Source::Material(laid) => {
                     // What's being drawn shows, so the sliders don't jump back while it is.
@@ -11452,6 +11491,9 @@ impl UmberApp {
                     row_slider(ui, "Wear", &mut st.wear, 0.0, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
                     if st != was {
                         weather = Some(st);
+                    }
+                    if widgets::button(ui, "Edit in graph", false, 26.0).on_hover_text("Open how this starter is made in the material graph: change a step, then save your own from it").clicked() {
+                        edit_live = Some(Source::Graph(crate::starters::aged(st)));
                     }
                 }
                 _ => {}
@@ -11608,12 +11650,37 @@ impl UmberApp {
             self.weathering = Some((self.active_set, i, st));
             self.poll_weathering();
         }
+        if let Some(g) = graph_aged_new {
+            // With the graph open on this layer, the open graph is what's laid, so the change goes there.
+            if self.graph_open && self.live_layer {
+                self.graph = g;
+            } else {
+                self.graph_aged = Some(g);
+            }
+        }
+        if let Some(g) = self.graph_aged.clone() {
+            if self.relay_from(Source::Graph(g)) {
+                self.graph_aged = None;
+            } else {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
         match edit_live {
             Some(Source::Generated(g)) => {
                 self.generator = Some(g);
                 self.live_layer = true;
             }
             Some(Source::Graph(g)) => {
+                // A layer filled with a starter becomes one filled from its graph, keeping its name.
+                if !matches!(self.placed_source(), Some(Source::Graph(_))) {
+                    let name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone());
+                    self.relay_from(Source::Graph(g.clone()));
+                    if let Some(set) = self.sets.get_mut(self.active_set)
+                        && let (Some(name), Some(layer)) = (name, set.layers.get_mut(set.selected))
+                    {
+                        layer.name = name;
+                    }
+                }
                 self.graph = g;
                 self.graph_open = true;
                 self.workspace = Workspace::Materials;
@@ -11622,7 +11689,7 @@ impl UmberApp {
             _ => {}
         }
         // Held through a drawing still on its way, so it lands in the same undo step.
-        self.placing = (relay || self.placing) && (ui.input(|i| i.pointer.any_down()) || self.weathering.is_some());
+        self.placing = (relay || self.placing) && (ui.input(|i| i.pointer.any_down()) || self.weathering.is_some() || self.graph_aged.is_some());
     }
 
     // ---------------------------------------------------------------- UV workspace
@@ -13139,6 +13206,7 @@ impl UmberApp {
         let live = self.live_layer;
         let layer_name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone()).unwrap_or_default();
         let mut shader = false;
+        let mut tidy = false;
         let (mut save_open, mut save_now, mut save_cancel) = (false, false, false);
         let mut connect = None;
         let mut unplug = None;
@@ -13151,7 +13219,7 @@ impl UmberApp {
                     // Every kind of node, by what it does, in one menu that has room to grow.
                     ui.menu_button(egui::RichText::new("Add node").font(theme::medium(13.0)), |ui| {
                         let palette = graph::Node::palette();
-                        for group in ["Inputs", "Generators", "Adjust", "Combine"] {
+                        for group in ["Inputs", "Generators", "Adjust", "Combine", "Maths", "Surface"] {
                             ui.label(egui::RichText::new(group).color(pal().text_3).size(12.0));
                             for (k, n) in palette.iter().enumerate().filter(|(_, n)| n.group() == group) {
                                 if ui.button(n.name()).clicked() {
@@ -13161,15 +13229,29 @@ impl UmberApp {
                             }
                         }
                     });
+                    if widgets::button(ui, "Tidy up", false, 26.0).on_hover_text("Lay the nodes out in columns, each after what feeds it, and bring them back into view").clicked() {
+                        tidy = true;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         back = widgets::button(ui, "Library", false, 26.0).on_hover_text("Back to the starter materials").clicked();
                     });
                 });
                 ui.add_space(6.0);
                 let canvas_h = (area.height() - 120.0).max(240.0);
-                let (canvas, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::hover());
+                let (canvas, background) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::drag());
                 ui.painter().rect_filled(canvas, CornerRadius::same(10), pal().seg_bg);
-                let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0);
+                // Dragging the background moves the whole graph about, so a big one can be got round.
+                let pan_id = egui::Id::NULL.with("graph pan");
+                let mut pan = ui.data(|d| d.get_temp::<Vec2>(pan_id)).unwrap_or_default();
+                if background.dragged() {
+                    pan += background.drag_delta();
+                }
+                ui.data_mut(|d| d.insert_temp(pan_id, pan));
+                let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0) + pan;
+                // The nodes live in a ui of their own over the canvas, so a graph bigger than it
+                // doesn't make the panel bigger.
+                let mut nodes_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
+                nodes_ui.set_clip_rect(canvas.intersect(ui.clip_rect()));
                 // Socket positions as laid out this frame: (node, slot, is_output) -> point.
                 let mut sockets: Vec<((usize, usize, bool), Pos2, graph::Kind)> = Vec::new();
                 let hover = ui.input(|i| i.pointer.hover_pos());
@@ -13177,7 +13259,7 @@ impl UmberApp {
                     let at = Pos2::new(self.graph.nodes[i].at[0], self.graph.nodes[i].at[1]) + origin;
                     let w = 170.0;
                     let node = self.graph.nodes[i].node.clone();
-                    let body = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
+                    let body = nodes_ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
                         ui.set_width(w);
                         egui::Frame::new().fill(pal().panel).stroke(Stroke::new(1.0, if node == graph::Node::Output { pal().accent_soft_line } else { pal().panel_line })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(w - 20.0);
@@ -13340,6 +13422,85 @@ impl UmberApp {
                                         *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
                                     }
                                 }
+                                graph::Node::Maths { op, b } => {
+                                    egui::ComboBox::from_id_salt(("graph_maths", i)).selected_text(op.name()).width(w - 24.0).show_ui(ui, |ui| {
+                                        for k in graph::MathOp::ALL {
+                                            ui.selectable_value(op, k, k.name());
+                                        }
+                                    });
+                                    ui.add(egui::DragValue::new(b).speed(0.01).prefix("B "));
+                                }
+                                graph::Node::Smoothstep { from, to } => {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(from).speed(0.005).prefix("from "));
+                                        ui.add(egui::DragValue::new(to).speed(0.005).prefix("to "));
+                                    });
+                                }
+                                graph::Node::Sum { base, weights } => {
+                                    ui.add(egui::DragValue::new(base).speed(0.005).prefix("start "));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (k, wt) in weights.iter_mut().enumerate() {
+                                            ui.add(egui::DragValue::new(wt).speed(0.005).prefix(format!("{} x ", ["A", "B", "C", "D", "E", "F"][k])));
+                                        }
+                                    });
+                                }
+                                graph::Node::Lines { cells, wobble, seed, turn } => {
+                                    ui.add(egui::Slider::new(cells, 1..=640).logarithmic(true).text("lines"));
+                                    ui.add(egui::Slider::new(wobble, 0.0..=0.5).text("wobble"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for t in turn.iter_mut() {
+                                            ui.add(egui::DragValue::new(t).speed(0.01));
+                                        }
+                                    });
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Cells { scale, seed } => {
+                                    ui.add(egui::Slider::new(scale, 1..=256).logarithmic(true).text("cells"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Waves { ramp, across, down } => {
+                                    ui.checkbox(ramp, "Ramps, not waves");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(across).speed(0.1).prefix("across "));
+                                        ui.add(egui::DragValue::new(down).speed(0.1).prefix("down "));
+                                    });
+                                }
+                                graph::Node::Twill { count, over, under, flip, seed } => {
+                                    ui.add(egui::Slider::new(count, 2..=256).logarithmic(true).text("threads"));
+                                    ui.add(egui::Slider::new(over, 1..=4).text("over"));
+                                    ui.add(egui::Slider::new(under, 1..=4).text("under"));
+                                    ui.checkbox(flip, "Other way");
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Soften { radius } => {
+                                    ui.add(egui::Slider::new(radius, 0.0..=0.05).text("reach"));
+                                }
+                                graph::Node::Weather { rules, age, wear, .. } => {
+                                    ui.add(egui::Slider::new(age, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("age"));
+                                    ui.add(egui::Slider::new(wear, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("wear"));
+                                    egui::CollapsingHeader::new("Rules").id_salt(("graph_weather", i)).show(ui, |ui| {
+                                        ui.add(egui::Slider::new(&mut rules.dull, 0.0..=0.5).text("dulls"));
+                                        ui.add(egui::Slider::new(&mut rules.fade, 0.0..=1.0).text("fades"));
+                                        ui.add(egui::Slider::new(&mut rules.reach, 0.0..=1.0).text("film reach"));
+                                        ui.add(egui::Slider::new(&mut rules.patches, 1..=32).text("patches"));
+                                        ui.add(egui::Slider::new(&mut rules.grime, 0.0..=1.0).text("grime"));
+                                        ui.add(egui::Slider::new(&mut rules.polish, 0.0..=1.0).text("polish"));
+                                        ui.add(egui::Slider::new(&mut rules.chips, 0..=40).text("chips"));
+                                        ui.add(egui::Slider::new(&mut rules.flatten, 0.0..=1.0).text("flattens"));
+                                        ui.checkbox(&mut rules.under_rusts, "What's under rusts");
+                                    });
+                                }
+                                graph::Node::Finish { seed } => {
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
                             }
                         });
                     });
@@ -13432,6 +13593,10 @@ impl UmberApp {
                 ui.allocate_space(egui::vec2(canvas.width(), 34.0));
             });
         });
+        if tidy {
+            self.graph.arrange();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("graph pan"), Vec2::ZERO));
+        }
         if let Some(to) = unplug {
             self.graph.links.retain(|l| l.to != to);
         }
@@ -13662,13 +13827,20 @@ impl UmberApp {
                                                     (Some(m), _) => m.clone(),
                                                     (None, Some(m)) => library::Saved {
                                                         name: m.name().to_owned(),
-                                                        graph: graph::Graph::of_material(m),
+                                                        graph: crate::starters::graph(m),
                                                         tags: t.tags.clone(),
                                                         ..Default::default()
                                                     },
                                                     _ => return,
                                                 });
                                                 ui.close();
+                                            }
+                                            if let Some(m) = t.starter {
+                                                ui.separator();
+                                                if ui.button("Edit in the graph").on_hover_text("Open how it's made; saving puts your own copy under Yours and leaves the starter as it is").clicked() {
+                                                    edit = Some(crate::starters::graph(m));
+                                                    ui.close();
+                                                }
                                             }
                                             if let Some(m) = &t.mine {
                                                 ui.separator();

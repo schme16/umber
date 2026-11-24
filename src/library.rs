@@ -89,15 +89,24 @@ pub fn is_material_file(path: &std::path::Path) -> bool {
 
 /// Write a material to share.
 pub fn export(saved: &Saved, path: &std::path::Path) -> anyhow::Result<()> {
-    let file = Shared { umber_material: 1, name: saved.name.clone(), graph: saved.graph.clone(), tags: saved.tags.clone() };
-    std::fs::write(path, serde_json::to_vec_pretty(&file)?)?;
+    std::fs::write(path, export_text(saved)?)?;
     Ok(())
+}
+
+/// A shared material's file as text.
+pub fn export_text(saved: &Saved) -> anyhow::Result<String> {
+    let file = Shared { umber_material: 1, name: saved.name.clone(), graph: saved.graph.clone(), tags: saved.tags.clone() };
+    Ok(serde_json::to_string_pretty(&file)?)
 }
 
 /// Read a shared material.
 pub fn read_file(path: &std::path::Path) -> anyhow::Result<Saved> {
-    let bytes = std::fs::read(path)?;
-    let file: Shared = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("it isn't an Umber material"))?;
+    parse(&std::fs::read(path)?)
+}
+
+/// A shared material from the bytes of its file.
+pub fn parse(bytes: &[u8]) -> anyhow::Result<Saved> {
+    let file: Shared = serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("it isn't an Umber material"))?;
     anyhow::ensure!(file.graph.output().is_some(), "it has no material output");
     Ok(Saved { name: file.name, graph: file.graph, tags: file.tags, folder: String::new(), maps: None, credit: None })
 }
