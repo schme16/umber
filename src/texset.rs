@@ -1342,6 +1342,8 @@ struct Kept {
     layer: Option<usize>,
     /// Whether the stack kept alpha, effects and anisotropy.
     extras: bool,
+    /// And transmission, which is only blended while some layer has it painted.
+    trans: bool,
     /// Whether both accumulators hold their steps everywhere. Not after steps worked on
     /// different rings of tiles (see `update`), until a whole composite.
     whole: bool,
@@ -2128,7 +2130,7 @@ impl Compositor {
         let painting_kept = set.dirty
             && set.painted.is_some()
             && set.composited.as_ref().is_some_and(|c| same_stack(c, &set.layers))
-            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.extras == stack_extras);
+            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.extras == stack_extras && k.trans == set.transmissive);
         let only_top = painting_kept && set.painted == top_layer && self.kept.get(&set.size).is_some_and(|k| k.layer == top_layer && k.whole);
         self.only_top = only_top;
         // And only where the stroke reached since the last composite.
@@ -2197,7 +2199,9 @@ impl Compositor {
             }
         };
         let (list, args) = list_for(ring);
-        let stack_bit = if stack_extras { 2 } else { 0 };
+        // Bit 2: the stack keeps alpha and the like; bit 4: and transmission, which is left alone
+        // (nothing read or written) while no layer has any.
+        let stack_bit = if stack_extras { 2 } else { 0 } | if set.transmissive { 4 } else { 0 };
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool, warp: Option<usize>| {
             let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
             let mut p = LayerParams {
@@ -2266,7 +2270,7 @@ impl Compositor {
                 },
                 // The folder built, laid on like one layer, with the folder's own colour
                 // adjustments over all of it (and its alpha, effects and anisotropy, if kept).
-                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false, warp_over[i]) }).to_vec(),
+                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 } | if set.transmissive { 4 } else { 0 }, ..layer_params(f, None, false, warp_over[i]) }).to_vec(),
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -2280,7 +2284,7 @@ impl Compositor {
         }
         queue.write_buffer(&self.params, 0, &bytes);
         let near = if marks.is_some() && patchy { near as f32 } else { 0.0 };
-        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), stack_extras as u32 as f32, near, tl.tiles_a_side as f32]));
+        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), (stack_extras as u32 + 2 * set.transmissive as u32) as f32, near, tl.tiles_a_side as f32]));
         let size = set.size;
         let accum = self.accum.entry(size).or_insert_with(|| {
             let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
@@ -2604,7 +2608,7 @@ impl Compositor {
         queue.submit([enc.finish()]);
 
         // The stack under the top step is still whole in the other accumulator: note whose.
-        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, whole: marks.is_none() || !patchy };
+        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, trans: set.transmissive, whole: marks.is_none() || !patchy };
         drop(steps);
         self.kept.insert(size, kept);
         set.composited = Some(set.layers.clone());

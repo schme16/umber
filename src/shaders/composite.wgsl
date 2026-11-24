@@ -52,6 +52,12 @@ fn stack_extras() -> bool {
     return (p.extras & 2u) != 0u;
 }
 
+// Bit 4: some layer has transmission painted, so the stack blends and keeps it; otherwise none
+// of it is read or written.
+fn stack_trans() -> bool {
+    return (p.extras & 4u) != 0u;
+}
+
 /// A layer's colour adjusted: hue turned round the grey axis, saturation and contrast scaled
 /// about grey, brightness added.
 fn adjusted(c: vec3<f32>) -> vec3<f32> {
@@ -141,7 +147,9 @@ fn load_layer(q: vec2<i32>) -> Lpx {
     l.an = vec4<f32>(0.0, 0.5, 0.5, 0.0);
     l.tr = vec4<f32>(0.0);
     if (layer_extras()) {
-        l.tr = textureLoad(layer_trans, q, 0);
+        if (stack_trans()) {
+            l.tr = textureLoad(layer_trans, q, 0);
+        }
         l.x = textureLoad(layer_extra, q, 0);
         l.fx = textureLoad(layer_effects, q, 0);
         l.an = textureLoad(layer_aniso, q, 0);
@@ -310,7 +318,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
                 textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
                 textureStore(dst_effects, c, vec4<f32>(0.0));
                 textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
-                textureStore(dst_trans, c, vec4<f32>(0.0));
+                if (stack_trans()) {
+                    textureStore(dst_trans, c, vec4<f32>(0.0));
+                }
             }
             return;
         }
@@ -319,7 +329,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
             textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
             textureStore(dst_effects, c, vec4<f32>(0.0));
             textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
-            textureStore(dst_trans, c, vec4<f32>(0.0));
+            if (stack_trans()) {
+                textureStore(dst_trans, c, vec4<f32>(0.0));
+            }
         }
         // Alpha is the glow so far: none to start with.
         textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 0.0));
@@ -429,7 +441,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     let tra = clamp(ltr.g * p.opacity * m, 0.0, 1.0);
     var btr = vec4<f32>(0.0);
     if (stack_extras()) {
-        btr = textureLoad(src_trans, c, 0);
+        if (stack_trans()) {
+            btr = textureLoad(src_trans, c, 0);
+        }
         bfx = textureLoad(src_effects, c, 0);
         bx = textureLoad(src_extra, c, 0);
         ban = textureLoad(src_aniso, c, 0);
@@ -471,7 +485,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
         textureStore(dst_aniso, c, vec4<f32>(select(vec3<f32>(0.0, 0.5, 0.5), an, over_a > 0.0), over_a));
         let over_t = tra + btr.g * (1.0 - tra);
         let trans = (ltr.r * tra + btr.r * btr.g * (1.0 - tra)) / max(over_t, 1e-5);
-        textureStore(dst_trans, c, vec4<f32>(trans, over_t, 0.0, 0.0));
+        if (stack_trans()) {
+            textureStore(dst_trans, c, vec4<f32>(trans, over_t, 0.0, 0.0));
+        }
         return;
     }
 
@@ -488,7 +504,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     textureStore(dst_effects, c, vec4<f32>(mix(bfx.r, le.r, sha), mix(bfx.g, le.b, ssa), 0.0, 0.0));
     textureStore(dst_aniso, c, vec4<f32>(mix(ban.rgb, lan.rgb, ana), 0.0));
     // And transmission in red.
-    textureStore(dst_trans, c, vec4<f32>(mix(btr.r, ltr.r, tra), 0.0, 0.0, 0.0));
+    if (stack_trans()) {
+        textureStore(dst_trans, c, vec4<f32>(mix(btr.r, ltr.r, tra), 0.0, 0.0, 0.0));
+    }
 }
 
 struct ResolveParams {
@@ -602,7 +620,10 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
     if (r.extras > 0.5) {
         let fx = textureLoad(final_extra, src_px, 0);
-        let ft = textureLoad(final_trans, src_px, 0);
+        var ft = vec4<f32>(0.0);
+        if (r.extras > 2.5) {
+            ft = textureLoad(final_trans, src_px, 0);
+        }
         textureStore(out_extra, c, vec4<f32>(clamp(fx.r, 0.0, 1.0), clamp(fx.g, 0.0, 1.0), clamp(ft.r, 0.0, 1.0), 1.0));
         let fe = textureLoad(final_effects, src_px, 0);
         textureStore(out_effects, c, vec4<f32>(clamp(fe.r, 0.0, 1.0), clamp(fe.g, 0.0, 1.0), 0.0, 1.0));
