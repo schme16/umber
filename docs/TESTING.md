@@ -72,6 +72,18 @@ Add images as layers takes `UMBER_IMPORT_FILES` (paths joined with `:`):
 UMBER_IMPORT_FILES=$PWD/target/env/swatches.png scripts/capture.sh scripts/captures/import.sh target/models/knot-no-uvs.obj
 ```
 
+Photoshop layers (Export layers as PSD, Import layers from PSD) take `UMBER_PSD_EXPORT` and
+`UMBER_PSD_IMPORT`, each a file, so no dialog opens. The unit tests write a stack at any size and
+keep the files for opening in Krita (it's a Flatpak, so keep them somewhere it can see, not
+`/tmp`), and list what a file from another program holds:
+
+```bash
+UMBER_PSD_SIZE=4096 UMBER_PSD_KEEP=$PWD/target/psd cargo test --release a_stack_round
+xvfb-run -a flatpak run --env=WAYLAND_DISPLAY= --command=krita org.kde.krita $PWD/target/psd/colour.psd --export --export-filename $PWD/target/psd/colour.kra
+UMBER_PSD_READ=$PWD/target/psd/from-krita.psd cargo test --release reads_a_file -- --nocapture
+UMBER_PSD_EXPORT=$PWD/target/psd/cube.psd UMBER_PSD_IMPORT=$PWD/target/psd/cube.psd scripts/capture.sh scripts/captures/psd.sh
+```
+
 `scripts/godot-check.gd` loads everything in that project's `res://models` with a headless Godot
 and prints which texture fills each material slot.
 

@@ -19,6 +19,10 @@ pub enum Cmd {
     Export,
     ExportFolder,
     ExportMaps,
+    /// The selected material's layers as a Photoshop file about one of its maps.
+    ExportPsd(crate::psd_stack::Map),
+    /// Layers from a Photoshop file, onto the selected material's one map.
+    ImportPsd(crate::psd_stack::Map),
     Bake,
     BakeHighPoly,
     Quit,
@@ -298,6 +302,7 @@ const fn c(cmd: Cmd, name: &'static str, group: Group, keys: &'static [Shortcut]
 }
 
 use Group as G;
+use crate::psd_stack::Map as PM;
 use crate::bake::MaskFrom as MF;
 use crate::texset::FilterKind as FK;
 
@@ -313,6 +318,14 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Export, "Export to Godot", G::File, &[ctrl(Key::E)], "glb gltf textures maps output engine game send write", "Write a scene to drop into a Godot level, with the model, its materials and their maps"),
     c(Cmd::ExportFolder, "Choose export folder…", G::File, &[], "destination location directory where godot export", "Pick where Export to Godot writes its files"),
     c(Cmd::ExportMaps, "Export texture maps…", G::File, &[], "unity unreal urp hdrp png tga exr textures maps channel pack orm mask smoothness directx separate fbx model mesh", "Write just the maps, packed and named for Godot, Unity, Unreal or as separate maps"),
+    c(Cmd::ExportPsd(PM::Colour), "Export layers as PSD: Colour…", G::File, &[], "photoshop psd krita gimp affinity layers stack export write save colour map material set edit another program", "Write the selected material's layers as a Photoshop file about its colour (the painted colour): each layer keeps its name, blend mode, opacity and mask, and each folder is a group. Opens in Photoshop, Krita, GIMP or Affinity"),
+    c(Cmd::ExportPsd(PM::Rough), "Export layers as PSD: Roughness…", G::File, &[], "photoshop psd krita gimp affinity layers stack export write save roughness map material set edit another program", "Write the selected material's layers as a Photoshop file about its roughness (how rough or glossy it is, as grey): each layer keeps its name, blend mode, opacity and mask, and each folder is a group. Opens in Photoshop, Krita, GIMP or Affinity"),
+    c(Cmd::ExportPsd(PM::Metal), "Export layers as PSD: Metal…", G::File, &[], "photoshop psd krita gimp affinity layers stack export write save metal map material set edit another program", "Write the selected material's layers as a Photoshop file about its metal (how metal it is, as grey): each layer keeps its name, blend mode, opacity and mask, and each folder is a group. Opens in Photoshop, Krita, GIMP or Affinity"),
+    c(Cmd::ExportPsd(PM::Height), "Export layers as PSD: Height…", G::File, &[], "photoshop psd krita gimp affinity layers stack export write save height map material set edit another program", "Write the selected material's layers as a Photoshop file about its height (how high it stands, as grey): each layer keeps its name, blend mode, opacity and mask, and each folder is a group. Opens in Photoshop, Krita, GIMP or Affinity"),
+    c(Cmd::ImportPsd(PM::Colour), "Import layers from PSD: Colour…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load colour map material set edit another program", "Add the layers of a Photoshop file to the selected material's colour (the painted colour), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
+    c(Cmd::ImportPsd(PM::Rough), "Import layers from PSD: Roughness…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load roughness map material set edit another program", "Add the layers of a Photoshop file to the selected material's roughness (how rough or glossy it is, as grey), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
+    c(Cmd::ImportPsd(PM::Metal), "Import layers from PSD: Metal…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load metal map material set edit another program", "Add the layers of a Photoshop file to the selected material's metal (how metal it is, as grey), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
+    c(Cmd::ImportPsd(PM::Height), "Import layers from PSD: Height…", G::File, &[], "photoshop psd krita gimp affinity layers stack import open bring load height map material set edit another program", "Add the layers of a Photoshop file to the selected material's height (how high it stands, as grey), on top of the stack: groups become folders, and each layer keeps its name, blend mode, opacity and mask"),
     c(Cmd::ExportGraphShader, "Export material graph as Godot shader…", G::File, &[], "gdshader shader godot material graph nodes uniforms", "Write the material graph as a Godot shader and material, its colours and levels as settings to change in Godot"),
     c(Cmd::SaveMaterial, "Save material to library…", G::File, &[], "my own custom keep reuse preset shelf graph material library", "Keep the material graph on the Materials shelf under a name, in every project"),
     c(Cmd::ImportMaterial, "Import material…", G::File, &[], "umbermat share shared friend download add load material library material maker ptex texture set maps substance", "Add a material to your materials, for every project: a shared .umbermat, a Material Maker .ptex (Material Maker draws it), or any texture set's maps. Dropping one on Umber does the same"),
@@ -932,6 +945,11 @@ mod tests {
         ("material maker", Cmd::ImportMaterial),
         ("download free materials", Cmd::MaterialMakerLibrary),
         ("ptex", Cmd::ImportMaterial),
+        ("export to photoshop", Cmd::ExportPsd(PM::Colour)),
+        ("layers to krita", Cmd::ExportPsd(PM::Colour)),
+        ("roughness psd", Cmd::ExportPsd(PM::Rough)),
+        ("open a psd", Cmd::ImportPsd(PM::Colour)),
+        ("import psd", Cmd::ImportPsd(PM::Colour)),
         ("quit", Cmd::Quit),
         ("exit", Cmd::Quit),
     ];
