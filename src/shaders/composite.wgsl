@@ -34,6 +34,14 @@ struct LayerParams {
     warp_mask_invert: u32,
     warp_folder_mask_invert: u32,
     _pad3: u32,
+    // A mask following what's painted under the layer: 0 none, else 1 + read * 4 + shape (read:
+    // 0 height, 1 brightness; shape: 0 edges, 1 hollows, 2 high, 3 low); then 16 added if the
+    // layer has a mask of its own, 32 if it shows only within that.
+    follows: u32,
+    _pad4: u32,
+    _pad5: u32,
+    _pad6: u32,
+    follow: vec4<f32>,         // width (texels), amount, softness, unused
 };
 
 fn layer_extras() -> bool {
@@ -227,6 +235,54 @@ fn work_texel(g: vec3<u32>) -> vec2<u32> {
     return vec2<u32>(t & 0xffffu, t >> 16u) * 256u + g.xy;
 }
 
+// What a following mask reads from the stack under the layer, at a texel.
+fn follow_value(q: vec2<i32>, read: u32) -> f32 {
+    if (read == 0u) {
+        return textureLoad(src_mat, q, 0).z;
+    }
+    return dot(textureLoad(src_color, q, 0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// The mask following what's painted under the layer, at `c`: edges and hollows from how much
+// higher (or lighter) it is than the ring round it, at the width and half of it, never looking
+// past its own UV island.
+fn follow_mask(c: vec2<i32>, dims: vec2<i32>) -> f32 {
+    let code = (p.follows - 1u) & 15u;
+    let read = code / 4u;
+    let shape = code % 4u;
+    let here = padded(c, dims);
+    let v = follow_value(here, read);
+    var x: f32;
+    if (shape >= 2u) {
+        // Height is 0.5 for flat: a step of 0.25 up or down shows it all.
+        let d = select(v, (v - 0.5) * 2.0 + 0.5, read == 0u);
+        x = select(1.0 - d, d, shape == 2u) * 2.0 - 1.0;
+    } else {
+        let own = island(here, dims);
+        let w = max(p.follow.x, 1.0);
+        var sum = 0.0;
+        var lo = v;
+        var hi = v;
+        for (var i = 0u; i < 16u; i++) {
+            let r = select(w, w * 0.5, i >= 8u);
+            let a = (f32(i % 8u) + select(0.0, 0.5, i >= 8u)) * 0.7853982;
+            let n = padded(c + vec2<i32>(round(vec2<f32>(cos(a), sin(a)) * r)), dims);
+            let s = select(v, follow_value(n, read), island(n, dims) == own);
+            sum += s;
+            lo = min(lo, s);
+            hi = max(hi, s);
+        }
+        // Higher than round it, against how much the height (or brightness) changes there, so
+        // a soft dent's rim shows as well as a sharp one's: up to 1 on a rim, down to -1 in a
+        // hollow. Steps under 0.05 count for less, so faint texture underneath stays quiet.
+        let curv = (v - sum / 16.0) / max(hi - lo, 0.05) * 3.0;
+        x = select(-curv, curv, shape == 0u);
+    }
+    let soft = max(p.follow.z, 0.01) * 0.5;
+    let lo = 1.0 - p.follow.y;
+    return smoothstep(lo - soft, lo + soft, x);
+}
+
 @compute @workgroup_size(8, 8)
 fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     let gid = vec3<u32>(work_texel(g), 0u);
@@ -324,6 +380,16 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     // Masks may be smaller than the texture set (a 1x1 white texture stands in for "no mask").
     let md = textureDimensions(mask);
     var m = textureLoad(mask, vec2<i32>(gid.xy * md / dims), 0).r;
+    if (p.follows != 0u) {
+        let f = follow_mask(c, vec2<i32>(dims));
+        if ((p.follows & 16u) == 0u) {
+            m = f;
+        } else if ((p.follows & 32u) != 0u) {
+            m *= f;
+        } else {
+            m = max(m, f);
+        }
+    }
     if (p.mask_invert != 0u) {
         m = 1.0 - m;
     }

@@ -194,6 +194,13 @@ with the pen, see it lit, export to Godot.
   high-poly's rivet tops count) and **Low down** (dirt and mud, fading up the model). Every
   From… mask is now a command too ("Mask from edges", "…what faces up", "…low down"), so typing
   "snow", "mud" or "worn edges" finds them.
+- **Masks that follow the paint under them.** Done 2026-11-24. **The paint under it** under
+  From… beside Mask (or "Mask from the paint under it" in the palette) gives a layer a mask
+  worked out as it's blended, from the height or brightness of what's painted under it: round
+  the **Edges** of a dent or a raised shape, in its **Hollows**, or wherever it's **High** or
+  **Low**, with Width, Amount and Softness. Paint a dent and the wear goes round it while the
+  stroke is still going. With a mask of its own (a baked Edges one, say) it shows where either
+  does, or only inside it. A whole 4K composite costs about 1.3 ms more for each such layer.
 - **Smart materials.** Done 2026-11-21. A row at the top of the Materials workspace (and
   "Smart material: …" in the palette): Worn painted metal, Rusty iron, Mossy stone, Snowy wood,
   Muddy rubber and Weathered concrete. One click bakes the mesh maps if they aren't yet, fills
