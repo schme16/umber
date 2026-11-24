@@ -1,6 +1,7 @@
 //! Application state and the Graphite shell: top bar, full-bleed viewport, floating panels.
 
 mod bench;
+mod photo;
 mod psd_job;
 pub use bench::STARTED;
 
@@ -1216,6 +1217,8 @@ pub struct UmberApp {
     /// The pattern generator's panel, with the settings being tried and a preview of them.
     generator: Option<generators::Generator>,
     generator_preview: Option<(generators::Generator, egui::TextureHandle)>,
+    /// Material from a photo: the panel being tuned, and an Add being worked out.
+    photo: crate::photo_material::State,
     /// The texture laid flat in the viewport instead of the model: where its top-left corner
     /// sits (points from the viewport's), and how many points across it is.
     flat: Option<(Vec2, f32)>,
@@ -1470,6 +1473,7 @@ impl UmberApp {
             adjust_open: false,
             generator: None,
             generator_preview: None,
+            photo: Default::default(),
             radial: None,
             stretch_map: None,
             seams: Default::default(),
@@ -3579,6 +3583,7 @@ impl UmberApp {
             Cmd::Occlusion => self.occlusion,
             Cmd::LightTheme(light) => theme::is_light() == light,
             Cmd::Generator => self.generator.is_some(),
+            Cmd::PhotoMaterial => self.photo.is_open(),
             Cmd::Mirror(axis) => self.mirror_mask() & axis.bit() != 0,
             Cmd::MirrorCentre => self.picking_mirror_centre,
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
@@ -3673,6 +3678,7 @@ impl UmberApp {
             Cmd::BakeHighPoly => self.choose_high_poly(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
             Cmd::ImportMaterial => self.import_material(),
+            Cmd::PhotoMaterial => self.photo_material_toggle(),
             Cmd::MaterialMakerLibrary => {
                 self.workspace = Workspace::Materials;
                 self.graph_open = false;
@@ -13388,7 +13394,7 @@ impl UmberApp {
     /// a layer with, and the way to the pattern generator.
     fn material_library(&mut self, ctx: &egui::Context, vp: Rect) {
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
-        let (mut chosen, mut paint, mut fill, mut generator) = (None, false, false, false);
+        let (mut chosen, mut paint, mut fill, mut generator, mut photo) = (None, false, false, false, false);
         let (mut edit, mut forget, mut share) = (None, None, None);
         // Tags or a folder to change: the material's name, the text, and whether it's the folder.
         let mut retag: Option<(String, String, bool)> = None;
@@ -13397,7 +13403,12 @@ impl UmberApp {
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(width);
-                ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        photo = widgets::button(ui, "Material from a photo…", false, 28.0).on_hover_text(commands::get(Cmd::PhotoMaterial).about).clicked();
+                    });
+                });
                 ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(pal().text_2));
                 ui.add_space(10.0);
                 // Smart materials: a folder of these, masked from the model's shape.
@@ -13610,6 +13621,7 @@ impl UmberApp {
                     if let Some(p) = &picked {
                         let saved = match p {
                             Source::Graph(g) => self.my_materials.iter().find(|m| m.graph == *g).map(|m| m.name.clone()),
+                            Source::File(_) => self.my_materials.iter().find(|m| m.maps_path().map(Source::File).as_ref() == Some(p)).map(|m| m.name.clone()),
                             _ => None,
                         };
                         ui.label(egui::RichText::new(saved.unwrap_or_else(|| p.name(&names))).color(pal().text_3));
@@ -13640,6 +13652,9 @@ impl UmberApp {
         if generator {
             self.workspace = Workspace::Paint;
             self.run(Cmd::Generator);
+        }
+        if photo {
+            self.run(Cmd::PhotoMaterial);
         }
         if let Some(g) = edit {
             self.graph = g;
@@ -14150,6 +14165,7 @@ impl eframe::App for UmberApp {
         if self.workspace == Workspace::Paint {
             self.generator_panel(&ctx, vp);
         }
+        self.photo_panel(&ctx, vp);
         if self.mesh.is_none() {
             self.welcome(&ctx, vp);
         } else {
@@ -14392,7 +14408,7 @@ fn filter_settings(ui: &mut egui::Ui, f: &mut texset::Filter, w: f32) {
 }
 
 /// A slider on one row: label, track, value. For popovers with several.
-fn row_slider(
+pub(crate) fn row_slider(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,

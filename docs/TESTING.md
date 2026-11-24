@@ -120,6 +120,19 @@ UMBER_DECAL_SHEET=/tmp/sheet.png UMBER_DECAL_ONLY="Road cracks;Manhole cover" \
     cargo test --release decal_sheet -- --ignored   # built-ins on one sheet, lit
 ```
 
+Material from a photo takes its photo from `UMBER_PHOTO_FILE`, so the picker doesn't open on the
+real desktop. A test photo of bricks (Poly Haven's CC0 Brick Wall 005, with a lit side, shadows
+and camera noise added, cut off the brick pattern so it doesn't tile) is made in
+`target/photo-test`; the unit test times each stage at 512, 1024 and 2048 and writes the maps
+and a lit view for looking at:
+
+```bash
+UMBER_PHOTO_TEST_FILE=$PWD/target/photo-test/brick-photo.jpg UMBER_PHOTO_TEST_OUT=$PWD/target/photo-test/out \
+    cargo test --release looks_at_a_photo -- --nocapture
+UMBER_PHOTO_FILE=$PWD/target/photo-test/brick-photo.jpg UMBER_CONFIG_DIR=$PWD/target/photo-cfg \
+    BIN=target/release/umber scripts/capture.sh scripts/captures/photo-material.sh assets/practice/crate.glb
+```
+
 Material Maker (installed here at `lutris-applications/material-maker`) is found through
 `UMBER_MATERIAL_MAKER`. Under Xvfb it needs the software Vulkan device and doesn't quit after
 exporting (Umber closes it once the maps are written), so captures pass
