@@ -1,0 +1,133 @@
+{
+ "searchQuery": {
+  "forceSpecificAssetId": false,
+  "category": [],
+  "assetId": [
+   "metal032"
+  ],
+  "dataType": [],
+  "creationMethod": null,
+  "queryString": "",
+  "sort": "Popular",
+  "createdUsingAssetId": null,
+  "basedOnAssetId": null,
+  "variationsOfAssetId": null,
+  "limit": 100,
+  "offset": 0
+ },
+ "numberOfResults": 1,
+ "currentPageHttp": "https://ambientcg.com/api/v2/full_json?id=metal032&sort=popular&limit=100&include=statisticsData%2ClabelData%2CpreviewData%2CtechnicalData%2CfileData",
+ "foundAssets": [
+  {
+   "assetId": "Metal032",
+   "releaseDate": "2020-08-09 00:00:00",
+   "earlyReleaseDate": "2020-08-09 00:00:00",
+   "dataType": "Material",
+   "creationMethod": "PBRProcedural",
+   "category": null,
+   "downloadCount": 314783,
+   "downloadCountMonth": 42700,
+   "downloadCountWeek": 10984,
+   "popularityScore": 22.57347999825112,
+   "tags": [
+    "32",
+    "grey",
+    "metal",
+    "smooth"
+   ],
+   "dataTypeName": "Material",
+   "dataTypeDescription": "A photo texture with PBR maps.",
+   "creationMethodName": "Height field photogrammetry",
+   "creationMethodDescription": "Displacement generated using photogrammetry.",
+   "displayName": "Metal 032",
+   "customDisplayName": "",
+   "description": "",
+   "displayCategory": "Metal",
+   "shortLink": "https://ambientcg.com/a/Metal032",
+   "dimensionX": 0,
+   "dimensionY": 0,
+   "dimensionZ": 0,
+   "createdUsing": [],
+   "basedOnThis": [],
+   "variations": [],
+   "nextVariationAssetId": null,
+   "previousVariationAssetId": null,
+   "nextAssetId": null,
+   "previousAssetId": null,
+   "downloadFolders": {
+    "default": {
+     "title": "default",
+     "downloadFiletypeCategories": {
+      "zip": {
+       "title": "zip",
+       "downloads": [
+        {
+         "fullDownloadPath": "https://ambientcg.com/get?file=Metal032_1K-JPG.zip",
+         "downloadLink": "https://ambientcg.com/get?file=Metal032_1K-JPG.zip",
+         "fileName": "Metal032_1K-JPG.zip",
+         "size": 3650556,
+         "filetype": "zip",
+         "attribute": "1K-JPG",
+         "zipContent": []
+        },
+        {
+         "fullDownloadPath": "https://ambientcg.com/get?file=Metal032_2K-JPG.zip",
+         "downloadLink": "https://ambientcg.com/get?file=Metal032_2K-JPG.zip",
+         "fileName": "Metal032_2K-JPG.zip",
+         "size": 13036124,
+         "filetype": "zip",
+         "attribute": "2K-JPG",
+         "zipContent": []
+        },
+        {
+         "fullDownloadPath": "https://ambientcg.com/get?file=Metal032_4K-JPG.zip",
+         "downloadLink": "https://ambientcg.com/get?file=Metal032_4K-JPG.zip",
+         "fileName": "Metal032_4K-JPG.zip",
+         "size": 73681644,
+         "filetype": "zip",
+         "attribute": "4K-JPG",
+         "zipContent": []
+        }
+       ]
+      }
+     }
+    }
+   },
+   "previewType": "Default",
+   "maps": [
+    "color",
+    "displacement",
+    "normal",
+    "roughness",
+    "metalness"
+   ],
+   "hasUsd": false,
+   "previewImage": {
+    "64-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-PNG/Metal032.png",
+    "128-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-PNG/Metal032.png",
+    "256-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-PNG/Metal032.png",
+    "512-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-PNG/Metal032.png",
+    "1024-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-PNG/Metal032.png",
+    "2048-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-PNG/Metal032.png",
+    "64-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-JPG-FFFFFF/Metal032.jpg",
+    "128-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-JPG-FFFFFF/Metal032.jpg",
+    "256-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-JPG-FFFFFF/Metal032.jpg",
+    "512-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-JPG-FFFFFF/Metal032.jpg",
+    "1024-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-JPG-FFFFFF/Metal032.jpg",
+    "2048-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-JPG-FFFFFF/Metal032.jpg",
+    "64-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-JPG-242424/Metal032.jpg",
+    "128-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-JPG-242424/Metal032.jpg",
+    "256-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-JPG-242424/Metal032.jpg",
+    "512-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-JPG-242424/Metal032.jpg",
+    "1024-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-JPG-242424/Metal032.jpg",
+    "2048-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-JPG-242424/Metal032.jpg",
+    "64-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-WEBP/Metal032.webp",
+    "128-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-WEBP/Metal032.webp",
+    "256-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-WEBP/Metal032.webp",
+    "512-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-WEBP/Metal032.webp",
+    "1024-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-WEBP/Metal032.webp",
+    "2048-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-WEBP/Metal032.webp"
+   }
+  }
+ ]
+}

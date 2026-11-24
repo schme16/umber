@@ -18,12 +18,6 @@ use crate::mesh::Image;
 /// drawn on the CPU instead: a stage can bind 16 textures, and the two outputs take two more.
 const MAX_SOURCES: usize = 7;
 
-/// Compiled graphs, by their shader, so dragging a slider back and forth doesn't recompile.
-#[derive(Default)]
-pub struct GraphGpu {
-    pipelines: HashMap<String, wgpu::ComputePipeline>,
-}
-
 fn f(v: f32) -> String {
     if v.is_finite() { format!("{v:?}") } else { "0.0".into() }
 }
@@ -156,39 +150,190 @@ fn texel_of(p: f32, n: i32) -> i32 {
 }
 "#;
 
-/// The graph as a compute shader, and the nodes whose pictures it samples (in binding order).
-/// `None` if it needs more pictures than a shader can take.
-pub fn wgsl(g: &Graph) -> Option<(String, Vec<usize>)> {
+/// A graph written out as WGSL, and what it needs bound beside the two outputs.
+pub struct Program {
+    pub code: String,
+    /// The nodes whose pictures it samples (patterns and materials), in binding order.
+    pub sources: Vec<usize>,
+    /// The Soften nodes, in the order they're drawn: each reads a picture of what feeds it.
+    pub softs: Vec<usize>,
+    /// The Weather nodes, in the order their age and wear are read from the live values.
+    pub weathers: Vec<usize>,
+}
+
+/// Weather nodes whose age and wear can change without the shader being made again.
+const MAX_WEATHERS: usize = 8;
+
+/// The nodes `roots` need, inputs before the nodes that read them. A Soften node's input is
+/// drawn on its own, in an earlier pass, so the walk stops there.
+fn walk(g: &Graph, roots: &[usize]) -> Vec<usize> {
+    fn visit(g: &Graph, n: usize, seen: &mut Vec<bool>, order: &mut Vec<usize>) {
+        if std::mem::replace(&mut seen[n], true) {
+            return;
+        }
+        if !matches!(g.nodes[n].node, Node::Soften { .. }) {
+            for l in g.links.iter().filter(|l| l.to.0 == n) {
+                visit(g, l.from.0, seen, order);
+            }
+        }
+        order.push(n);
+    }
+    let mut seen = vec![false; g.nodes.len()];
+    let mut order = Vec::new();
+    for &r in roots {
+        visit(g, r, &mut seen, &mut order);
+    }
+    order
+}
+
+/// Whether a node's outputs all come from one sum, worked out once.
+fn is_surface(node: &Node) -> bool {
+    matches!(node, Node::Weather { .. } | Node::Finish { .. })
+}
+
+/// What feeds input `j` of node `n` at the point `p`, as an expression in the straight-line
+/// code, which names each output it has worked out `v{node}_{output}`.
+fn arg(g: &Graph, n: usize, j: usize) -> String {
+    let want = input_kind(&g.nodes[n].node, j);
+    match g.links.iter().find(|l| l.to == (n, j)) {
+        Some(l) => {
+            let have = g.nodes[l.from.0].node.outputs()[l.from.1].1;
+            convert(format!("v{}_{}", l.from.0, l.from.1), have, want)
+        }
+        // A Weather or Finish node's soft height is its own height until one is plugged in.
+        None if is_surface(&g.nodes[n].node) && j == 4 => arg(g, n, 3),
+        None => literal(g.nodes[n].node.default_input(j), want),
+    }
+}
+
+/// Straight-line code that works out `order`'s nodes once each at `p`.
+fn straight(g: &Graph, order: &[usize]) -> String {
+    let mut s = String::new();
+    for &n in order {
+        let node = &g.nodes[n].node;
+        if matches!(node, Node::Output) {
+            continue;
+        }
+        // A Soften node reads its own picture, drawn earlier, not what feeds it.
+        let args: String = if matches!(node, Node::Soften { .. }) { ", 0.0".into() } else { (0..node.inputs().len()).map(|j| format!(", {}", arg(g, n, j))).collect() };
+        if is_surface(node) {
+            let _ = writeln!(s, "    let t{n} = tx{n}(p{args});");
+            for (k, field) in ["c", "r", "m", "h"].iter().enumerate() {
+                let _ = writeln!(s, "    let v{n}_{k} = t{n}.{field};");
+            }
+        } else {
+            for k in 0..node.outputs().len() {
+                let _ = writeln!(s, "    let v{n}_{k} = s{n}_{k}(p{args});");
+            }
+        }
+    }
+    s
+}
+
+/// The graph as a compute shader. Each node is a function of the point it's asked at, called
+/// by the nodes that read it, so a node that reads its input somewhere else (warp, blur,
+/// scatter) just calls it at another point; at the texel being drawn the nodes are worked out
+/// once each in order, so one that feeds many isn't drawn many times. `None` if it needs more
+/// pictures than a shader can take.
+pub fn wgsl(g: &Graph) -> Option<Program> {
     let sources: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.node, Node::Pattern(_) | Node::Material(_))).map(|(k, _)| k).collect();
-    if sources.len() > MAX_SOURCES {
+    // Soften nodes after the ones that feed them.
+    let mut softs: Vec<usize> = Vec::new();
+    let mut todo: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.node, Node::Soften { .. })).map(|(k, _)| k).collect();
+    while !todo.is_empty() {
+        let pick = todo.iter().position(|&k| todo.iter().all(|&j| j == k || !g.feeds(j, k))).unwrap_or(0);
+        softs.push(todo.remove(pick));
+    }
+    let weathers: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.node, Node::Weather { .. })).map(|(k, _)| k).collect();
+    if sources.len() > MAX_SOURCES || sources.len() * 2 + softs.len() > 16 || weathers.len() > MAX_WEATHERS {
         return None;
     }
     let mut s = String::from(PRELUDE);
+    s.push_str(include_str!("shaders/graph_weather.wgsl"));
+    let _ = writeln!(s, "@group(0) @binding(2) var out_stage: texture_storage_2d<r32float, write>;");
+    let _ = writeln!(s, "@group(0) @binding(3) var<uniform> live: array<vec4<f32>, {MAX_WEATHERS}>;");
     for (slot, node) in sources.iter().enumerate() {
-        let _ = writeln!(s, "@group(0) @binding({}) var src_c{node}: texture_2d<f32>;", 2 + slot * 2);
-        let _ = writeln!(s, "@group(0) @binding({}) var src_s{node}: texture_2d<f32>;", 3 + slot * 2);
+        let _ = writeln!(s, "@group(0) @binding({}) var src_c{node}: texture_2d<f32>;", 4 + slot * 2);
+        let _ = writeln!(s, "@group(0) @binding({}) var src_s{node}: texture_2d<f32>;", 5 + slot * 2);
+    }
+    for (slot, node) in softs.iter().enumerate() {
+        let _ = writeln!(s, "@group(0) @binding({}) var soft{node}: texture_2d<f32>;", 4 + sources.len() * 2 + slot);
     }
     for (n, placed) in g.nodes.iter().enumerate() {
         let node = &placed.node;
-        // The inputs: what's plugged in, or the node's own default.
-        for j in 0..node.inputs().len() {
+        let m = node.inputs().len();
+        // The inputs: what's plugged in, or the node's own default, read from anywhere.
+        for j in 0..m {
             let want = input_kind(node, j);
             let body = match g.links.iter().find(|l| l.to == (n, j)) {
                 Some(l) => {
                     let have = g.nodes[l.from.0].node.outputs()[l.from.1].1;
                     convert(format!("n{}_{}(p)", l.from.0, l.from.1), have, want)
                 }
+                None if is_surface(node) && j == 4 => format!("i{n}_3(p)"),
                 None => literal(node.default_input(j), want),
             };
             let _ = writeln!(s, "fn i{n}_{j}(p: vec2<f32>) -> {} {{ return {body}; }}", ty(want));
         }
+        let params: String = (0..m).map(|j| format!(", x{j}: {}", ty(input_kind(node, j)))).collect();
+        let calls: String = (0..m).map(|j| format!(", i{n}_{j}(p)")).collect();
+        if is_surface(node) {
+            let call = match node {
+                Node::Weather { rules, seed, .. } => {
+                    let ord = weathers.iter().position(|&w| w == n).unwrap_or(0);
+                    let look = |l: &Option<crate::materials::Look>| match l {
+                        Some(l) => (1.0, l.colour, l.rough, l.metal),
+                        None => (0.0, [0.0; 3], 0.0, 0.0),
+                    };
+                    let (film, under, scuff) = (look(&rules.film), look(&rules.under), look(&rules.scuff));
+                    let v3 = |c: [f32; 3]| format!("vec3<f32>({}, {}, {})", f(c[0]), f(c[1]), f(c[2]));
+                    let _ = writeln!(
+                        s,
+                        "fn rules{n}() -> Rules {{ return Rules({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}); }}",
+                        v3(rules.tone),
+                        f(rules.dull),
+                        f(rules.fade),
+                        f(film.0),
+                        v3(film.1),
+                        f(film.2),
+                        f(film.3),
+                        f(rules.reach),
+                        i(rules.patches.max(1)),
+                        f(rules.grime),
+                        f(under.0),
+                        v3(under.1),
+                        f(under.2),
+                        f(under.3),
+                        f(rules.under_rusts as u8 as f32),
+                        f(scuff.0),
+                        v3(scuff.1),
+                        f(scuff.2),
+                        f(scuff.3),
+                        f(rules.polish),
+                        i(rules.chips.max(0)),
+                        f(rules.flatten)
+                    );
+                    format!("weather_run(rules{n}(), {}, p, x0, x1, x2, x3, x4, live[{ord}u].x, live[{ord}u].y)", u(*seed))
+                }
+                Node::Finish { seed } => format!("finish_run({}, p, x0, x1, x2, x3, x4)", u(*seed)),
+                _ => unreachable!(),
+            };
+            let _ = writeln!(s, "fn tx{n}(p: vec2<f32>{params}) -> Tx {{ return {call}; }}");
+            for (k, field) in ["c", "r", "m", "h"].iter().enumerate() {
+                let _ = writeln!(s, "fn n{n}_{k}(p: vec2<f32>) -> {} {{ return tx{n}(p{calls}).{field}; }}", ty(node.outputs()[k].1));
+            }
+            continue;
+        }
         for (k, (_, kind)) in node.outputs().iter().enumerate() {
-            let body = node_body(node, n, k);
-            let _ = writeln!(s, "fn n{n}_{k}(p: vec2<f32>) -> {} {{\n{body}\n}}", ty(*kind));
+            let _ = writeln!(s, "fn n{n}_{k}(p: vec2<f32>) -> {} {{\n{}\n}}", ty(*kind), node_body(node, n, k, false));
+            let _ = writeln!(s, "fn s{n}_{k}(p: vec2<f32>{params}) -> {} {{\n{}\n}}", ty(*kind), node_body(node, n, k, true));
         }
     }
-    let read = |j: usize| match g.output() {
-        Some(o) => format!("i{o}_{j}(p)"),
+    // The material: what feeds the output, drawn at each texel.
+    let out = g.output();
+    let order = out.map_or_else(Vec::new, |o| walk(g, &[o]));
+    let read = |j: usize| match out {
+        Some(o) => arg(g, o, j),
         None => literal(Node::Output.default_input(j), input_kind(&Node::Output, j)),
     };
     let _ = writeln!(
@@ -201,24 +346,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         return;
     }}
     let p = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(size);
-    let c = clamp({}, vec3<f32>(0.0), vec3<f32>(1.0));
+{}    let c = clamp({}, vec3<f32>(0.0), vec3<f32>(1.0));
     let r = {};
     let m = {};
     let h = {};
+    let t = {};
     textureStore(out_colour, vec2<i32>(gid.xy), vec4<f32>(c, 1.0));
-    textureStore(out_surface, vec2<i32>(gid.xy), vec4<f32>(clamp(vec3<f32>(h, r, m), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    // The surface's alpha is how solid it is: how much light passes through is taken from one.
+    textureStore(out_surface, vec2<i32>(gid.xy), vec4<f32>(clamp(vec3<f32>(h, r, m), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - clamp(t, 0.0, 1.0)));
 }}"#,
+        straight(g, &order),
         read(0),
         read(1),
         read(2),
-        read(3)
+        read(3),
+        read(4)
     );
-    Some((s, sources))
+    // Each Soften node's input, drawn over the whole square before the picture is.
+    for &n in &softs {
+        let from = g.links.iter().find(|l| l.to == (n, 0)).map(|l| l.from.0);
+        let order = from.map_or_else(Vec::new, |f| walk(g, &[f]));
+        let _ = writeln!(
+            s,
+            r#"
+@compute @workgroup_size(8, 8)
+fn stage{n}(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let size = textureDimensions(out_stage);
+    if gid.x >= size.x || gid.y >= size.y {{
+        return;
+    }}
+    let p = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(size);
+{}    textureStore(out_stage, vec2<i32>(gid.xy), vec4<f32>({}, 0.0, 0.0, 1.0));
+}}"#,
+            straight(g, &order),
+            arg(g, n, 0)
+        );
+    }
+    Some(Program { code: s, sources, softs, weathers })
 }
 
 /// One output's sums, mirroring [`Graph::eval`].
-fn node_body(node: &Node, n: usize, k: usize) -> String {
-    let inp = |j: usize| format!("i{n}_{j}(p)");
+fn node_body(node: &Node, n: usize, k: usize, args: bool) -> String {
+    let inp = |j: usize| if args { format!("x{j}") } else { format!("i{n}_{j}(p)") };
     let at = |j: usize, q: &str| format!("i{n}_{j}(wrap({q}))");
     match node {
         Node::Output => "    return 0.0;".into(),
@@ -471,61 +640,218 @@ fn node_body(node: &Node, n: usize, k: usize) -> String {
             inp(0),
             at(0, &format!("p + vec2<f32>(cos(a), sin(a)) * {}", f(width.max(0.001))))
         ),
+        Node::Maths { op, .. } => format!("    return {};", op.wgsl(&inp(0), &inp(1))),
+        Node::Smoothstep { from, to } => format!("    return ss({}, {}, {});", f(*from), f(*to), inp(0)),
+        Node::Sum { base, weights } => {
+            let terms: String = (0..6).filter(|&j| weights[j] != 0.0).map(|j| format!(" + {} * {}", f(weights[j]), inp(j))).collect();
+            format!("    return {}{terms};", f(*base))
+        }
+        Node::Lines { cells, wobble, seed, turn } => format!(
+            "    let q = vec2<f32>({} * p.x + {} * p.y, {} * p.x + {} * p.y + {});\n    return wavy(q, {}, {}, {});",
+            f(turn[0]),
+            f(turn[1]),
+            f(turn[2]),
+            f(turn[3]),
+            inp(0),
+            i((*cells).max(1) as i32),
+            f(*wobble),
+            u(*seed)
+        ),
+        Node::Cells { scale, seed } => {
+            let pick = ["v.x", "v.y - v.x", "v.z"][k.min(2)];
+            format!("    let v = cells(p + vec2<f32>({}, {}), {}, {});\n    return {pick};", inp(0), inp(1), i((*scale).max(1) as i32), u(*seed))
+        }
+        Node::Waves { ramp, across, down } => {
+            let wave = if *ramp { "ph - floor(ph)" } else { "0.5 + 0.5 * sin(6.2831855 * ph)" };
+            format!("    let ph = {} * p.x + {} * p.y + {};\n    return {wave};", f(*across), f(*down), inp(0))
+        }
+        Node::Twill { count, over, under, flip, seed } => {
+            let thread = format!("hash(ui, select(vi, 0, up), {})", u(*seed));
+            let pick = ["select(0.0, 1.0, up)", "sin(across * 3.1415927)", thread.as_str(), "abs(sin(across * 6.2831855))"][k.min(3)];
+            format!(
+                "    let u = p.x * {n_};\n    let v = p.y * {n_};\n    let ui = i32(floor(u));\n    let vi = i32(floor(v));\n    let up = remi({d}, {period}) < {over};\n    let across = select(v - floor(v), u - floor(u), up);\n    return {pick};",
+                n_ = f((*count).max(1) as f32),
+                d = if *flip { "ui + vi" } else { "ui - vi" },
+                period = i(((*over + *under).max(1)) as i32),
+                over = i(*over as i32)
+            )
+        }
+        Node::Soften { .. } => format!("    let w = i32(textureDimensions(soft{n}).x);\n    return textureLoad(soft{n}, vec2<i32>(texel_of(p.x, w), texel_of(p.y, w)), 0).r;"),
+        Node::Weather { .. } | Node::Finish { .. } => "    return 0.0;".into(),
     }
 }
 
+/// A graph's shader, compiled: the picture's pipeline, one for drawing each Soften node's
+/// input, and the layout they share.
+struct Compiled {
+    main: wgpu::ComputePipeline,
+    stages: Vec<wgpu::ComputePipeline>,
+    layout: wgpu::BindGroupLayout,
+}
+
+/// Softening a picture of heights: a pass along its rows then one down its columns, each a
+/// triangle of taps (what boxes of the same width laid over each other twice come to).
+const SOFTEN_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var<storage, read> taps: array<f32>;
+struct Pass {
+    reach: i32,
+    down: u32,
+}
+@group(0) @binding(3) var<uniform> pass_: Pass;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(src));
+    if i32(gid.x) >= size.x || i32(gid.y) >= size.y {
+        return;
+    }
+    let at = vec2<i32>(gid.xy);
+    var sum = 0.0;
+    for (var k = -pass_.reach; k <= pass_.reach; k = k + 1) {
+        var t = at;
+        if pass_.down == 0u {
+            t.x = (at.x + k + size.x * 64) % size.x;
+        } else {
+            t.y = (at.y + k + size.y * 64) % size.y;
+        }
+        sum = sum + textureLoad(src, t, 0).r * taps[u32(k + pass_.reach)];
+    }
+    textureStore(dst, at, vec4<f32>(sum, 0.0, 0.0, 1.0));
+}
+"#;
+
+/// Compiled graphs, by their shader, so dragging a slider back and forth doesn't recompile.
+#[derive(Default)]
+pub struct GraphGpu {
+    pipelines: HashMap<String, Compiled>,
+    soften: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+}
+
 impl GraphGpu {
-    /// The graph drawn `size` across, or `None` when it's one to leave to the CPU.
-    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, g: &Graph, size: u32) -> Option<Pixels> {
-        let (code, sources) = wgsl(g)?;
-        if !self.pipelines.contains_key(&code) {
-            // A shader that doesn't compile shouldn't take the app down: fall back instead.
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("material graph"), source: wgpu::ShaderSource::Wgsl(code.as_str().into()) });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    fn compile(&mut self, device: &wgpu::Device, prog: &Program) -> bool {
+        if self.pipelines.contains_key(&prog.code) {
+            return true;
+        }
+        let tex = |binding: u32, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
+        let store = |binding: u32, format| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: wgpu::TextureViewDimension::D2 },
+            count: None,
+        };
+        let mut entries = vec![
+            store(0, wgpu::TextureFormat::Rgba8Unorm),
+            store(1, wgpu::TextureFormat::Rgba8Unorm),
+            store(2, wgpu::TextureFormat::R32Float),
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+        ];
+        for k in 0..prog.sources.len() * 2 {
+            entries.push(tex(4 + k as u32, wgpu::TextureSampleType::Float { filterable: true }));
+        }
+        for k in 0..prog.softs.len() {
+            entries.push(tex(4 + prog.sources.len() as u32 * 2 + k as u32, wgpu::TextureSampleType::Float { filterable: false }));
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("material graph"), entries: &entries });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("material graph"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        // A shader that doesn't compile shouldn't take the app down: fall back instead.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("material graph"), source: wgpu::ShaderSource::Wgsl(prog.code.as_str().into()) });
+        let make = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("material graph"),
-                layout: None,
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let main = make("main");
+        let stages: Vec<wgpu::ComputePipeline> = prog.softs.iter().map(|n| make(&format!("stage{n}"))).collect();
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            log::error!("material graph shader: {e}");
+            #[cfg(test)]
+            eprintln!("material graph shader: {e}");
+            return false;
+        }
+        if self.pipelines.len() > 32 {
+            self.pipelines.clear();
+        }
+        self.pipelines.insert(prog.code.clone(), Compiled { main, stages, layout });
+        true
+    }
+
+    fn soften_pipeline(&mut self, device: &wgpu::Device) -> &(wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+        self.soften.get_or_insert_with(|| {
+            let entry = |binding: u32, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("soften"),
+                entries: &[
+                    entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
+                    entry(1, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::R32Float, view_dimension: wgpu::TextureViewDimension::D2 }),
+                    entry(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }),
+                    entry(3, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                ],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("soften"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("soften"), source: wgpu::ShaderSource::Wgsl(SOFTEN_WGSL.into()) });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("soften"),
+                layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
                 cache: None,
             });
-            if let Some(e) = pollster::block_on(scope.pop()) {
-                log::error!("material graph shader: {e}");
-                return None;
-            }
-            if self.pipelines.len() > 32 {
-                self.pipelines.clear();
-            }
-            self.pipelines.insert(code.clone(), pipeline);
-        }
-        let pipeline = &self.pipelines[&code];
+            (layout, pipeline)
+        })
+    }
 
-        let tex = |label: &str, w: u32, h: u32, usage| {
+    /// The graph drawn `size` across, or `None` when it's one to leave to the CPU.
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, g: &Graph, size: u32) -> Option<Pixels> {
+        use wgpu::util::DeviceExt as _;
+        let prog = wgsl(g)?;
+        if !self.compile(device, &prog) {
+            return None;
+        }
+        self.soften_pipeline(device);
+
+        let tex = |label: &str, w: u32, h: u32, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage,
                 view_formats: &[],
             })
         };
-        let out = [tex("graph colour", size, size, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), tex("graph surface", size, size, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)];
+        let rgba = wgpu::TextureFormat::Rgba8Unorm;
+        let store_read = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+        let out = [tex("graph colour", size, size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), tex("graph surface", size, size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)];
+        // Stand-ins for the outputs a pass doesn't write.
+        let dummy = [tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING), tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING), tex("graph unused", 1, 1, wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING)];
         let upload = |img: &Image| {
-            let t = tex("graph source", img.width, img.height, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-            queue.write_texture(
-                t.as_image_copy(),
-                &img.rgba,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 4), rows_per_image: Some(img.height) },
-                t.size(),
-            );
+            let t = tex("graph source", img.width, img.height, rgba, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+            queue.write_texture(t.as_image_copy(), &img.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 4), rows_per_image: Some(img.height) }, t.size());
             t
         };
         let mut source_textures = Vec::new();
-        for &n in &sources {
+        for &n in &prog.sources {
             let px = match &g.nodes[n].node {
                 Node::Pattern(pattern) => crate::generators::pixels(pattern),
                 Node::Material(m) => crate::materials::pixels(*m),
@@ -534,15 +860,77 @@ impl GraphGpu {
             source_textures.push(upload(&px.colour));
             source_textures.push(upload(&px.height));
         }
-        let views: Vec<wgpu::TextureView> = out.iter().chain(&source_textures).map(|t| t.create_view(&Default::default())).collect();
-        let entries: Vec<wgpu::BindGroupEntry> = views.iter().enumerate().map(|(b, v)| wgpu::BindGroupEntry { binding: b as u32, resource: wgpu::BindingResource::TextureView(v) }).collect();
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("material graph"), layout: &pipeline.get_bind_group_layout(0), entries: &entries });
+        let r32 = wgpu::TextureFormat::R32Float;
+        // Each Soften node: what feeds it, that along its rows, and the finished picture.
+        let stage_textures: Vec<[wgpu::Texture; 3]> = prog.softs.iter().map(|_| [tex("soften in", size, size, r32, store_read), tex("soften rows", size, size, r32, store_read), tex("soften", size, size, r32, store_read)]).collect();
+        let mut live = [[0.0f32; 4]; MAX_WEATHERS];
+        for (k, &n) in prog.weathers.iter().enumerate() {
+            if let Node::Weather { age, wear, .. } = g.nodes[n].node {
+                live[k] = [age.clamp(0.0, 1.0), wear.clamp(0.0, 1.0), 0.0, 0.0];
+            }
+        }
+        let live_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("graph live values"), contents: bytemuck::cast_slice(&live), usage: wgpu::BufferUsages::UNIFORM });
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let source_views: Vec<wgpu::TextureView> = source_textures.iter().map(view).collect();
+        let soft_views: Vec<wgpu::TextureView> = stage_textures.iter().map(|t| view(&t[2])).collect();
+        let compiled = &self.pipelines[&prog.code];
+        // The bind group a pass uses: its three targets, then everything it may read.
+        let group = |targets: [&wgpu::TextureView; 3]| {
+            let mut entries: Vec<wgpu::BindGroupEntry> = targets.iter().enumerate().map(|(b, v)| wgpu::BindGroupEntry { binding: b as u32, resource: wgpu::BindingResource::TextureView(v) }).collect();
+            entries.push(wgpu::BindGroupEntry { binding: 3, resource: live_buffer.as_entire_binding() });
+            for (b, v) in source_views.iter().chain(&soft_views).enumerate() {
+                entries.push(wgpu::BindGroupEntry { binding: 4 + b as u32, resource: wgpu::BindingResource::TextureView(v) });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("material graph"), layout: &compiled.layout, entries: &entries })
+        };
+        let dummy_views: Vec<wgpu::TextureView> = dummy.iter().map(view).collect();
+        let out_views: Vec<wgpu::TextureView> = out.iter().map(view).collect();
+        let groups = size.div_ceil(8);
         let mut enc = device.create_command_encoder(&Default::default());
+        let (soften_layout, soften_pipeline) = self.soften.as_ref().expect("made above");
+        for (k, &n) in prog.softs.iter().enumerate() {
+            let radius = match g.nodes[n].node {
+                Node::Soften { radius } => radius,
+                _ => 0.0,
+            };
+            let reach = crate::materials::soften_reach(radius, size) as i32;
+            // Two boxes of 2r + 1 laid over each other: a triangle 4r + 1 across.
+            let w = (2 * reach + 1) as f32;
+            let taps: Vec<f32> = (-2 * reach..=2 * reach).map(|i| (w - i.abs() as f32) / (w * w)).collect();
+            let taps_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soften taps"), contents: bytemuck::cast_slice(&taps), usage: wgpu::BufferUsages::STORAGE });
+            let [raw, rows, done] = &stage_textures[k];
+            {
+                let bg = group([&dummy_views[0], &dummy_views[1], &view(raw)]);
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&compiled.stages[k]);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(groups, groups, 1);
+            }
+            for (from, to, down) in [(raw, rows, 0u32), (rows, done, 1u32)] {
+                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soften pass"), contents: bytemuck::cast_slice(&[2 * reach, down as i32, 0, 0]), usage: wgpu::BufferUsages::UNIFORM });
+                let (from, to) = (view(from), view(to));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("soften"),
+                    layout: soften_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&from) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&to) },
+                        wgpu::BindGroupEntry { binding: 2, resource: taps_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+                    ],
+                });
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(soften_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(groups, groups, 1);
+            }
+        }
         {
+            let bg = group([&out_views[0], &out_views[1], &dummy_views[2]]);
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&compiled.main);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
+            pass.dispatch_workgroups(groups, groups, 1);
         }
         queue.submit([enc.finish()]);
         let (_, colour) = crate::texset::read_level(device, queue, &out[0], 0, 4);
@@ -552,7 +940,7 @@ impl GraphGpu {
             height: Image { width: size, height: size, rgba: surface },
             rough_map: true,
             metal_map: true,
-            found: vec!["colour", "height", "roughness", "metal"],
+            found: g.found(),
         })
     }
 }
@@ -578,6 +966,21 @@ mod tests {
                 assert!(off * 100 <= a.len(), "{name}: {off} of {} {what} bytes differ by more than 3", a.len());
             }
         }
+    }
+
+    /// The Transmission socket lands in the surface's alpha on the GPU as it does on the CPU.
+    #[test]
+    fn gpu_draws_transmission() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut gpu = GraphGpu::default();
+        let mut g = Graph::default();
+        let value = g.nodes.len();
+        g.nodes.push(crate::graph::Placed { node: Node::Value(0.75), at: [0.0; 2] });
+        let out = g.output().unwrap();
+        assert!(g.connect((value, 0), (out, 4)));
+        let px = gpu.render(&device, &queue, &g, 32).expect("drew on the GPU");
+        assert!(px.height.rgba.chunks_exact(4).all(|p| p[3].abs_diff(64) <= 1));
+        assert!(px.found.contains(&"transmission"));
     }
 }
 
@@ -625,5 +1028,33 @@ fn graph_gpu_timing() {
         let t = std::time::Instant::now();
         let _ = g.render(2048);
         println!("{name}: GPU {:.0} ms, CPU {:.0} ms", on_gpu.as_secs_f32() * 1000.0, t.elapsed().as_secs_f32() * 1000.0);
+    }
+}
+
+/// Every starter as a graph comes out the same on the GPU as on the CPU, fresh and aged and
+/// worn, and `--nocapture` shows what 2048 costs.
+#[cfg(test)]
+#[test]
+fn starters_draw_the_same_on_the_gpu() {
+    use crate::materials::{Material, Starter};
+    let (device, queue) = crate::texset::tests::gpu();
+    let mut gpu = GraphGpu::default();
+    for m in Material::ALL {
+        for (age, wear) in [(0.0, 0.0), (0.8, 0.7)] {
+            let g = crate::starters::aged(Starter { material: m, age, wear });
+            let cpu = g.render(128);
+            let on_gpu = gpu.render(&device, &queue, &g, 128).unwrap_or_else(|| panic!("{} didn't draw on the GPU", m.name()));
+            for (what, a, b) in [("colour", &cpu.colour.rgba, &on_gpu.colour.rgba), ("surface", &cpu.height.rgba, &on_gpu.height.rgba)] {
+                let off = a.iter().zip(b.iter()).filter(|(x, y)| (**x as i32 - **y as i32).abs() > 6).count();
+                assert!(off * 50 <= a.len(), "{} at {age}/{wear}: {off} of {} {what} bytes differ by more than 6", m.name(), a.len());
+            }
+        }
+        let g = crate::starters::graph(m);
+        let t = std::time::Instant::now();
+        let _ = gpu.render(&device, &queue, &g, 2048);
+        println!("{}: 2048 on the GPU in {:.0} ms (with its first compile)", m.name(), t.elapsed().as_secs_f32() * 1000.0);
+        let t = std::time::Instant::now();
+        let _ = gpu.render(&device, &queue, &g, 2048);
+        println!("{}: 2048 on the GPU in {:.0} ms", m.name(), t.elapsed().as_secs_f32() * 1000.0);
     }
 }

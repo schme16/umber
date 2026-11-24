@@ -9,8 +9,9 @@
 //! - per paint layer `sets/<set>/<layer>/`: `colour.png` (8-bit, sRGB, coverage in alpha),
 //!   `material.rgba16f` (raw half floats: roughness, metalness, height; kept exact) and
 //!   `coverage.png`, `alpha.png` (alpha and clear coat, each with its coverage) and
-//!   `effects.png` (sheen and subsurface, likewise) and `anisotropy.png` (how much, its
-//!   grain's way as a doubled angle, its coverage); per mask,
+//!   `effects.png` (sheen and subsurface, likewise), `anisotropy.png` (how much, its
+//!   grain's way as a doubled angle, its coverage) and `transmission.png` (how much light
+//!   passes through, its coverage); per mask,
 //!   `mask.png` (greyscale).
 //!
 //! Saving copies every texture into staging buffers on the GPU in one go, which is instant and
@@ -88,8 +89,15 @@ struct SetInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size: Option<u32>,
     selected: usize,
+    /// How its see-through parts bend light; left out when it's the usual.
+    #[serde(default, skip_serializing_if = "is_usual_glass")]
+    glass: crate::texset::Glass,
     /// Bottom layer first.
     layers: Vec<LayerInfo>,
+}
+
+fn is_usual_glass(g: &crate::texset::Glass) -> bool {
+    *g == crate::texset::Glass::default()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +112,9 @@ struct LayerInfo {
     swatch: Option<[u8; 3]>,
     has_mask: bool,
     mask_invert: bool,
+    /// A mask following what's painted under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<crate::texset::Follows>,
     #[serde(default)]
     adjust: crate::texset::Adjust,
     /// What filled it and how it was laid, so it can be changed and laid again.
@@ -190,6 +201,7 @@ impl PlacedInfo {
                 sheen: None,
                 subsurface: None,
                 aniso: None,
+                transmission: None,
                 hardness: self.hardness,
                 fill_opacity: self.fill_opacity,
                 texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2] }),
@@ -343,7 +355,7 @@ fn saved_textures(sets: &[TextureSet]) -> Vec<(wgpu::Texture, u32, String, Encod
         for (l, layer) in set.layers.iter().enumerate() {
             let dir = format!("sets/{s}/{l}");
             if let Some(px) = &layer.pixels {
-                let names = ["colour.png", "material.rgba16f", "coverage.png", "alpha.png", "effects.png", "anisotropy.png"];
+                let names = ["colour.png", "material.rgba16f", "coverage.png", "alpha.png", "effects.png", "anisotropy.png", "transmission.png"];
                 for ((tex, bpp), name) in px.textures().into_iter().zip(names) {
                     let encoding = if bpp == 8 { Encoding::Raw } else { Encoding::Rgba8Png };
                     out.push((tex.clone(), bpp, format!("{dir}/{name}"), encoding));
@@ -427,7 +439,7 @@ impl Readback {
                 }),
             }
         };
-        let optional = file.ends_with("/alpha.png") || file.ends_with("/effects.png") || file.ends_with("/anisotropy.png");
+        let optional = file.ends_with("/alpha.png") || file.ends_with("/effects.png") || file.ends_with("/anisotropy.png") || file.ends_with("/transmission.png");
         (Self { file, encoding, optional, bands, size, bpp, padded_row }, copy)
     }
 
@@ -523,7 +535,7 @@ impl Snapshot {
         crate::texset::defer_copies(copies);
         let set_infos = sets
             .iter()
-            .map(|set| SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, layers: set.layers.iter().map(layer_info).collect() })
+            .map(|set| SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, glass: set.glass, layers: set.layers.iter().map(layer_info).collect() })
             .collect();
 
         let mut bytes = Vec::with_capacity(mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4);
@@ -655,6 +667,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         swatch: layer.swatch.map(|c| [c.r(), c.g(), c.b()]),
         has_mask: layer.mask.is_some(),
         mask_invert: layer.mask_invert,
+        follows: layer.follows,
         adjust: layer.adjust,
         placed: layer.placed.as_ref().and_then(PlacedInfo::of),
         folder: layer.is_folder(),
@@ -692,13 +705,14 @@ struct LoadedSet {
     name: String,
     size: u32,
     selected: usize,
+    glass: crate::texset::Glass,
     layers: Vec<LoadedLayer>,
 }
 
 struct LoadedLayer {
     info: LayerInfo,
-    /// Colour, material, coverage, alpha, effects, anisotropy.
-    pixels: Option<[Vec<u8>; 6]>,
+    /// Colour, material, coverage, alpha, effects, anisotropy, transmission.
+    pixels: Option<[Vec<u8>; 7]>,
     /// RGBA8, the mask in red.
     mask: Option<Vec<u8>>,
 }
@@ -763,7 +777,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
     let finished = AtomicU32::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).max(1);
     let sets_info = &manifest.sets;
-    type Decoded = (usize, usize, Option<[Vec<u8>; 6]>, Option<Vec<u8>>);
+    type Decoded = (usize, usize, Option<[Vec<u8>; 7]>, Option<Vec<u8>>);
     let decoded: Vec<Result<Vec<Decoded>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -782,7 +796,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| bail!("reading {} went wrong", display_name(path)))).collect()
     });
-    let mut pixels: std::collections::HashMap<(usize, usize), (Option<[Vec<u8>; 6]>, Option<Vec<u8>>)> = std::collections::HashMap::new();
+    let mut pixels: std::collections::HashMap<(usize, usize), (Option<[Vec<u8>; 7]>, Option<Vec<u8>>)> = std::collections::HashMap::new();
     for part in decoded {
         for (s, l, p, mask) in part? {
             pixels.insert((s, l), (p, mask));
@@ -801,7 +815,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
                 LoadedLayer { info, pixels, mask }
             })
             .collect();
-        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, layers });
+        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers });
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(Loaded { mesh, settings: manifest.settings, sets, size: manifest.size })
@@ -816,7 +830,7 @@ fn read_layer<R: Read + std::io::Seek>(
     l: usize,
     info: &LayerInfo,
     size: u32,
-) -> Result<(Option<[Vec<u8>; 6]>, Option<Vec<u8>>)> {
+) -> Result<(Option<[Vec<u8>; 7]>, Option<Vec<u8>>)> {
     let dir = format!("sets/{s}/{l}");
     let texels = (size * size) as usize;
     let pixels = if info.fill.is_none() && !info.folder && info.filter.is_none() {
@@ -838,7 +852,8 @@ fn read_layer<R: Read + std::io::Seek>(
         let alpha = optional("alpha")?;
         let effects = optional("effects")?;
         let aniso = optional("anisotropy")?;
-        Some([colour, material, coverage, alpha, effects, aniso])
+        let trans = optional("transmission")?;
+        Some([colour, material, coverage, alpha, effects, aniso, trans])
     } else {
         None
     };
@@ -889,6 +904,12 @@ impl Uploading {
             let bytes = std::mem::take(&mut maps[i]);
             if !bytes.is_empty() {
                 pixels.write_map(queue, i, &bytes);
+                // Transmission came with the layer: the view draws what's behind it.
+                if i == 6
+                    && let Some(x) = pixels.extras()
+                {
+                    x.trans_used.set(true);
+                }
             }
             self.writes.0 += 1;
             self.next = (s, l, i + 1);
@@ -914,7 +935,7 @@ impl Uploading {
 impl Loaded {
     /// Start putting it on the GPU a map at a time, with [`Uploading::step`].
     pub fn start_upload(self) -> Uploading {
-        let writes = self.sets.iter().flat_map(|s| &s.layers).filter_map(|l| l.pixels.as_ref()).map(|m| 3 + if m[3..].iter().any(|x| !x.is_empty()) { 3 } else { 0 }).sum();
+        let writes = self.sets.iter().flat_map(|s| &s.layers).filter_map(|l| l.pixels.as_ref()).map(|m| 3 + if m[3..].iter().any(|x| !x.is_empty()) { 4 } else { 0 }).sum();
         Uploading { loaded: self, made: Default::default(), next: (0, 0, 0), writes: (0, writes) }
     }
 
@@ -946,7 +967,9 @@ impl Loaded {
                     }
                 }
                 let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, l, made.remove(&(si, li)), set.size)).collect();
-                compositor.set_with(device, set.name, layers, set.selected, set.size)
+                let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
+                made.glass = set.glass;
+                made
             })
             .collect();
         (self.mesh, self.settings, sets, placed)
@@ -977,6 +1000,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.swatch = info.swatch.map(|[r, g, b]| Color32::from_rgb(r, g, b));
     layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, size, &rgba)));
     layer.mask_invert = info.mask_invert;
+    layer.follows = info.follows;
     layer.adjust = info.adjust;
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;
@@ -1110,7 +1134,7 @@ mod tests {
         let alpha: Vec<u8> = (0..texels * 4).map(|i| (i * 11 % 253) as u8).collect();
         let mask: Vec<u8> = (0..texels).flat_map(|i| [(i % 256) as u8, 255, 255, 255]).collect();
         let mut paint = Layer::paint(&device, "Rust", n);
-        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &alpha, &alpha, &alpha])));
+        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &alpha, &alpha, &alpha, &alpha])));
         paint.mask = Some(std::rc::Rc::new(Mask::upload(&device, &queue, n, &mask)));
         paint.mask_invert = true;
         paint.blend = BlendMode::Overlay;

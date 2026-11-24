@@ -41,11 +41,13 @@ struct Stroke {
     // 1 when the brush paints clear coat, then how much; then the sheen and the subsurface it
     // paints, -1 for none.
     coat: vec4<f32>,
-    // The anisotropy it paints (-1 for none), then the stroke's way on screen (zero: along U).
+    // The anisotropy it paints (-1 for none), then the stroke's way on screen (zero: along U);
+    // then the transmission it paints (-1 for none).
     aniso: vec4<f32>,
     // 1 while drawing stand-ins: triangles that paint their own texels but are placed on screen
     // by stand-in positions (unfolded for a wrapping decal, set beside a seam in the flat view),
-    // which nothing hides and which always face the brush.
+    // which nothing hides and which always face the brush. Then 1 when the texture's surface
+    // alpha is its transmission, then 1 when the model is longer front to back than across.
     stand_in: vec4<f32>,
     // The texture's tiles across, the copy's tiles across, and where in `tiles` to flag a
     // texel reached in a tile the copy doesn't hold.
@@ -88,6 +90,8 @@ const NO_SLOT: u32 = 0xffffffffu;
 @group(0) @binding(17) var base_effects: texture_2d<f32>;
 // Anisotropy, its grain's direction as a doubled angle, and its coverage, likewise.
 @group(0) @binding(18) var base_aniso: texture_2d<f32>;
+// Transmission (red) and its coverage (green), likewise.
+@group(0) @binding(21) var base_trans: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> tiles: array<atomic<u32>>;
 // The same, since the compositor last looked: it composites only these (and their neighbours).
 @group(0) @binding(19) var<storage, read_write> frame_tiles: array<atomic<u32>>;
@@ -165,6 +169,8 @@ struct Ink {
     height: f32,
     rough: f32,
     metal: f32,
+    // How much light passes through: the slider, or the texture's own where it has some.
+    trans: f32,
 };
 
 fn turn(c: vec2<f32>) -> vec2<f32> {
@@ -181,6 +187,7 @@ fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
     k.height = surface.r;
     k.rough = surface.g;
     k.metal = surface.b;
+    k.trans = select(s.aniso.w, 1.0 - surface.a, s.stand_in.y > 0.5);
     return k;
 }
 
@@ -216,17 +223,26 @@ fn ink(i: UvOut) -> Ink {
     k.height = 1.0;
     k.rough = s.material.x;
     k.metal = s.material.y;
+    k.trans = s.aniso.w;
     if (mode == 1u) {
         // Three projections blended by which way the surface faces. Up stays up on walls.
         var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
         w = w / max(w.x + w.y + w.z, 1e-5);
         let a = ink_at(vec2<f32>(p.z, -p.y), vec2<f32>(dpx.z, -dpx.y), vec2<f32>(dpy.z, -dpy.y));
-        let b = ink_at(p.xz, dpx.xz, dpy.xz);
+        // The top's rows run along the model's longer side, so they carry on over the edge from
+        // the long sides rather than turning across them.
+        var b: Ink;
+        if (s.stand_in.z > 0.5) {
+            b = ink_at(vec2<f32>(p.z, -p.x), vec2<f32>(dpx.z, -dpx.x), vec2<f32>(dpy.z, -dpy.x));
+        } else {
+            b = ink_at(p.xz, dpx.xz, dpy.xz);
+        }
         let c = ink_at(vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
         k.colour = a.colour * w.x + b.colour * w.y + c.colour * w.z;
         k.height = a.height * w.x + b.height * w.y + c.height * w.z;
         k.rough = a.rough * w.x + b.rough * w.y + c.rough * w.z;
         k.metal = a.metal * w.x + b.metal * w.y + c.metal * w.z;
+        k.trans = a.trans * w.x + b.trans * w.y + c.trans * w.z;
     } else if (mode == 2u) {
         k = ink_at(u, dux, duy);
     } else if (mode == 3u) {
@@ -303,6 +319,7 @@ fn ink(i: UvOut) -> Ink {
         k.height = surface.r;
         k.rough = surface.g;
         k.metal = surface.b;
+        k.trans = select(s.aniso.w, 1.0 - surface.a, s.stand_in.y > 0.5);
     }
     return k;
 }
@@ -556,6 +573,7 @@ struct LayerOut {
     @location(3) extra: vec4<f32>,
     @location(4) effects: vec4<f32>,
     @location(5) aniso: vec4<f32>,
+    @location(6) trans: vec4<f32>,
 };
 
 /// Paint layers: colour with its coverage in alpha, material values, material coverage, and
@@ -611,6 +629,8 @@ fn layer_out(i: UvOut) -> LayerOut {
     let sss_on = select(0.0, 1.0, s.coat.w >= 0.0);
     let aniso_on = select(0.0, 1.0, s.aniso.x >= 0.0);
     let ba = textureLoad(base_aniso, at, 0);
+    let bt = textureLoad(base_trans, at, 0);
+    let trans_on = select(0.0, 1.0, s.aniso.w >= 0.0);
     if (u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR) {
         let a = clamp(m * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
         o.color = vec4<f32>(bc.rgb, bc.a * (1.0 - a.x));
@@ -619,6 +639,7 @@ fn layer_out(i: UvOut) -> LayerOut {
         o.extra = vec4<f32>(bx.r, bx.g * (1.0 - clamp(m * alpha_on, 0.0, 1.0)), bx.b, bx.a * (1.0 - clamp(m * s.coat.x, 0.0, 1.0)));
         o.effects = vec4<f32>(be.r, be.g * (1.0 - clamp(m * sheen_on, 0.0, 1.0)), be.b, be.a * (1.0 - clamp(m * sss_on, 0.0, 1.0)));
         o.aniso = vec4<f32>(ba.rgb, ba.a * (1.0 - clamp(m * aniso_on, 0.0, 1.0)));
+        o.trans = vec4<f32>(bt.r, bt.g * (1.0 - clamp(m * trans_on, 0.0, 1.0)), bt.ba);
         return o;
     }
     // Where the texture is see-through, the brush lays nothing down.
@@ -662,6 +683,11 @@ fn layer_out(i: UvOut) -> LayerOut {
     let way2 = vec2<f32>(grain_way.x * grain_way.x - grain_way.y * grain_way.y, 2.0 * grain_way.x * grain_way.y) * 0.5 + vec2<f32>(0.5);
     let av = (vec3<f32>(max(s.aniso.x, 0.0), way2) * aa + ba.rgb * ba.a * (1.0 - aa)) / max(ac, 1e-5);
     o.aniso = vec4<f32>(select(ba.rgb, av, ac > 0.0), ac);
+    // Transmission, the same way: its amount in red, its coverage in green.
+    let ta = clamp(m * k.colour.a * trans_on, 0.0, 1.0);
+    let tc = ta + bt.g * (1.0 - ta);
+    let tv = (max(k.trans, 0.0) * ta + bt.r * bt.g * (1.0 - ta)) / max(tc, 1e-5);
+    o.trans = vec4<f32>(select(bt.r, tv, tc > 0.0), tc, 0.0, 0.0);
     return o;
 }
 

@@ -34,6 +34,14 @@ struct LayerParams {
     warp_mask_invert: u32,
     warp_folder_mask_invert: u32,
     _pad3: u32,
+    // A mask following what's painted under the layer: 0 none, else 1 + read * 4 + shape (read:
+    // 0 height, 1 brightness; shape: 0 edges, 1 hollows, 2 high, 3 low); then 16 added if the
+    // layer has a mask of its own, 32 if it shows only within that.
+    follows: u32,
+    _pad4: u32,
+    _pad5: u32,
+    _pad6: u32,
+    follow: vec4<f32>,         // width (texels), amount, softness, unused
 };
 
 fn layer_extras() -> bool {
@@ -42,6 +50,12 @@ fn layer_extras() -> bool {
 
 fn stack_extras() -> bool {
     return (p.extras & 2u) != 0u;
+}
+
+// Bit 4: some layer has transmission painted, so the stack blends and keeps it; otherwise none
+// of it is read or written.
+fn stack_trans() -> bool {
+    return (p.extras & 4u) != 0u;
 }
 
 /// A layer's colour adjusted: hue turned round the grey axis, saturation and contrast scaled
@@ -93,6 +107,11 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(30) var layer_aniso: texture_2d<f32>;
 @group(0) @binding(31) var src_aniso: texture_2d<f32>;
 @group(0) @binding(32) var dst_aniso: texture_storage_2d<rgba8unorm, write>;
+// Transmission: how much light passes through, and its coverage (red, green); the layer's, and
+// the stack's so far (the value in red; a folder being built keeps its coverage in green).
+@group(0) @binding(42) var layer_trans: texture_2d<f32>;
+@group(0) @binding(43) var src_trans: texture_2d<f32>;
+@group(0) @binding(44) var dst_trans: texture_storage_2d<rgba8unorm, write>;
 // The warp's own mask and its folder's (1x1 white without), and which UV island covers each
 // texel (1x1 without), so a pushed read keeps to its island.
 @group(0) @binding(35) var warp_mask: texture_2d<f32>;
@@ -115,6 +134,7 @@ struct Lpx {
     x: vec4<f32>,
     fx: vec4<f32>,
     an: vec4<f32>,
+    tr: vec4<f32>,
 };
 
 fn load_layer(q: vec2<i32>) -> Lpx {
@@ -125,7 +145,11 @@ fn load_layer(q: vec2<i32>) -> Lpx {
     l.x = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     l.fx = vec4<f32>(0.0);
     l.an = vec4<f32>(0.0, 0.5, 0.5, 0.0);
+    l.tr = vec4<f32>(0.0);
     if (layer_extras()) {
+        if (stack_trans()) {
+            l.tr = textureLoad(layer_trans, q, 0);
+        }
         l.x = textureLoad(layer_extra, q, 0);
         l.fx = textureLoad(layer_effects, q, 0);
         l.an = textureLoad(layer_aniso, q, 0);
@@ -154,6 +178,7 @@ fn layer_between(at: vec2<f32>, dims: vec2<i32>, own: u32) -> Lpx {
         s.x += w * t.x;
         s.fx += w * t.fx;
         s.an += w * t.an;
+        s.tr += w * t.tr;
         total += w;
     }
     if (total <= 0.0) {
@@ -165,6 +190,7 @@ fn layer_between(at: vec2<f32>, dims: vec2<i32>, own: u32) -> Lpx {
     s.x /= total;
     s.fx /= total;
     s.an /= total;
+    s.tr /= total;
     return s;
 }
 
@@ -227,6 +253,54 @@ fn work_texel(g: vec3<u32>) -> vec2<u32> {
     return vec2<u32>(t & 0xffffu, t >> 16u) * 256u + g.xy;
 }
 
+// What a following mask reads from the stack under the layer, at a texel.
+fn follow_value(q: vec2<i32>, read: u32) -> f32 {
+    if (read == 0u) {
+        return textureLoad(src_mat, q, 0).z;
+    }
+    return dot(textureLoad(src_color, q, 0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// The mask following what's painted under the layer, at `c`: edges and hollows from how much
+// higher (or lighter) it is than the ring round it, at the width and half of it, never looking
+// past its own UV island.
+fn follow_mask(c: vec2<i32>, dims: vec2<i32>) -> f32 {
+    let code = (p.follows - 1u) & 15u;
+    let read = code / 4u;
+    let shape = code % 4u;
+    let here = padded(c, dims);
+    let v = follow_value(here, read);
+    var x: f32;
+    if (shape >= 2u) {
+        // Height is 0.5 for flat: a step of 0.25 up or down shows it all.
+        let d = select(v, (v - 0.5) * 2.0 + 0.5, read == 0u);
+        x = select(1.0 - d, d, shape == 2u) * 2.0 - 1.0;
+    } else {
+        let own = island(here, dims);
+        let w = max(p.follow.x, 1.0);
+        var sum = 0.0;
+        var lo = v;
+        var hi = v;
+        for (var i = 0u; i < 16u; i++) {
+            let r = select(w, w * 0.5, i >= 8u);
+            let a = (f32(i % 8u) + select(0.0, 0.5, i >= 8u)) * 0.7853982;
+            let n = padded(c + vec2<i32>(round(vec2<f32>(cos(a), sin(a)) * r)), dims);
+            let s = select(v, follow_value(n, read), island(n, dims) == own);
+            sum += s;
+            lo = min(lo, s);
+            hi = max(hi, s);
+        }
+        // Higher than round it, against how much the height (or brightness) changes there, so
+        // a soft dent's rim shows as well as a sharp one's: up to 1 on a rim, down to -1 in a
+        // hollow. Steps under 0.05 count for less, so faint texture underneath stays quiet.
+        let curv = (v - sum / 16.0) / max(hi - lo, 0.05) * 3.0;
+        x = select(-curv, curv, shape == 0u);
+    }
+    let soft = max(p.follow.z, 0.01) * 0.5;
+    let lo = 1.0 - p.follow.y;
+    return smoothstep(lo - soft, lo + soft, x);
+}
+
 @compute @workgroup_size(8, 8)
 fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     let gid = vec3<u32>(work_texel(g), 0u);
@@ -244,6 +318,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
                 textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
                 textureStore(dst_effects, c, vec4<f32>(0.0));
                 textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
+                if (stack_trans()) {
+                    textureStore(dst_trans, c, vec4<f32>(0.0));
+                }
             }
             return;
         }
@@ -252,6 +329,9 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
             textureStore(dst_extra, c, vec4<f32>(1.0, 0.0, 0.0, 0.0));
             textureStore(dst_effects, c, vec4<f32>(0.0));
             textureStore(dst_aniso, c, vec4<f32>(0.0, 0.5, 0.5, 0.0));
+            if (stack_trans()) {
+                textureStore(dst_trans, c, vec4<f32>(0.0));
+            }
         }
         // Alpha is the glow so far: none to start with.
         textureStore(dst_color, c, vec4<f32>(0.5, 0.5, 0.5, 0.0));
@@ -275,6 +355,8 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     var kcov = 0.0;
     var le = vec4<f32>(0.0);
     var lan = vec4<f32>(0.0, 0.5, 0.5, 0.0);
+    // Transmission: amount and coverage.
+    var ltr = vec4<f32>(0.0);
     if (p.kind == 1u) {
         var l = load_layer(c);
         if (p.warp != 0u) {
@@ -292,6 +374,7 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
                     l.x = w.x;
                     l.fx = w.fx;
                     l.an = w.an;
+                    l.tr = w.tr;
                 }
                 l.mat = vec4<f32>(select(l.mat.xyz, w.mat.xyz, ch.yzw), l.mat.w);
                 l.cov = vec4<f32>(select(l.cov.xyz, w.cov.xyz, ch.yzw), l.cov.w);
@@ -299,6 +382,7 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
         }
         if (layer_extras()) {
             lan = l.an;
+            ltr = l.tr;
             le = l.fx;
             sx = l.x.r;
             xcov = l.x.g;
@@ -324,6 +408,16 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     // Masks may be smaller than the texture set (a 1x1 white texture stands in for "no mask").
     let md = textureDimensions(mask);
     var m = textureLoad(mask, vec2<i32>(gid.xy * md / dims), 0).r;
+    if (p.follows != 0u) {
+        let f = follow_mask(c, vec2<i32>(dims));
+        if ((p.follows & 16u) == 0u) {
+            m = f;
+        } else if ((p.follows & 32u) != 0u) {
+            m *= f;
+        } else {
+            m = max(m, f);
+        }
+    }
     if (p.mask_invert != 0u) {
         m = 1.0 - m;
     }
@@ -344,7 +438,12 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     var bx = vec4<f32>(0.0);
     var ban = vec4<f32>(0.0);
     let ana = clamp(lan.a * p.opacity * m, 0.0, 1.0);
+    let tra = clamp(ltr.g * p.opacity * m, 0.0, 1.0);
+    var btr = vec4<f32>(0.0);
     if (stack_extras()) {
+        if (stack_trans()) {
+            btr = textureLoad(src_trans, c, 0);
+        }
         bfx = textureLoad(src_effects, c, 0);
         bx = textureLoad(src_extra, c, 0);
         ban = textureLoad(src_aniso, c, 0);
@@ -384,6 +483,11 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
         let over_a = ana + ban.a * (1.0 - ana);
         let an = (lan.rgb * ana + ban.rgb * ban.a * (1.0 - ana)) / max(over_a, 1e-5);
         textureStore(dst_aniso, c, vec4<f32>(select(vec3<f32>(0.0, 0.5, 0.5), an, over_a > 0.0), over_a));
+        let over_t = tra + btr.g * (1.0 - tra);
+        let trans = (ltr.r * tra + btr.r * btr.g * (1.0 - tra)) / max(over_t, 1e-5);
+        if (stack_trans()) {
+            textureStore(dst_trans, c, vec4<f32>(trans, over_t, 0.0, 0.0));
+        }
         return;
     }
 
@@ -399,6 +503,10 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     // The stack keeps sheen in red and subsurface in green.
     textureStore(dst_effects, c, vec4<f32>(mix(bfx.r, le.r, sha), mix(bfx.g, le.b, ssa), 0.0, 0.0));
     textureStore(dst_aniso, c, vec4<f32>(mix(ban.rgb, lan.rgb, ana), 0.0));
+    // And transmission in red.
+    if (stack_trans()) {
+        textureStore(dst_trans, c, vec4<f32>(mix(btr.r, ltr.r, tra), 0.0, 0.0, 0.0));
+    }
 }
 
 struct ResolveParams {
@@ -465,6 +573,8 @@ fn near_stroke(c: vec2<i32>) -> bool {
 // Anisotropy and its grain's direction (doubled angle), and the map written from them.
 @group(0) @binding(33) var final_aniso: texture_2d<f32>;
 @group(0) @binding(34) var out_aniso: texture_storage_2d<rgba8unorm, write>;
+// Transmission, written into the extra map's blue.
+@group(0) @binding(45) var final_trans: texture_2d<f32>;
 
 fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
     let cc = clamp(c, vec2<i32>(0), dims - vec2<i32>(1));
@@ -510,7 +620,11 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     textureStore(out_mat, c, clamp(mat, vec4<f32>(0.0), vec4<f32>(1.0)));
     if (r.extras > 0.5) {
         let fx = textureLoad(final_extra, src_px, 0);
-        textureStore(out_extra, c, vec4<f32>(clamp(fx.r, 0.0, 1.0), clamp(fx.g, 0.0, 1.0), 0.0, 1.0));
+        var ft = vec4<f32>(0.0);
+        if (r.extras > 2.5) {
+            ft = textureLoad(final_trans, src_px, 0);
+        }
+        textureStore(out_extra, c, vec4<f32>(clamp(fx.r, 0.0, 1.0), clamp(fx.g, 0.0, 1.0), clamp(ft.r, 0.0, 1.0), 1.0));
         let fe = textureLoad(final_effects, src_px, 0);
         textureStore(out_effects, c, vec4<f32>(clamp(fe.r, 0.0, 1.0), clamp(fe.g, 0.0, 1.0), 0.0, 1.0));
         let fa = textureLoad(final_aniso, src_px, 0);

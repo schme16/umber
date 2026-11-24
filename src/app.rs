@@ -24,6 +24,7 @@ use crate::palette;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
+use crate::cc0_browser;
 use crate::highpoly::{self, HighPoly};
 use crate::remodel;
 use crate::export;
@@ -252,6 +253,10 @@ struct BrushSettings {
     /// stroke goes (brushed metal, hair, satin), `aniso` of it.
     paint_aniso: bool,
     aniso: f32,
+    /// The brush paints transmission: how much light passes through (glass, water, frosted
+    /// plastic), `transmission` of it. The colour painted with it is the tint.
+    paint_transmission: bool,
+    transmission: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -366,6 +371,8 @@ impl Default for BrushSettings {
             subsurface: 1.0,
             paint_aniso: false,
             aniso: 0.8,
+            paint_transmission: false,
+            transmission: 1.0,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -1087,6 +1094,8 @@ pub struct UmberApp {
     /// one being drawn by Material Maker (its name and the worker).
     offered_ptex: Vec<PathBuf>,
     mm_job: Option<(String, Vec<String>, Option<String>, std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>)>,
+    /// Free CC0 materials and HDRIs to browse and download (Poly Haven, ambientCG).
+    cc0: cc0_browser::Browser,
     /// Material Maker's online library, browsed in the Materials workspace.
     mm_open: bool,
     mm_list: Option<Result<Rc<Vec<material_maker::Online>>, String>>,
@@ -1135,6 +1144,8 @@ pub struct UmberApp {
     /// What was asked for on the way there, oldest first: whichever is drawn is laid while the
     /// newest is still drawing, so dragging shows the change as it goes.
     weathering_asked: Vec<materials::Starter>,
+    /// A graph filled onto the selected layer at a new age or wear, waiting to be laid.
+    graph_aged: Option<graph::Graph>,
     focus_save_name: bool,
     /// Edges marked as seams: unwrapping cuts the surface along them.
     seams: std::collections::HashSet<unwrap::Edge>,
@@ -1486,6 +1497,7 @@ impl UmberApp {
             offered_materials: Vec::new(),
             offered_ptex: Vec::new(),
             mm_job: None,
+            cc0: cc0_browser::Browser::new(cc.egui_ctx.clone()),
             mm_open: false,
             mm_list: None,
             mm_list_job: None,
@@ -1515,6 +1527,7 @@ impl UmberApp {
             live_relaid: 0.0,
             weathering: None,
             weathering_asked: Vec::new(),
+            graph_aged: None,
             focus_save_name: false,
             marking_seams: false,
             seam_drag: None,
@@ -1685,7 +1698,7 @@ impl UmberApp {
                         None => texset::PaintPixels::new(device, n),
                     };
                     if px.extras().is_some() {
-                        fresh.ensure_extras(device);
+                        fresh.ensure_extras_like(device, px);
                     }
                     for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
                         texset::resample(device, queue, from, to);
@@ -2149,6 +2162,7 @@ impl UmberApp {
             let name = mesh.materials.get(kept + k).map_or_else(String::new, |m| m.name.clone());
             let mut set = self.compositor.set_with(device, name, Vec::new(), 0, size);
             set.baked_ao = self.sets.get(from).is_some_and(|s| s.baked_ao);
+            set.glass = self.sets.get(from).map_or_else(Default::default, |s| s.glass);
             self.sets.push(set);
         }
         for (set, material) in self.sets.iter_mut().zip(&mesh.materials) {
@@ -3521,6 +3535,8 @@ impl UmberApp {
             }
             Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
+            Cmd::MaskFollowsPaint if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::MaskFollowsPaint if layer.is_some_and(|l| l.is_folder() || l.filter_settings().is_some()) => Some("Select a paint or fill layer".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::LeaveFolder if set.is_none() => no_model(),
@@ -3603,6 +3619,7 @@ impl UmberApp {
             Cmd::PaintSheen => b.paint_sheen,
             Cmd::PaintSubsurface => b.paint_subsurface,
             Cmd::PaintAniso => b.paint_aniso,
+            Cmd::PaintTransmission => b.paint_transmission,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -3679,6 +3696,13 @@ impl UmberApp {
             Cmd::ExportGraphShader => self.export_graph_shader(),
             Cmd::ImportMaterial => self.import_material(),
             Cmd::PhotoMaterial => self.photo_material_toggle(),
+            Cmd::BrowseFreeMaterials => {
+                self.workspace = Workspace::Materials;
+                self.graph_open = false;
+                self.mm_open = false;
+                self.cc0.materials_open = true;
+            }
+            Cmd::BrowseFreeHdris => self.cc0.hdri_open = true,
             Cmd::MaterialMakerLibrary => {
                 self.workspace = Workspace::Materials;
                 self.graph_open = false;
@@ -3930,6 +3954,7 @@ impl UmberApp {
             Cmd::PaintSheen => self.brush.paint_sheen = !self.brush.paint_sheen,
             Cmd::PaintSubsurface => self.brush.paint_subsurface = !self.brush.paint_subsurface,
             Cmd::PaintAniso => self.brush.paint_aniso = !self.brush.paint_aniso,
+            Cmd::PaintTransmission => self.brush.paint_transmission = !self.brush.paint_transmission,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::NewFilter(kind) => self.add_filter(kind),
@@ -3949,6 +3974,14 @@ impl UmberApp {
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
             Cmd::MaskFrom(from) => self.mask_from_bake(from),
+            Cmd::MaskFollowsPaint => {
+                if let Some(set) = self.sets.get_mut(self.active_set)
+                    && let Some(layer) = set.layers.get_mut(set.selected)
+                {
+                    layer.follows.get_or_insert_with(Default::default);
+                    set.touch();
+                }
+            }
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
@@ -4094,6 +4127,9 @@ impl UmberApp {
                 let layer = &mut set.layers[i];
                 if layer.mask.is_none() {
                     layer.mask = Some(Rc::new(Mask::white(device, queue, size)));
+                    if let Some(fo) = &mut layer.follows {
+                        fo.within = true;
+                    }
                 }
                 self.mask_mode = true;
                 if !self.tool.paints_masks() {
@@ -5679,6 +5715,7 @@ impl UmberApp {
             sheen: b.paint_sheen.then_some(b.sheen),
             subsurface: b.paint_subsurface.then_some(b.subsurface),
             aniso: b.paint_aniso.then_some(b.aniso),
+            transmission: b.paint_transmission.then_some(b.transmission),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -7201,11 +7238,27 @@ impl UmberApp {
         })
     }
 
+    /// A starter material's maps: its graph drawn on the GPU at 2048, the same as any graph;
+    /// drawn the old way on the CPU if the GPU can't.
+    fn starter_pixels(&self, st: materials::Starter) -> brush_texture::Pixels {
+        if self.starters_on_gpu()
+            && let Some(px) = self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, &crate::starters::aged(st), 2048)
+        {
+            return px;
+        }
+        materials::pixels(st)
+    }
+
+    /// Whether starters are drawn from their graphs on the GPU (`UMBER_GRAPH_CPU=1` says no).
+    fn starters_on_gpu(&self) -> bool {
+        std::env::var_os("UMBER_GRAPH_CPU").is_none()
+    }
+
     /// The pixels of a brush texture source.
     fn texture_pixels(&self, source: &Source) -> anyhow::Result<brush_texture::Pixels> {
         match source {
             Source::Pattern(p) => Ok(brush_texture::pattern(*p)),
-            Source::Material(m) => Ok(materials::pixels(*m)),
+            Source::Material(m) => Ok(self.starter_pixels(*m)),
             Source::Generated(g) => Ok(generators::pixels(g)),
             // Drawn on the GPU at 2048, sharp up close; on the CPU at 512 if it can't be.
             // UMBER_GRAPH_CPU=1 draws on the CPU, to compare.
@@ -7231,7 +7284,8 @@ impl UmberApp {
                     let b = &mut self.brush;
                     let height = px.found.iter().any(|f| f.starts_with("height"));
                     let mut on = Vec::new();
-                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal")] {
+                    let see_through = px.found.contains(&"transmission");
+                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal"), (see_through, &mut b.paint_transmission, "Transmission")] {
                         if has && !*flag {
                             *flag = true;
                             on.push(label);
@@ -7384,22 +7438,28 @@ impl UmberApp {
 
     /// The picker's thumbnail for `source`, made the first time it's asked for.
     fn preview_sheet(&mut self, out: &str) {
-        let (cell, cols) = (256u32, 8u32);
+        // Each starter twice: drawn by its Rust code, then from its graph on the GPU, so any
+        // that drift show up side by side.
+        let (cell, cols) = (192u32, 8u32);
         let all = materials::Material::ALL;
-        let rows = (all.len() as u32).div_ceil(cols);
+        let rows = (all.len() as u32 * 2).div_ceil(cols);
         let mut sheet = image::RgbaImage::from_pixel(cell * cols, (cell + 20) * rows, image::Rgba([30, 27, 24, 255]));
         let light = self.lighting();
         for (i, m) in all.iter().enumerate() {
-            let px = materials::pixels(*m);
-            let img = self.renderer.render_preview(&self.rs, &px, &light, cell);
-            let (ox, oy) = ((i as u32 % cols) * cell, (i as u32 / cols) * (cell + 20));
-            for y in 0..cell {
-                for x in 0..cell {
-                    let c = img.pixels[(y * cell + x) as usize];
-                    let a = c.a() as u32;
-                    let bg = [30u32, 27, 24];
-                    let mix = |k: usize, v: u8| ((v as u32 * 255 + bg[k] * (255 - a)) / 255).min(255) as u8;
-                    sheet.put_pixel(ox + x, oy + y, image::Rgba([mix(0, c.r()), mix(1, c.g()), mix(2, c.b()), 255]));
+            let rust = materials::pixels(*m);
+            let graph = self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, &crate::starters::graph(*m), 2048).unwrap_or_else(|| rust.clone());
+            for (k, px) in [rust, graph].iter().enumerate() {
+                let img = self.renderer.render_preview(&self.rs, px, &light, cell);
+                let n = i as u32 * 2 + k as u32;
+                let (ox, oy) = ((n % cols) * cell, (n / cols) * (cell + 20));
+                for y in 0..cell {
+                    for x in 0..cell {
+                        let c = img.pixels[(y * cell + x) as usize];
+                        let a = c.a() as u32;
+                        let bg = [30u32, 27, 24];
+                        let mix = |k: usize, v: u8| ((v as u32 * 255 + bg[k] * (255 - a)) / 255).min(255) as u8;
+                        sheet.put_pixel(ox + x, oy + y, image::Rgba([mix(0, c.r()), mix(1, c.g()), mix(2, c.b()), 255]));
+                    }
                 }
             }
         }
@@ -7975,7 +8035,7 @@ impl UmberApp {
             );
             island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
-            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None }
+            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let target = match (mask, &layer.mask, &layer.pixels) {
@@ -8087,6 +8147,7 @@ impl UmberApp {
             sheen: None,
             subsurface: None,
             aniso: None,
+            transmission: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -8459,6 +8520,7 @@ impl UmberApp {
                 let layers = self.compositor.transfer_by_lookup(device, queue, src, l);
                 let mut set = self.compositor.set_with(device, material.name.clone(), layers, src.selected, l.size);
                 set.baked_ao = src.baked_ao;
+                set.glass = src.glass;
                 if let Some(n) = self.export_sizes.get(&src.name).copied() {
                     self.export_sizes.entry(material.name.clone()).or_insert(n);
                 }
@@ -9385,7 +9447,7 @@ impl UmberApp {
                 });
                 match &wrapped {
                     Some((buffer, n, reach)) => {
-                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach) };
+                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), long_z: draw.long_z };
                         self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
                     }
                     None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),
@@ -9712,6 +9774,15 @@ impl UmberApp {
                             labelled_slider(ui, "Anisotropy", &mut b.aniso, bd.aniso, 0.0..=1.0, w, |v| format!("{v:.2}"))
                                 .on_hover_text("Highlights stretched across a grain that runs the way you stroke: brushed metal, hair, satin. Needs some roughness to show.")
                                 .on_disabled_hover_text("Turn on Anisotropy under Effects in the brush bar to paint it");
+                        });
+                        ui.add_enabled_ui(b.paint_transmission, |ui| {
+                            labelled_slider(ui, "Transmission", &mut b.transmission, bd.transmission, 0.0..=1.0, w, |v| match v {
+                                v if v < 0.05 => "0.00 opaque".to_owned(),
+                                v if v > 0.95 => format!("{v:.2} clear"),
+                                v => format!("{v:.2}"),
+                            })
+                            .on_hover_text("How much light gets through: glass, water, ice and frosted plastic. The colour you paint is the tint, and Rough makes it frosted or murky.")
+                            .on_disabled_hover_text("Turn on Transmission under Effects in the brush bar to paint it");
                         });
                     }
                 });
@@ -10604,13 +10675,14 @@ impl UmberApp {
             (b.paint_sheen, "Sheen"),
             (b.paint_subsurface, "Subsurface"),
             (b.paint_aniso, "Anisotropy"),
+            (b.paint_transmission, "Transmission"),
         ]
             .into_iter()
             .filter_map(|(o, n)| o.then_some(n))
             .collect();
         let label = if on.is_empty() { "Effects".to_owned() } else { format!("Effects: {}", on.join(", ")) };
         let mut lit = !on.is_empty();
-        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen, subsurface and anisotropy: what else the brush paints");
+        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen, subsurface, anisotropy and transmission: what else the brush paints");
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(300.0);
             for (cmd, label) in [
@@ -10620,6 +10692,7 @@ impl UmberApp {
                 (Cmd::PaintSheen, "Sheen: the soft rim of cloth"),
                 (Cmd::PaintSubsurface, "Subsurface: light passing into skin, wax, leaves"),
                 (Cmd::PaintAniso, "Anisotropy: brushed metal, hair, satin"),
+                (Cmd::PaintTransmission, "Transmission: glass, water, frosted plastic"),
             ] {
                 let b = &mut self.brush;
                 let flag = match cmd {
@@ -10628,12 +10701,63 @@ impl UmberApp {
                     Cmd::PaintCoat => &mut b.paint_coat,
                     Cmd::PaintSheen => &mut b.paint_sheen,
                     Cmd::PaintSubsurface => &mut b.paint_subsurface,
+                    Cmd::PaintTransmission => &mut b.paint_transmission,
                     _ => &mut b.paint_aniso,
                 };
                 ui.checkbox(flag, label).on_hover_text(commands::get(cmd).about);
             }
+            if self.brush.paint_transmission {
+                self.glass_controls(ui);
+            }
             ui.label(egui::RichText::new("How much of each: Brush paints, beside the colour").color(pal().text_3).size(12.0));
         });
+    }
+
+    /// What the Effects chip shows once Transmission is on: a few starting points, and how the
+    /// material bends light and how thick it is (the colour painted is the tint, and Rough
+    /// makes it frosted or murky).
+    fn glass_controls(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        widgets::caps_label(ui, "See-through starting points");
+        // Tint, roughness, transmission, IOR and depth for each: the brush takes the first three.
+        const STARTS: [(&str, [u8; 3], f32, f32, f32, f32); 6] = [
+            ("Clear glass", [236, 246, 242], 0.03, 1.0, 1.5, 0.05),
+            ("Water", [200, 228, 240], 0.02, 1.0, 1.33, 0.3),
+            ("Frosted plastic", [240, 244, 246], 0.55, 0.9, 1.5, 0.03),
+            ("Green bottle", [70, 140, 90], 0.04, 1.0, 1.5, 0.05),
+            ("Tea", [196, 112, 44], 0.05, 0.9, 1.33, 0.25),
+            ("Milk", [246, 243, 234], 0.6, 0.55, 1.33, 0.15),
+        ];
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (n, start) in STARTS.iter().enumerate() {
+                if ui.small_button(start.0).on_hover_text("Set the brush colour, roughness and transmission, and this material's bend and depth").clicked() {
+                    chosen = Some(n);
+                }
+            }
+        });
+        if let Some(n) = chosen {
+            let (_, c, rough, trans, ior, depth) = STARTS[n];
+            self.primary = Color32::from_rgb(c[0], c[1], c[2]);
+            let b = &mut self.brush;
+            (b.paint_colour, b.paint_rough, b.rough, b.paint_transmission, b.transmission) = (true, true, rough, true, trans);
+            if let Some(set) = self.sets.get_mut(self.active_set) {
+                set.glass = texset::Glass { ior, depth };
+            }
+        }
+        if let Some(set) = self.sets.get_mut(self.active_set) {
+            ui.horizontal(|ui| {
+                ui.add_sized([70.0, 18.0], egui::Label::new("Bend (IOR)"));
+                ui.add(egui::Slider::new(&mut set.glass.ior, texset::Glass::IOR_RANGE).fixed_decimals(2).show_value(true))
+                    .on_hover_text("How much light bends going in: water 1.33, glass 1.5, diamond 2.4. This material's, not the brush's.");
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([70.0, 18.0], egui::Label::new("Depth"));
+                ui.add(egui::Slider::new(&mut set.glass.depth, texset::Glass::DEPTH_RANGE).fixed_decimals(2).show_value(true))
+                    .on_hover_text("How thick it is, against the model's size: 0 is a thin pane that bends nothing, more bends and tints more. This material's, not the brush's.");
+            });
+        }
+        ui.label(egui::RichText::new("The colour you paint is the tint: green for bottle glass, amber for tea").color(pal().text_3).size(12.0));
     }
 
     /// Pressure curve settings, opened from the curve thumbnail in the brush bar.
@@ -10958,7 +11082,7 @@ impl UmberApp {
         if self.weathering_asked.last() != Some(&starter) {
             self.weathering_asked.push(starter);
         }
-        if materials::ready(starter) {
+        if self.starters_on_gpu() || materials::ready(starter) {
             if self.relay_from(Source::Material(starter)) {
                 self.weathering = None;
                 self.weathering_asked.clear();
@@ -11220,6 +11344,8 @@ impl UmberApp {
     fn layer_properties(&mut self, ui: &mut egui::Ui) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let asked = self.weathering;
+        let graph_asked = self.graph_aged.clone();
+        let mut graph_aged_new: Option<graph::Graph> = None;
         let set_index = self.active_set;
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let i = set.selected;
@@ -11341,6 +11467,7 @@ impl UmberApp {
                     });
                 }
                 Source::Graph(g) => {
+                    let g = graph_asked.clone().unwrap_or(g);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Filled from the material graph").color(pal().text_2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -11349,6 +11476,17 @@ impl UmberApp {
                             }
                         });
                     });
+                    // A graph with a Weather node in it (every starter's has one) offers its age and wear here.
+                    if let Some((age, wear)) = crate::starters::weather_of(&g) {
+                        let (mut a, mut wr) = (age, wear);
+                        row_slider(ui, "Age", &mut a, 0.0, 0.0..=1.0, w, pct).on_hover_text("How old it is: tarnish, rust, patina, lichen, fading and grime creep in from the low spots");
+                        row_slider(ui, "Wear", &mut wr, 0.0, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
+                        if (a, wr) != (age, wear) {
+                            let mut aged = g.clone();
+                            crate::starters::set_weather(&mut aged, a, wr);
+                            graph_aged_new = Some(aged);
+                        }
+                    }
                 }
                 Source::Material(laid) => {
                     // What's being drawn shows, so the sliders don't jump back while it is.
@@ -11370,6 +11508,9 @@ impl UmberApp {
                     row_slider(ui, "Wear", &mut st.wear, 0.0, 0.0..=1.0, w, pct).on_hover_text("How worn it is: scratches, chips, scuffs, and high spots rubbed smooth or through the paint");
                     if st != was {
                         weather = Some(st);
+                    }
+                    if widgets::button(ui, "Edit in graph", false, 26.0).on_hover_text("Open how this starter is made in the material graph: change a step, then save your own from it").clicked() {
+                        edit_live = Some(Source::Graph(crate::starters::aged(st)));
                     }
                 }
                 _ => {}
@@ -11405,6 +11546,7 @@ impl UmberApp {
         // A mask made from a bake (or from the selection, with None), once the layer is let go.
         let mut mask_from: Option<Option<bake::MaskFrom>> = None;
         let mut pick_id = false;
+        let mut follow = false;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mask").color(pal().text_2));
@@ -11427,6 +11569,10 @@ impl UmberApp {
                     .clicked()
                 {
                     layer.mask = Some(Rc::new(Mask::white(device, queue, set_size)));
+                    // All white, it would show everywhere beside a mask following the paint.
+                    if let Some(fo) = &mut layer.follows {
+                        fo.within = true;
+                    }
                     mask_mode = Some(true);
                 }
                 ui.menu_button("From…", |ui| {
@@ -11436,6 +11582,10 @@ impl UmberApp {
                             mask_from = Some(Some(from));
                             ui.close();
                         }
+                    }
+                    if !layer.is_folder() && layer.filter_settings().is_none() && ui.button("The paint under it").on_hover_text(commands::get(Cmd::MaskFollowsPaint).about).clicked() {
+                        follow = true;
+                        ui.close();
                     }
                     if ui.button("Colour ID…").on_hover_text("Click a part of the model: the mask shows the layer on everything with the same colour ID (the high-poly model's materials or pieces, or this model's pieces)").clicked() {
                         pick_id = true;
@@ -11447,9 +11597,18 @@ impl UmberApp {
                     }
                 })
                 .response
-                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts, what faces up, what's low down), a colour ID, or the selection");
+                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts, what faces up, what's low down), the paint under the layer, a colour ID, or the selection");
             });
         });
+        if follow {
+            layer.follows.get_or_insert_with(Default::default);
+        }
+        if let Some(fo) = &mut layer.follows {
+            follows_settings(ui, fo, layer.mask.is_some(), w);
+            if fo.amount < 0.0 {
+                layer.follows = None;
+            }
+        }
         if let Some(on) = mask_mode {
             self.mask_mode = on;
             if on && !self.tool.paints_masks() {
@@ -11508,12 +11667,37 @@ impl UmberApp {
             self.weathering = Some((self.active_set, i, st));
             self.poll_weathering();
         }
+        if let Some(g) = graph_aged_new {
+            // With the graph open on this layer, the open graph is what's laid, so the change goes there.
+            if self.graph_open && self.live_layer {
+                self.graph = g;
+            } else {
+                self.graph_aged = Some(g);
+            }
+        }
+        if let Some(g) = self.graph_aged.clone() {
+            if self.relay_from(Source::Graph(g)) {
+                self.graph_aged = None;
+            } else {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
         match edit_live {
             Some(Source::Generated(g)) => {
                 self.generator = Some(g);
                 self.live_layer = true;
             }
             Some(Source::Graph(g)) => {
+                // A layer filled with a starter becomes one filled from its graph, keeping its name.
+                if !matches!(self.placed_source(), Some(Source::Graph(_))) {
+                    let name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone());
+                    self.relay_from(Source::Graph(g.clone()));
+                    if let Some(set) = self.sets.get_mut(self.active_set)
+                        && let (Some(name), Some(layer)) = (name, set.layers.get_mut(set.selected))
+                    {
+                        layer.name = name;
+                    }
+                }
                 self.graph = g;
                 self.graph_open = true;
                 self.workspace = Workspace::Materials;
@@ -11522,7 +11706,7 @@ impl UmberApp {
             _ => {}
         }
         // Held through a drawing still on its way, so it lands in the same undo step.
-        self.placing = (relay || self.placing) && (ui.input(|i| i.pointer.any_down()) || self.weathering.is_some());
+        self.placing = (relay || self.placing) && (ui.input(|i| i.pointer.any_down()) || self.weathering.is_some() || self.graph_aged.is_some());
     }
 
     // ---------------------------------------------------------------- UV workspace
@@ -12161,6 +12345,7 @@ impl UmberApp {
     /// floor shadow and the turntable.
     fn light_popover(&mut self, ctx: &egui::Context, button: Rect) {
         let mut load = false;
+        let mut browse = false;
         let mut pick_env: Option<PathBuf> = None;
         let popover = egui::Area::new(egui::Id::unique("light_popover"))
             .order(Order::Foreground)
@@ -12207,7 +12392,8 @@ impl UmberApp {
                         Some(path) => {
                             ui.horizontal(|ui| {
                                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(pal().text)).on_hover_text(path.display().to_string());
+                                let whose = crate::cc0::hdri_credit(&path).map(|c| format!("\nby {c}")).unwrap_or_default();
+                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(pal().text)).on_hover_text(format!("{}{whose}", path.display()));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if widgets::icon_action(ui, icons::TRASH, true, 26.0, "Stop using it").clicked() {
                                         self.renderer.set_environment(&self.rs, None);
@@ -12246,6 +12432,8 @@ impl UmberApp {
                             }
                         });
                     }
+                    ui.add_space(4.0);
+                    browse = widgets::button(ui, "Browse free HDRIs…", false, 30.0).on_hover_text(commands::get(Cmd::BrowseFreeHdris).about).clicked();
                     panel_divider(ui);
                     labelled_slider(ui, "Floor shadow", &mut self.shadow, FLOOR_SHADOW, 0.0..=1.0, w, pct);
                     ui.add_space(4.0);
@@ -12258,6 +12446,10 @@ impl UmberApp {
             });
         if load {
             self.open_environment();
+        }
+        if browse {
+            self.cc0.hdri_open = true;
+            self.light_open = false;
         }
         if let Some(path) = pick_env {
             self.load_environment(&path, true);
@@ -12469,6 +12661,10 @@ impl UmberApp {
         if self.workspace == Workspace::Materials {
             if self.graph_open {
                 self.graph_editor(ctx, vp);
+            } else if self.cc0.materials_open {
+                if let Some(action) = self.cc0.show_materials(ctx, vp, &self.my_materials) {
+                    self.cc0_action(action);
+                }
             } else if self.mm_open {
                 self.mm_browser(ctx, vp);
             } else {
@@ -12828,6 +13024,46 @@ impl UmberApp {
         }
     }
 
+    /// Put away what the free-asset downloads have finished: a material onto your shelf with
+    /// its credit, an HDRI as the light.
+    fn poll_cc0(&mut self) {
+        for event in self.cc0.poll() {
+            match event {
+                cc0_browser::Event::Material { asset, colour, maps } => {
+                    let msg = match library::add_maps_with(&asset.name, &maps, &colour, &self.my_materials, asset.shelf_tags(), Some(asset.credit())) {
+                        Ok(m) => format!("Added {} to your materials, credited to {}.", m.name, asset.author),
+                        Err(e) => format!("Couldn't keep {}: {e:#}", asset.name),
+                    };
+                    self.toast = Some((msg, self.now));
+                    self.my_materials = library::load();
+                }
+                cc0_browser::Event::Hdri { asset, path } => {
+                    self.load_environment(&path, true);
+                    // Closed, so the model it lights isn't hidden behind the picker.
+                    self.cc0.hdri_open = false;
+                    self.toast = Some((format!("Lighting the model with {}, by {}.", asset.name, asset.author), self.now));
+                }
+                cc0_browser::Event::Failed(msg) => self.toast = Some((msg, self.now)),
+            }
+        }
+    }
+
+    fn cc0_action(&mut self, action: cc0_browser::Action) {
+        match action {
+            cc0_browser::Action::Shelf => self.cc0.materials_open = false,
+            cc0_browser::Action::Close => self.cc0.hdri_open = false,
+            cc0_browser::Action::Paint(name) => {
+                if let Some(path) = self.my_materials.iter().find(|m| m.name == name).and_then(|m| m.maps_path()) {
+                    self.choose_texture(Source::File(path));
+                    self.cc0.materials_open = false;
+                    self.colour_open = false;
+                    self.workspace = Workspace::Paint;
+                    self.tool = Tool::Brush;
+                }
+            }
+        }
+    }
+
     /// "Add to your materials?" for each Material Maker material dropped or opened.
     fn offered_ptex_modal(&mut self, ctx: &egui::Context) {
         if !self.offered_materials.is_empty() {
@@ -13039,6 +13275,7 @@ impl UmberApp {
         let live = self.live_layer;
         let layer_name = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).map(|l| l.name.clone()).unwrap_or_default();
         let mut shader = false;
+        let mut tidy = false;
         let (mut save_open, mut save_now, mut save_cancel) = (false, false, false);
         let mut connect = None;
         let mut unplug = None;
@@ -13051,7 +13288,7 @@ impl UmberApp {
                     // Every kind of node, by what it does, in one menu that has room to grow.
                     ui.menu_button(egui::RichText::new("Add node").font(theme::medium(13.0)), |ui| {
                         let palette = graph::Node::palette();
-                        for group in ["Inputs", "Generators", "Adjust", "Combine"] {
+                        for group in ["Inputs", "Generators", "Adjust", "Combine", "Maths", "Surface"] {
                             ui.label(egui::RichText::new(group).color(pal().text_3).size(12.0));
                             for (k, n) in palette.iter().enumerate().filter(|(_, n)| n.group() == group) {
                                 if ui.button(n.name()).clicked() {
@@ -13061,15 +13298,29 @@ impl UmberApp {
                             }
                         }
                     });
+                    if widgets::button(ui, "Tidy up", false, 26.0).on_hover_text("Lay the nodes out in columns, each after what feeds it, and bring them back into view").clicked() {
+                        tidy = true;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         back = widgets::button(ui, "Library", false, 26.0).on_hover_text("Back to the starter materials").clicked();
                     });
                 });
                 ui.add_space(6.0);
                 let canvas_h = (area.height() - 120.0).max(240.0);
-                let (canvas, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::hover());
+                let (canvas, background) = ui.allocate_exact_size(egui::vec2(ui.available_width(), canvas_h), Sense::drag());
                 ui.painter().rect_filled(canvas, CornerRadius::same(10), pal().seg_bg);
-                let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0);
+                // Dragging the background moves the whole graph about, so a big one can be got round.
+                let pan_id = egui::Id::NULL.with("graph pan");
+                let mut pan = ui.data(|d| d.get_temp::<Vec2>(pan_id)).unwrap_or_default();
+                if background.dragged() {
+                    pan += background.drag_delta();
+                }
+                ui.data_mut(|d| d.insert_temp(pan_id, pan));
+                let origin = canvas.min.to_vec2() + egui::vec2(10.0, 10.0) + pan;
+                // The nodes live in a ui of their own over the canvas, so a graph bigger than it
+                // doesn't make the panel bigger.
+                let mut nodes_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
+                nodes_ui.set_clip_rect(canvas.intersect(ui.clip_rect()));
                 // Socket positions as laid out this frame: (node, slot, is_output) -> point.
                 let mut sockets: Vec<((usize, usize, bool), Pos2, graph::Kind)> = Vec::new();
                 let hover = ui.input(|i| i.pointer.hover_pos());
@@ -13077,7 +13328,7 @@ impl UmberApp {
                     let at = Pos2::new(self.graph.nodes[i].at[0], self.graph.nodes[i].at[1]) + origin;
                     let w = 170.0;
                     let node = self.graph.nodes[i].node.clone();
-                    let body = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
+                    let body = nodes_ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, egui::vec2(w, 400.0))), |ui| {
                         ui.set_width(w);
                         egui::Frame::new().fill(pal().panel).stroke(Stroke::new(1.0, if node == graph::Node::Output { pal().accent_soft_line } else { pal().panel_line })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(w - 20.0);
@@ -13240,6 +13491,85 @@ impl UmberApp {
                                         *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
                                     }
                                 }
+                                graph::Node::Maths { op, b } => {
+                                    egui::ComboBox::from_id_salt(("graph_maths", i)).selected_text(op.name()).width(w - 24.0).show_ui(ui, |ui| {
+                                        for k in graph::MathOp::ALL {
+                                            ui.selectable_value(op, k, k.name());
+                                        }
+                                    });
+                                    ui.add(egui::DragValue::new(b).speed(0.01).prefix("B "));
+                                }
+                                graph::Node::Smoothstep { from, to } => {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(from).speed(0.005).prefix("from "));
+                                        ui.add(egui::DragValue::new(to).speed(0.005).prefix("to "));
+                                    });
+                                }
+                                graph::Node::Sum { base, weights } => {
+                                    ui.add(egui::DragValue::new(base).speed(0.005).prefix("start "));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (k, wt) in weights.iter_mut().enumerate() {
+                                            ui.add(egui::DragValue::new(wt).speed(0.005).prefix(format!("{} x ", ["A", "B", "C", "D", "E", "F"][k])));
+                                        }
+                                    });
+                                }
+                                graph::Node::Lines { cells, wobble, seed, turn } => {
+                                    ui.add(egui::Slider::new(cells, 1..=640).logarithmic(true).text("lines"));
+                                    ui.add(egui::Slider::new(wobble, 0.0..=0.5).text("wobble"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for t in turn.iter_mut() {
+                                            ui.add(egui::DragValue::new(t).speed(0.01));
+                                        }
+                                    });
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Cells { scale, seed } => {
+                                    ui.add(egui::Slider::new(scale, 1..=256).logarithmic(true).text("cells"));
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Waves { ramp, across, down } => {
+                                    ui.checkbox(ramp, "Ramps, not waves");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(across).speed(0.1).prefix("across "));
+                                        ui.add(egui::DragValue::new(down).speed(0.1).prefix("down "));
+                                    });
+                                }
+                                graph::Node::Twill { count, over, under, flip, seed } => {
+                                    ui.add(egui::Slider::new(count, 2..=256).logarithmic(true).text("threads"));
+                                    ui.add(egui::Slider::new(over, 1..=4).text("over"));
+                                    ui.add(egui::Slider::new(under, 1..=4).text("under"));
+                                    ui.checkbox(flip, "Other way");
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
+                                graph::Node::Soften { radius } => {
+                                    ui.add(egui::Slider::new(radius, 0.0..=0.05).text("reach"));
+                                }
+                                graph::Node::Weather { rules, age, wear, .. } => {
+                                    ui.add(egui::Slider::new(age, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("age"));
+                                    ui.add(egui::Slider::new(wear, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("wear"));
+                                    egui::CollapsingHeader::new("Rules").id_salt(("graph_weather", i)).show(ui, |ui| {
+                                        ui.add(egui::Slider::new(&mut rules.dull, 0.0..=0.5).text("dulls"));
+                                        ui.add(egui::Slider::new(&mut rules.fade, 0.0..=1.0).text("fades"));
+                                        ui.add(egui::Slider::new(&mut rules.reach, 0.0..=1.0).text("film reach"));
+                                        ui.add(egui::Slider::new(&mut rules.patches, 1..=32).text("patches"));
+                                        ui.add(egui::Slider::new(&mut rules.grime, 0.0..=1.0).text("grime"));
+                                        ui.add(egui::Slider::new(&mut rules.polish, 0.0..=1.0).text("polish"));
+                                        ui.add(egui::Slider::new(&mut rules.chips, 0..=40).text("chips"));
+                                        ui.add(egui::Slider::new(&mut rules.flatten, 0.0..=1.0).text("flattens"));
+                                        ui.checkbox(&mut rules.under_rusts, "What's under rusts");
+                                    });
+                                }
+                                graph::Node::Finish { seed } => {
+                                    if widgets::button(ui, "Shuffle", false, 22.0).clicked() {
+                                        *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
+                                    }
+                                }
                             }
                         });
                     });
@@ -13332,6 +13662,10 @@ impl UmberApp {
                 ui.allocate_space(egui::vec2(canvas.width(), 34.0));
             });
         });
+        if tidy {
+            self.graph.arrange();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("graph pan"), Vec2::ZERO));
+        }
         if let Some(to) = unplug {
             self.graph.links.retain(|l| l.to != to);
         }
@@ -13407,6 +13741,10 @@ impl UmberApp {
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         photo = widgets::button(ui, "Material from a photo…", false, 28.0).on_hover_text(commands::get(Cmd::PhotoMaterial).about).clicked();
+                        let mut tab = 0;
+                        if widgets::segmented(ui, &mut tab, &[(0, "Shelf"), (1, "Browse")], 28.0) && tab == 1 {
+                            self.cc0.materials_open = true;
+                        }
                     });
                 });
                 ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(pal().text_2));
@@ -13567,13 +13905,20 @@ impl UmberApp {
                                                     (Some(m), _) => m.clone(),
                                                     (None, Some(m)) => library::Saved {
                                                         name: m.name().to_owned(),
-                                                        graph: graph::Graph::of_material(m),
+                                                        graph: crate::starters::graph(m),
                                                         tags: t.tags.clone(),
                                                         ..Default::default()
                                                     },
                                                     _ => return,
                                                 });
                                                 ui.close();
+                                            }
+                                            if let Some(m) = t.starter {
+                                                ui.separator();
+                                                if ui.button("Edit in the graph").on_hover_text("Open how it's made; saving puts your own copy under Yours and leaves the starter as it is").clicked() {
+                                                    edit = Some(crate::starters::graph(m));
+                                                    ui.close();
+                                                }
                                             }
                                             if let Some(m) = &t.mine {
                                                 ui.separator();
@@ -14086,6 +14431,7 @@ impl eframe::App for UmberApp {
         self.poll_solve(&ctx);
         self.poll_decal_import();
         self.poll_material_maker();
+        self.poll_cc0();
         self.poll_export(&ctx);
         self.poll_maps(&ctx);
         self.poll_psd(&ctx);
@@ -14171,6 +14517,11 @@ impl eframe::App for UmberApp {
         } else {
             self.workspace_placard(&ctx, vp);
             self.unwrap_card(&ctx, vp);
+        }
+        if self.cc0.hdri_open
+            && let Some(action) = self.cc0.show_hdris(&ctx, vp)
+        {
+            self.cc0_action(action);
         }
         self.stats.show(&ctx, vp);
         self.tips(&ctx, vp);
@@ -14295,6 +14646,46 @@ fn slider_with_value(
     })
     .response
     .on_hover_text(tip)
+}
+
+/// A mask following the paint under the layer: what it reads, where it shows, and how. Taking
+/// it off sets the amount below 0.
+fn follows_settings(ui: &mut egui::Ui, fo: &mut texset::Follows, has_mask: bool, w: f32) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Follows").color(pal().text_2))
+            .on_hover_text("The mask follows what's painted under the layer, live: paint a dent and the wear goes round it");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::icon_action(ui, icons::TRASH, true, 28.0, "Stop following the paint under it").clicked() {
+                fo.amount = -1.0;
+            }
+            let read = fo.read;
+            egui::ComboBox::from_id_salt("follow_shape").selected_text(fo.shape.name(read)).width(84.0).show_ui(ui, |ui| {
+                for s in texset::FollowShape::ALL {
+                    ui.selectable_value(&mut fo.shape, s, s.name(read)).on_hover_text(s.about(read));
+                }
+            });
+            egui::ComboBox::from_id_salt("follow_read").selected_text(fo.read.name()).width(92.0).show_ui(ui, |ui| {
+                for r in texset::FollowRead::ALL {
+                    ui.selectable_value(&mut fo.read, r, r.name());
+                }
+            });
+        });
+    });
+    let d = texset::Follows::default();
+    if matches!(fo.shape, texset::FollowShape::Edges | texset::FollowShape::Hollows) {
+        row_slider(ui, "Width", &mut fo.width, d.width, 1.0..=48.0, w, |v| format!("{v:.0} px")).on_hover_text("How far round it looks for rims and hollows");
+    }
+    row_slider(ui, "Amount", &mut fo.amount, d.amount, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("How much of it shows");
+    row_slider(ui, "Softness", &mut fo.softness, d.softness, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("How gently it fades in");
+    if has_mask {
+        ui.horizontal(|ui| {
+            widgets::chip(ui, "Only inside the mask", &mut fo.within)
+                .on_hover_text("Show it only where the layer's own mask does too. Otherwise it shows where either does");
+        });
+    }
+    ui.add_space(4.0);
 }
 
 fn labelled_slider(

@@ -1,0 +1,40 @@
+{
+ "hdri": {
+  "1k": {
+   "hdr": {
+    "size": 1184531,
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_43d_clear_puresky_1k.hdr",
+    "md5": "ebc2045f4fa29ba75cd3834089ad8d14"
+   },
+   "exr": {
+    "size": 5044339,
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/1k/kloofendal_43d_clear_puresky_1k.exr",
+    "md5": "e66d6d925b5815c4abbc2fb103e5704c"
+   }
+  },
+  "2k": {
+   "hdr": {
+    "size": 4624289,
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/kloofendal_43d_clear_puresky_2k.hdr",
+    "md5": "62f7cb7b1dac5a90a5bbde728606773b"
+   },
+   "exr": {
+    "size": 18420718,
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/2k/kloofendal_43d_clear_puresky_2k.exr",
+    "md5": "b3ef8fd516ada04254d9927cee7032da"
+   }
+  },
+  "4k": {
+   "hdr": {
+    "size": 18429221,
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/kloofendal_43d_clear_puresky_4k.hdr",
+    "md5": "4e0af6bcab0e373639f3b48b6677a2c1"
+   },
+   "exr": {
+    "size": 70003104,
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/4k/kloofendal_43d_clear_puresky_4k.exr",
+    "md5": "a03f81d8620cec0f0a63084935c626bf"
+   }
+  }
+ }
+}

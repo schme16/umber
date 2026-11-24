@@ -1,0 +1,373 @@
+{
+ "Diffuse": {
+  "1k": {
+   "jpg": {
+    "size": 692234,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_diff_1k.jpg",
+    "md5": "bd9daf4c04046ca392a38b8df955ed26"
+   },
+   "png": {
+    "size": 5362786,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_diff_1k.png",
+    "md5": "a507a35fb1b0cfb8fea92682fb36e3a1"
+   },
+   "exr": {
+    "size": 1609752,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_diff_1k.exr",
+    "md5": "d9c5a813cd0a47f899e1427dc4cff9c3"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 2670774,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_diff_2k.jpg",
+    "md5": "91b841e7e619e55588f0183a703fb644"
+   },
+   "png": {
+    "size": 21404867,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_diff_2k.png",
+    "md5": "d3b4ffca928122f2428a627867b202fd"
+   },
+   "exr": {
+    "size": 5892591,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_diff_2k.exr",
+    "md5": "edd48fb8616981883e69269d2c986952"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 9734135,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_diff_4k.jpg",
+    "md5": "4d1ed5c168014dab33fe21e42feb3ebe"
+   },
+   "png": {
+    "size": 84558098,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_diff_4k.png",
+    "md5": "eef9c62d495cc92f21c587c957c3d407"
+   },
+   "exr": {
+    "size": 20178528,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_diff_4k.exr",
+    "md5": "37bf209db4b4d0562e74751ce57f3715"
+   }
+  }
+ },
+ "nor_gl": {
+  "1k": {
+   "jpg": {
+    "size": 770307,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_nor_gl_1k.jpg",
+    "md5": "d379e66130ad6ccff217ac9b13de935d"
+   },
+   "png": {
+    "size": 5359071,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_nor_gl_1k.png",
+    "md5": "970b1bfeb59ec31a165341e05757dfc3"
+   },
+   "exr": {
+    "size": 1696237,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_nor_gl_1k.exr",
+    "md5": "a241b076a7d64c93469934d6526bc94f"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 2516654,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_nor_gl_2k.jpg",
+    "md5": "797c3f3de91da0c03f44f493576e158e"
+   },
+   "png": {
+    "size": 20488988,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_nor_gl_2k.png",
+    "md5": "f73df0b0ecd4fc29c3620a5e448b1432"
+   },
+   "exr": {
+    "size": 4768374,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_nor_gl_2k.exr",
+    "md5": "24dc9e15fb1379ffe473ea1826043138"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 7515712,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_nor_gl_4k.jpg",
+    "md5": "68556e8b215cf5b0a02d1ccc8e9b4225"
+   },
+   "png": {
+    "size": 76776996,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_nor_gl_4k.png",
+    "md5": "d4fd39eb70bbd691143f54b39a2f1419"
+   },
+   "exr": {
+    "size": 13203071,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_nor_gl_4k.exr",
+    "md5": "621198b229054b3cf098ad83a82b6851"
+   }
+  }
+ },
+ "Rough": {
+  "1k": {
+   "jpg": {
+    "size": 775206,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_rough_1k.jpg",
+    "md5": "6e1c8672d804b90546a23db621515b16"
+   },
+   "png": {
+    "size": 1913334,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_rough_1k.png",
+    "md5": "cd6e9d5693a7efdac715e15072dde2a9"
+   },
+   "exr": {
+    "size": 1264614,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_rough_1k.exr",
+    "md5": "534ddb0428181cfe83d757b9b9693632"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 3045988,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_rough_2k.jpg",
+    "md5": "b2c2bfc0a5e46c1a8bdfddd236daa200"
+   },
+   "png": {
+    "size": 7608188,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_rough_2k.png",
+    "md5": "fbe182e6ceb29e72cd16e16868a54130"
+   },
+   "exr": {
+    "size": 4958857,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_rough_2k.exr",
+    "md5": "1c8aedff235003f1a486d05103aa106e"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 11570576,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_rough_4k.jpg",
+    "md5": "a18864a8484315e41be2f5030a35e699"
+   },
+   "png": {
+    "size": 29945077,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_rough_4k.png",
+    "md5": "4831e8dee518417d4698bc04e5b15e2c"
+   },
+   "exr": {
+    "size": 19164470,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_rough_4k.exr",
+    "md5": "b72b9aaffed9da75a6c1e7193063621e"
+   }
+  }
+ },
+ "Displacement": {
+  "1k": {
+   "jpg": {
+    "size": 377563,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_disp_1k.jpg",
+    "md5": "7dbe568c6869941ad0d667b216aece70"
+   },
+   "png": {
+    "size": 1700688,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_disp_1k.png",
+    "md5": "ec8c2ea0e05928cbf1239f920a5980ad"
+   },
+   "exr": {
+    "size": 1061325,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_disp_1k.exr",
+    "md5": "b254f8b935fb9bb6327ace678c8d9ecb"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 1067841,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_disp_2k.jpg",
+    "md5": "272c182e76937fa352c55f92e7e565b0"
+   },
+   "png": {
+    "size": 6208394,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_disp_2k.png",
+    "md5": "6985ba99dd03ec75f1bea8d958a5e6b7"
+   },
+   "exr": {
+    "size": 3788931,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_disp_2k.exr",
+    "md5": "eb74d3d594f314544d88a990d2fed953"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 3292732,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_disp_4k.jpg",
+    "md5": "b099b412260c931e7f7563810084ab94"
+   },
+   "png": {
+    "size": 16200941,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_disp_4k.png",
+    "md5": "15e9cd2eaebfe9ac0f0308d9fa053799"
+   },
+   "exr": {
+    "size": 11585179,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_disp_4k.exr",
+    "md5": "a011304531e1e3d0725b2dd96aec363b"
+   }
+  }
+ },
+ "Metal": {
+  "1k": {
+   "jpg": {
+    "size": 884738,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_metal_1k.jpg",
+    "md5": "d6d59f8873eec1777a0b30985c2534c6"
+   },
+   "png": {
+    "size": 1952911,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_metal_1k.png",
+    "md5": "1f3433cbac41eb3d2ce7bbe46521d35f"
+   },
+   "exr": {
+    "size": 1446741,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_metal_1k.exr",
+    "md5": "e84588ef5439ccac5fae826bd5cdf50f"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 3399238,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_metal_2k.jpg",
+    "md5": "35f42deafb972c2b4cc2efbcc2c25857"
+   },
+   "png": {
+    "size": 7781173,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_metal_2k.png",
+    "md5": "ff9c1713c4f1d6e0e15f8940aa917013"
+   },
+   "exr": {
+    "size": 5758083,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_metal_2k.exr",
+    "md5": "b6a5c41ab47a403371083feb45778b5b"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 12424702,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_metal_4k.jpg",
+    "md5": "e3a0e390cc03c72f3c761aa0dffb3dd3"
+   },
+   "png": {
+    "size": 30422257,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_metal_4k.png",
+    "md5": "7f07882fb5889a8185e4344ebdd71fb0"
+   },
+   "exr": {
+    "size": 22336290,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_metal_4k.exr",
+    "md5": "d85c5959c6f691da3a609a73d60644bf"
+   }
+  }
+ },
+ "AO": {
+  "1k": {
+   "jpg": {
+    "size": 565996,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_ao_1k.jpg",
+    "md5": "544f16f963e8904495834a94c71c7078"
+   },
+   "png": {
+    "size": 1817601,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_ao_1k.png",
+    "md5": "56f4440908f2878a1101aa05b26fd222"
+   },
+   "exr": {
+    "size": 1104209,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_ao_1k.exr",
+    "md5": "9ca52fa6267de56cc0c15b2172cdcc0d"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 2392031,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_ao_2k.jpg",
+    "md5": "00a18906f3bebaa10813d3d0e2356047"
+   },
+   "png": {
+    "size": 7370251,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_ao_2k.png",
+    "md5": "9ecc4a45ec4676f39c8e0d6523b17038"
+   },
+   "exr": {
+    "size": 4536432,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_ao_2k.exr",
+    "md5": "150b1d90c13ce367d545c26208d3ed8e"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 11195389,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_ao_4k.jpg",
+    "md5": "4e4c0289124bed5f0fa659430c9a818c"
+   },
+   "png": {
+    "size": 30437690,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_ao_4k.png",
+    "md5": "81feae18ed7e2f441fc9972fec4553ce"
+   },
+   "exr": {
+    "size": 19313013,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_ao_4k.exr",
+    "md5": "49b0493db36b38ee33d7805fc1d87b9f"
+   }
+  }
+ },
+ "arm": {
+  "1k": {
+   "jpg": {
+    "size": 1004043,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/metal_plate/metal_plate_arm_1k.jpg",
+    "md5": "13f064ffa4863a4170d902f675eb022e"
+   },
+   "png": {
+    "size": 5698757,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/metal_plate/metal_plate_arm_1k.png",
+    "md5": "e89e239172608a8399fcdaead1731c79"
+   },
+   "exr": {
+    "size": 2186277,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/1k/metal_plate/metal_plate_arm_1k.exr",
+    "md5": "cc643af44fe1b638557135aae6e958b1"
+   }
+  },
+  "2k": {
+   "jpg": {
+    "size": 3926194,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/metal_plate/metal_plate_arm_2k.jpg",
+    "md5": "4f7da15e97f3e8306743dff5084c8a46"
+   },
+   "png": {
+    "size": 22810501,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metal_plate/metal_plate_arm_2k.png",
+    "md5": "9b137ea97781adce129899d168f2fc9d"
+   },
+   "exr": {
+    "size": 8528727,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/2k/metal_plate/metal_plate_arm_2k.exr",
+    "md5": "67b4935d4e5416c38bbd3f7a14486c86"
+   }
+  },
+  "4k": {
+   "jpg": {
+    "size": 15540661,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/metal_plate/metal_plate_arm_4k.jpg",
+    "md5": "1c6e43bd9cc6e202f997057b849c3b6f"
+   },
+   "png": {
+    "size": 91509274,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/4k/metal_plate/metal_plate_arm_4k.png",
+    "md5": "d6f55087e608abb4702ff1ec2d3049ca"
+   },
+   "exr": {
+    "size": 33119358,
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/metal_plate/metal_plate_arm_4k.exr",
+    "md5": "0fb71b3fe8bb930841bcae607e6c390c"
+   }
+  }
+ }
+}

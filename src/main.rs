@@ -6,6 +6,8 @@ mod brush;
 mod brush_texture;
 mod brush_tip;
 mod camera;
+mod cc0;
+mod cc0_browser;
 mod commands;
 mod decal;
 mod decal_library;
@@ -39,6 +41,9 @@ mod renderer;
 mod selection;
 mod smart;
 mod ssao;
+mod starters;
+#[cfg(test)]
+mod starter_build;
 mod stats;
 mod texset;
 mod texture_set;

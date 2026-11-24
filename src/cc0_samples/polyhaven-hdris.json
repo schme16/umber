@@ -1,0 +1,111 @@
+{
+ "kloofendal_43d_clear_puresky": {
+  "evs_cap": 22,
+  "type": 0,
+  "whitebalance": 5313,
+  "tags": [
+   "pure skies"
+  ],
+  "name": "Kloofendal 43d Clear (Pure Sky)",
+  "categories": [
+   "outdoor",
+   "natural light",
+   "nature",
+   "partly cloudy",
+   "clear",
+   "skies",
+   "high contrast",
+   "midday",
+   "pure skies"
+  ],
+  "date_taken": 1684320360,
+  "coords": [
+   -26.123391,
+   27.883609
+  ],
+  "authors": {
+   "Greg Zaal": "All"
+  },
+  "info": "Edited sky-only version of [Kloofendal 43d Clear](https://polyhaven.com/a/kloofendal_43d_clear).",
+  "files_hash": "09f5f7d429f9d21e6141483b59f1c35a43677099",
+  "date_published": 1689897600,
+  "sponsors": [
+   "37678923"
+  ],
+  "max_resolution": [
+   24576,
+   12288
+  ],
+  "description": "Free 24K, unclipped HDRI. Bright midday pure sky with a crisp sun, high-contrast lighting, soft horizon haze and clean blue tones.",
+  "category_id": "61ac0f4c-0977-548f-b345-f34c2d9eff35",
+  "attributes": {
+   "time_of_day": "midday",
+   "weather": "clear",
+   "light_type": "natural",
+   "contrast": "high",
+   "environment": "outdoor",
+   "sky_view": "open"
+  },
+  "category": "Pure Skies",
+  "img_version": "42a7010c",
+  "download_count": 212904,
+  "thumbnail_url": "https://cdn.polyhaven.com/asset_img/thumbs/kloofendal_43d_clear_puresky.png?width=256&height=256&format=webp&v=42a7010c"
+ },
+ "aarfontein_dawn": {
+  "type": 0,
+  "name": "Aarfontein Dawn",
+  "category": "Desert & Arid/Karoo & Scrubland/Rocky Outcrops",
+  "attributes": {
+   "time_of_day": "sunrise",
+   "weather": "clear",
+   "light_type": "natural",
+   "contrast": "medium",
+   "environment": "outdoor",
+   "sky_view": "open"
+  },
+  "tags": [
+   "hilltop",
+   "moon",
+   "dawn",
+   "twilight",
+   "blue hour",
+   "scrubland",
+   "boulders",
+   "arid",
+   "rocky plateau",
+   "grassland"
+  ],
+  "description": "Free 24K unclipped HDRI of a rocky grassland at dawn, with a pale blue sky, faint stars, soft horizon glow, and bright moonlight.",
+  "authors": {
+   "Jarod Guest": "processing",
+   "Greg Zaal": "photography"
+  },
+  "date_taken": 1765168380,
+  "coords": [
+   -32.37732880673551,
+   21.29934926104316
+  ],
+  "evs_cap": 17,
+  "whitebalance": 5303,
+  "category_id": "17f5bde9-351f-5d8d-892e-b92f33187f86",
+  "max_resolution": [
+   24576,
+   12288
+  ],
+  "img_version": "01ff5c8d",
+  "files_hash": "ad9005b096cf67d5526568356f4919a73c6e3cf6",
+  "categories": [
+   "outdoor",
+   "nature",
+   "natural light",
+   "medium contrast",
+   "clear",
+   "sunrise-sunset",
+   "skies"
+  ],
+  "date_published": 1794960000,
+  "info": "Pretty cool to see that the moon was casting such a prominent shadow, even though the sun was just about to come up. Didn't notice it in person but it shows in the HDRI \ud83d\ude04",
+  "download_count": 543,
+  "thumbnail_url": "https://cdn.polyhaven.com/asset_img/thumbs/aarfontein_dawn.png?width=256&height=256&format=webp&v=01ff5c8d"
+ }
+}

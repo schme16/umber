@@ -148,6 +148,20 @@ UMBER_NODE_SHEET=/tmp/nodes.png UMBER_SHADER_DIR=$PWD/target/godot-test/models \
     cargo test --release node_sheet -- --ignored   # every graph node's demo, and as Godot shaders
 ```
 
+Free materials and HDRIs (Poly Haven, ambientCG) come over the network with curl: lists, thumbnails
+and downloads all land in `$UMBER_CACHE_DIR/cc0`, and a downloaded material is copied into
+`$UMBER_CONFIG_DIR/materials` with its credit. Keep both folders between runs to see the cached
+case, and run with `https_proxy=http://127.0.0.1:9` (every fetch fails at once) for the offline one.
+The parsing is tested on saved sample JSON (`src/cc0_samples`), so `cargo test cc0` needs no network:
+
+```bash
+export UMBER_CONFIG_DIR=$PWD/target/cc0-config UMBER_CACHE_DIR=$PWD/target/cc0-cache
+scripts/capture.sh scripts/captures/cc0-browse.sh      # ambientCG: browse, 1K, add, paint
+scripts/capture.sh scripts/captures/cc0-polyhaven.sh   # Poly Haven: search, 1K, add, the shelf
+scripts/capture.sh scripts/captures/cc0-hdri.sh        # HDRIs from both sites light the model
+https_proxy=http://127.0.0.1:9 scripts/capture.sh scripts/captures/cc0-offline.sh
+```
+
 Godot's headless renderer doesn't compile shaders: to check a `.gdshader`, draw it under
 `xvfb-run` with `--gpu-index 1` and look for `SHADER ERROR`. `scripts/godot-shader-check.gd`
 draws every material in a project's `models/` folder:
@@ -162,6 +176,13 @@ Graphs draw on the GPU for fills (`graph_gpu.rs`), checked against the CPU drawi
 `gpu_matches_cpu` test. `UMBER_GRAPH_CPU=1` makes the app use the CPU, to compare;
 `UMBER_GRAPH_GPU_SHEET=out.png cargo test --release graph_gpu_sheet -- --ignored` draws a
 corner of two graphs both ways, and `graph_gpu_timing` (with `--nocapture`) times them.
+
+The starter materials are graphs too (`assets/starters`, written by `src/starter_build`). Their
+files are checked against the builder by a test; to change one, edit `starter_build` and run
+`cargo test write_starter_files -- --ignored`. `starters_draw_the_same_on_the_gpu` holds the GPU
+to the CPU for all 38, fresh and aged, and prints what 2048 costs with `--nocapture`;
+`UMBER_ONLY=Rust,Wood UMBER_WEATHER=0.8,0.7 cargo test starters_match -- --ignored --nocapture`
+prints how far each graph strays from the Rust drawing, per map.
 
 Project files need the same for the save dialog, and a recovery folder of their own so a run
 never offers your real unsaved work back (or throws it away). `UMBER_SAVE_PATH` and
@@ -190,6 +211,13 @@ a hand-off.
 - Windows builds: `scripts/windows.sh`, then run the .exe under Wine with its own
   `WINEPREFIX` (it draws on the RTX through Vulkan). Godot can load exported shaders headless:
   `Godot --headless --path <project> -s check.gd`.
+
+See-through paint (glass, water, frosted plastic) is drawn against what's behind it, so look at it
+under an environment as well as the rig. `scripts/transmission-looks.sh` takes the before and after
+stills for three starting points under both; `scripts/captures/transmission-sphere.sh` is the one
+run (`STARTING_POINT` 0 to 5, `UMBER_ENV_FILE` for an environment), and
+`scripts/captures/transmission-export.sh` writes the same sphere to a Godot project in
+`UMBER_EXPORT_DIR`. A Godot 4.7 headless load of the `.tres` should print `refraction_enabled=true`.
 
 ## Unit tests
 

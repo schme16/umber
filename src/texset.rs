@@ -56,7 +56,9 @@ const EFFECTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Anisotropy: how much, the grain's direction in UV space as a doubled angle (cosine and sine,
 /// 0.5 for zero) so strokes either way blend without a wrap, and the coverage.
 const ANISO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-pub const PAINT_FORMATS: [wgpu::TextureFormat; 6] = [COLOR_FORMAT, MAT_FORMAT, COV_FORMAT, EXTRA_FORMAT, EFFECTS_FORMAT, ANISO_FORMAT];
+/// Transmission: how much light passes through (red) and its coverage (green); two spare.
+const TRANS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const PAINT_FORMATS: [wgpu::TextureFormat; 7] = [COLOR_FORMAT, MAT_FORMAT, COV_FORMAT, EXTRA_FORMAT, EFFECTS_FORMAT, ANISO_FORMAT, TRANS_FORMAT];
 
 /// The brush writes all of a paint layer's textures at once, which counts 44 bytes a pixel
 /// against WebGPU's default limit of 32, compositing writes six storage textures a pass
@@ -301,9 +303,15 @@ pub struct Extras {
     pub effects: wgpu::Texture,
     /// Anisotropy, its grain's direction (doubled angle, cosine and sine), its coverage.
     pub aniso: wgpu::Texture,
+    /// Transmission (how much light passes through) and its coverage.
+    pub trans: wgpu::Texture,
     extra_view: wgpu::TextureView,
     effects_view: wgpu::TextureView,
     aniso_view: wgpu::TextureView,
+    trans_view: wgpu::TextureView,
+    /// Whether transmission has been painted in this layer (or came with it): the view only
+    /// draws what's behind see-through surfaces while some layer has.
+    pub trans_used: std::cell::Cell<bool>,
 }
 
 impl Extras {
@@ -312,19 +320,23 @@ impl Extras {
         let extra = layer_texture(device, "layer alpha", EXTRA_FORMAT, size);
         let effects = layer_texture(device, "layer effects", EFFECTS_FORMAT, size);
         let aniso = layer_texture(device, "layer anisotropy", ANISO_FORMAT, size);
+        let trans = layer_texture(device, "layer transmission", TRANS_FORMAT, size);
         Self {
             extra_view: extra.create_view(&Default::default()),
             effects_view: effects.create_view(&Default::default()),
             aniso_view: aniso.create_view(&Default::default()),
+            trans_view: trans.create_view(&Default::default()),
+            trans_used: Default::default(),
             extra,
             effects,
             aniso,
+            trans,
         }
     }
 
     /// The textures with their bytes per texel.
-    pub fn textures(&self) -> [(&wgpu::Texture, u32); 3] {
-        [(&self.extra, 4), (&self.effects, 4), (&self.aniso, 4)]
+    pub fn textures(&self) -> [(&wgpu::Texture, u32); 4] {
+        [(&self.extra, 4), (&self.effects, 4), (&self.aniso, 4), (&self.trans, 4)]
     }
 }
 
@@ -364,10 +376,20 @@ impl PaintPixels {
     /// copied or resampled across, texture for texture).
     pub fn like(&self, device: &wgpu::Device, size: u32) -> Self {
         let out = Self::new(device, size);
-        if self.extras().is_some() {
-            out.ensure_extras(device);
+        if let Some(x) = self.extras() {
+            out.ensure_extras(device).trans_used.set(x.trans_used.get());
         }
         out
+    }
+
+    /// The further channels, made (empty) if they weren't yet, as `from` has them: a copy of
+    /// the layer keeps what it knows about its transmission.
+    pub fn ensure_extras_like(&self, device: &wgpu::Device, from: &PaintPixels) -> &Extras {
+        let x = self.ensure_extras(device);
+        if let Some(f) = from.extras() {
+            x.trans_used.set(f.trans_used.get());
+        }
+        x
     }
 
     /// Texels along each side.
@@ -394,7 +416,7 @@ impl PaintPixels {
     /// tightly packed at `size`. The last three are only made when something's painted there.
     /// A layer from its maps' bytes, all at once.
     #[cfg(test)]
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 6]) -> Self {
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: [&[u8]; 7]) -> Self {
         let pixels = Self::new(device, size);
         if data[3..].iter().any(|d| d.iter().any(|&b| b != 0)) {
             pixels.ensure_extras(device);
@@ -497,6 +519,8 @@ pub struct Layer {
     pub pixels: Option<Rc<PaintPixels>>,
     pub mask: Option<Rc<Mask>>,
     pub mask_invert: bool,
+    /// A mask that follows what's painted under the layer, worked out live as it's blended.
+    pub follows: Option<Follows>,
     /// Colour adjustments laid over what the layer paints.
     pub adjust: Adjust,
     /// How a texture filled this layer, so it can be moved, sized and turned again. Gone once
@@ -510,6 +534,100 @@ pub struct Layer {
     /// it with the folder's blend mode, as one layer. Otherwise (pass through) they blend
     /// with what's under the folder one by one.
     pub blends_alone: bool,
+}
+
+/// A mask worked out from what's painted under a layer (in its folder, if the folder blends as
+/// one), as the layer is blended, so it moves the moment that paint does: wear round a painted
+/// dent, grime in a painted scratch. It joins the layer's own mask, if it has one, before
+/// that's inverted.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Follows {
+    pub read: FollowRead,
+    pub shape: FollowShape,
+    /// How far round each texel it looks for edges and hollows, in texels at 2048.
+    pub width: f32,
+    /// 0 shows none of it, 1 all.
+    pub amount: f32,
+    /// How gently it fades in, 0 a hard edge.
+    pub softness: f32,
+    /// With a mask of its own: shown where either shows, or only where both do.
+    pub within: bool,
+}
+
+impl Default for Follows {
+    fn default() -> Self {
+        Follows { read: FollowRead::Height, shape: FollowShape::Edges, width: 10.0, amount: 0.6, softness: 0.3, within: false }
+    }
+}
+
+impl Follows {
+    /// Texels it reads round each one, at `texel_scale` texels for each at 2048.
+    pub fn reach(&self, texel_scale: f32) -> f32 {
+        match self.shape {
+            FollowShape::Edges | FollowShape::Hollows => self.width * texel_scale,
+            FollowShape::High | FollowShape::Low => 0.0,
+        }
+    }
+}
+
+/// What a following mask reads from the paint under the layer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum FollowRead {
+    #[default]
+    Height,
+    /// How light the colour is.
+    Brightness,
+}
+
+impl FollowRead {
+    pub const ALL: [FollowRead; 2] = [FollowRead::Height, FollowRead::Brightness];
+    pub fn name(self) -> &'static str {
+        match self {
+            FollowRead::Height => "Height",
+            FollowRead::Brightness => "Brightness",
+        }
+    }
+}
+
+/// Where a following mask shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum FollowShape {
+    /// Round the rims of what stands up: worn paint on a dent's lip, chipped raised lettering.
+    #[default]
+    Edges,
+    /// In what's sunk below its surroundings: grime in a scratch, dirt in a dent.
+    Hollows,
+    /// Wherever it's high (or light).
+    High,
+    /// Wherever it's low (or dark).
+    Low,
+}
+
+impl FollowShape {
+    pub const ALL: [FollowShape; 4] = [FollowShape::Edges, FollowShape::Hollows, FollowShape::High, FollowShape::Low];
+    pub fn name(self, read: FollowRead) -> &'static str {
+        match (self, read) {
+            (FollowShape::Edges, _) => "Edges",
+            (FollowShape::Hollows, _) => "Hollows",
+            (FollowShape::High, FollowRead::Height) => "High",
+            (FollowShape::Low, FollowRead::Height) => "Low",
+            (FollowShape::High, FollowRead::Brightness) => "Light",
+            (FollowShape::Low, FollowRead::Brightness) => "Dark",
+        }
+    }
+    pub fn about(self, read: FollowRead) -> &'static str {
+        match (self, read) {
+            (FollowShape::Edges, FollowRead::Height) => "Round the rims of what's painted raised or dented: worn paint on a dent's lip, chipped lettering",
+            (FollowShape::Hollows, FollowRead::Height) => "In what's painted sunk: grime in scratches, dirt in dents",
+            (FollowShape::High, FollowRead::Height) => "Wherever the paint under it is raised",
+            (FollowShape::Low, FollowRead::Height) => "Wherever the paint under it is sunk",
+            (FollowShape::Edges, FollowRead::Brightness) => "Round light shapes, on their light side",
+            (FollowShape::Hollows, FollowRead::Brightness) => "Round dark shapes, on their dark side",
+            (FollowShape::High, FollowRead::Brightness) => "Wherever the colour under it is light",
+            (FollowShape::Low, FollowRead::Brightness) => "Wherever the colour under it is dark",
+        }
+    }
 }
 
 /// A picture or material laid over a whole paint layer, and how.
@@ -582,6 +700,7 @@ impl Layer {
             pixels: Some(Rc::new(pixels)),
             mask: None,
             mask_invert: false,
+            follows: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -622,6 +741,7 @@ impl Layer {
             pixels: None,
             mask: None,
             mask_invert: false,
+            follows: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -645,6 +765,7 @@ impl Layer {
             && self.opacity == o.opacity
             && self.visible == o.visible
             && self.mask_invert == o.mask_invert
+            && self.follows == o.follows
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone
@@ -794,8 +915,35 @@ pub fn same_stack(a: &[Layer], b: &[Layer]) -> bool {
 
 // ---------------------------------------------------------------- texture set
 
+/// How a material's see-through parts bend light and how far it travels inside them: one
+/// answer for the whole material, as glTF's IOR and volume have it. How much light gets through
+/// is painted; the colour it picks up is the colour painted.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Glass {
+    /// Index of refraction: 1 bends nothing, water 1.33, glass 1.5, diamond 2.4.
+    pub ior: f32,
+    /// How thick it is, as a fraction of the model's size: 0 for a thin pane or a bubble's
+    /// skin, which bends nothing, up to a solid block.
+    pub depth: f32,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self { ior: 1.5, depth: 0.05 }
+    }
+}
+
+impl Glass {
+    pub const IOR_RANGE: std::ops::RangeInclusive<f32> = 1.0..=2.5;
+    pub const DEPTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.5;
+}
+
 pub struct TextureSet {
     pub name: String,
+    /// How the material's see-through parts bend and hold light.
+    pub glass: Glass,
+    /// Whether any layer shown has transmission painted: set when the set is composited.
+    pub transmissive: bool,
     /// Texels along each side of every map, layer and mask in the set.
     pub size: u32,
     /// Bottom layer first.
@@ -1000,6 +1148,8 @@ pub struct SetTextures {
     pub outputs: [wgpu::Texture; 3],
     extras: [wgpu::Texture; 3],
     has_extras: bool,
+    /// How the material bends light, for exports.
+    pub glass: Glass,
 }
 
 impl SetTextures {
@@ -1041,7 +1191,7 @@ impl TextureSet {
     /// Handles to the set's maps, to read back on a worker.
     pub fn maps(&self) -> SetTextures {
         let o = &self.outputs;
-        SetTextures { size: self.size, outputs: [&o.color, &o.mat, &o.normal].map(Clone::clone), extras: [&o.extra, &o.effects, &o.aniso].map(Clone::clone), has_extras: o.extras }
+        SetTextures { size: self.size, outputs: [&o.color, &o.mat, &o.normal].map(Clone::clone), extras: [&o.extra, &o.effects, &o.aniso].map(Clone::clone), has_extras: o.extras, glass: self.glass }
     }
 
     pub fn selected_layer(&self) -> Option<&Layer> {
@@ -1152,6 +1302,12 @@ struct LayerParams {
     warp_mask_invert: u32,
     warp_folder_mask_invert: u32,
     _pad3: u32,
+    /// A mask following what's painted under it: 0 none, else 1 + read * 4 + shape; then 16
+    /// added if the layer has a mask of its own, 32 if it shows only within that.
+    follows: u32,
+    _pad4: [u32; 3],
+    /// Width (texels), amount, softness, unused.
+    follow: [f32; 4],
 }
 
 /// A filter step's settings (see `shaders/filter.wgsl`).
@@ -1186,6 +1342,8 @@ struct Kept {
     layer: Option<usize>,
     /// Whether the stack kept alpha, effects and anisotropy.
     extras: bool,
+    /// And transmission, which is only blended while some layer has it painted.
+    trans: bool,
     /// Whether both accumulators hold their steps everywhere. Not after steps worked on
     /// different rings of tiles (see `update`), until a whole composite.
     whole: bool,
@@ -1208,9 +1366,9 @@ pub struct Compositor {
     /// Ping-pong targets for flattening, one pair for each set size in use: colour and material.
     accum: std::collections::HashMap<u32, [(View, View); 2]>,
     /// And alpha, effects and anisotropy, only while a stack at that size has a layer with them.
-    accum_extras: std::collections::HashMap<u32, [(View, View, View); 2]>,
+    accum_extras: std::collections::HashMap<u32, [(View, View, View, View); 2]>,
     /// Stand-ins written instead when no layer has them.
-    no_extras_write: [View; 3],
+    no_extras_write: [View; 4],
     /// Alpha, effects and anisotropy maps for a set with none painted: 1x1, solid and none.
     neutral: [wgpu::Texture; 3],
     /// For each size, what the accumulators hold from the last composite (see `only_top`).
@@ -1229,7 +1387,7 @@ pub struct Compositor {
     tile_lists: std::cell::RefCell<std::collections::HashMap<u32, Rc<TileLists>>>,
     compact: wgpu::ComputePipeline,
     /// For folders that blend as one: colour, material and coverage, a pair per set size.
-    group_accum: std::collections::HashMap<u32, [(View, View, View, View, View, View); 2]>,
+    group_accum: std::collections::HashMap<u32, [(View, View, View, View, View, View, View); 2]>,
     /// Filter layers: blur along rows, then blur down and lay on (or lay on alone).
     filter_across: wgpu::ComputePipeline,
     filter_apply: wgpu::ComputePipeline,
@@ -1308,7 +1466,7 @@ impl Compositor {
         let no_ao = tiny("no baked occlusion", MASK_FORMAT, &[255]);
         let no_normal = tiny("no baked normal", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let no_height = tiny("no baked height", MASK_FORMAT, &[128]);
-        let no_extras_write = ["no alpha", "no effects", "no anisotropy"].map(|l| layer_texture(device, l, ACCUM_EXTRAS_FORMAT, 1).create_view(&Default::default()));
+        let no_extras_write = ["no alpha", "no effects", "no anisotropy", "no transmission"].map(|l| layer_texture(device, l, ACCUM_EXTRAS_FORMAT, 1).create_view(&Default::default()));
         let neutral = [("set alpha", [255, 0, 0, 255]), ("set effects", [0, 0, 0, 255]), ("set anisotropy", [0, 128, 128, 255])].map(|(l, texel)| {
             let t = layer_texture(device, l, EXTRA_FORMAT, 1);
             write_full(queue, &t, &texel, 4);
@@ -1502,6 +1660,8 @@ impl Compositor {
         let selected = selected.min(layers.len().saturating_sub(1));
         TextureSet {
             name,
+            glass: Glass::default(),
+            transmissive: false,
             size,
             committed: layers.clone(),
             layers,
@@ -1958,6 +2118,7 @@ impl Compositor {
         // Whether any layer shown has alpha, effects or anisotropy: if not, the stack doesn't
         // keep them, and the set's maps for them are 1x1 stand-ins.
         let stack_extras = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.pixels.as_ref().is_some_and(|p| p.extras().is_some())));
+        set.transmissive = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.pixels.as_ref().and_then(|p| p.extras()).is_some_and(|x| x.trans_used.get())));
         if set.outputs.extras != stack_extras {
             set.outputs = self.outputs(device, set.size, stack_extras);
             set.outputs_id = next_outputs_id();
@@ -1969,7 +2130,7 @@ impl Compositor {
         let painting_kept = set.dirty
             && set.painted.is_some()
             && set.composited.as_ref().is_some_and(|c| same_stack(c, &set.layers))
-            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.extras == stack_extras);
+            && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.extras == stack_extras && k.trans == set.transmissive);
         let only_top = painting_kept && set.painted == top_layer && self.kept.get(&set.size).is_some_and(|k| k.layer == top_layer && k.whole);
         self.only_top = only_top;
         // And only where the stroke reached since the last composite.
@@ -1994,7 +2155,11 @@ impl Compositor {
             .iter()
             .enumerate()
             .map(|(i, st)| match st {
-                Step::Layer(l, ..) if !only_top => l.filter_settings().map_or(0, |f| f.reach(texel_scale).ceil() as u32),
+                Step::Layer(l, ..) if !only_top => match l.filter_settings() {
+                    Some(f) => f.reach(texel_scale).ceil() as u32,
+                    // A mask following the paint under it reads round each texel too.
+                    None => l.follows.map_or(0, |f| f.reach(texel_scale).ceil() as u32),
+                },
                 Step::Folder(_) if !only_top => warp_over[i].map_or(0, |w| warp_of(w).2.reach(texel_scale).ceil() as u32),
                 _ => 0,
             })
@@ -2034,7 +2199,9 @@ impl Compositor {
             }
         };
         let (list, args) = list_for(ring);
-        let stack_bit = if stack_extras { 2 } else { 0 };
+        // Bit 2: the stack keeps alpha and the like; bit 4: and transmission, which is left alone
+        // (nothing read or written) while no layer has any.
+        let stack_bit = if stack_extras { 2 } else { 0 } | if set.transmissive { 4 } else { 0 };
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool, warp: Option<usize>| {
             let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
             let mut p = LayerParams {
@@ -2049,6 +2216,10 @@ impl Compositor {
                 levels: [layer.adjust.shadows, layer.adjust.highlights.max(layer.adjust.shadows + 0.01), layer.adjust.midtones, 0.0],
                 ..Default::default()
             };
+            if let Some(fo) = layer.follows.filter(|_| !layer.is_folder()) {
+                p.follows = 1 + fo.read as u32 * 4 + fo.shape as u32 + if layer.mask.is_some() { 16 + if fo.within { 32 } else { 0 } } else { 0 };
+                p.follow = [fo.width * texel_scale, fo.amount, fo.softness, 0.0];
+            }
             if let Some(w) = warp {
                 let (wl, wf, f) = warp_of(w);
                 p.warp = if f.by_height { 2 } else { 1 };
@@ -2099,7 +2270,7 @@ impl Compositor {
                 },
                 // The folder built, laid on like one layer, with the folder's own colour
                 // adjustments over all of it (and its alpha, effects and anisotropy, if kept).
-                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false, warp_over[i]) }).to_vec(),
+                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 } | if set.transmissive { 4 } else { 0 }, ..layer_params(f, None, false, warp_over[i]) }).to_vec(),
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -2113,7 +2284,7 @@ impl Compositor {
         }
         queue.write_buffer(&self.params, 0, &bytes);
         let near = if marks.is_some() && patchy { near as f32 } else { 0.0 };
-        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), stack_extras as u32 as f32, near, tl.tiles_a_side as f32]));
+        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), (stack_extras as u32 + 2 * set.transmissive as u32) as f32, near, tl.tiles_a_side as f32]));
         let size = set.size;
         let accum = self.accum.entry(size).or_insert_with(|| {
             let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
@@ -2124,8 +2295,8 @@ impl Compositor {
             self.accum_extras.entry(size).or_insert_with(|| {
                 let make = |label| layer_texture(device, label, ACCUM_EXTRAS_FORMAT, size).create_view(&Default::default());
                 [
-                    (make("accum alpha a"), make("accum effects a"), make("accum aniso a")),
-                    (make("accum alpha b"), make("accum effects b"), make("accum aniso b")),
+                    (make("accum alpha a"), make("accum effects a"), make("accum aniso a"), make("accum transmission a")),
+                    (make("accum alpha b"), make("accum effects b"), make("accum aniso b"), make("accum transmission b")),
                 ]
             });
         } else {
@@ -2139,8 +2310,8 @@ impl Compositor {
                 let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
                 let make8 = |label| layer_texture(device, label, ACCUM_EXTRAS_FORMAT, size).create_view(&Default::default());
                 [
-                    (make("folder colour a"), make("folder mat a"), make("folder cov a"), make8("folder alpha a"), make8("folder effects a"), make8("folder aniso a")),
-                    (make("folder colour b"), make("folder mat b"), make("folder cov b"), make8("folder alpha b"), make8("folder effects b"), make8("folder aniso b")),
+                    (make("folder colour a"), make("folder mat a"), make("folder cov a"), make8("folder alpha a"), make8("folder effects a"), make8("folder aniso a"), make8("folder transmission a")),
+                    (make("folder colour b"), make("folder mat b"), make("folder cov b"), make8("folder alpha b"), make8("folder effects b"), make8("folder aniso b"), make8("folder transmission b")),
                 ]
             });
         }
@@ -2177,22 +2348,25 @@ impl Compositor {
                 let g = group_accum.expect("made above");
                 let (src, dst) = (&g[(group_i + 1) % 2], &g[group_i % 2]);
                 group_i += 1;
-                ((&src.0, &src.1, &src.3, &src.4, &src.5), (&dst.0, &dst.1, &dst.3, &dst.4, &dst.5), &src.2, &dst.2)
+                ((&src.0, &src.1, &src.3, &src.4, &src.5, &src.6), (&dst.0, &dst.1, &dst.3, &dst.4, &dst.5, &dst.6), &src.2, &dst.2)
             } else {
                 let (src, dst) = (&accum[(main_i + 1) % 2], &accum[main_i % 2]);
                 let (sx, dx) = match accum_extras {
                     Some(x) => {
                         let (s, d) = (&x[(main_i + 1) % 2], &x[main_i % 2]);
-                        ((&s.0, &s.1, &s.2), (&d.0, &d.1, &d.2))
+                        ((&s.0, &s.1, &s.2, &s.3), (&d.0, &d.1, &d.2, &d.3))
                     }
-                    None => ((&self.empty_color, &self.empty_color, &self.empty_color), (&self.no_extras_write[0], &self.no_extras_write[1], &self.no_extras_write[2])),
+                    None => (
+                        (&self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color),
+                        (&self.no_extras_write[0], &self.no_extras_write[1], &self.no_extras_write[2], &self.no_extras_write[3]),
+                    ),
                 };
                 main_i += 1;
-                ((&src.0, &src.1, sx.0, sx.1, sx.2), (&dst.0, &dst.1, dx.0, dx.1, dx.2), &self.no_cov_read, &self.no_cov_write)
+                ((&src.0, &src.1, sx.0, sx.1, sx.2, sx.3), (&dst.0, &dst.1, dx.0, dx.1, dx.2, dx.3), &self.no_cov_read, &self.no_cov_write)
             };
             // What's laid on: a layer's own textures, or the folder just built.
-            let (colour, mat, cov, extra, effects, aniso, mask, folder_mask) = match st {
-                Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.white, &self.white),
+            let (colour, mat, cov, extra, effects, aniso, trans, mask, folder_mask) = match st {
+                Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.white, &self.white),
                 Step::Layer(l, f, _) => {
                     let px = l.pixels.as_deref();
                     (
@@ -2202,6 +2376,7 @@ impl Compositor {
                         px.and_then(|p| p.extras()).map(|x| &x.extra_view).unwrap_or(&self.empty_color),
                         px.and_then(|p| p.extras()).map(|x| &x.effects_view).unwrap_or(&self.empty_color),
                         px.and_then(|p| p.extras()).map(|x| &x.aniso_view).unwrap_or(&self.empty_color),
+                        px.and_then(|p| p.extras()).map(|x| &x.trans_view).unwrap_or(&self.empty_color),
                         l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
                         f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
                     )
@@ -2209,7 +2384,7 @@ impl Compositor {
                 Step::Folder(f) => {
                     let g = group_accum.expect("made above");
                     let built = &g[(group_i + 1) % 2];
-                    (&built.0, &built.1, &built.2, &built.3, &built.4, &built.5, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
+                    (&built.0, &built.1, &built.2, &built.3, &built.4, &built.5, &built.6, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
                 }
             };
             // The tiles this step works on, and (for a blur's first pass) the step under it.
@@ -2312,6 +2487,9 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 30, resource: view(aniso) },
                     wgpu::BindGroupEntry { binding: 31, resource: view(src.4) },
                     wgpu::BindGroupEntry { binding: 32, resource: view(dst.4) },
+                    wgpu::BindGroupEntry { binding: 42, resource: view(trans) },
+                    wgpu::BindGroupEntry { binding: 43, resource: view(src.5) },
+                    wgpu::BindGroupEntry { binding: 44, resource: view(dst.5) },
                     wgpu::BindGroupEntry { binding: 13, resource: view(padding) },
                     wgpu::BindGroupEntry { binding: 35, resource: view(warp_mask) },
                     wgpu::BindGroupEntry { binding: 36, resource: view(warp_folder_mask) },
@@ -2325,9 +2503,9 @@ impl Compositor {
         let last_extras = match accum_extras {
             Some(x) => {
                 let l = &x[(main_i - 1) % 2];
-                (&l.0, &l.1, &l.2)
+                (&l.0, &l.1, &l.2, &l.3)
             }
-            None => (&self.empty_color, &self.empty_color, &self.empty_color),
+            None => (&self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color),
         };
         let out = &set.outputs;
         let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2342,6 +2520,7 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 29, resource: view(&out.effects_level0) },
                 wgpu::BindGroupEntry { binding: 33, resource: view(last_extras.2) },
                 wgpu::BindGroupEntry { binding: 34, resource: view(&out.aniso_level0) },
+                wgpu::BindGroupEntry { binding: 45, resource: view(last_extras.3) },
                 wgpu::BindGroupEntry { binding: 9, resource: self.resolve_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 41, resource: marks.as_ref().unwrap_or(&self.no_marks).as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
@@ -2429,7 +2608,7 @@ impl Compositor {
         queue.submit([enc.finish()]);
 
         // The stack under the top step is still whole in the other accumulator: note whose.
-        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, whole: marks.is_none() || !patchy };
+        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, trans: set.transmissive, whole: marks.is_none() || !patchy };
         drop(steps);
         self.kept.insert(size, kept);
         set.composited = Some(set.layers.clone());
@@ -3317,6 +3496,66 @@ pub(crate) mod tests {
         assert!(right.iter().any(|t| !white(t)), "with the masks too, the edge wobbles");
     }
 
+    /// A dent painted under a layer whose mask follows the paint: the layer shows round the
+    /// dent's rim (or in it, for hollows), and nowhere on the flat.
+    #[test]
+    fn mask_follows_a_painted_dent() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 2048;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        // A square dent from 800 to 1200, its walls a ramp `soft` texels wide.
+        let dent = |soft: f32| {
+            let mut l = Layer::fill("dent", Fill { height: 0.25, channels: Channels { colour: false, rough: false, metal: false, height: true }, ..fill(Color32::WHITE) });
+            let inside = |v: u32| ((v as f32 - 800.0).min(1200.0 - v as f32) / soft.max(1.0) + 0.5).clamp(0.0, 1.0);
+            let grey: Vec<u8> = (0..n * n).map(|i| (inside(i % n).min(inside(i / n)) * 255.0).round() as u8).collect();
+            l.mask = Some(Rc::new(Mask::upload_grey(&device, &queue, n, &grey)));
+            l
+        };
+        let mut wear = Layer::fill("wear", fill(Color32::BLACK));
+        wear.follows = Some(Follows::default());
+        let row = |set: &TextureSet| (760..860).map(|x| read_texel(&device, &queue, set.output_textures()[0], x, 1000, 4)[0]).collect::<Vec<_>>();
+        for soft in [1.0, 24.0] {
+            for shape in [FollowShape::Edges, FollowShape::Hollows] {
+                wear.follows = Some(Follows { shape, ..Follows::default() });
+                set.layers = vec![Layer::fill("white", fill(Color32::WHITE)), dent(soft), wear.clone()];
+                comp.update(&device, &queue, &mut set);
+                let r = row(&set);
+                let shown: Vec<usize> = (0..r.len()).filter(|&i| r[i] < 128).map(|i| i + 760).collect();
+                eprintln!("soft {soft} {shape:?}: {shown:?}");
+                assert!(r[0] > 200 && r[99] > 200, "nothing on the flat or the dent's floor: {r:?}");
+                let (lo, hi) = if shape == FollowShape::Edges { (785, 800) } else { (800, 815) };
+                assert!(shown.iter().any(|&x| x >= lo && x <= hi + soft as usize), "{shape:?} round x = 200 with walls {soft} wide: {shown:?}");
+            }
+        }
+    }
+
+    /// What a mask following the paint costs a whole composite at 4K. Run with --ignored.
+    #[test]
+    #[ignore]
+    fn mask_follows_cost() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 4096;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        let mut time = |set: &mut TextureSet| {
+            let mut best = f64::MAX;
+            for _ in 0..8 {
+                set.touch();
+                let t = std::time::Instant::now();
+                comp.update(&device, &queue, set);
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        set.layers = vec![Layer::fill("base", fill(Color32::WHITE)), Layer::fill("wear", fill(Color32::BLACK))];
+        let plain = time(&mut set);
+        set.layers[1].follows = Some(Follows::default());
+        let follows = time(&mut set);
+        eprintln!("4K composite: {plain:.2} ms plain, {follows:.2} ms with a mask following the paint");
+    }
+
     /// The practice barrel's rims are thin islands of their own: a strong warp over a blue body
     /// mustn't put any blue on them.
     #[test]
@@ -3586,6 +3825,49 @@ pub(crate) mod tests {
         near(extra[0], exact(1.0, 0.0), "alpha");
         near(effects[0], exact(0.0, 0.8), "sheen");
         near(aniso[0], exact(0.0, 0.6), "anisotropy");
+    }
+
+    /// Transmission goes through layers, their opacity and the folders that blend as one, and
+    /// comes out in the set's extra map (blue): none where nothing paints it.
+    #[test]
+    fn transmission_blends_through_layers_and_folders() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        set.layers = vec![Layer::fill("base", fill(Color32::from_gray(10)))];
+        let texels = (size() * size()) as usize;
+        let glass = |name: &str, value: u8, opacity: f32, in_folder: bool| {
+            let mut layer = Layer::paint(&device, name, size());
+            layer.opacity = opacity;
+            layer.in_folder = in_folder;
+            let x = layer.pixels.as_ref().unwrap().ensure_extras(&device);
+            // Alpha solid and covered, no coat; transmission as asked, covered.
+            write_full(&queue, &x.extra, &[255u8, 0, 0, 0].repeat(texels), 4);
+            write_full(&queue, &x.trans, &[value, 255, 0, 0].repeat(texels), 4);
+            x.trans_used.set(true);
+            layer
+        };
+        // Straight onto the stack: 0.8 at 0.5 opacity over none, 0.4.
+        set.layers.push(glass("pane", 204, 0.5, false));
+        comp.update(&device, &queue, &mut set);
+        assert!(set.transmissive, "the set knows something is see-through");
+        let blue = |set: &TextureSet| set.maps().read_extras(&device, &queue, 0)[0][2] as i32;
+        assert!((blue(&set) - 102).abs() <= 1, "half of 0.8: {}", blue(&set));
+
+        // Through a folder that blends as one: 0.6 in the folder, laid over at full opacity,
+        // wins the pane under it.
+        set.layers.push(glass("water", 153, 1.0, true));
+        let mut folder = Layer::folder("F");
+        folder.blends_alone = true;
+        set.layers.push(folder);
+        comp.update(&device, &queue, &mut set);
+        assert!((blue(&set) - 153).abs() <= 1, "the folder's: {}", blue(&set));
+
+        // Gone with the layers: nothing is see-through.
+        set.layers.truncate(1);
+        comp.update(&device, &queue, &mut set);
+        assert!(!set.transmissive);
+        assert_eq!(blue(&set), 0);
     }
 
     /// Painting the top layer blends only that layer over what the stack below left, and gets

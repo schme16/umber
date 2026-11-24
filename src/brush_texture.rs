@@ -132,6 +132,13 @@ pub struct Pixels {
 }
 
 impl Pixels {
+    /// Whether some of the surface is see-through. Its alpha is how solid it is (255 where it
+    /// isn't see-through), so a graph's Transmission output rides in it without a map of its
+    /// own, and everything made before it reads as opaque.
+    pub fn has_transmission(&self) -> bool {
+        self.height.rgba.chunks_exact(4).any(|p| p[3] < 250)
+    }
+
     /// Height from brightness, for images that don't come with one.
     pub fn from_image(colour: Image) -> Self {
         let rgba = colour
@@ -260,6 +267,8 @@ pub struct GpuTexture {
     pub height: wgpu::TextureView,
     /// Roughness and metalness come from the texture, not the brush's sliders.
     pub maps: [bool; 2],
+    /// The surface's alpha says how much light passes through (see [`Pixels::has_transmission`]).
+    pub trans: bool,
 }
 
 impl GpuTexture {
@@ -268,6 +277,7 @@ impl GpuTexture {
             colour: upload(device, queue, "brush texture", &px.colour),
             height: upload(device, queue, "brush texture surface", &px.height),
             maps: [px.rough_map, px.metal_map],
+            trans: px.has_transmission(),
         }
     }
 }
