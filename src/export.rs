@@ -42,6 +42,14 @@ pub struct SetMaps {
     /// RGB anisotropy as glTF has it: the way highlights stretch in red and green, how much in
     /// blue (see [`crate::maps::aniso_flow`]); `None` when there's none.
     pub aniso: Option<Vec<u8>>,
+    /// RGB transmission: how much light passes through, in all three (glTF reads red); `None`
+    /// when nothing is see-through.
+    pub transmission: Option<Vec<u8>>,
+    /// The colour see-through parts pick up, in linear light: the painted colour averaged over
+    /// where it's see-through, weighted by how much (white when there's none).
+    pub tint: [f32; 3],
+    /// How the material bends light and how thick it is.
+    pub glass: texset::Glass,
     /// R occlusion, G roughness, B metalness: the order glTF and Godot's ORM textures use.
     pub orm: Vec<u8>,
     /// RGB tangent-space normal, +Y up (the OpenGL convention glTF and Godot both use).
@@ -69,6 +77,26 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTe
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
     let [extra, effects, aniso_raw] = set.read_extras(device, queue, level);
     let cutout = extra.chunks_exact(4).any(|p| p[0] < 250);
+    // See-through: how much in blue of the extra map. Its tint is the colour under it.
+    let transmissive = extra.chunks_exact(4).any(|p| p[2] > 2);
+    let transmission = transmissive.then(|| extra.chunks_exact(4).flat_map(|p| [p[2]; 3]).collect());
+    let tint = if transmissive {
+        let lin = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
+        for (c, x) in color.chunks_exact(4).zip(extra.chunks_exact(4)) {
+            let w = x[2] as f32 / 255.0;
+            for k in 0..3 {
+                sum[k] += lin(c[k]) * w;
+            }
+            weight += w;
+        }
+        sum.map(|v| v / weight.max(1e-6))
+    } else {
+        [1.0; 3]
+    };
     let coat = extra.chunks_exact(4).any(|p| p[1] > 2).then(|| extra.chunks_exact(4).flat_map(|p| [p[1], 242, 0]).collect());
     let sheen = effects.chunks_exact(4).any(|p| p[0] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[0], 128, 0]).collect());
     let subsurface = effects.chunks_exact(4).any(|p| p[1] > 2).then(|| effects.chunks_exact(4).flat_map(|p| [p[1]; 3]).collect());
@@ -111,10 +139,17 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTe
         size,
         albedo: if cutout {
             color.chunks_exact(4).zip(extra.chunks_exact(4)).flat_map(|(p, x)| [p[0], p[1], p[2], x[0]]).collect()
+        } else if transmissive {
+            // Godot shows the surface over what's behind by the alpha: how much it doesn't let
+            // through. glTF leaves alpha be (the material stays opaque).
+            color.chunks_exact(4).zip(extra.chunks_exact(4)).flat_map(|(p, x)| [p[0], p[1], p[2], 255 - x[2]]).collect()
         } else {
             color.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
         },
         cutout,
+        transmission,
+        tint,
+        glass: set.glass,
         coat,
         sheen,
         subsurface,
@@ -170,6 +205,9 @@ pub struct MaterialFiles {
     /// Godot's anisotropy flowmap PNG, and the GLB's anisotropy image name.
     pub aniso: String,
     pub aniso_image: String,
+    /// The transmission map PNG (none where nothing is see-through), and the GLB's name for it.
+    pub transmission: String,
+    pub transmission_image: String,
     pub tres: String,
 }
 
@@ -224,6 +262,8 @@ impl Plan {
                     subsurface: format!("{stem}_{}.png", joined("subsurface")),
                     aniso: format!("{stem}_{}.png", joined("anisotropy")),
                     aniso_image: joined("anisotropy"),
+                    transmission: format!("{stem}_{}.png", joined("transmission")),
+                    transmission_image: joined("transmission"),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
@@ -243,6 +283,7 @@ impl Plan {
             out.push(&m.sheen);
             out.push(&m.subsurface);
             out.push(&m.aniso);
+            out.push(&m.transmission);
         }
         out
     }
@@ -377,12 +418,14 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
             None => [128u8, 255, 0, 0].repeat((maps[i].size * maps[i].size) as usize),
         };
         write_file(&plan.dir.join(&files.aniso), &encode_png(&flow, maps[i].size)?)?;
+        write_file(&plan.dir.join(&files.transmission), &encode_png(maps[i].transmission.as_deref().unwrap_or(&none), maps[i].size)?)?;
         let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some(), maps[i].coat.is_some());
         tres = godot_effects(plan, files, tres, maps[i].sheen.is_some(), maps[i].subsurface.is_some(), maps[i].aniso.is_some());
         if maps[i].cutout {
             // Cut away below a half, both sides drawn so holes show what's behind.
             tres += "transparency = 2\nalpha_scissor_threshold = 0.5\ncull_mode = 2\n";
         }
+        tres += &godot_see_through(&maps[i]);
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
     }
     let glb = glb(plan, mesh, maps, &pngs)?;
@@ -541,6 +584,24 @@ fn godot_material(plan: &Plan, files: &MaterialFiles, uses_ao: bool, relief: Opt
     out
 }
 
+/// What Godot is told of a see-through material: the albedo's alpha lets what's behind show
+/// (how much it doesn't let through), and refraction bends it by the index of refraction. Godot
+/// blurs the refracted picture by the roughness. Nothing for a material with none.
+fn godot_see_through(maps: &SetMaps) -> String {
+    if maps.transmission.is_none() {
+        return String::new();
+    }
+    let mut out = String::new();
+    // A cut-out material keeps its scissor; the rest blends by alpha.
+    if !maps.cutout {
+        out += "transparency = 1\n";
+    }
+    // Godot's refraction scale is a fraction of the screen: water bends a little, glass more.
+    let scale = ((maps.glass.ior - 1.0) * 0.1 * (0.5 + maps.glass.depth * 4.0)).clamp(0.0, 1.0);
+    out += &format!("refraction_enabled = true\nrefraction_scale = {scale:.3}\n");
+    out
+}
+
 /// A binary glTF of the whole model: one mesh, one primitive per material, its maps embedded.
 /// No tangents: glTF readers (Godot included) generate MikkTSpace ones, which is what the spec
 /// asks for when a file has none.
@@ -654,6 +715,15 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             aniso_index[i] = Some(images.len() - 1);
         }
     }
+    let mut transmission_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(t) = &maps[i].transmission {
+            let png = encode_png(t, maps[i].size)?;
+            let view = push_view(&mut bin, &png, None);
+            images.push(json!({ "name": files.transmission_image, "bufferView": view, "mimeType": "image/png" }));
+            transmission_index[i] = Some(images.len() - 1);
+        }
+    }
     let mut sheen_index = vec![None; plan.materials.len()];
     for (i, files) in plan.materials.iter().enumerate() {
         if let Some(sh) = &maps[i].sheen {
@@ -665,6 +735,10 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             sheen_index[i] = Some(images.len() - 1);
         }
     }
+    let size_of_model = {
+        let (lo, hi) = mesh.bounds();
+        (hi - lo).length()
+    };
     let textures: Vec<_> = (0..images.len()).map(|i| json!({ "sampler": 0, "source": i })).collect();
     let materials: Vec<_> = plan
         .materials
@@ -699,6 +773,22 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
             }
             if let Some(an) = aniso_index[i] {
                 ext.insert("KHR_materials_anisotropy".into(), json!({ "anisotropyStrength": 1.0, "anisotropyTexture": { "index": an } }));
+            }
+            if let Some(t) = transmission_index[i] {
+                // Light passing through, tinted by the base colour; the index of refraction;
+                // and, for anything with some thickness, the volume it travels through, which
+                // takes up the painted colour over its depth.
+                ext.insert("KHR_materials_transmission".into(), json!({ "transmissionFactor": 1.0, "transmissionTexture": { "index": t } }));
+                ext.insert("KHR_materials_ior".into(), json!({ "ior": maps[i].glass.ior }));
+                let thickness = maps[i].glass.depth * size_of_model;
+                if thickness > 0.0 {
+                    let tint = maps[i].tint.map(|c| c.clamp(0.0, 1.0));
+                    let srgb = |l: f32| if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                    ext.insert(
+                        "KHR_materials_volume".into(),
+                        json!({ "thicknessFactor": thickness, "attenuationDistance": thickness, "attenuationColor": tint.map(srgb).map(|c| c.clamp(0.0, 1.0)) }),
+                    );
+                }
             }
             if let Some(sh) = sheen_index[i] {
                 ext.insert("KHR_materials_sheen".into(), json!({ "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": { "index": sh }, "sheenRoughnessFactor": 0.5 }));
@@ -740,6 +830,13 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
     if sheen_index.iter().any(Option::is_some) {
         used.push("KHR_materials_sheen");
     }
+    if transmission_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_transmission");
+        used.push("KHR_materials_ior");
+        if maps.iter().zip(&transmission_index).any(|(m, t)| t.is_some() && m.glass.depth > 0.0) {
+            used.push("KHR_materials_volume");
+        }
+    }
     if aniso_index.iter().any(Option::is_some) {
         used.push("KHR_materials_anisotropy");
     }
@@ -780,6 +877,9 @@ mod tests {
             height: None,
             emission: None,
             cutout: false,
+            transmission: None,
+            tint: [1.0; 3],
+            glass: texset::Glass::default(),
             coat: None,
             sheen: None,
             subsurface: None,
@@ -807,7 +907,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png", "crate_anisotropy.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png", "crate_anisotropy.png", "crate_transmission.png"]);
     }
 
     #[test]
@@ -880,6 +980,57 @@ mod tests {
             assert!(n[0].abs_diff(128) <= 1 && n[1].abs_diff(128) <= 1 && n[2] == 255, "flat {n:?}");
             assert!(!maps.uses_ao);
         }
+    }
+
+    /// See-through materials say so in both engines' words: glTF's transmission, index of
+    /// refraction and volume (with the tint taking the painted colour over its depth), Godot's
+    /// alpha blend and refraction; a material that isn't see-through says nothing of it.
+    #[test]
+    fn see_through_materials_export_for_gltf_and_godot() {
+        let cube = crate::mesh::cube();
+        let dir = scratch("see-through");
+        let plan = Plan::new(&dir, "Cube", &["Water"]);
+        let mut maps = [flat_maps(8, [200, 230, 240], 10, 0)];
+        let n = 8 * 8;
+        maps[0].transmission = Some([255u8; 3].repeat(n));
+        maps[0].tint = [0.4, 0.7, 0.9];
+        maps[0].glass = texset::Glass { ior: 1.33, depth: 0.2 };
+        write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
+
+        let bytes = std::fs::read(dir.join("cube.glb")).unwrap();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+        let ext = &doc["materials"][0]["extensions"];
+        assert_eq!(ext["KHR_materials_transmission"]["transmissionFactor"], 1.0);
+        assert!(ext["KHR_materials_transmission"]["transmissionTexture"]["index"].is_number());
+        assert!((ext["KHR_materials_ior"]["ior"].as_f64().unwrap() - 1.33).abs() < 1e-6);
+        let volume = &ext["KHR_materials_volume"];
+        let model = {
+            let (lo, hi) = cube.bounds();
+            (hi - lo).length() as f64
+        };
+        assert!((volume["thicknessFactor"].as_f64().unwrap() - 0.2 * model).abs() < 1e-4, "a fifth of the model's size");
+        assert!(volume["attenuationColor"][2].as_f64().unwrap() > volume["attenuationColor"][0].as_f64().unwrap(), "bluer than it is red");
+        let used: Vec<&str> = doc["extensionsUsed"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        for name in ["KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume"] {
+            assert!(used.contains(&name), "{name} in {used:?}");
+        }
+        assert!(dir.join("cube_transmission.png").is_file());
+        let tres = std::fs::read_to_string(dir.join("cube.tres")).unwrap();
+        assert!(tres.contains("transparency = 1") && tres.contains("refraction_enabled = true"), "{tres}");
+
+        // A thin pane has no volume; a plain material says nothing.
+        maps[0].glass.depth = 0.0;
+        write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
+        let bytes = std::fs::read(dir.join("cube.glb")).unwrap();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+        assert!(doc["materials"][0]["extensions"]["KHR_materials_volume"].is_null(), "no volume for a thin pane");
+        maps[0].transmission = None;
+        write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
+        let tres = std::fs::read_to_string(dir.join("cube.tres")).unwrap();
+        assert!(!tres.contains("refraction") && !tres.contains("transparency"), "{tres}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Write a two-material cube and read it back with Umber's own glTF importer.

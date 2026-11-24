@@ -10679,10 +10679,10 @@ impl UmberApp {
         // Tint, roughness, transmission, IOR and depth for each: the brush takes the first three.
         const STARTS: [(&str, [u8; 3], f32, f32, f32, f32); 6] = [
             ("Clear glass", [236, 246, 242], 0.03, 1.0, 1.5, 0.05),
-            ("Water", [200, 228, 240], 0.02, 1.0, 1.33, 0.15),
+            ("Water", [200, 228, 240], 0.02, 1.0, 1.33, 0.3),
             ("Frosted plastic", [240, 244, 246], 0.55, 0.9, 1.5, 0.03),
             ("Green bottle", [70, 140, 90], 0.04, 1.0, 1.5, 0.05),
-            ("Tea", [196, 112, 44], 0.05, 0.9, 1.33, 0.12),
+            ("Tea", [196, 112, 44], 0.05, 0.9, 1.33, 0.25),
             ("Milk", [246, 243, 234], 0.6, 0.55, 1.33, 0.15),
         ];
         let mut chosen = None;

@@ -170,6 +170,8 @@ struct GpuMesh {
     submeshes: Vec<(std::ops::Range<u32>, usize)>,
     /// One bind group per texture set.
     materials: Vec<wgpu::BindGroup>,
+    /// Each set's glass (bend, depth) for the shader, written as it changes.
+    glass: Vec<wgpu::Buffer>,
 }
 
 struct Targets {
@@ -182,7 +184,29 @@ struct Targets {
     egui_id: egui::TextureId,
 }
 
+/// The scene drawn without its see-through surfaces, copied with a mip chain of blurrier
+/// copies: what glass shows behind itself.
+struct Behind {
+    size: [u32; 2],
+    texture: wgpu::Texture,
+    /// Each level to draw into, and the pass that makes it from the one before.
+    levels: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    group: wgpu::BindGroup,
+}
+
 pub struct ViewportRenderer {
+    /// Drawing see-through surfaces: the scene without them, then them over it.
+    behind_pipeline: wgpu::RenderPipeline,
+    see_pipeline: wgpu::RenderPipeline,
+    mip_pipeline: wgpu::RenderPipeline,
+    behind_layout: wgpu::BindGroupLayout,
+    behind_sampler: wgpu::Sampler,
+    behind: Option<Behind>,
+    /// A clear texel for the pipelines that can draw glass but aren't drawing any.
+    no_behind: wgpu::BindGroup,
+    /// What each set's glass buffer holds, and whether any set shows see-through paint.
+    glass_now: Vec<[f32; 4]>,
+    see: bool,
     /// Occlusion and contact shadows worked out from the view, read by the lit shader.
     ssao: crate::ssao::Ssao,
     /// The model's bounding sphere, for the key light's shadow map, and a count of meshes set
@@ -323,8 +347,16 @@ impl ViewportRenderer {
                 texture_entry(6),
                 texture_entry(7),
                 texture_entry(8),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
             ],
         });
+        // What's behind see-through surfaces.
+        let behind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("behind layout"), entries: &[texture_entry(0)] });
 
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
@@ -369,12 +401,12 @@ impl ViewportRenderer {
         let ssao = crate::ssao::Ssao::new(device, &rs.queue, &shader, &globals_layout, vertex_layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout), Some(ssao.frame_layout())],
+            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout), Some(ssao.frame_layout()), Some(&behind_layout)],
             ..Default::default()
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewport pipeline"),
+        let main_pipeline = |label: &str, entry: &str, blend: Option<wgpu::BlendState>| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -388,11 +420,11 @@ impl ViewportRenderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: COLOR_FORMAT,
-                    blend: None,
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -412,6 +444,59 @@ impl ViewportRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let pipeline = main_pipeline("viewport pipeline", "fs_main", None);
+        let behind_pipeline = main_pipeline("viewport behind pipeline", "fs_behind", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let see_pipeline = main_pipeline("viewport see-through pipeline", "fs_see", None);
+        let behind_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("behind"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let mip_pipeline = {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit down"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit_down.wgsl").into()) });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("behind mips"),
+                layout: None,
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let no_behind = {
+            let clear = device
+                .create_texture_with_data(
+                    &rs.queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("no behind"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &[0u8; 4],
+                )
+                .create_view(&Default::default());
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("no behind"),
+                layout: &behind_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&clear) }],
+            })
+        };
 
         let plain = |entry: &str, label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, compare: wgpu::CompareFunction| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -526,7 +611,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -614,7 +699,7 @@ impl ViewportRenderer {
         self.env_levels > 0
     }
 
-    fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+    fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, glass: &wgpu::Buffer, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material bg"),
             layout: &self.material_layout,
@@ -628,6 +713,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(set.extra_view()) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(set.effects_view()) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(set.aniso_view()) },
+                wgpu::BindGroupEntry { binding: 9, resource: glass.as_entire_binding() },
             ],
         })
     }
@@ -638,6 +724,9 @@ impl ViewportRenderer {
     pub fn sync(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlay: Option<(usize, &Rc<Mask>, bool)>) {
         self.overlay_inverted = overlay.is_some_and(|(.., i)| i);
         let Some(count) = self.mesh.as_ref().map(|m| m.materials.len()) else { return };
+        // What each set's glass is, for the shader, and whether anything is see-through.
+        self.glass_now = sets.iter().take(count).map(|s| [s.glass.ior, s.glass.depth, 0.0, 0.0]).collect();
+        self.see = sets.iter().take(count).any(|s| s.transmissive);
         self.bound.resize(count, (0, 0, 0));
         for (i, set) in sets.iter().enumerate().take(count) {
             let mask = overlay.filter(|(s, ..)| *s == i).map(|(_, m, _)| m);
@@ -646,7 +735,8 @@ impl ViewportRenderer {
             if self.bound[i] == key {
                 continue;
             }
-            let bg = self.material_bg(device, set, mask.map(|m| m.view()), selection.map(|m| m.view()));
+            let Some(glass) = self.mesh.as_ref().and_then(|m| m.glass.get(i)).cloned() else { continue };
+            let bg = self.material_bg(device, set, &glass, mask.map(|m| m.view()), selection.map(|m| m.view()));
             if let Some(slot) = self.mesh.as_mut().and_then(|m| m.materials.get_mut(i)) {
                 *slot = bg;
             }
@@ -667,13 +757,23 @@ impl ViewportRenderer {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let materials = sets.iter().map(|set| self.material_bg(device, set, None, None)).collect();
+        let glass: Vec<wgpu::Buffer> = sets
+            .iter()
+            .map(|set| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("glass"),
+                    contents: bytemuck::cast_slice(&[set.glass.ior, set.glass.depth, 0.0, 0.0]),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                })
+            })
+            .collect();
+        let materials = sets.iter().zip(&glass).map(|(set, glass)| self.material_bg(device, set, glass, None, None)).collect();
         let submeshes = mesh
             .submeshes
             .iter()
             .map(|s| (s.index_start..s.index_start + s.index_count, s.material.min(sets.len().saturating_sub(1))))
             .collect();
-        self.mesh = Some(GpuMesh { vertex, index, submeshes, materials });
+        self.mesh = Some(GpuMesh { vertex, index, submeshes, materials, glass });
         let (lo, hi) = mesh.bounds();
         self.mesh_sphere = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
         self.mesh_generation += 1;
@@ -723,7 +823,7 @@ impl ViewportRenderer {
             shadow: [l.floor.0.x, l.floor.0.y, l.floor.0.z, l.floor.1],
             flat: p.flat.map_or([0.0; 4], |(_, f)| f),
             sh: self.env_sh,
-            ibl: [(crate::ibl::LEVELS - 1) as f32, 0.0, 0.0, 0.0],
+            ibl: [(crate::ibl::LEVELS - 1) as f32, self.mesh_sphere.1, 0.0, 0.0],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
     }
@@ -735,6 +835,16 @@ impl ViewportRenderer {
         self.write_globals(rs, p);
         let l = &p.light;
         let env = l.env && self.env_levels > 0;
+        // Glass: the scene is drawn without it, copied and blurred, then it's drawn over that.
+        let see = self.see && self.mesh.is_some() && p.flat.is_none() && !self.source_pass && matches!(p.view_mode, ViewMode::Lit | ViewMode::Stretch);
+        if let Some(mesh) = &self.mesh {
+            for (buffer, glass) in mesh.glass.iter().zip(&self.glass_now) {
+                rs.queue.write_buffer(buffer, 0, bytemuck::cast_slice(glass));
+            }
+        }
+        if see {
+            self.ensure_behind(&rs.device, size);
+        }
 
         let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
         // Occlusion and contact shadows, from a quick pass over the model first.
@@ -780,12 +890,12 @@ impl ViewportRenderer {
                     resolve_target: Some(&targets.resolve),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(if self.source_pass { wgpu::Color::TRANSPARENT } else { self.clear_override.unwrap_or(wgpu::Color { r: bg[0], g: bg[1], b: bg[2], a: 1.0 }) }),
-                        store: wgpu::StoreOp::Discard,
+                        store: if see { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if see { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
@@ -805,9 +915,10 @@ impl ViewportRenderer {
                 pass.draw(0..3, 0..1);
             }
             if let (Some(mesh), None) = (&self.mesh, p.flat) {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(if see { &self.behind_pipeline } else { &self.pipeline });
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(2, frame_group, &[]);
+                pass.set_bind_group(3, &self.no_behind, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 for (range, material) in &mesh.submeshes {
@@ -823,8 +934,94 @@ impl ViewportRenderer {
                 pass.draw(0..6, 0..1);
             }
         }
+        if let (true, Some(behind), Some(mesh)) = (see, &self.behind, &self.mesh) {
+            // The scene so far, and a mip a level blurrier, for glass to look through.
+            let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+            encoder.copy_texture_to_texture(targets.display.texture().as_image_copy(), behind.texture.as_image_copy(), extent);
+            for (dst, src) in &behind.levels {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("behind mip"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.mip_pipeline);
+                pass.set_bind_group(0, src, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("see-through pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&targets.resolve),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.see_pipeline);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(2, frame_group, &[]);
+            pass.set_bind_group(3, &behind.group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+            for (range, material) in &mesh.submeshes {
+                if let Some(bg) = mesh.materials.get(*material) {
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
+        }
         rs.queue.submit([encoder.finish()]);
         targets.egui_id
+    }
+
+    /// The copy of the scene glass looks through, at `size`, with its blurrier levels.
+    fn ensure_behind(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        if self.behind.as_ref().is_some_and(|b| b.size == size) {
+            return;
+        }
+        let levels = 32 - size[0].min(size[1]).max(1).leading_zeros();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("behind"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[COLOR_FORMAT],
+        });
+        let level = |l: u32| texture.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_FORMAT), base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
+        let passes = (1..levels)
+            .map(|l| {
+                let src = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("behind mip"),
+                    layout: &self.mip_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&level(l - 1)) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.behind_sampler) },
+                    ],
+                });
+                (level(l), src)
+            })
+            .collect();
+        let full = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_FORMAT), ..Default::default() });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("behind"),
+            layout: &self.behind_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&full) }],
+        });
+        self.behind = Some(Behind { size, texture, levels: passes, group });
     }
 
     /// The model drawn at exactly `size` into a picture of its own, without touching the
@@ -917,6 +1114,11 @@ impl ViewportRenderer {
         let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &extra, 4);
         // No sheen or subsurface on a preview.
         let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &vec![0u8; texels * 4], 4);
+        let preview_glass = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("preview glass"),
+            contents: bytemuck::cast_slice(&[1.5f32, 0.05, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview material"),
             layout: &self.material_layout,
@@ -931,6 +1133,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&effects_view) },
                 // No anisotropy either: the same empty texture.
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&effects_view) },
+                wgpu::BindGroupEntry { binding: 9, resource: preview_glass.as_entire_binding() },
             ],
         });
         // A sphere, the texture round it twice so its texels stay square at the equator.
@@ -996,6 +1199,7 @@ impl ViewportRenderer {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &material, &[]);
             pass.set_bind_group(2, self.ssao.none(), &[]);
+            pass.set_bind_group(3, &self.no_behind, &[]);
             pass.set_vertex_buffer(0, vertex.slice(..));
             pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);

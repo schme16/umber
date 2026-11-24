@@ -1148,6 +1148,8 @@ pub struct SetTextures {
     pub outputs: [wgpu::Texture; 3],
     extras: [wgpu::Texture; 3],
     has_extras: bool,
+    /// How the material bends light, for exports.
+    pub glass: Glass,
 }
 
 impl SetTextures {
@@ -1189,7 +1191,7 @@ impl TextureSet {
     /// Handles to the set's maps, to read back on a worker.
     pub fn maps(&self) -> SetTextures {
         let o = &self.outputs;
-        SetTextures { size: self.size, outputs: [&o.color, &o.mat, &o.normal].map(Clone::clone), extras: [&o.extra, &o.effects, &o.aniso].map(Clone::clone), has_extras: o.extras }
+        SetTextures { size: self.size, outputs: [&o.color, &o.mat, &o.normal].map(Clone::clone), extras: [&o.extra, &o.effects, &o.aniso].map(Clone::clone), has_extras: o.extras, glass: self.glass }
     }
 
     pub fn selected_layer(&self) -> Option<&Layer> {

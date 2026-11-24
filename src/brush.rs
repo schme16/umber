@@ -2069,6 +2069,38 @@ mod tests {
         assert_eq!(t[1], 255, "still covered after a second stroke over it: {t:?}");
     }
 
+    /// A stroke of transmission on a layer comes out of the compositor in the set's extra map
+    /// (blue), at every mip level the viewport reads.
+    #[test]
+    fn painted_transmission_reaches_the_sets_maps() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
+        let mut comp = texset::Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("Test"), size());
+        let layer = texset::Layer::paint(&device, "p", size());
+        let pixels = layer.pixels.clone().unwrap();
+        set.layers = vec![layer];
+        comp.update(&device, &queue, &mut set);
+        let mut brush = BrushEngine::new(&device, &queue);
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &Paint { transmission: Some(1.0), ..paint() }, &[dab]);
+        brush.end(&device, &queue).expect("painted");
+        set.touch();
+        comp.update(&device, &queue, &mut set);
+        assert!(set.transmissive);
+        let mid = (size() / 2) as usize;
+        let at = |level: u32| {
+            let n = (size() >> level) as usize;
+            let extra = set.maps().read_extras(&device, &queue, level)[0].clone();
+            extra[((n / 2) * n + n / 2) * 4 + 2]
+        };
+        let _ = mid;
+        assert!(at(0) > 250, "level 0: {}", at(0));
+        assert!(at(2) > 250, "level 2: {}", at(2));
+    }
+
     /// Masks are one channel: painting black hides, undo shows again, and painting a layer
     /// after a mask (one stroke copy each) still works.
     #[test]
