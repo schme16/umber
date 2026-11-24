@@ -204,11 +204,6 @@ impl FilterKind {
         }
     }
 
-    /// Whether it reads texels round the one it writes (so it can't work tile by tile).
-    pub fn reaches(self) -> bool {
-        matches!(self, FilterKind::Blur | FilterKind::Sharpen | FilterKind::Warp)
-    }
-
     /// Whether it needs the stack blurred first (into the compositor's scratch textures).
     pub fn blurs(self) -> bool {
         matches!(self, FilterKind::Blur | FilterKind::Sharpen)
@@ -253,6 +248,19 @@ impl Filter {
             FilterKind::Warp => Filter { kind, amount: 16.0, ..Default::default() },
             FilterKind::HueSaturation => Filter { kind, channels: Channels { colour: true, rough: false, metal: false, height: false }, ..Default::default() },
             _ => Filter { kind, ..Default::default() },
+        }
+    }
+
+    /// How far from a texel it reads the stack under it, in texels of a set `texel_scale` times
+    /// 2048 wide. A sample off the island goes to the island's nearest texel, which can be as far
+    /// again, and a blur's second pass reads the first's results, which read further still.
+    pub fn reach(&self, texel_scale: f32) -> f32 {
+        match self.kind {
+            FilterKind::Blur | FilterKind::Sharpen => 4.0 * self.radius.max(1.0) * texel_scale + 4.0,
+            // The push (up to its amount each way), the four texels round where it lands, and
+            // the height either side when it goes downhill.
+            FilterKind::Warp => 2.0 * (1.5 * self.amount.abs() * texel_scale + 2.0) + 4.0 * texel_scale,
+            FilterKind::Levels | FilterKind::HueSaturation => 0.0,
         }
     }
 }
@@ -852,6 +860,17 @@ struct TileLists {
     info: wgpu::Buffer,
     /// Each mip level's tile size in texels (level 1 up), as uniforms.
     extents: Vec<wgpu::Buffer>,
+    /// Wider rings of tiles round a stroke's (see `Compositor::update`), by how many tiles.
+    grown: std::cell::RefCell<std::collections::HashMap<u32, Rc<GrownList>>>,
+    levels: u32,
+}
+
+/// Tiles listed further round a stroke's than the dirty list, for the steps under a filter.
+struct GrownList {
+    list: wgpu::Buffer,
+    args: wgpu::Buffer,
+    /// As the dirty list's, with how many tiles round.
+    info: wgpu::Buffer,
 }
 
 impl TileLists {
@@ -878,10 +897,47 @@ impl TileLists {
             dirty: init("dirty tiles", bytemuck::cast_slice(&vec![0u32; (n * n) as usize]), list_usage),
             dirty_args: init("dirty tiles dispatch", bytemuck::cast_slice(&args(0)), args_usage),
             dirty_reset: args(0),
-            info: init("tile list info", bytemuck::cast_slice(&[n, levels, 0, 0]), wgpu::BufferUsages::UNIFORM),
+            info: init("tile list info", bytemuck::cast_slice(&[n, levels, 1, 0]), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             extents: (1..levels).map(|l| init("mip tile size", bytemuck::cast_slice(&[(TILE >> l).max(1), l, 0, 0]), wgpu::BufferUsages::UNIFORM)).collect(),
+            grown: Default::default(),
+            levels,
         }
     }
+
+    fn grown(&self, device: &wgpu::Device, ring: u32) -> Rc<GrownList> {
+        use wgpu::util::DeviceExt;
+        let (n, levels) = (self.tiles_a_side, self.levels);
+        let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        self.grown
+            .borrow_mut()
+            .entry(ring)
+            .or_insert_with(|| {
+                Rc::new(GrownList {
+                    list: init("grown tiles", bytemuck::cast_slice(&vec![0u32; (n * n) as usize]), wgpu::BufferUsages::STORAGE),
+                    args: init("grown tiles dispatch", bytemuck::cast_slice(&self.dirty_reset), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST),
+                    info: init("grown tile list info", bytemuck::cast_slice(&[n, levels, ring, 0]), wgpu::BufferUsages::UNIFORM),
+                })
+            })
+            .clone()
+    }
+}
+
+/// How many texels round a stroke's tiles the maps can change, and how many tiles round them
+/// the maps are made again and each step works on, given how many texels each step's filter
+/// reads round a texel and which step was painted. The maps change as far as the filters over
+/// the stroke spread it. Each filter reads the step under it further out, so the steps under it
+/// work that much further out.
+fn step_rings(reach: &[u32], painted: Option<usize>) -> (u32, u32, Vec<u32>) {
+    let tiles = |d: u32| d.div_ceil(TILE).max(1);
+    // Texels whose maps can change: as far as the filters over the stroke spread it, and one
+    // more for the normals.
+    let near = reach[painted.map_or(0, |i| i + 1)..].iter().sum::<u32>() + 1;
+    // The top step has to be right a texel further, for those normals to read.
+    let mut d = vec![near + 1; reach.len()];
+    for i in (0..reach.len().saturating_sub(1)).rev() {
+        d[i] = d[i + 1] + reach[i + 1];
+    }
+    (near, tiles(near), d.into_iter().map(tiles).collect())
 }
 
 /// Lists the tiles a stroke marked, with their neighbours, and counts them into each dispatch.
@@ -899,9 +955,11 @@ fn compact(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let x = i32(g.x % n);
     let y = i32(g.x / n);
+    // How many tiles round a marked one: one, or more under a filter that reads round it.
+    let r = max(i32(info.z), 1);
     var hit = false;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
+    for (var dy = -r; dy <= r; dy++) {
+        for (var dx = -r; dx <= r; dx++) {
             let xx = x + dx;
             let yy = y + dy;
             if (xx >= 0 && yy >= 0 && xx < i32(n) && yy < i32(n) && marks[u32(yy) * n + u32(xx)] != 0u) {
@@ -1104,15 +1162,18 @@ struct Kept {
     layer: Option<usize>,
     /// Whether the stack kept alpha, effects and anisotropy.
     extras: bool,
+    /// Whether both accumulators hold their steps everywhere. Not after steps worked on
+    /// different rings of tiles (see `update`), until a whole composite.
+    whole: bool,
 }
 
 type View = wgpu::TextureView;
 
 /// One step of a composite: a layer blended on, or a filter (blurred along rows first, if it
-/// blurs) laid over what's there.
-enum Pass {
+/// blurs, over the tiles of the step under it) laid over what's there.
+enum Pass<'a> {
     Blend(wgpu::BindGroup),
-    Filter(Option<wgpu::BindGroup>, wgpu::BindGroup),
+    Filter(Option<(wgpu::BindGroup, &'a wgpu::Buffer)>, wgpu::BindGroup),
 }
 
 pub struct Compositor {
@@ -1134,6 +1195,8 @@ pub struct Compositor {
     pub only_top: bool,
     /// Whether it worked only on the tiles a stroke reached.
     pub only_tiles: bool,
+    /// How many tiles round each one a stroke marked the last composite worked on.
+    pub tile_ring: u32,
     /// While a stroke paints: the size of the set it paints and the tiles it marked since the
     /// last composite (see [`crate::brush::BrushEngine::frame_marks`]), so only those (and
     /// their neighbours) are composited again.
@@ -1157,6 +1220,8 @@ pub struct Compositor {
     params: wgpu::Buffer,
     params_capacity: u64,
     resolve_params: wgpu::Buffer,
+    /// Bound for the stroke's marks when there are none.
+    no_marks: wgpu::Buffer,
     white: wgpu::TextureView,
     empty_color: wgpu::TextureView,
     empty_mat: wgpu::TextureView,
@@ -1335,6 +1400,7 @@ impl Compositor {
             kept: Default::default(),
             only_top: false,
             only_tiles: false,
+            tile_ring: 1,
             painting: None,
             tile_lists: Default::default(),
             compact: {
@@ -1349,6 +1415,7 @@ impl Compositor {
             no_cov_read: layer_texture(device, "no folder coverage", ACCUM_FORMAT, 1).create_view(&Default::default()),
             no_cov_write: layer_texture(device, "no folder coverage out", ACCUM_FORMAT, 1).create_view(&Default::default()),
             resolve_params,
+            no_marks: device.create_buffer(&wgpu::BufferDescriptor { label: Some("no marks"), size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
             white,
             empty_color,
             empty_mat,
@@ -1734,6 +1801,11 @@ impl Compositor {
         moved
     }
 
+    /// Whether the accumulators hold this set's stack only round the last stroke (see `update`).
+    pub fn patchy(&self, set: &TextureSet) -> bool {
+        self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && !k.whole)
+    }
+
     fn tile_lists(&self, device: &wgpu::Device, size: u32) -> Rc<TileLists> {
         self.tile_lists.borrow_mut().entry(size).or_insert_with(|| Rc::new(TileLists::new(device, size))).clone()
     }
@@ -1754,7 +1826,9 @@ impl Compositor {
     /// Flatten the set's stack into its maps if anything changed since last time.
     /// Returns whether it did any work.
     pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, set: &mut TextureSet) -> bool {
-        if !set.needs_composite() {
+        // Painting under a filter leaves the accumulators patchy past the stroke (see below):
+        // once the stroke is over, composite all of it to put them right.
+        if !set.needs_composite() && !(self.patchy(set) && self.painting.is_none()) {
             return false;
         }
         // What to draw, bottom first. A pass-through folder's layers go straight onto the stack,
@@ -1813,22 +1887,66 @@ impl Compositor {
             && set.painted.is_some()
             && set.composited.as_ref().is_some_and(|c| same_stack(c, &set.layers))
             && self.kept.get(&set.size).is_some_and(|k| k.set == set as *const TextureSet as usize && k.steps == steps.len() && k.extras == stack_extras);
-        let only_top = painting_kept && set.painted == top_layer && self.kept.get(&set.size).is_some_and(|k| k.layer == top_layer);
+        let only_top = painting_kept && set.painted == top_layer && self.kept.get(&set.size).is_some_and(|k| k.layer == top_layer && k.whole);
         self.only_top = only_top;
         // And only where the stroke reached since the last composite.
-        // A filter that reads round each texel (a blur, say) reads the stack under it beyond the
-        // tiles a stroke reached, which only a whole composite has right.
         let filters = || {
             steps.iter().filter_map(|st| match st {
                 Step::Layer(l, _, group) => l.filter_settings().map(|f| (f.kind, *group)),
                 _ => None,
             })
         };
-        let reaches = filters().any(|(k, _)| k.reaches());
-        let marks = self.painting.as_ref().filter(|(n, _)| painting_kept && *n == set.size && !reaches).map(|(_, b)| b.clone());
+        let marks = self.painting.as_ref().filter(|(n, _)| painting_kept && *n == set.size).map(|(_, b)| b.clone());
         self.only_tiles = marks.is_some();
+        let texel_scale = set.size as f32 / 2048.0;
+        // A filter that reads round each texel (a blur, say) spreads the stroke's change over
+        // the tiles round it, so the maps are made again that much further out. And it reads the
+        // stack under it beyond where it writes, which the accumulators only hold for the tiles
+        // last worked on, so the steps under it work that much further out again: each step its
+        // own ring of tiles round the stroke, widest at the bottom. Blending only the top keeps
+        // the stack under it whole, so the tiles round the stroke are enough.
+        let reach: Vec<u32> = steps
+            .iter()
+            .map(|st| match st {
+                Step::Layer(l, ..) if !only_top => l.filter_settings().map_or(0, |f| f.reach(texel_scale).ceil() as u32),
+                _ => 0,
+            })
+            .collect();
+        let painted = set.painted.and_then(|p| set.layers.get(p)).and_then(|p| {
+            steps.iter().position(|st| match st {
+                Step::Layer(l, f, _) => std::ptr::eq(*l, p) || f.is_some_and(|f| std::ptr::eq(f, p)),
+                Step::Folder(f) => std::ptr::eq(*f, p),
+                Step::Clear(_) => false,
+            })
+        });
+        let (near, ring, rings) = step_rings(&reach, painted);
+        // A filter at the edge of the tiles it works on reads past what's right under it, so
+        // the accumulators are left wrong past the stroke, and the maps are only made again as
+        // far as they can change.
+        let patchy = reach.iter().any(|&r| r > 0);
+        self.tile_ring = ring;
         let tl = self.tile_lists(device, set.size);
-        let (list, args) = if marks.is_some() { (&tl.dirty, &tl.dirty_args) } else { (&tl.all, &tl.all_args) };
+        // Each ring's tile list, listed below from the stroke's marks. Rings reaching every tile
+        // take the list of all of them.
+        let mut grown: Vec<(u32, Rc<GrownList>)> = Vec::new();
+        if marks.is_some() {
+            for &r in &rings {
+                if r != ring && r < tl.tiles_a_side && !grown.iter().any(|(k, _)| *k == r) {
+                    grown.push((r, tl.grown(device, r)));
+                }
+            }
+        }
+        let list_for = |r: u32| -> (&wgpu::Buffer, &wgpu::Buffer) {
+            if marks.is_none() || r >= tl.tiles_a_side {
+                (&tl.all, &tl.all_args)
+            } else if r == ring {
+                (&tl.dirty, &tl.dirty_args)
+            } else {
+                let g = &grown.iter().find(|(k, _)| *k == r).expect("listed above").1;
+                (&g.list, &g.args)
+            }
+        };
+        let (list, args) = list_for(ring);
         let stack_bit = if stack_extras { 2 } else { 0 };
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool| {
             let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
@@ -1853,7 +1971,6 @@ impl Compositor {
             }
             p
         };
-        let texel_scale = set.size as f32 / 2048.0;
         let filter_params = |layer: &Layer, f: &Filter, folder: Option<&Layer>, group: bool| FilterParams {
             channels: if f.kind == FilterKind::HueSaturation { [1.0, 0.0, 0.0, 0.0] } else { f.channels.as_vec4() },
             levels: [f.levels[0], f.levels[1], f.levels[2], 0.0],
@@ -1895,7 +2012,8 @@ impl Compositor {
             bytes[at..at + p.len()].copy_from_slice(p);
         }
         queue.write_buffer(&self.params, 0, &bytes);
-        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), stack_extras as u32 as f32, 0.0, 0.0]));
+        let near = if marks.is_some() && patchy { near as f32 } else { 0.0 };
+        queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), stack_extras as u32 as f32, near, tl.tiles_a_side as f32]));
         let size = set.size;
         let accum = self.accum.entry(size).or_insert_with(|| {
             let make = |label| layer_texture(device, label, ACCUM_FORMAT, size).create_view(&Default::default());
@@ -1993,6 +2111,9 @@ impl Compositor {
                     (&built.0, &built.1, &built.2, &built.3, &built.4, &built.5, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
                 }
             };
+            // The tiles this step works on, and (for a blur's first pass) the step under it.
+            let (list, args) = list_for(rings[i]);
+            let (below, below_args) = list_for(rings[i.saturating_sub(1)]);
             if let Step::Layer(l, f, _) = st
                 && let Some(filter) = l.filter_settings()
             {
@@ -2015,7 +2136,7 @@ impl Compositor {
                             wgpu::BindGroupEntry { binding: 19, resource: view(&half[0]) },
                             wgpu::BindGroupEntry { binding: 20, resource: view(&half[1]) },
                             wgpu::BindGroupEntry { binding: 21, resource: view(scratch_cov_out) },
-                            wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 40, resource: below.as_entire_binding() },
                         ],
                     })
                 });
@@ -2048,10 +2169,10 @@ impl Compositor {
                         wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                     ],
                 });
-                groups.push(Pass::Filter(across, apply));
+                groups.push((Pass::Filter(across.map(|a| (a, below_args)), apply), args));
                 continue;
             }
-            groups.push(Pass::Blend(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            groups.push((Pass::Blend(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blend layer"),
                 layout: &layout,
                 entries: &[
@@ -2085,7 +2206,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 32, resource: view(dst.4) },
                     wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                 ],
-            })));
+            })), args));
         }
 
         let last = &accum[(main_i - 1) % 2];
@@ -2110,6 +2231,7 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 33, resource: view(last_extras.2) },
                 wgpu::BindGroupEntry { binding: 34, resource: view(&out.aniso_level0) },
                 wgpu::BindGroupEntry { binding: 9, resource: self.resolve_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 41, resource: marks.as_ref().unwrap_or(&self.no_marks).as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: view(&out.color_level0) },
                 wgpu::BindGroupEntry { binding: 11, resource: view(&out.mat_level0) },
@@ -2132,25 +2254,26 @@ impl Compositor {
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("composite") });
         if let Some(marks) = &marks {
-            // List the marked tiles and their neighbours, then clear the marks for next time.
-            queue.write_buffer(&tl.dirty_args, 0, bytemuck::cast_slice(&tl.dirty_reset));
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("tile list"),
-                layout: &self.compact.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: marks.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: tl.dirty.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: tl.dirty_args.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: tl.info.as_entire_binding() },
-                ],
-            });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tile list"), timestamp_writes: None });
-                pass.set_pipeline(&self.compact);
+            // List the marked tiles and the rings round them.
+            queue.write_buffer(&tl.info, 8, bytemuck::bytes_of(&ring));
+            let lists = std::iter::once((&tl.dirty, &tl.dirty_args, &tl.info)).chain(grown.iter().map(|(_, g)| (&g.list, &g.args, &g.info)));
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tile list"), timestamp_writes: None });
+            pass.set_pipeline(&self.compact);
+            for (list, args, info) in lists {
+                queue.write_buffer(args, 0, bytemuck::cast_slice(&tl.dirty_reset));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tile list"),
+                    layout: &self.compact.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: marks.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: list.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: info.as_entire_binding() },
+                    ],
+                });
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups((tl.tiles_a_side * tl.tiles_a_side).div_ceil(64), 1, 1);
             }
-            enc.clear_buffer(marks, 0, None);
         }
         let timer = crate::stats::timestamps("Compositing layers");
         {
@@ -2160,17 +2283,17 @@ impl Compositor {
             });
             // Painting the top of the stack: everything under it is as it was.
             let from = if only_top { groups.len() - 1 } else { 0 };
-            for g in &groups[from..] {
+            for (g, args) in &groups[from..] {
                 match g {
                     Pass::Blend(bg) => {
                         pass.set_pipeline(&self.blend);
                         pass.set_bind_group(0, bg, &[]);
                     }
                     Pass::Filter(across, apply) => {
-                        if let Some(across) = across {
+                        if let Some((across, below)) = across {
                             pass.set_pipeline(&self.filter_across);
                             pass.set_bind_group(0, across, &[]);
-                            pass.dispatch_workgroups_indirect(args, 0);
+                            pass.dispatch_workgroups_indirect(below, 0);
                         }
                         pass.set_pipeline(&self.filter_apply);
                         pass.set_bind_group(0, apply, &[]);
@@ -2187,10 +2310,14 @@ impl Compositor {
                 pass.dispatch_workgroups_indirect(args, *level as u64 * 12);
             }
         }
+        // The marks are read until the maps are made: clear them for next time.
+        if let Some(marks) = &marks {
+            enc.clear_buffer(marks, 0, None);
+        }
         queue.submit([enc.finish()]);
 
         // The stack under the top step is still whole in the other accumulator: note whose.
-        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras };
+        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, whole: marks.is_none() || !patchy };
         drop(steps);
         self.kept.insert(size, kept);
         set.composited = Some(set.layers.clone());
@@ -3038,6 +3165,31 @@ pub(crate) mod tests {
                 set.layers.push(Layer::filter(Filter { radius, ..Filter::new(kind) }));
                 time(&mut set, &format!("{} {radius}", kind.name()));
             }
+            // A stroke's frame, one tile in the middle painted on "b", under each filter.
+            let tiles = (n / TILE) as usize;
+            let marks = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (tiles * tiles * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut flags = vec![0u32; tiles * tiles];
+            flags[tiles / 2 * tiles + tiles / 2] = 1;
+            for (kind, radius) in [(None, 0.0), (Some(FilterKind::Blur), 8.0), (Some(FilterKind::Blur), 64.0), (Some(FilterKind::Sharpen), 2.0), (Some(FilterKind::Warp), 0.0)] {
+                set.layers.truncate(3);
+                if let Some(kind) = kind {
+                    set.layers.push(Layer::filter(Filter { radius, ..Filter::new(kind) }));
+                }
+                set.touch();
+                comp.update(&device, &queue, &mut set);
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..8 {
+                    queue.write_buffer(&marks, 0, bytemuck::cast_slice(&flags));
+                    set.paint_touch(1);
+                    comp.painting = Some((n, marks.clone()));
+                    let t0 = std::time::Instant::now();
+                    comp.update(&device, &queue, &mut set);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    best = best.min(t0.elapsed());
+                }
+                comp.painting = None;
+                eprintln!("{n}: stroke under {}: {best:?} (tiles {}, ring {})", kind.map_or("nothing".into(), |k| format!("{} {radius}", k.name())), comp.only_tiles, comp.tile_ring);
+            }
         }
     }
 
@@ -3305,6 +3457,111 @@ pub(crate) mod tests {
             assert!(q == f, "map {i} (level {}) differs", i / 3);
         }
         assert_ne!(quick[0][((2 * TILE + 5) * n + TILE + 5) as usize * 4], quick[0][5 * 4], "the paint shows");
+    }
+
+    /// Each step works far enough out for the filters over it to read it.
+    #[test]
+    fn rings_grow_under_filters() {
+        // No filters: the stroke's tiles and their neighbours, everywhere.
+        assert_eq!(step_rings(&[0, 0, 0], Some(2)), (1, 1, vec![1, 1, 1]));
+        // A small blur over the paint (step 1): the maps change a little way out, and the steps
+        // under it are needed a little further, all in the neighbouring tiles.
+        assert_eq!(step_rings(&[0, 0, 36], Some(1)), (37, 1, vec![1, 1, 1]));
+        // A wide one: the maps change into the next ring of tiles, and the steps under it are
+        // needed further out again.
+        assert_eq!(step_rings(&[0, 0, 300], Some(1)), (301, 2, vec![3, 3, 2]));
+        // Under the paint (step 2), it doesn't spread the stroke.
+        assert_eq!(step_rings(&[0, 300, 0], Some(2)), (1, 1, vec![2, 1, 1]));
+        // Two, over: each reads what the one under it made, further out.
+        assert_eq!(step_rings(&[0, 0, 100, 300, 0], Some(1)), (401, 2, vec![4, 4, 3, 2, 2]));
+        // Not knowing what was painted, every filter might spread it.
+        assert_eq!(step_rings(&[0, 300, 0], None), (301, 2, vec![3, 2, 2]));
+    }
+
+    /// Painting under (or over) a blur, sharpen or warp still composites tile by tile, over as
+    /// many tiles round the stroke as the filters reach, and comes out as a whole composite would.
+    #[test]
+    fn painting_under_a_reaching_filter_stays_tile_by_tile() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 2048;
+        let tiles = (n / TILE) as usize;
+        let marks = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (tiles * tiles * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read_all = |set: &TextureSet| -> Vec<Vec<u8>> {
+            let [c, m, nm] = set.output_textures();
+            (0..c.mip_level_count()).flat_map(|l| [read_level(&device, &queue, c, l, 4).1, read_level(&device, &queue, m, l, 8).1, read_level(&device, &queue, nm, l, 4).1]).collect()
+        };
+        let filter = |f: Filter| {
+            let mut l = Layer::filter(f);
+            l.opacity = 0.8;
+            l
+        };
+        let blur = Filter { radius: 8.0, ..Filter::new(FilterKind::Blur) };
+        let cases: Vec<(&str, Vec<Layer>, usize, u32)> = vec![
+            // A blur over the paint spreads it and reads round it, within the stroke's
+            // neighbouring tiles.
+            ("blur over", vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), Layer::paint(&device, "p", n), filter(blur)], 1, 1),
+            ("sharpen over", vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), Layer::paint(&device, "p", n), filter(Filter::new(FilterKind::Sharpen))], 1, 1),
+            ("warp over", vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), Layer::paint(&device, "p", n), filter(Filter::new(FilterKind::Warp))], 1, 1),
+            // Under another layer, with a blur below the paint: it doesn't spread the stroke, so
+            // the maps are made again only round it, but the stack under the blur is built
+            // further out.
+            ("blur under", vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), filter(blur), Layer::paint(&device, "p", n), Layer::fill("above", fill(Color32::from_rgb(40, 160, 90)))], 2, 1),
+            // A layer over the blur: what's under the blur has to be built afresh round the
+            // stroke, since the accumulator it was in holds the layer over it.
+            ("blur between", vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), Layer::paint(&device, "p", n), filter(blur), Layer::fill("above", fill(Color32::from_rgb(40, 160, 90)))], 1, 1),
+            // Wide enough to spread the stroke into the next ring of tiles.
+            ("wide blur between", vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), Layer::paint(&device, "p", n), filter(Filter { radius: 80.0, ..blur }), Layer::fill("above", fill(Color32::from_rgb(40, 160, 90)))], 1, 2),
+        ];
+        for (what, mut layers, painted, ring) in cases {
+            if let Some(top) = layers.last_mut().filter(|l| l.filter_settings().is_none() && matches!(l.kind, LayerKind::Fill(_))) {
+                top.blend = BlendMode::Multiply;
+                top.opacity = 0.6;
+            }
+            let px = layers[painted].pixels.clone().unwrap();
+            // Paint already there just past the tiles round the stroke, in tile (3, 2).
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE * 4), rows_per_image: Some(TILE) };
+            queue.write_texture(tile_copy(&px.color, [3, 2]), &[30u8, 200, 30, 255].repeat((TILE * TILE) as usize), layout, tile_extent());
+            queue.write_texture(tile_copy(&px.cov, [3, 2]), &[255u8; (TILE * TILE * 4) as usize], layout, tile_extent());
+            let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), n);
+            set.layers = layers;
+            comp.update(&device, &queue, &mut set);
+            // Tile (1, 2) painted: a red square with bumps in it.
+            let mut flags = vec![0u32; tiles * tiles];
+            flags[2 * tiles + 1] = 1;
+            queue.write_buffer(&marks, 0, bytemuck::cast_slice(&flags));
+            let red: Vec<u8> = (0..TILE * TILE).flat_map(|i| [220, 10, 10, if i % 7 == 0 { 255 } else { 180 }]).collect();
+            queue.write_texture(tile_copy(&px.color, [1, 2]), &red, layout, tile_extent());
+            let one = half::f16::from_f32(1.0).to_bits().to_le_bytes();
+            let bumps: Vec<u8> = (0..TILE * TILE).flat_map(|i| {
+                let h = half::f16::from_f32(if (i / 16) % 2 == 0 { 0.8 } else { 0.4 }).to_bits().to_le_bytes();
+                [one, one, h, one].concat()
+            }).collect();
+            queue.write_texture(tile_copy(&px.mat, [1, 2]), &bumps, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE * 8), rows_per_image: Some(TILE) }, tile_extent());
+            queue.write_texture(tile_copy(&px.cov, [1, 2]), &[255u8; (TILE * TILE * 4) as usize], layout, tile_extent());
+            set.paint_touch(painted);
+            comp.painting = Some((n, marks.clone()));
+            assert!(comp.update(&device, &queue, &mut set));
+            assert!(comp.only_tiles && !comp.only_top, "{what}: tile by tile");
+            assert_eq!(comp.tile_ring, ring, "{what}: tiles round the stroke");
+            let quick = read_all(&set);
+            // The accumulators are put right once the stroke is over.
+            comp.painting = None;
+            assert!(comp.patchy(&set), "{what}: patchy past the stroke");
+            comp.painting = Some((n, marks.clone()));
+            assert!(!comp.update(&device, &queue, &mut set), "{what}: not while the stroke goes on");
+            comp.painting = None;
+            assert!(comp.update(&device, &queue, &mut set));
+            assert!(!comp.only_tiles && !comp.patchy(&set));
+            assert_eq!(read_all(&set), quick, "{what}: putting the accumulators right changes nothing shown");
+            set.touch();
+            comp.update(&device, &queue, &mut set);
+            let full = read_all(&set);
+            for (i, (q, f)) in quick.iter().zip(&full).enumerate() {
+                let off = q.iter().zip(f).filter(|(a, b)| a != b).count();
+                assert!(off == 0, "{what}: map {i} (level {}) differs in {off} bytes", i / 3);
+            }
+        }
     }
 
     /// Undo tiles leave video memory, packed small in main memory, and still undo once packed;

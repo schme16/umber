@@ -274,11 +274,41 @@ struct ResolveParams {
     // 1 when the stack keeps alpha, effects and anisotropy; otherwise the maps for them are
     // 1x1 and already hold "solid, none, none".
     extras: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // While painting under a filter that reads round each texel: how many texels round the
+    // stroke's tiles the maps can change (0: all of every tile listed), and tiles a side.
+    near: f32,
+    tiles: f32,
 };
 
 @group(0) @binding(9) var<uniform> r: ResolveParams;
+// The tiles the stroke marked, when `near` is set.
+@group(0) @binding(41) var<storage, read> marks: array<u32>;
+
+// Whether the texel is close enough to the stroke to change. Past that, the steps under the
+// filter only had the stack right as far as the filters over them read it.
+fn near_stroke(c: vec2<i32>) -> bool {
+    let d = i32(r.near);
+    if (d <= 0) {
+        return true;
+    }
+    let n = i32(r.tiles);
+    let t = c / 256;
+    let k = (d + 255) / 256;
+    for (var dy = -k; dy <= k; dy++) {
+        for (var dx = -k; dx <= k; dx++) {
+            let tt = t + vec2<i32>(dx, dy);
+            if (any(tt < vec2<i32>(0)) || any(tt >= vec2<i32>(n)) || marks[u32(tt.y * n + tt.x)] == 0u) {
+                continue;
+            }
+            let lo = tt * 256;
+            let off = max(max(lo - c, c - (lo + vec2<i32>(255))), vec2<i32>(0));
+            if (max(off.x, off.y) <= d) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 @group(0) @binding(10) var out_color: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(11) var out_mat: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var out_normal: texture_storage_2d<rgba8unorm, write>;
@@ -328,6 +358,9 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let dims = vec2<i32>(udims);
     let c = vec2<i32>(gid.xy);
+    if (!near_stroke(c)) {
+        return;
+    }
     let src_px = padded(c, dims);
     let col = textureLoad(src_color, src_px, 0);
     var mat = textureLoad(src_mat, src_px, 0);

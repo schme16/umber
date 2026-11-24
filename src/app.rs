@@ -4867,6 +4867,11 @@ impl UmberApp {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
         }
         self.compositor.painting = None;
+        // Painting under a blur, sharpen or warp: one more frame once the stroke is over, to
+        // composite all of it again.
+        if self.sets.iter().any(|s| self.compositor.patchy(s)) {
+            ui.ctx().request_repaint();
+        }
         self.compositor.keep_sizes(self.sets.iter().map(|s| s.size));
         self.stats.cpu("Compositing layers", compositing.elapsed());
         self.update_id_preview(hover.filter(|p| rect.contains(*p)), rect);
