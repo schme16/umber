@@ -23,6 +23,7 @@ use crate::palette;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
+use crate::cc0_browser;
 use crate::highpoly::{self, HighPoly};
 use crate::remodel;
 use crate::export;
@@ -1092,6 +1093,8 @@ pub struct UmberApp {
     /// one being drawn by Material Maker (its name and the worker).
     offered_ptex: Vec<PathBuf>,
     mm_job: Option<(String, Vec<String>, Option<String>, std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>)>,
+    /// Free CC0 materials and HDRIs to browse and download (Poly Haven, ambientCG).
+    cc0: cc0_browser::Browser,
     /// Material Maker's online library, browsed in the Materials workspace.
     mm_open: bool,
     mm_list: Option<Result<Rc<Vec<material_maker::Online>>, String>>,
@@ -1490,6 +1493,7 @@ impl UmberApp {
             offered_materials: Vec::new(),
             offered_ptex: Vec::new(),
             mm_job: None,
+            cc0: cc0_browser::Browser::new(cc.egui_ctx.clone()),
             mm_open: false,
             mm_list: None,
             mm_list_job: None,
@@ -3686,6 +3690,13 @@ impl UmberApp {
             Cmd::BakeHighPoly => self.choose_high_poly(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
             Cmd::ImportMaterial => self.import_material(),
+            Cmd::BrowseFreeMaterials => {
+                self.workspace = Workspace::Materials;
+                self.graph_open = false;
+                self.mm_open = false;
+                self.cc0.materials_open = true;
+            }
+            Cmd::BrowseFreeHdris => self.cc0.hdri_open = true,
             Cmd::MaterialMakerLibrary => {
                 self.workspace = Workspace::Materials;
                 self.graph_open = false;
@@ -12328,6 +12339,7 @@ impl UmberApp {
     /// floor shadow and the turntable.
     fn light_popover(&mut self, ctx: &egui::Context, button: Rect) {
         let mut load = false;
+        let mut browse = false;
         let mut pick_env: Option<PathBuf> = None;
         let popover = egui::Area::new(egui::Id::unique("light_popover"))
             .order(Order::Foreground)
@@ -12374,7 +12386,8 @@ impl UmberApp {
                         Some(path) => {
                             ui.horizontal(|ui| {
                                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(pal().text)).on_hover_text(path.display().to_string());
+                                let whose = crate::cc0::hdri_credit(&path).map(|c| format!("\nby {c}")).unwrap_or_default();
+                                ui.label(egui::RichText::new(name).font(theme::mono(12.0)).color(pal().text)).on_hover_text(format!("{}{whose}", path.display()));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if widgets::icon_action(ui, icons::TRASH, true, 26.0, "Stop using it").clicked() {
                                         self.renderer.set_environment(&self.rs, None);
@@ -12413,6 +12426,8 @@ impl UmberApp {
                             }
                         });
                     }
+                    ui.add_space(4.0);
+                    browse = widgets::button(ui, "Browse free HDRIs…", false, 30.0).on_hover_text(commands::get(Cmd::BrowseFreeHdris).about).clicked();
                     panel_divider(ui);
                     labelled_slider(ui, "Floor shadow", &mut self.shadow, FLOOR_SHADOW, 0.0..=1.0, w, pct);
                     ui.add_space(4.0);
@@ -12425,6 +12440,10 @@ impl UmberApp {
             });
         if load {
             self.open_environment();
+        }
+        if browse {
+            self.cc0.hdri_open = true;
+            self.light_open = false;
         }
         if let Some(path) = pick_env {
             self.load_environment(&path, true);
@@ -12636,6 +12655,10 @@ impl UmberApp {
         if self.workspace == Workspace::Materials {
             if self.graph_open {
                 self.graph_editor(ctx, vp);
+            } else if self.cc0.materials_open {
+                if let Some(action) = self.cc0.show_materials(ctx, vp, &self.my_materials) {
+                    self.cc0_action(action);
+                }
             } else if self.mm_open {
                 self.mm_browser(ctx, vp);
             } else {
@@ -12992,6 +13015,46 @@ impl UmberApp {
             }
             Ok(Err(e)) => self.toast = Some((format!("Material Maker couldn't draw {name}: {e:#}"), self.now)),
             Err(_) => self.toast = Some(("Drawing it stopped unexpectedly.".into(), self.now)),
+        }
+    }
+
+    /// Put away what the free-asset downloads have finished: a material onto your shelf with
+    /// its credit, an HDRI as the light.
+    fn poll_cc0(&mut self) {
+        for event in self.cc0.poll() {
+            match event {
+                cc0_browser::Event::Material { asset, colour, maps } => {
+                    let msg = match library::add_maps_with(&asset.name, &maps, &colour, &self.my_materials, asset.shelf_tags(), Some(asset.credit())) {
+                        Ok(m) => format!("Added {} to your materials, credited to {}.", m.name, asset.author),
+                        Err(e) => format!("Couldn't keep {}: {e:#}", asset.name),
+                    };
+                    self.toast = Some((msg, self.now));
+                    self.my_materials = library::load();
+                }
+                cc0_browser::Event::Hdri { asset, path } => {
+                    self.load_environment(&path, true);
+                    // Closed, so the model it lights isn't hidden behind the picker.
+                    self.cc0.hdri_open = false;
+                    self.toast = Some((format!("Lighting the model with {}, by {}.", asset.name, asset.author), self.now));
+                }
+                cc0_browser::Event::Failed(msg) => self.toast = Some((msg, self.now)),
+            }
+        }
+    }
+
+    fn cc0_action(&mut self, action: cc0_browser::Action) {
+        match action {
+            cc0_browser::Action::Shelf => self.cc0.materials_open = false,
+            cc0_browser::Action::Close => self.cc0.hdri_open = false,
+            cc0_browser::Action::Paint(name) => {
+                if let Some(path) = self.my_materials.iter().find(|m| m.name == name).and_then(|m| m.maps_path()) {
+                    self.choose_texture(Source::File(path));
+                    self.cc0.materials_open = false;
+                    self.colour_open = false;
+                    self.workspace = Workspace::Paint;
+                    self.tool = Tool::Brush;
+                }
+            }
         }
     }
 
@@ -13668,7 +13731,15 @@ impl UmberApp {
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(width);
-                ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut tab = 0;
+                        if widgets::segmented(ui, &mut tab, &[(0, "Shelf"), (1, "Browse")], 28.0) && tab == 1 {
+                            self.cc0.materials_open = true;
+                        }
+                    });
+                });
                 ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(pal().text_2));
                 ui.add_space(10.0);
                 // Smart materials: a folder of these, masked from the model's shape.
@@ -14349,6 +14420,7 @@ impl eframe::App for UmberApp {
         self.poll_solve(&ctx);
         self.poll_decal_import();
         self.poll_material_maker();
+        self.poll_cc0();
         self.poll_export(&ctx);
         self.poll_maps(&ctx);
         self.poll_psd(&ctx);
@@ -14433,6 +14505,11 @@ impl eframe::App for UmberApp {
         } else {
             self.workspace_placard(&ctx, vp);
             self.unwrap_card(&ctx, vp);
+        }
+        if self.cc0.hdri_open
+            && let Some(action) = self.cc0.show_hdris(&ctx, vp)
+        {
+            self.cc0_action(action);
         }
         self.stats.show(&ctx, vp);
         self.tips(&ctx, vp);
