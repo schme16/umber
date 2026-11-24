@@ -224,7 +224,7 @@ impl Node {
 
     pub fn inputs(&self) -> &'static [(&'static str, Kind)] {
         match self {
-            Node::Output => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value)],
+            Node::Output => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value), ("Transmission", Kind::Value)],
             Node::Mix => &[("A", Kind::Colour), ("B", Kind::Colour), ("Factor", Kind::Value)],
             Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Edges { .. } => &[("In", Kind::Value)],
             Node::SlopeBlur { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
@@ -260,6 +260,7 @@ impl Node {
             (Node::Output, 1) => Val::V(0.6),
             (Node::Output, 2) => Val::V(0.0),
             (Node::Output, 3) => Val::V(0.5),
+            (Node::Output, 4) => Val::V(0.0),
             (Node::Mix, 0) => Val::C([0.0; 3]),
             (Node::Mix, 1) => Val::C([1.0; 3]),
             (Node::Blend(_), 2) => Val::V(1.0),
@@ -423,9 +424,11 @@ impl Graph {
                         let p = Vec2::new((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
                         let input = |i: usize| out.map_or(Node::Output.default_input(i), |o| self.input(o, i, p, sources, 0));
                         let c = input(0).colour();
-                        let (r, m, h) = (input(1).value(), input(2).value(), input(3).value());
+                        let (r, m, h, t) = (input(1).value(), input(2).value(), input(3).value(), input(4).value());
                         c8.copy_from_slice(&[to8(c[0]), to8(c[1]), to8(c[2]), 255]);
-                        s8.copy_from_slice(&[to8(h), to8(r), to8(m), 255]);
+                        // The surface's alpha is how solid it is, so nothing plugged in leaves
+                        // it opaque as it always was.
+                        s8.copy_from_slice(&[to8(h), to8(r), to8(m), 255 - to8(t)]);
                     }
                 });
             }
@@ -435,8 +438,17 @@ impl Graph {
             height: Image { width: size, height: size, rgba: surface },
             rough_map: true,
             metal_map: true,
-            found: vec!["colour", "height", "roughness", "metal"],
+            found: self.found(),
         }
+    }
+
+    /// The maps the output's inputs bring, in words: Transmission only when something feeds it.
+    pub(crate) fn found(&self) -> Vec<&'static str> {
+        let mut found = vec!["colour", "height", "roughness", "metal"];
+        if self.output().is_some_and(|o| self.links.iter().any(|l| l.to == (o, 4))) {
+            found.push("transmission");
+        }
+        found
     }
 
     fn input(&self, node: usize, input: usize, p: Vec2, sources: &[Option<Pixels>], depth: u32) -> Val {
@@ -734,6 +746,30 @@ mod tests {
         g.remove(out);
         assert!(g.output().is_some(), "the output stays");
     }
+
+    /// The output's Transmission socket rides in the surface's alpha (how solid it is), draws
+    /// the same on the CPU and the GPU, says so in what the graph brings, and leaves a graph
+    /// without it opaque.
+    #[test]
+    fn the_output_can_be_see_through() {
+        let mut g = Graph::default();
+        let px = g.render(32);
+        assert!(px.height.rgba.chunks_exact(4).all(|p| p[3] == 255), "opaque with nothing plugged in");
+        assert!(!px.found.contains(&"transmission"));
+        assert!(!px.has_transmission());
+
+        let value = g.nodes.len();
+        g.nodes.push(Placed { node: Node::Value(0.75), at: [0.0; 2] });
+        let out = g.output().unwrap();
+        assert!(g.connect((value, 0), (out, 4)));
+        let px = g.render(32);
+        assert!(px.found.contains(&"transmission"));
+        assert!(px.has_transmission());
+        assert!(px.height.rgba.chunks_exact(4).all(|p| p[3].abs_diff(64) <= 1), "three quarters through leaves a quarter solid");
+        let shader = g.write_godot_shader(&std::env::temp_dir().join(format!("umber-see-through-{}", std::process::id())), "Glass").unwrap();
+        let text = std::fs::read_to_string(shader.iter().find(|f| f.extension().is_some_and(|e| e == "gdshader")).unwrap()).unwrap();
+        assert!(text.contains("ALPHA = 1.0 - clamp("), "{text}");
+    }
 }
 
 // ---------------------------------------------------------------- Godot shader
@@ -924,10 +960,13 @@ impl Graph {
             }
         }
         let shader = format!(
-            "// Made in Umber from a material graph. The colours, values and levels are uniforms:\n// change them in the material's Shader Parameters.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\n{uniforms}\nvoid fragment() {{\n\tvec2 uv = UV * tiling;\n{body}\tALBEDO = {};\n\tROUGHNESS = clamp({}, 0.0, 1.0);\n\tMETALLIC = clamp({}, 0.0, 1.0);\n}}\n",
+            "// Made in Umber from a material graph. The colours, values and levels are uniforms:\n// change them in the material's Shader Parameters.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\n{uniforms}\nvoid fragment() {{\n\tvec2 uv = UV * tiling;\n{body}\tALBEDO = {};\n\tROUGHNESS = clamp({}, 0.0, 1.0);\n\tMETALLIC = clamp({}, 0.0, 1.0);\n{}}}\n",
             input(out, 0, Kind::Colour),
             input(out, 1, Kind::Value),
-            input(out, 2, Kind::Value)
+            input(out, 2, Kind::Value),
+            // Where light passes through, the surface lets what's behind show: Godot blends by
+            // alpha once it's written.
+            if self.links.iter().any(|l| l.to == (out, 4)) { format!("\tALPHA = 1.0 - clamp({}, 0.0, 1.0);\n", input(out, 4, Kind::Value)) } else { String::new() }
         );
         let shader_file = format!("{base}.gdshader");
         std::fs::write(dir.join(&shader_file), shader)?;

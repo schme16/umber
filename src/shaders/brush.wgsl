@@ -168,6 +168,8 @@ struct Ink {
     height: f32,
     rough: f32,
     metal: f32,
+    // How much light passes through: the slider, or the texture's own where it has some.
+    trans: f32,
 };
 
 fn turn(c: vec2<f32>) -> vec2<f32> {
@@ -184,6 +186,7 @@ fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
     k.height = surface.r;
     k.rough = surface.g;
     k.metal = surface.b;
+    k.trans = select(s.aniso.w, 1.0 - surface.a, s.stand_in.y > 0.5);
     return k;
 }
 
@@ -219,6 +222,7 @@ fn ink(i: UvOut) -> Ink {
     k.height = 1.0;
     k.rough = s.material.x;
     k.metal = s.material.y;
+    k.trans = s.aniso.w;
     if (mode == 1u) {
         // Three projections blended by which way the surface faces. Up stays up on walls.
         var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
@@ -230,6 +234,7 @@ fn ink(i: UvOut) -> Ink {
         k.height = a.height * w.x + b.height * w.y + c.height * w.z;
         k.rough = a.rough * w.x + b.rough * w.y + c.rough * w.z;
         k.metal = a.metal * w.x + b.metal * w.y + c.metal * w.z;
+        k.trans = a.trans * w.x + b.trans * w.y + c.trans * w.z;
     } else if (mode == 2u) {
         k = ink_at(u, dux, duy);
     } else if (mode == 3u) {
@@ -306,6 +311,7 @@ fn ink(i: UvOut) -> Ink {
         k.height = surface.r;
         k.rough = surface.g;
         k.metal = surface.b;
+        k.trans = select(s.aniso.w, 1.0 - surface.a, s.stand_in.y > 0.5);
     }
     return k;
 }
@@ -672,7 +678,7 @@ fn layer_out(i: UvOut) -> LayerOut {
     // Transmission, the same way: its amount in red, its coverage in green.
     let ta = clamp(m * k.colour.a * trans_on, 0.0, 1.0);
     let tc = ta + bt.g * (1.0 - ta);
-    let tv = (max(s.aniso.w, 0.0) * ta + bt.r * bt.g * (1.0 - ta)) / max(tc, 1e-5);
+    let tv = (max(k.trans, 0.0) * ta + bt.r * bt.g * (1.0 - ta)) / max(tc, 1e-5);
     o.trans = vec4<f32>(select(bt.r, tv, tc > 0.0), tc, 0.0, 0.0);
     return o;
 }

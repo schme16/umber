@@ -954,6 +954,9 @@ pub struct BrushEngine {
     texture: (wgpu::TextureView, wgpu::TextureView),
     /// Whether the texture's roughness and metalness replace the brush's own.
     texture_maps: [bool; 2],
+    /// Whether the brush texture's and the decal's surface alpha is their transmission.
+    texture_trans: bool,
+    decal_trans: bool,
     /// The decal's colour and surface, and whether its roughness and metalness maps paint.
     decal: (wgpu::TextureView, wgpu::TextureView),
     decal_maps: [bool; 2],
@@ -1208,6 +1211,8 @@ impl BrushEngine {
             decal_maps: [false; 2],
             texture: (plain.colour, plain.height),
             texture_maps: [false; 2],
+            texture_trans: false,
+            decal_trans: false,
             stamp: white_view.clone(),
             grain: white_view.clone(),
             white: white_view,
@@ -1239,18 +1244,20 @@ impl BrushEngine {
 
     /// The brush texture as it is now, to put back after painting with another.
     pub fn texture(&self) -> crate::brush_texture::GpuTexture {
-        crate::brush_texture::GpuTexture { colour: self.texture.0.clone(), height: self.texture.1.clone(), maps: self.texture_maps }
+        crate::brush_texture::GpuTexture { colour: self.texture.0.clone(), height: self.texture.1.clone(), maps: self.texture_maps, trans: self.texture_trans }
     }
 
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
+        self.texture_trans = texture.trans;
     }
 
     /// The picture a decal lays down when [`Paint::decal`] is set.
     pub fn set_decal(&mut self, decal: &crate::brush_texture::GpuTexture) {
         self.decal = (decal.colour.clone(), decal.height.clone());
         self.decal_maps = decal.maps;
+        self.decal_trans = decal.trans;
     }
 
     /// Whether the decal's roughness and metalness replace the brush's own.
@@ -1463,7 +1470,8 @@ impl BrushEngine {
                 [paint.aniso.unwrap_or(-1.0), way[0], way[1], paint.transmission.unwrap_or(-1.0)]
             },
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
-            stand_in: [0.0; 4],
+            // Whether the texture's surface alpha is how much light passes through.
+            stand_in: [0.0, (if paint.decal { self.decal_trans } else { paint.texture.is_some() && self.texture_trans }) as u32 as f32, 0.0, 0.0],
             copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, 0.0],
             gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
             gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
@@ -2294,6 +2302,44 @@ mod tests {
         assert_eq!(left, vec![255, 0, 0, 255], "the texture's red, not the brush colour");
         let right = read_texel(&device, &queue, &pixels.color, size() * 3 / 4, size() / 2, 4);
         assert_eq!(right[3], 0, "nothing lands where the texture is see-through");
+        brush.end(&device, &queue);
+    }
+
+    /// A texture whose surface alpha is how solid it is (a graph's Transmission output) paints
+    /// that much transmission, per texel, in place of the slider.
+    #[test]
+    fn texture_paints_its_own_transmission() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
+        // 8 x 8: the left half solid, the right half a quarter solid (three quarters through).
+        let (mut rgba, mut surface) = (Vec::new(), Vec::new());
+        for _ in 0..8 {
+            for x in 0..8 {
+                rgba.extend_from_slice(&[200, 200, 200, 255]);
+                surface.extend_from_slice(&[128, 128, 0, if x < 4 { 255 } else { 64 }]);
+            }
+        }
+        let image = |rgba| crate::mesh::Image { width: 8, height: 8, rgba };
+        let px = crate::brush_texture::Pixels { colour: image(rgba), height: image(surface), rough_map: true, metal_map: false, found: vec!["colour", "transmission"] };
+        assert!(px.has_transmission());
+        let tex = crate::brush_texture::GpuTexture::upload(&device, &queue, &px);
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.set_texture(&tex);
+        let textured = Paint {
+            mode: Mode::Fill,
+            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2] }),
+            transmission: Some(0.0),
+            ..paint()
+        };
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &textured, &[]);
+        let trans = &pixels.extras().expect("transmission makes the textures").trans;
+        let left = read_texel(&device, &queue, trans, size() / 4, size() / 2, 4);
+        let right = read_texel(&device, &queue, trans, size() * 3 / 4, size() / 2, 4);
+        assert_eq!((left[0], left[1]), (0, 255), "solid where the texture is solid");
+        assert!(right[0].abs_diff(191) <= 2 && right[1] == 255, "three quarters through where it's a quarter solid: {right:?}");
         brush.end(&device, &queue);
     }
 

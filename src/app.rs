@@ -7248,7 +7248,8 @@ impl UmberApp {
                     let b = &mut self.brush;
                     let height = px.found.iter().any(|f| f.starts_with("height"));
                     let mut on = Vec::new();
-                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal")] {
+                    let see_through = px.found.contains(&"transmission");
+                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal"), (see_through, &mut b.paint_transmission, "Transmission")] {
                         if has && !*flag {
                             *flag = true;
                             on.push(label);
