@@ -3517,6 +3517,8 @@ impl UmberApp {
             }
             Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
+            Cmd::MaskFollowsPaint if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::MaskFollowsPaint if layer.is_some_and(|l| l.is_folder() || l.filter_settings().is_some()) => Some("Select a paint or fill layer".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if layer.is_none() => Some("Select a layer first".into()),
             Cmd::MaskFromId | Cmd::MaskFrom(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::LeaveFolder if set.is_none() => no_model(),
@@ -3943,6 +3945,14 @@ impl UmberApp {
             Cmd::LayerDown => self.layer_action(LayerAction::Down),
             Cmd::NewFolder => self.layer_action(LayerAction::NewFolder),
             Cmd::MaskFrom(from) => self.mask_from_bake(from),
+            Cmd::MaskFollowsPaint => {
+                if let Some(set) = self.sets.get_mut(self.active_set)
+                    && let Some(layer) = set.layers.get_mut(set.selected)
+                {
+                    layer.follows.get_or_insert_with(Default::default);
+                    set.touch();
+                }
+            }
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
@@ -4088,6 +4098,9 @@ impl UmberApp {
                 let layer = &mut set.layers[i];
                 if layer.mask.is_none() {
                     layer.mask = Some(Rc::new(Mask::white(device, queue, size)));
+                    if let Some(fo) = &mut layer.follows {
+                        fo.within = true;
+                    }
                 }
                 self.mask_mode = true;
                 if !self.tool.paints_masks() {
@@ -11399,6 +11412,7 @@ impl UmberApp {
         // A mask made from a bake (or from the selection, with None), once the layer is let go.
         let mut mask_from: Option<Option<bake::MaskFrom>> = None;
         let mut pick_id = false;
+        let mut follow = false;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Mask").color(pal().text_2));
@@ -11421,6 +11435,10 @@ impl UmberApp {
                     .clicked()
                 {
                     layer.mask = Some(Rc::new(Mask::white(device, queue, set_size)));
+                    // All white, it would show everywhere beside a mask following the paint.
+                    if let Some(fo) = &mut layer.follows {
+                        fo.within = true;
+                    }
                     mask_mode = Some(true);
                 }
                 ui.menu_button("From…", |ui| {
@@ -11430,6 +11448,10 @@ impl UmberApp {
                             mask_from = Some(Some(from));
                             ui.close();
                         }
+                    }
+                    if !layer.is_folder() && layer.filter_settings().is_none() && ui.button("The paint under it").on_hover_text(commands::get(Cmd::MaskFollowsPaint).about).clicked() {
+                        follow = true;
+                        ui.close();
                     }
                     if ui.button("Colour ID…").on_hover_text("Click a part of the model: the mask shows the layer on everything with the same colour ID (the high-poly model's materials or pieces, or this model's pieces)").clicked() {
                         pick_id = true;
@@ -11441,9 +11463,18 @@ impl UmberApp {
                     }
                 })
                 .response
-                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts, what faces up, what's low down), a colour ID, or the selection");
+                .on_hover_text("Make the mask from the model's shape (edges, crevices, thin parts, what faces up, what's low down), the paint under the layer, a colour ID, or the selection");
             });
         });
+        if follow {
+            layer.follows.get_or_insert_with(Default::default);
+        }
+        if let Some(fo) = &mut layer.follows {
+            follows_settings(ui, fo, layer.mask.is_some(), w);
+            if fo.amount < 0.0 {
+                layer.follows = None;
+            }
+        }
         if let Some(on) = mask_mode {
             self.mask_mode = on;
             if on && !self.tool.paints_masks() {
@@ -14279,6 +14310,46 @@ fn slider_with_value(
     })
     .response
     .on_hover_text(tip)
+}
+
+/// A mask following the paint under the layer: what it reads, where it shows, and how. Taking
+/// it off sets the amount below 0.
+fn follows_settings(ui: &mut egui::Ui, fo: &mut texset::Follows, has_mask: bool, w: f32) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Follows").color(pal().text_2))
+            .on_hover_text("The mask follows what's painted under the layer, live: paint a dent and the wear goes round it");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::icon_action(ui, icons::TRASH, true, 28.0, "Stop following the paint under it").clicked() {
+                fo.amount = -1.0;
+            }
+            let read = fo.read;
+            egui::ComboBox::from_id_salt("follow_shape").selected_text(fo.shape.name(read)).width(84.0).show_ui(ui, |ui| {
+                for s in texset::FollowShape::ALL {
+                    ui.selectable_value(&mut fo.shape, s, s.name(read)).on_hover_text(s.about(read));
+                }
+            });
+            egui::ComboBox::from_id_salt("follow_read").selected_text(fo.read.name()).width(92.0).show_ui(ui, |ui| {
+                for r in texset::FollowRead::ALL {
+                    ui.selectable_value(&mut fo.read, r, r.name());
+                }
+            });
+        });
+    });
+    let d = texset::Follows::default();
+    if matches!(fo.shape, texset::FollowShape::Edges | texset::FollowShape::Hollows) {
+        row_slider(ui, "Width", &mut fo.width, d.width, 1.0..=48.0, w, |v| format!("{v:.0} px")).on_hover_text("How far round it looks for rims and hollows");
+    }
+    row_slider(ui, "Amount", &mut fo.amount, d.amount, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("How much of it shows");
+    row_slider(ui, "Softness", &mut fo.softness, d.softness, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("How gently it fades in");
+    if has_mask {
+        ui.horizontal(|ui| {
+            widgets::chip(ui, "Only inside the mask", &mut fo.within)
+                .on_hover_text("Show it only where the layer's own mask does too. Otherwise it shows where either does");
+        });
+    }
+    ui.add_space(4.0);
 }
 
 fn labelled_slider(

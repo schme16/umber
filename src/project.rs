@@ -104,6 +104,9 @@ struct LayerInfo {
     swatch: Option<[u8; 3]>,
     has_mask: bool,
     mask_invert: bool,
+    /// A mask following what's painted under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<crate::texset::Follows>,
     #[serde(default)]
     adjust: crate::texset::Adjust,
     /// What filled it and how it was laid, so it can be changed and laid again.
@@ -655,6 +658,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         swatch: layer.swatch.map(|c| [c.r(), c.g(), c.b()]),
         has_mask: layer.mask.is_some(),
         mask_invert: layer.mask_invert,
+        follows: layer.follows,
         adjust: layer.adjust,
         placed: layer.placed.as_ref().and_then(PlacedInfo::of),
         folder: layer.is_folder(),
@@ -977,6 +981,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.swatch = info.swatch.map(|[r, g, b]| Color32::from_rgb(r, g, b));
     layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, size, &rgba)));
     layer.mask_invert = info.mask_invert;
+    layer.follows = info.follows;
     layer.adjust = info.adjust;
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;

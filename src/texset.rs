@@ -497,6 +497,8 @@ pub struct Layer {
     pub pixels: Option<Rc<PaintPixels>>,
     pub mask: Option<Rc<Mask>>,
     pub mask_invert: bool,
+    /// A mask that follows what's painted under the layer, worked out live as it's blended.
+    pub follows: Option<Follows>,
     /// Colour adjustments laid over what the layer paints.
     pub adjust: Adjust,
     /// How a texture filled this layer, so it can be moved, sized and turned again. Gone once
@@ -510,6 +512,100 @@ pub struct Layer {
     /// it with the folder's blend mode, as one layer. Otherwise (pass through) they blend
     /// with what's under the folder one by one.
     pub blends_alone: bool,
+}
+
+/// A mask worked out from what's painted under a layer (in its folder, if the folder blends as
+/// one), as the layer is blended, so it moves the moment that paint does: wear round a painted
+/// dent, grime in a painted scratch. It joins the layer's own mask, if it has one, before
+/// that's inverted.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Follows {
+    pub read: FollowRead,
+    pub shape: FollowShape,
+    /// How far round each texel it looks for edges and hollows, in texels at 2048.
+    pub width: f32,
+    /// 0 shows none of it, 1 all.
+    pub amount: f32,
+    /// How gently it fades in, 0 a hard edge.
+    pub softness: f32,
+    /// With a mask of its own: shown where either shows, or only where both do.
+    pub within: bool,
+}
+
+impl Default for Follows {
+    fn default() -> Self {
+        Follows { read: FollowRead::Height, shape: FollowShape::Edges, width: 10.0, amount: 0.6, softness: 0.3, within: false }
+    }
+}
+
+impl Follows {
+    /// Texels it reads round each one, at `texel_scale` texels for each at 2048.
+    pub fn reach(&self, texel_scale: f32) -> f32 {
+        match self.shape {
+            FollowShape::Edges | FollowShape::Hollows => self.width * texel_scale,
+            FollowShape::High | FollowShape::Low => 0.0,
+        }
+    }
+}
+
+/// What a following mask reads from the paint under the layer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum FollowRead {
+    #[default]
+    Height,
+    /// How light the colour is.
+    Brightness,
+}
+
+impl FollowRead {
+    pub const ALL: [FollowRead; 2] = [FollowRead::Height, FollowRead::Brightness];
+    pub fn name(self) -> &'static str {
+        match self {
+            FollowRead::Height => "Height",
+            FollowRead::Brightness => "Brightness",
+        }
+    }
+}
+
+/// Where a following mask shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum FollowShape {
+    /// Round the rims of what stands up: worn paint on a dent's lip, chipped raised lettering.
+    #[default]
+    Edges,
+    /// In what's sunk below its surroundings: grime in a scratch, dirt in a dent.
+    Hollows,
+    /// Wherever it's high (or light).
+    High,
+    /// Wherever it's low (or dark).
+    Low,
+}
+
+impl FollowShape {
+    pub const ALL: [FollowShape; 4] = [FollowShape::Edges, FollowShape::Hollows, FollowShape::High, FollowShape::Low];
+    pub fn name(self, read: FollowRead) -> &'static str {
+        match (self, read) {
+            (FollowShape::Edges, _) => "Edges",
+            (FollowShape::Hollows, _) => "Hollows",
+            (FollowShape::High, FollowRead::Height) => "High",
+            (FollowShape::Low, FollowRead::Height) => "Low",
+            (FollowShape::High, FollowRead::Brightness) => "Light",
+            (FollowShape::Low, FollowRead::Brightness) => "Dark",
+        }
+    }
+    pub fn about(self, read: FollowRead) -> &'static str {
+        match (self, read) {
+            (FollowShape::Edges, FollowRead::Height) => "Round the rims of what's painted raised or dented: worn paint on a dent's lip, chipped lettering",
+            (FollowShape::Hollows, FollowRead::Height) => "In what's painted sunk: grime in scratches, dirt in dents",
+            (FollowShape::High, FollowRead::Height) => "Wherever the paint under it is raised",
+            (FollowShape::Low, FollowRead::Height) => "Wherever the paint under it is sunk",
+            (FollowShape::Edges, FollowRead::Brightness) => "Round light shapes, on their light side",
+            (FollowShape::Hollows, FollowRead::Brightness) => "Round dark shapes, on their dark side",
+            (FollowShape::High, FollowRead::Brightness) => "Wherever the colour under it is light",
+            (FollowShape::Low, FollowRead::Brightness) => "Wherever the colour under it is dark",
+        }
+    }
 }
 
 /// A picture or material laid over a whole paint layer, and how.
@@ -582,6 +678,7 @@ impl Layer {
             pixels: Some(Rc::new(pixels)),
             mask: None,
             mask_invert: false,
+            follows: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -622,6 +719,7 @@ impl Layer {
             pixels: None,
             mask: None,
             mask_invert: false,
+            follows: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -645,6 +743,7 @@ impl Layer {
             && self.opacity == o.opacity
             && self.visible == o.visible
             && self.mask_invert == o.mask_invert
+            && self.follows == o.follows
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone
@@ -1152,6 +1251,12 @@ struct LayerParams {
     warp_mask_invert: u32,
     warp_folder_mask_invert: u32,
     _pad3: u32,
+    /// A mask following what's painted under it: 0 none, else 1 + read * 4 + shape; then 16
+    /// added if the layer has a mask of its own, 32 if it shows only within that.
+    follows: u32,
+    _pad4: [u32; 3],
+    /// Width (texels), amount, softness, unused.
+    follow: [f32; 4],
 }
 
 /// A filter step's settings (see `shaders/filter.wgsl`).
@@ -1994,7 +2099,11 @@ impl Compositor {
             .iter()
             .enumerate()
             .map(|(i, st)| match st {
-                Step::Layer(l, ..) if !only_top => l.filter_settings().map_or(0, |f| f.reach(texel_scale).ceil() as u32),
+                Step::Layer(l, ..) if !only_top => match l.filter_settings() {
+                    Some(f) => f.reach(texel_scale).ceil() as u32,
+                    // A mask following the paint under it reads round each texel too.
+                    None => l.follows.map_or(0, |f| f.reach(texel_scale).ceil() as u32),
+                },
                 Step::Folder(_) if !only_top => warp_over[i].map_or(0, |w| warp_of(w).2.reach(texel_scale).ceil() as u32),
                 _ => 0,
             })
@@ -2049,6 +2158,10 @@ impl Compositor {
                 levels: [layer.adjust.shadows, layer.adjust.highlights.max(layer.adjust.shadows + 0.01), layer.adjust.midtones, 0.0],
                 ..Default::default()
             };
+            if let Some(fo) = layer.follows.filter(|_| !layer.is_folder()) {
+                p.follows = 1 + fo.read as u32 * 4 + fo.shape as u32 + if layer.mask.is_some() { 16 + if fo.within { 32 } else { 0 } } else { 0 };
+                p.follow = [fo.width * texel_scale, fo.amount, fo.softness, 0.0];
+            }
             if let Some(w) = warp {
                 let (wl, wf, f) = warp_of(w);
                 p.warp = if f.by_height { 2 } else { 1 };
@@ -3315,6 +3428,66 @@ pub(crate) mod tests {
         comp.update(&device, &queue, &mut set);
         let right = column(&set, n / 2 + 4);
         assert!(right.iter().any(|t| !white(t)), "with the masks too, the edge wobbles");
+    }
+
+    /// A dent painted under a layer whose mask follows the paint: the layer shows round the
+    /// dent's rim (or in it, for hollows), and nowhere on the flat.
+    #[test]
+    fn mask_follows_a_painted_dent() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 2048;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        // A square dent from 800 to 1200, its walls a ramp `soft` texels wide.
+        let dent = |soft: f32| {
+            let mut l = Layer::fill("dent", Fill { height: 0.25, channels: Channels { colour: false, rough: false, metal: false, height: true }, ..fill(Color32::WHITE) });
+            let inside = |v: u32| ((v as f32 - 800.0).min(1200.0 - v as f32) / soft.max(1.0) + 0.5).clamp(0.0, 1.0);
+            let grey: Vec<u8> = (0..n * n).map(|i| (inside(i % n).min(inside(i / n)) * 255.0).round() as u8).collect();
+            l.mask = Some(Rc::new(Mask::upload_grey(&device, &queue, n, &grey)));
+            l
+        };
+        let mut wear = Layer::fill("wear", fill(Color32::BLACK));
+        wear.follows = Some(Follows::default());
+        let row = |set: &TextureSet| (760..860).map(|x| read_texel(&device, &queue, set.output_textures()[0], x, 1000, 4)[0]).collect::<Vec<_>>();
+        for soft in [1.0, 24.0] {
+            for shape in [FollowShape::Edges, FollowShape::Hollows] {
+                wear.follows = Some(Follows { shape, ..Follows::default() });
+                set.layers = vec![Layer::fill("white", fill(Color32::WHITE)), dent(soft), wear.clone()];
+                comp.update(&device, &queue, &mut set);
+                let r = row(&set);
+                let shown: Vec<usize> = (0..r.len()).filter(|&i| r[i] < 128).map(|i| i + 760).collect();
+                eprintln!("soft {soft} {shape:?}: {shown:?}");
+                assert!(r[0] > 200 && r[99] > 200, "nothing on the flat or the dent's floor: {r:?}");
+                let (lo, hi) = if shape == FollowShape::Edges { (785, 800) } else { (800, 815) };
+                assert!(shown.iter().any(|&x| x >= lo && x <= hi + soft as usize), "{shape:?} round x = 200 with walls {soft} wide: {shown:?}");
+            }
+        }
+    }
+
+    /// What a mask following the paint costs a whole composite at 4K. Run with --ignored.
+    #[test]
+    #[ignore]
+    fn mask_follows_cost() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 4096;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        let mut time = |set: &mut TextureSet| {
+            let mut best = f64::MAX;
+            for _ in 0..8 {
+                set.touch();
+                let t = std::time::Instant::now();
+                comp.update(&device, &queue, set);
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        set.layers = vec![Layer::fill("base", fill(Color32::WHITE)), Layer::fill("wear", fill(Color32::BLACK))];
+        let plain = time(&mut set);
+        set.layers[1].follows = Some(Follows::default());
+        let follows = time(&mut set);
+        eprintln!("4K composite: {plain:.2} ms plain, {follows:.2} ms with a mask following the paint");
     }
 
     /// The practice barrel's rims are thin islands of their own: a strong warp over a blue body
