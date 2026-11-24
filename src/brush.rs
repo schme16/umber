@@ -125,9 +125,9 @@ struct TileCopy {
     cols: u32,
     rows: u32,
     stroke: (wgpu::Texture, wgpu::TextureView),
-    /// Colour, material, coverage, alpha, effects and anisotropy, each made when a stroke
-    /// first paints a layer with it.
-    base: [Option<(wgpu::Texture, wgpu::TextureView)>; 6],
+    /// Colour, material, coverage, alpha, effects, anisotropy and transmission, each made when
+    /// a stroke first paints a layer with it.
+    base: [Option<(wgpu::Texture, wgpu::TextureView)>; 7],
     /// A mask's, made when a stroke first paints a mask.
     mask: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
@@ -167,7 +167,7 @@ impl TileCopy {
         Self::texture(device, "stroke", wgpu::TextureFormat::R32Float, usage, cols, rows)
     }
 
-    const LABELS: [&str; 6] = ["stroke copy colour", "stroke copy material", "stroke copy coverage", "stroke copy alpha", "stroke copy effects", "stroke copy anisotropy"];
+    const LABELS: [&str; 7] = ["stroke copy colour", "stroke copy material", "stroke copy coverage", "stroke copy alpha", "stroke copy effects", "stroke copy anisotropy", "stroke copy transmission"];
     const USAGE: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST).union(wgpu::TextureUsages::COPY_SRC);
 
     /// Make the copies `n` targets need (a mask's own when `mask`), if they aren't made yet.
@@ -641,6 +641,9 @@ pub struct Paint {
     /// Anisotropy: highlights stretched across a grain running the way the stroke goes, as in
     /// brushed metal, hair and satin, 0 to 1 (`None` leaves it).
     pub aniso: Option<f32>,
+    /// Transmission: how much light passes through the surface instead of stopping at it, as in
+    /// glass, water and frosted plastic, 0 to 1 (`None` leaves it).
+    pub transmission: Option<f32>,
     pub hardness: f32,
     /// Fill mode only: the coverage the fill lays down.
     pub fill_opacity: f32,
@@ -1063,6 +1066,7 @@ impl BrushEngine {
                 tex(16),
                 tex(17),
                 tex(18),
+                tex(21),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -1112,8 +1116,8 @@ impl BrushEngine {
             })
         };
         let out = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let [cf, mf, vf, xf, ef, af] = texset::PAINT_FORMATS;
-        let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf), out(ef), out(af)], false);
+        let [cf, mf, vf, xf, ef, af, tf] = texset::PAINT_FORMATS;
+        let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf), out(ef), out(af), out(tf)], false);
         let layer3_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer3", &[out(cf), out(mf), out(vf)], false);
         let mask_pipeline = pipeline("brush mask", &layout, "vs_uv", "fs_mask", &[out(texset::MASK_FORMAT)], false);
         let dist_pipeline = pipeline("brush distance", &dist_layout, "vs_dist", "fs_dist", &[out(DIST_FORMAT)], true);
@@ -1360,7 +1364,7 @@ impl BrushEngine {
         let Some(cell) = &active.extras else { return };
         let size = active.targets[0].0.width();
         let extras = cell.get_or_init(|| texset::Extras::new(device, size));
-        if !self.sized.copy.ensure(device, 6, false) {
+        if !self.sized.copy.ensure(device, 7, false) {
             self.short_of_memory = true;
             return;
         }
@@ -1385,9 +1389,15 @@ impl BrushEngine {
         }
         // Painting alpha, coat, sheen, subsurface or anisotropy for the first time on this
         // layer: make its textures for them now, empty, and the stroke's copy of them.
-        let paints_extras = paint.alpha.is_some() || paint.coat.is_some() || paint.sheen.is_some() || paint.subsurface.is_some() || paint.aniso.is_some();
+        let paints_extras = paint.alpha.is_some() || paint.coat.is_some() || paint.sheen.is_some() || paint.subsurface.is_some() || paint.aniso.is_some() || paint.transmission.is_some();
         if paints_extras && !matches!(paint.mode, Mode::Erase | Mode::Clear) {
             self.add_extras(device, queue);
+            // The view draws what's behind see-through surfaces from now on.
+            if paint.transmission.is_some()
+                && let Some(x) = self.active.as_ref().and_then(|a| a.extras.as_ref()).and_then(|c| c.get())
+            {
+                x.trans_used.set(true);
+            }
         }
         let whole = whole_layer(paint.mode);
         let size = [view.size[0].max(1), view.size[1].max(1)];
@@ -1450,7 +1460,7 @@ impl BrushEngine {
                     }
                 }
                 let way = if whole_layer(paint.mode) { [0.0; 2] } else { self.stroke_way };
-                [paint.aniso.unwrap_or(-1.0), way[0], way[1], 0.0]
+                [paint.aniso.unwrap_or(-1.0), way[0], way[1], paint.transmission.unwrap_or(-1.0)]
             },
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
             stand_in: [0.0; 4],
@@ -1490,6 +1500,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(base(3)) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(base(4)) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(base(5)) },
+                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(base(6)) },
                 wgpu::BindGroupEntry { binding: 20, resource: self.sized.slots.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: self.sized.frame_tiles.as_entire_binding() },
@@ -1866,7 +1877,7 @@ mod tests {
     }
 
     fn paint() -> Paint {
-        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, aniso: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, blur: None, gradient: None, mirror: None }
+        Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, aniso: None, transmission: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, blur: None, gradient: None, mirror: None }
     }
 
     #[test]
@@ -2024,6 +2035,38 @@ mod tests {
         undo.restore(&device, &queue);
         assert_eq!(read_texel(&device, &queue, &extras.extra, mid, mid, 4)[1], 0, "undo takes the alpha away");
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4), vec![255, 0, 0, 255], "and leaves the colour from before");
+    }
+
+    /// Transmission is its own texture: a stroke lays its amount and coverage, leaves alpha and
+    /// the rest alone, marks the layer as see-through, and undo takes it away.
+    #[test]
+    fn paints_transmission_and_undo_takes_it_away() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None };
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        let mid = size() / 2;
+
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &Paint { transmission: Some(0.5), ..paint() }, &[dab]);
+        let extras = pixels.extras().expect("painting transmission makes the textures");
+        assert!(extras.trans_used.get(), "the layer is marked see-through");
+        let t = read_texel(&device, &queue, &extras.trans, mid, mid, 4);
+        assert!((t[0] as i32 - 128).abs() <= 1 && t[1] == 255, "half through, fully covered: {t:?}");
+        assert_eq!(read_texel(&device, &queue, &extras.extra, mid, mid, 4)[1], 0, "alpha untouched");
+        let undo = brush.end(&device, &queue).expect("painted");
+        undo.restore(&device, &queue);
+        assert_eq!(read_texel(&device, &queue, &extras.trans, mid, mid, 4)[1], 0, "undo takes it away");
+
+        // Erasing it again leaves the colour, and a stroke of less over more mixes.
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &Paint { transmission: Some(1.0), ..paint() }, &[dab]);
+        brush.paint(&device, &queue, &mesh, &view, &Paint { transmission: Some(0.0), ..paint() }, &[dab]);
+        brush.end(&device, &queue).expect("painted");
+        let t = read_texel(&device, &queue, &extras.trans, mid, mid, 4);
+        assert_eq!(t[1], 255, "still covered after a second stroke over it: {t:?}");
     }
 
     /// Masks are one channel: painting black hides, undo shows again, and painting a layer
