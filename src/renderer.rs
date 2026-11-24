@@ -212,6 +212,8 @@ pub struct ViewportRenderer {
     /// The model's bounding sphere, for the key light's shadow map, and a count of meshes set
     /// so the map is drawn again for a new one.
     mesh_sphere: (Vec3, f32),
+    /// Whether the model is longer front to back (Z) than across (X).
+    long_z: bool,
     mesh_generation: u64,
     pipeline: wgpu::RenderPipeline,
     /// The texture laid flat, for painting in UV space.
@@ -611,7 +613,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -776,6 +778,7 @@ impl ViewportRenderer {
         self.mesh = Some(GpuMesh { vertex, index, submeshes, materials, glass });
         let (lo, hi) = mesh.bounds();
         self.mesh_sphere = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
+        self.long_z = hi.z - lo.z > hi.x - lo.x;
         self.mesh_generation += 1;
         self.bound = sets.iter().map(|s| (0, 0, s.outputs_id())).collect();
     }
@@ -784,7 +787,7 @@ impl ViewportRenderer {
     pub fn mesh_draw(&self, set: usize) -> Option<crate::brush::MeshDraw<'_>> {
         let mesh = self.mesh.as_ref()?;
         let ranges = mesh.submeshes.iter().filter(|(_, m)| *m == set).map(|(r, _)| r.clone()).collect();
-        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None, reach: None, stand_in_reach: None })
+        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: self.long_z })
     }
 
     /// What a frame of the viewport draws.

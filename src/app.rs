@@ -8029,7 +8029,7 @@ impl UmberApp {
             );
             island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
-            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None }
+            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let target = match (mask, &layer.mask, &layer.pixels) {
@@ -9441,7 +9441,7 @@ impl UmberApp {
                 });
                 match &wrapped {
                     Some((buffer, n, reach)) => {
-                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach) };
+                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), long_z: draw.long_z };
                         self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
                     }
                     None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),

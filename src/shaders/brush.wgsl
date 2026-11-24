@@ -46,7 +46,8 @@ struct Stroke {
     aniso: vec4<f32>,
     // 1 while drawing stand-ins: triangles that paint their own texels but are placed on screen
     // by stand-in positions (unfolded for a wrapping decal, set beside a seam in the flat view),
-    // which nothing hides and which always face the brush.
+    // which nothing hides and which always face the brush. Then 1 when the texture's surface
+    // alpha is its transmission, then 1 when the model is longer front to back than across.
     stand_in: vec4<f32>,
     // The texture's tiles across, the copy's tiles across, and where in `tiles` to flag a
     // texel reached in a tile the copy doesn't hold.
@@ -228,7 +229,14 @@ fn ink(i: UvOut) -> Ink {
         var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
         w = w / max(w.x + w.y + w.z, 1e-5);
         let a = ink_at(vec2<f32>(p.z, -p.y), vec2<f32>(dpx.z, -dpx.y), vec2<f32>(dpy.z, -dpy.y));
-        let b = ink_at(p.xz, dpx.xz, dpy.xz);
+        // The top's rows run along the model's longer side, so they carry on over the edge from
+        // the long sides rather than turning across them.
+        var b: Ink;
+        if (s.stand_in.z > 0.5) {
+            b = ink_at(vec2<f32>(p.z, -p.x), vec2<f32>(dpx.z, -dpx.x), vec2<f32>(dpy.z, -dpy.x));
+        } else {
+            b = ink_at(p.xz, dpx.xz, dpy.xz);
+        }
         let c = ink_at(vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
         k.colour = a.colour * w.x + b.colour * w.y + c.colour * w.z;
         k.height = a.height * w.x + b.height * w.y + c.height * w.z;
