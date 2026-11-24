@@ -135,6 +135,20 @@ UMBER_NODE_SHEET=/tmp/nodes.png UMBER_SHADER_DIR=$PWD/target/godot-test/models \
     cargo test --release node_sheet -- --ignored   # every graph node's demo, and as Godot shaders
 ```
 
+Free materials and HDRIs (Poly Haven, ambientCG) come over the network with curl: lists, thumbnails
+and downloads all land in `$UMBER_CACHE_DIR/cc0`, and a downloaded material is copied into
+`$UMBER_CONFIG_DIR/materials` with its credit. Keep both folders between runs to see the cached
+case, and run with `https_proxy=http://127.0.0.1:9` (every fetch fails at once) for the offline one.
+The parsing is tested on saved sample JSON (`src/cc0_samples`), so `cargo test cc0` needs no network:
+
+```bash
+export UMBER_CONFIG_DIR=$PWD/target/cc0-config UMBER_CACHE_DIR=$PWD/target/cc0-cache
+scripts/capture.sh scripts/captures/cc0-browse.sh      # ambientCG: browse, 1K, add, paint
+scripts/capture.sh scripts/captures/cc0-polyhaven.sh   # Poly Haven: search, 1K, add, the shelf
+scripts/capture.sh scripts/captures/cc0-hdri.sh        # HDRIs from both sites light the model
+https_proxy=http://127.0.0.1:9 scripts/capture.sh scripts/captures/cc0-offline.sh
+```
+
 Godot's headless renderer doesn't compile shaders: to check a `.gdshader`, draw it under
 `xvfb-run` with `--gpu-index 1` and look for `SHADER ERROR`. `scripts/godot-shader-check.gd`
 draws every material in a project's `models/` folder:

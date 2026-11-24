@@ -1,0 +1,144 @@
+{
+ "aerial_asphalt_01": {
+  "type": 1,
+  "tags": [
+   "road",
+   "flat",
+   "cracked"
+  ],
+  "date_published": 1597061145,
+  "name": "Aerial Asphalt 01",
+  "categories": [
+   "asphalt",
+   "outdoor",
+   "floor",
+   "road",
+   "man made",
+   "aerial"
+  ],
+  "dimensions": [
+   30000,
+   30000
+  ],
+  "authors": {
+   "Rob Tuytel": "All"
+  },
+  "max_resolution": [
+   8192,
+   8192
+  ],
+  "files_hash": "cdf3c8f091b3589407bdf0697a2deb2c6b40650d",
+  "description": "Free 8K asphalt texture of a flat, worn road with subtle cracks, faint tire marks and gritty surface - ideal for aerial, outdoor, road and floor scenes.",
+  "category_id": "8871debe-40cf-5e4d-a5e5-1ddfe979f14f",
+  "category": "Asphalt & Bitumen/Asphalt/Worn Road Surface",
+  "attributes": {
+   "surface_use": "floor",
+   "condition": [
+    "weathered",
+    "cracked",
+    "worn"
+   ],
+   "origin": "man_made",
+   "setting": "outdoor",
+   "aerial": true
+  },
+  "img_version": "151f24f1",
+  "download_count": 149620,
+  "thumbnail_url": "https://cdn.polyhaven.com/asset_img/thumbs/aerial_asphalt_01.png?width=256&height=256&format=webp&v=151f24f1"
+ },
+ "blue_metal_plate": {
+  "name": "Blue Metal Plate",
+  "type": 1,
+  "authors": {
+   "Rob Tuytel": "All"
+  },
+  "max_resolution": [
+   16384,
+   16384
+  ],
+  "dimensions": [
+   2500,
+   2500
+  ],
+  "date_published": 1727308800,
+  "files_hash": "37d120553f33bcc1db86a58a32f9159f06dfe329",
+  "tags": [
+   "scratched",
+   "metal sheet",
+   "metal",
+   "painted",
+   "industrial",
+   "scratches",
+   "scuffed",
+   "steel panel",
+   "abrasion marks",
+   "blue",
+   "metal plate"
+  ],
+  "categories": [
+   "metal",
+   "industrial"
+  ],
+  "description": "Free 16K texture of painted blue steel plate with scuffs, fine scratches, abrasion marks and seam lines; semi-gloss, worn industrial surface.",
+  "category_id": "733fc0a1-302e-50f0-bd83-79d7fd8f3f1e",
+  "category": "Metal/Sheet & Corrugated/Flat Sheet",
+  "attributes": {
+   "surface_use": "wall",
+   "condition": [
+    "painted",
+    "worn"
+   ],
+   "origin": "man_made",
+   "setting": "outdoor"
+  },
+  "img_version": "0e02b3a2",
+  "download_count": 102668,
+  "thumbnail_url": "https://cdn.polyhaven.com/asset_img/thumbs/blue_metal_plate.png?width=256&height=256&format=webp&v=0e02b3a2"
+ },
+ "aerial_beach_01": {
+  "type": 1,
+  "tags": [
+   "beach",
+   "wavy",
+   "costal",
+   "ocean",
+   "seaside"
+  ],
+  "date_published": 1601489165,
+  "name": "Aerial Beach 01",
+  "categories": [
+   "terrain",
+   "sand",
+   "outdoor",
+   "natural",
+   "aerial"
+  ],
+  "dimensions": [
+   30000,
+   30000
+  ],
+  "authors": {
+   "Rob Tuytel": "All"
+  },
+  "max_resolution": [
+   8192,
+   8192
+  ],
+  "files_hash": "b25ab01641da8f9b025dabf1f057e0ab8d2124de",
+  "description": "Free 8K texture of aerial beach sand with wavy, wind-sculpted ripples - fine-grained, low-gloss sandy surface ideal for coastal terrain and outdoor scenes.",
+  "category_id": "2bed9a9d-8f5f-5f1f-815c-e33cfa63bf69",
+  "category": "Ground & Terrain/Sand/Beach & Coastal Sand",
+  "attributes": {
+   "surface_use": "ground",
+   "origin": "natural",
+   "setting": "outdoor",
+   "aerial": true,
+   "condition": [
+    "clean"
+   ]
+  },
+  "img_version": "55c081c4",
+  "download_count": 162392,
+  "thumbnail_url": "https://cdn.polyhaven.com/asset_img/thumbs/aerial_beach_01.png?width=256&height=256&format=webp&v=55c081c4"
+ }
+}
