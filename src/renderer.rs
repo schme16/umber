@@ -218,6 +218,12 @@ pub struct ViewportRenderer {
     side_targets: Option<Targets>,
     /// Drawing the source: clear to nothing and leave the selection off.
     source_pass: bool,
+    /// The picture [`Self::render_offscreen`] draws into, at the size asked for, and what it
+    /// clears to instead of the viewport's colour.
+    export_targets: Option<Targets>,
+    clear_override: Option<wgpu::Color>,
+    /// Drawing a render: no selection tint over the paint.
+    clean_pass: bool,
     /// A clear texel, bound where no mask is shown.
     no_overlay: wgpu::TextureView,
     /// Whether the mask shown is inverted.
@@ -520,7 +526,7 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        Self { ssao, mesh_sphere: (Vec3::ZERO, 1.0), mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -705,7 +711,7 @@ impl ViewportRenderer {
             cam_pos: p.eye.extend(1.0).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
-            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, self.source_pass as u32 as f32],
+            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, (self.source_pass || self.clean_pass) as u32 as f32],
             misc: [l.exposure, p.relief, 0.0, 0.0],
             key_col: four(key_col),
             fill_col: four(fill_col),
@@ -773,7 +779,7 @@ impl ViewportRenderer {
                     depth_slice: None,
                     resolve_target: Some(&targets.resolve),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(if self.source_pass { wgpu::Color::TRANSPARENT } else { wgpu::Color { r: bg[0], g: bg[1], b: bg[2], a: 1.0 } }),
+                        load: wgpu::LoadOp::Clear(if self.source_pass { wgpu::Color::TRANSPARENT } else { self.clear_override.unwrap_or(wgpu::Color { r: bg[0], g: bg[1], b: bg[2], a: 1.0 }) }),
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -819,6 +825,36 @@ impl ViewportRenderer {
         }
         rs.queue.submit([encoder.finish()]);
         targets.egui_id
+    }
+
+    /// The model drawn at exactly `size` into a picture of its own, without touching the
+    /// viewport's, and read back as RGBA bytes row by row (sRGB). `background` is what's
+    /// behind the model; `None` leaves it clear, and then the bytes are premultiplied, as the
+    /// picture is blended. The sky of an environment, if `p` shows one, draws over either.
+    pub fn render_offscreen(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], p: &FrameParams, background: Option<egui::Color32>) -> Vec<u8> {
+        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
+        self.clear_override = Some(match background {
+            Some(c) => {
+                let l = srgb_to_linear(c);
+                wgpu::Color { r: l[0], g: l[1], b: l[2], a: 1.0 }
+            }
+            None => wgpu::Color::TRANSPARENT,
+        });
+        self.clean_pass = true;
+        std::mem::swap(&mut self.targets, &mut self.export_targets);
+        self.render(rs, size, p);
+        std::mem::swap(&mut self.targets, &mut self.export_targets);
+        self.clear_override = None;
+        self.clean_pass = false;
+        let texture = self.export_targets.as_ref().expect("just drawn").display.texture();
+        read_rgba(&rs.device, &rs.queue, texture, size)
+    }
+
+    /// Let go of the picture [`Self::render_offscreen`] drew into, once the last one is read.
+    pub fn release_offscreen(&mut self, rs: &egui_wgpu::RenderState) {
+        if let Some(t) = self.export_targets.take() {
+            rs.renderer.write().free_texture(&t.egui_id);
+        }
     }
 
     /// A material's preview: a sphere wearing it, lit as the viewport is lit, `size` pixels
@@ -1100,7 +1136,7 @@ impl ViewportRenderer {
             "viewport resolve",
             wgpu::TextureFormat::Rgba8Unorm,
             1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             &[COLOR_FORMAT],
         );
         let resolve = resolve_tex.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_FORMAT), ..Default::default() });
@@ -1138,4 +1174,31 @@ fn srgb_to_linear(c: egui::Color32) -> [f64; 3] {
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
     [f(c.r()), f(c.g()), f(c.b())]
+}
+
+/// A whole `size` texture of 4-byte pixels as bytes, row by row with no padding.
+fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, size: [u32; 2]) -> Vec<u8> {
+    let row = size[0] * 4;
+    let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read render"),
+        size: padded as u64 * size[1] as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(size[1]) } },
+        wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let mapped = buffer.slice(..).get_mapped_range().expect("mapped");
+    let mut out = Vec::with_capacity((row * size[1]) as usize);
+    for y in 0..size[1] as usize {
+        out.extend_from_slice(&mapped[y * padded as usize..y * padded as usize + row as usize]);
+    }
+    out
 }

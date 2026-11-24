@@ -37,6 +37,7 @@ Linux only for now. You need a Vulkan driver.
 | Swap colours | | X |
 | Undo, redo | | Ctrl+Z, Ctrl+Shift+Z |
 | Texture maps for Unity, Unreal or anything | **Export maps…** in the Export workspace: packed for Godot, Unity URP or HDRP, Unreal, or as separate maps; PNG, TGA or EXR; file names from a template | |
+| A picture or a turntable video for a portfolio or a review | **Save image…** and **Save turntable video…** in the palette: the 3D view drawn at the size you pick, without the panels, on a transparent, flat colour or environment background; the video is one full turn as an MP4 (needs ffmpeg) or a GIF | Ctrl+K |
 | Paint on the texture laid flat | **Flat** on the view bar: the brush, eraser, fill and the Select tool work on the texture; right-drag slides it, scrolling zooms | Tab |
 | Clone, smudge, mirror | Clone stamp: Ctrl+click where to copy from, then paint. Smudge drags paint along. **Mirror** in the brush bar paints the other side too (X, Y or Z) | C, S |
 | Pattern generator | **Pattern generator…** (palette): bricks, planks, tiles, hexagons, stones, noise, stripes, checker, dots, tuned with a few sliders and two colours; paint with it or fill a new layer | |

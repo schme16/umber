@@ -30,6 +30,7 @@ mod mesh;
 mod pen;
 mod practice;
 mod project;
+mod render_out;
 mod renderer;
 mod selection;
 mod smart;

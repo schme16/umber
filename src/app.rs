@@ -26,6 +26,7 @@ use crate::remodel;
 use crate::export;
 use crate::fbx;
 use crate::maps;
+use crate::render_out::{self, Back, Kind as RenderKind, Turn};
 use crate::materials;
 use crate::practice::{self, Progress};
 use crate::generators;
@@ -1242,6 +1243,8 @@ pub struct UmberApp {
     /// And the model as an .fbx, for Unity, Unreal and Godot's FBX import.
     maps_with_fbx: bool,
     maps_job: Option<MapsJob>,
+    /// The Save image and Save turntable video dialog, and the render being made.
+    render_out: render_out::Panel,
     export_job: Option<ExportJob>,
     /// What the last export wrote, and when.
     last_export: Option<(String, f64)>,
@@ -1543,6 +1546,7 @@ impl UmberApp {
             maps_with_model: true,
             maps_with_fbx: true,
             maps_job: None,
+            render_out: render_out::Panel::default(),
             export_job: None,
             last_export: None,
             project_path: None,
@@ -2274,6 +2278,127 @@ impl UmberApp {
             },
             self.now,
         ));
+    }
+
+    // ---------------------------------------------------------------- saving a render
+
+    /// What the 3D view shows from the camera turned `angle` radians about the model's
+    /// middle, at `aspect`, with the lights as they stand, or turned with it.
+    fn render_params(&mut self, aspect: f32, back: Back, turn: Turn, angle: f32) -> FrameParams {
+        let mut cam = OrbitCamera { target: self.camera.target, distance: self.camera.distance, rot: self.camera.rot, fov_y: self.camera.fov_y };
+        let mut light = self.lighting();
+        if angle != 0.0 {
+            let pivot = self.mesh.as_ref().map_or(cam.target, |m| {
+                let (lo, hi) = m.bounds();
+                (lo + hi) * 0.5
+            });
+            let q = glam::Quat::from_rotation_y(angle);
+            cam.target = pivot + q * (cam.target - pivot);
+            cam.rot = (q * cam.rot).normalize();
+            // The model turning under fixed lights is the camera and the lights going round it.
+            if turn == Turn::Model {
+                light.yaw += angle;
+            }
+        }
+        light.background = back == Back::Environment && light.env;
+        FrameParams {
+            view: cam.view(),
+            proj: cam.projection(aspect),
+            eye: cam.eye(),
+            light,
+            view_mode: ViewMode::Lit,
+            flat: None,
+            overlay: Overlay::Off,
+            relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
+            occlusion: self.occlusion,
+        }
+    }
+
+    /// Ask where the render goes (or take UMBER_RENDER_DIR, for captures) and start making it.
+    fn start_render(&mut self, req: render_out::Request) {
+        let stem = self.mesh.as_ref().map_or("render".to_owned(), |m| m.name.clone());
+        let (suffix, ext, what) = match (req.kind, req.settings.format) {
+            (RenderKind::Image, _) => ("", "png", "PNG picture"),
+            (RenderKind::Video, render_out::Format::Mp4) => (" turntable", "mp4", "MP4 video"),
+            (RenderKind::Video, render_out::Format::Gif) => (" turntable", "gif", "GIF"),
+        };
+        let name = format!("{stem}{suffix}.{ext}");
+        let path = match std::env::var_os("UMBER_RENDER_DIR") {
+            Some(d) => PathBuf::from(d).join(&name),
+            None => {
+                let start = self.render_out.dir.clone().or_else(|| self.export_dir.clone()).or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
+                let mut dialog = self.dialog().set_title(format!("Save the {what} as")).set_file_name(name).add_filter(what, &[ext]);
+                if let Some(start) = start {
+                    dialog = dialog.set_directory(start);
+                }
+                match dialog.save_file() {
+                    Some(p) => p,
+                    None => return,
+                }
+            }
+        };
+        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) { path } else { path.with_extension(ext) };
+        self.render_out.dir = path.parent().map(Path::to_owned);
+        for set in &mut self.sets {
+            self.compositor.update(&self.rs.device, &self.rs.queue, set);
+        }
+        let limit = self.rs.device.limits().max_texture_dimension_2d.min(render_out::MAX_SIDE);
+        self.render_out.settings = req.settings.clone();
+        self.render_out.job = Some(render_out::Job::start(req.kind, req.settings, path, limit));
+    }
+
+    /// The dialog, and each frame of the render going on behind it: one drawn a frame of the
+    /// window, so it keeps moving, and handed to a worker to write.
+    fn render_out_ui(&mut self, ctx: &egui::Context) {
+        self.step_render(ctx);
+        let info = render_out::Context {
+            has_model: self.mesh.is_some(),
+            has_environment: self.env_on && self.renderer.has_environment(),
+            view_px: {
+                let ppp = ctx.pixels_per_point();
+                [(self.view_full.width() * ppp).round() as u32, (self.view_full.height() * ppp).round() as u32]
+            },
+            device_max: self.rs.device.limits().max_texture_dimension_2d,
+        };
+        if let Some(req) = self.render_out.ui(ctx, &info) {
+            self.start_render(req);
+        }
+    }
+
+    fn step_render(&mut self, ctx: &egui::Context) {
+        let Some(mut job) = self.render_out.job.take() else { return };
+        job.flush();
+        if job.wants_frame() {
+            let s = job.settings.clone();
+            let back = s.back(job.kind);
+            let angle = if job.kind == RenderKind::Video { render_out::angle(job.frame, job.frames) } else { 0.0 };
+            let params = self.render_params(job.size[0] as f32 / job.size[1] as f32, back, s.turn, angle);
+            let background = match back {
+                Back::Clear => None,
+                Back::Colour => Some(s.colour),
+                Back::Environment => Some(pal().viewport),
+            };
+            self.renderer.sync(&self.rs.device, &self.sets, None);
+            let pixels = self.renderer.render_offscreen(&self.rs, job.size, &params, background);
+            job.send(pixels);
+        }
+        match job.poll() {
+            render_out::Outcome::Running => {
+                self.render_out.job = Some(job);
+                ctx.request_repaint();
+                return;
+            }
+            render_out::Outcome::Done(path, size) => {
+                self.toast = Some((format!("Saved {} ({} x {} px).", home_relative(&path), size[0], size[1]), self.now));
+                self.render_out.open = None;
+            }
+            render_out::Outcome::Failed(e) => {
+                log::error!("{e}");
+                self.toast = Some((e, self.now));
+            }
+            render_out::Outcome::Cancelled => {}
+        }
+        self.renderer.release_offscreen(&self.rs);
     }
 
     /// The top bar's button and Ctrl+E: the first time it asks where, after that it just goes.
@@ -3292,6 +3417,8 @@ impl UmberApp {
             Cmd::Export if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
+            Cmd::SaveImage | Cmd::SaveVideo if model.is_none() => no_model(),
+            Cmd::SaveImage | Cmd::SaveVideo if self.render_out.job.is_some() => Some("Already rendering".into()),
             Cmd::Bake | Cmd::MarkSeams if model.is_none() => no_model(),
             Cmd::UpdateModel if model.is_none() => Some("Open the model or project to update first".into()),
             Cmd::UpdateModel if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: the paint is found again through its UVs".into()),
@@ -3474,6 +3601,8 @@ impl UmberApp {
             }
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
+            Cmd::SaveImage => self.render_out.show(RenderKind::Image),
+            Cmd::SaveVideo => self.render_out.show(RenderKind::Video),
             Cmd::Bake => self.bake_maps(),
             Cmd::BakeHighPoly => self.choose_high_poly(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
@@ -13730,6 +13859,7 @@ impl eframe::App for UmberApp {
                 self.run(cmd);
             }
         }
+        self.render_out_ui(&ctx);
         self.save_changes_modal(&ctx);
         self.offered_material_modal(&ctx);
         self.offered_ptex_modal(&ctx);
