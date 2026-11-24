@@ -248,6 +248,8 @@ const GESTURES: &[(&str, &str)] = &[
     ("Zoom", "Scroll"),
     ("Set a slider back", "Double-click it, or tap the turn-back arrow beside its value"),
     ("Fill the whole material", "Shift+click with Fill"),
+    ("Lay a gradient", "Drag with Gradient, on the model or the flat texture: front colour at the start, back colour at the end; lift the pen and it's one step to undo"),
+    ("Use a kept colour", "Tap a swatch in Your colours under the brush bar; Shift+tap makes it the back colour, right-click drops it"),
     ("Straight line", "Shift+click with the brush, eraser, smudge or clone: carries on from where the last stroke ended"),
 ];
 

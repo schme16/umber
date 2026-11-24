@@ -50,6 +50,9 @@ struct Stroke {
     // The texture's tiles across, the copy's tiles across, and where in `tiles` to flag a
     // texel reached in a tile the copy doesn't hold.
     copy: vec4<f32>,
+    // A gradient's two ends in viewport pixels, then its far colour (the near one is `colour`).
+    gradient: vec4<f32>,
+    gradient_to: vec4<f32>,
 };
 
 struct Dab {
@@ -67,6 +70,8 @@ const MODE_FILL: u32 = 2u;
 // Erase everywhere the selection allows, as a fill does: for Cut.
 const MODE_CLEAR: u32 = 3u;
 const TILE: u32 = 256u;
+// Samples in a blur: more is smoother, and each costs a read for every texel the brush covers.
+const BLUR_TAPS: i32 = 40;
 const NO_SLOT: u32 = 0xffffffffu;
 
 @group(0) @binding(0) var<uniform> s: Stroke;
@@ -181,6 +186,10 @@ fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
 
 /// The brush's colour and height at this texel: flat paint, or a look-up in its texture.
 /// Must run before anything branches per texel, since it takes screen derivatives.
+fn hash21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+}
+
 fn ink(i: UvOut) -> Ink {
     let mode = u32(s.tex.x);
     let rep = s.tex.y;
@@ -245,6 +254,48 @@ fn ink(i: UvOut) -> Ink {
             }
         }
         k.colour = select(vec4<f32>(0.0), vec4<f32>(sum.rgb / max(sum.a, 1e-4), sum.a / max(n, 1.0)), n > 0.0);
+    } else if (mode == 7u) {
+        // Blur: the source averaged over a disc of s.tex.z pixels. Only the texels a dab
+        // reaches pay for the taps; the rest are thrown away below anyway.
+        if (stroke_value(i, 0.0, 1.0) >= 0.0) {
+            let size = vec2<i32>(textureDimensions(source_view));
+            let c = v / rep;
+            let radius = s.tex.z;
+            let turn = hash21(floor(i.clip.xy)) * 6.2831853;
+            var sum = vec4<f32>(0.0);
+            for (var j = 0; j < BLUR_TAPS; j++) {
+                // A spiral that fills the disc evenly, turned a little at each texel so the
+                // taps' pattern shows as fine noise rather than rings.
+                let a = f32(j) * 2.3999632 + turn;
+                let r = radius * sqrt((f32(j) + 0.5) / f32(BLUR_TAPS));
+                let at = vec2<i32>(floor(c + vec2<f32>(cos(a), sin(a)) * r));
+                if (all(at >= vec2<i32>(0)) && all(at < size)) {
+                    let t = textureLoad(source_view, at, 0);
+                    sum += vec4<f32>(t.rgb * t.a, t.a);
+                }
+            }
+            k.colour = select(vec4<f32>(0.0), vec4<f32>(sum.rgb / max(sum.a, 1e-4), sum.a / f32(BLUR_TAPS)), sum.a > 0.0);
+        } else {
+            k.colour = vec4<f32>(0.0);
+        }
+    } else if (mode == 8u) {
+        // Gradient: the colour at this texel's place on screen, along the line from the first
+        // end to the second, or in rings round the first. A little noise keeps 8 bits from
+        // banding.
+        let start = s.gradient.xy;
+        let along = s.gradient.zw - start;
+        let span = max(dot(along, along), 1e-4);
+        var t = dot(v - start, along) / span;
+        if (s.tex.z > 0.5) {
+            t = length(v - start) / sqrt(span);
+        }
+        t = clamp(t, 0.0, 1.0);
+        let grain = (hash21(floor(i.clip.xy)) - 0.5) / 255.0;
+        if (s.tex.w > 0.5) {
+            k.colour = vec4<f32>(s.colour.rgb, 1.0 - t);
+        } else {
+            k.colour = vec4<f32>(clamp(mix(s.colour.rgb, s.gradient_to.rgb, t) + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        }
     } else if (mode == 4u) {
         // Clamped at the edges, so the far side of the picture never bleeds round.
         k.colour = textureSampleGrad(brush_colour, edge_sampler, d, ddx, ddy);
@@ -397,7 +448,10 @@ fn reach(at: vec3<f32>, world: vec3<f32>, n: vec3<f32>, m_in: f32, fp: f32, mirr
 
     // Fade out where the surface turns away, so paint doesn't smear along grazing faces.
     let toward = select(normalize(s.eye.xyz - world), s.along.xyz, s.along.w > 0.5 && !flat());
-    let facing = select(smoothstep(0.03, 0.18, abs(dot(n, toward))), 1.0, flat() || standing_in());
+    // A gradient reaches every face the camera sees, grazing ones too: a gap along a rim would
+    // show as a crack in it.
+    let grazing_ok = flat() || standing_in() || u32(s.tex.x) == 8u;
+    let facing = select(smoothstep(0.03, 0.18, abs(dot(n, toward))), 1.0, grazing_ok);
     if (facing <= 0.0) {
         return vec2<f32>(m_in, 0.0);
     }

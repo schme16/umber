@@ -38,6 +38,9 @@ Linux only for now. You need a Vulkan driver.
 | Undo, redo | | Ctrl+Z, Ctrl+Shift+Z |
 | Texture maps for Unity, Unreal or anything | **Export maps…** in the Export workspace: packed for Godot, Unity URP or HDRP, Unreal, or as separate maps; PNG, TGA or EXR; file names from a template | |
 | Paint on the texture laid flat | **Flat** on the view bar: the brush, eraser, fill and the Select tool work on the texture; right-drag slides it, scrolling zooms | Tab |
+| Blur | The **Blur** tool softens what's under the brush, so a hard edge or a rough patch melts into its neighbours; **Soften** in the brush bar sets how far. It works on paint, not masks | R |
+| Gradient | The **Gradient** tool: drag across the model or the flat texture to lay your front colour fading into the back one, in a **Band** or in **Rings**, or out to nothing with **Fade out**. It paints the layer you're on, stays inside a selection, and lifting the pen keeps it as one undo step | H |
+| Your colours | A strip under the brush bar keeps colours you want again: **+** keeps the one you're painting with (it turns to **-** to drop it), a tap paints with one, Shift+tap sets the back colour, right-click drops it. Kept in the project and in your preferences; **Your colours** in the palette hides the strip | |
 | Clone, smudge, mirror | Clone stamp: Ctrl+click where to copy from, then paint. Smudge drags paint along. **Mirror** in the brush bar paints the other side too (X, Y or Z) | C, S |
 | Pattern generator | **Pattern generator…** (palette): bricks, planks, tiles, hexagons, stones, noise, stripes, checker, dots, tuned with a few sliders and two colours; paint with it or fill a new layer | |
 | Tablet layout | The tool wheel opens round the pointer (put Q on an express key or pen button); \\ folds the panels away; **Interface: small / normal / large / extra large** in the palette | Q, \\ |

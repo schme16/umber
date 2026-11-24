@@ -199,6 +199,8 @@ impl PlacedInfo {
                 square: false,
                 source: None,
                 smear: false,
+                blur: None,
+                gradient: None,
                 mirror: None,
             },
             view: View {

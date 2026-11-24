@@ -3,6 +3,10 @@
 pub const BRUSH: char = '\u{e1d3}';
 pub const ERASER: char = '\u{e28f}';
 pub const SMUDGE: char = '\u{e1e8}'; // "pointer" (finger)
+pub const BLUR: char = '\u{e0b8}'; // droplet
+pub const GRADIENT: char = '\u{e0a1}'; // contrast
+pub const PALETTE: char = '\u{e5a4}'; // swatch-book
+pub const MINUS: char = '\u{e120}';
 pub const FILL: char = '\u{e2e6}';
 pub const CLONE: char = '\u{e3bf}';
 pub const DECAL: char = '\u{e0f9}';
