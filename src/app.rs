@@ -3305,7 +3305,7 @@ impl UmberApp {
             Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() => Some("No decal is being placed. Click the model with the Decal tool to place one".into()),
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
-            Cmd::NewPaintLayer | Cmd::NewFillLayer if set.is_none() => no_model(),
+            Cmd::NewPaintLayer | Cmd::NewFillLayer | Cmd::NewFilter(_) if set.is_none() => no_model(),
             Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
             Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
                 Some("Select a layer first".into())
@@ -3722,6 +3722,7 @@ impl UmberApp {
             Cmd::PaintAniso => self.brush.paint_aniso = !self.brush.paint_aniso,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
+            Cmd::NewFilter(kind) => self.add_filter(kind),
             Cmd::AddMask => self.layer_action(LayerAction::AddMask),
             Cmd::MaskMode if self.mask_mode => self.mask_mode = false,
             Cmd::MaskMode => self.layer_action(LayerAction::AddMask),
@@ -7321,7 +7322,8 @@ impl UmberApp {
                 let msg = if was_folder {
                     format!("{folder_name} is a folder, which holds layers rather than paint. Pick a paint layer, or add one.")
                 } else {
-                    "You can't paint on a fill layer. Pick a paint layer, or add one above it.".to_owned()
+                    let what = if set.selected_layer().is_some_and(|l| l.filter_settings().is_some()) { "a filter" } else { "a fill layer" };
+                    format!("You can't paint on {what}. Pick a paint layer, or add one above it.")
                 };
                 self.toast = Some((msg, now));
                 self.toast_button = Some(("New paint layer", Cmd::NewPaintLayer, now));
@@ -10322,6 +10324,7 @@ impl UmberApp {
                 let mut add = None;
                 let mut add_folder = false;
                 let mut add_wet = false;
+                let mut add_filter = None;
                 egui::Popup::menu(&resp).show(|ui| {
                     if menu_item(ui, "Paint layer", "Empty, for the brush to paint on").clicked() {
                         add = Some(false);
@@ -10332,6 +10335,15 @@ impl UmberApp {
                     if menu_item(ui, "Wet layer", "Paint wetness: darker and glossier where you paint").clicked() {
                         add_wet = true;
                     }
+                    ui.menu_button("Filter", |ui| {
+                        for kind in texset::FilterKind::ALL {
+                            if menu_item(ui, kind.name(), kind.about()).clicked() {
+                                add_filter = Some(kind);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Change what's under it: blur, sharpen, levels, hue, warp. Its settings stay editable");
                     let key = commands::key_label(Cmd::NewFolder).unwrap_or_default();
                     if menu_item(ui, "Folder", &format!("Holds the selected layer; its eye, opacity and mask work on all it holds · {key}")).clicked() {
                         add_folder = true;
@@ -10345,6 +10357,9 @@ impl UmberApp {
                 }
                 if add_wet {
                     self.run(Cmd::Wetness);
+                }
+                if let Some(kind) = add_filter {
+                    self.run(Cmd::NewFilter(kind));
                 }
             });
         });
@@ -10583,6 +10598,11 @@ impl UmberApp {
         self.sets[set].touch();
     }
 
+    /// A filter layer of `kind` above the selected layer, selected so its settings show.
+    fn add_filter(&mut self, kind: texset::FilterKind) {
+        self.insert_layer(Layer::filter(texset::Filter::new(kind)));
+    }
+
     fn add_layer(&mut self, fill: bool) {
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let count = set.layers.iter().filter(|l| if fill { matches!(l.kind, LayerKind::Fill(_)) } else { l.kind == LayerKind::Paint }).count() + 1;
@@ -10600,7 +10620,13 @@ impl UmberApp {
         } else {
             Layer::paint(&self.rs.device, format!("Paint layer {count}"), set.size)
         };
-        let mut layer = layer;
+        self.insert_layer(layer);
+    }
+
+    /// `layer` into the stack above the selected one (or at the top of the selected folder),
+    /// and selected.
+    fn insert_layer(&mut self, mut layer: Layer) {
+        let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let sel = set.selected.min(set.layers.len());
         // A closed folder opens to show what's added to it.
         if let Some(h) = set.layers.get(sel).filter(|l| l.is_folder()).map(|_| sel).or_else(|| texset::folder_of(&set.layers, sel)) {
@@ -10747,37 +10773,61 @@ impl UmberApp {
         let w = ui.available_width();
         let Some(layer) = set.layers.get_mut(i) else { return };
         let folder = layer.is_folder();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Blend").color(pal().text_2));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if folder {
-                    // Pass through, or put together first and laid on with a blend of its own.
-                    let label = if layer.blends_alone { layer.blend.name() } else { "Pass through" };
-                    egui::ComboBox::from_id_salt("folder_blend").selected_text(label).width(150.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(!layer.blends_alone, "Pass through").on_hover_text("Each layer in the folder blends with what's under the folder, as it would outside it").clicked() {
-                            layer.blends_alone = false;
-                        }
-                        for mode in BlendMode::ALL {
-                            if ui.selectable_label(layer.blends_alone && layer.blend == mode, mode.name()).on_hover_text("The folder's layers are put together first, then laid on what's under it like one layer").clicked() {
-                                layer.blends_alone = true;
-                                layer.blend = mode;
-                            }
+        let filter_layer = layer.filter_settings().is_some();
+        if let LayerKind::Filter(f) = &mut layer.kind {
+            // Another kind of filter, keeping the layer (its mask, opacity and place).
+            let mut kind = f.kind;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Filter").color(pal().text_2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("filter_kind").selected_text(kind.name()).width(150.0).show_ui(ui, |ui| {
+                        for k in texset::FilterKind::ALL {
+                            ui.selectable_value(&mut kind, k, k.name()).on_hover_text(k.about());
                         }
                     });
-                    return;
-                }
-                egui::ComboBox::from_id_salt("blend_mode").selected_text(layer.blend.name()).width(150.0).show_ui(ui, |ui| {
-                    for mode in BlendMode::ALL {
-                        ui.selectable_value(&mut layer.blend, mode, mode.name());
-                    }
                 });
             });
-        });
+            if kind != f.kind {
+                if layer.name == f.kind.name() {
+                    layer.name = kind.name().to_owned();
+                }
+                *f = texset::Filter::new(kind);
+            }
+        }
+        // A filter has no blend of its own: it changes what's under it.
+        if !filter_layer {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Blend").color(pal().text_2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if folder {
+                        // Pass through, or put together first and laid on with a blend of its own.
+                        let label = if layer.blends_alone { layer.blend.name() } else { "Pass through" };
+                        egui::ComboBox::from_id_salt("folder_blend").selected_text(label).width(150.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(!layer.blends_alone, "Pass through").on_hover_text("Each layer in the folder blends with what's under the folder, as it would outside it").clicked() {
+                                layer.blends_alone = false;
+                            }
+                            for mode in BlendMode::ALL {
+                                if ui.selectable_label(layer.blends_alone && layer.blend == mode, mode.name()).on_hover_text("The folder's layers are put together first, then laid on what's under it like one layer").clicked() {
+                                    layer.blends_alone = true;
+                                    layer.blend = mode;
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    egui::ComboBox::from_id_salt("blend_mode").selected_text(layer.blend.name()).width(150.0).show_ui(ui, |ui| {
+                        for mode in BlendMode::ALL {
+                            ui.selectable_value(&mut layer.blend, mode, mode.name());
+                        }
+                    });
+                });
+            });
+        }
         ui.add_space(4.0);
         labelled_slider(ui, "Opacity", &mut layer.opacity, 1.0, 0.0..=1.0, w, pct);
         // Colour adjustments, folded away until wanted; open by themselves when in use. A
         // folder has them only when it blends as one, over all it holds.
-        let adjustable = !folder || layer.blends_alone;
+        let adjustable = (!folder || layer.blends_alone) && !filter_layer;
         let adjusting = adjustable && (self.adjust_open || !layer.adjust.is_identity());
         if adjustable {
             ui.horizontal(|ui| {
@@ -10953,6 +11003,9 @@ impl UmberApp {
         }
         ui.add_space(4.0);
 
+        if let LayerKind::Filter(f) = &mut layer.kind {
+            filter_settings(ui, f, w);
+        }
         if let LayerKind::Fill(f) = &mut layer.kind {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -13801,6 +13854,76 @@ fn labelled_slider(
     r
 }
 
+/// A filter layer's own settings, under its mask.
+fn filter_settings(ui: &mut egui::Ui, f: &mut texset::Filter, w: f32) {
+    use texset::FilterKind as K;
+    ui.add_space(2.0);
+    if f.kind != K::HueSaturation {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::chip(ui, "Colour", &mut f.channels.colour).on_hover_text("The filter changes base colour");
+            widgets::chip(ui, "Rough", &mut f.channels.rough).on_hover_text("The filter changes roughness");
+            widgets::chip(ui, "Metal", &mut f.channels.metal).on_hover_text("The filter changes metalness");
+            widgets::chip(ui, "Height", &mut f.channels.height).on_hover_text("The filter changes height (bumps)");
+        });
+        ui.add_space(6.0);
+    }
+    let texels = "In texels of a 2048 texture: it scales with the set, so it looks the same at any size";
+    match f.kind {
+        K::Blur => {
+            labelled_slider(ui, "Radius", &mut f.radius, 8.0, 0.5..=64.0, w, |v| format!("{v:.1}")).on_hover_text(texels);
+        }
+        K::Sharpen => {
+            labelled_slider(ui, "Radius", &mut f.radius, 2.0, 0.5..=16.0, w, |v| format!("{v:.1}")).on_hover_text(format!("How wide the detail it sharpens. {texels}"));
+            labelled_slider(ui, "Amount", &mut f.amount, 1.0, 0.0..=4.0, w, pct);
+        }
+        K::Levels => {
+            let [shadows, highlights, midtones] = &mut f.levels;
+            row_slider(ui, "Shadows", shadows, 0.0, 0.0..=0.95, w, pct).on_hover_text("This and darker becomes black (or smooth, bare, low)");
+            // On a doubling scale, so 1 sits in the middle.
+            let mut t = midtones.max(0.25).log2() * 0.5;
+            if row_slider(ui, "Midtones", &mut t, 0.0, -1.0..=1.0, w, |t| format!("{:.2}", 4f32.powf(t)))
+                .on_hover_text("Lift (above 1) or deepen (below 1) the values between")
+                .changed()
+            {
+                *midtones = 4f32.powf(t);
+            }
+            row_slider(ui, "Highlights", highlights, 1.0, 0.05..=1.0, w, pct).on_hover_text("This and lighter becomes white (or rough, metal, high)");
+        }
+        K::HueSaturation => {
+            let [hue, saturation, brightness] = &mut f.hsv;
+            row_slider(ui, "Hue", hue, 0.0, -0.5..=0.5, w, |v| format!("{:+.0}°", v * 360.0));
+            row_slider(ui, "Saturation", saturation, 1.0, 0.0..=2.0, w, pct);
+            row_slider(ui, "Brightness", brightness, 0.0, -0.5..=0.5, w, |v| format!("{:+.0}%", v * 100.0));
+        }
+        K::Warp => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut noise = !f.by_height;
+                if widgets::chip(ui, "By noise", &mut noise).on_hover_text("Push it about in smooth random blobs").clicked() {
+                    f.by_height = false;
+                }
+                let mut height = f.by_height;
+                if widgets::chip(ui, "Along height", &mut height).on_hover_text("Push it downhill off the painted bumps, so it follows dents and ridges").clicked() {
+                    f.by_height = true;
+                }
+                if !f.by_height {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::button(ui, "New noise", false, 26.0).on_hover_text("Another noise of the same size").clicked() {
+                            f.seed = f.seed.wrapping_add(1);
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            labelled_slider(ui, "Amount", &mut f.amount, 16.0, 0.0..=128.0, w, |v| format!("{v:.0}")).on_hover_text(format!("How far it pushes. {texels}"));
+            if !f.by_height {
+                labelled_slider(ui, "Size", &mut f.scale, 8.0, 1.0..=64.0, w, |v| format!("{v:.0}")).on_hover_text("How many blobs across the texture: more makes a finer wobble");
+            }
+        }
+    }
+}
+
 /// A slider on one row: label, track, value. For popovers with several.
 fn row_slider(
     ui: &mut egui::Ui,
@@ -14001,6 +14124,9 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
             layer.collapsed = !layer.collapsed;
             toggled = true;
         }
+    } else if layer.filter_settings().is_some() {
+        p.rect_filled(thumb, CornerRadius::same(7), pal().seg_bg);
+        p.text(thumb.center(), Align2::CENTER_CENTER, icons::FILTER, theme::icon_font(18.0), pal().icon);
     } else {
         match layer.thumb_colour() {
             Some(c) => {

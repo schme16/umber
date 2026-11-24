@@ -87,6 +87,8 @@ pub enum Cmd {
     Practice(u8),
     /// A mask made from one of the mesh bakes.
     MaskFrom(crate::bake::MaskFrom),
+    /// Add a filter layer above the selected one.
+    NewFilter(crate::texset::FilterKind),
     LeaveFolder,
     Frame,
     CameraSettings,
@@ -297,6 +299,7 @@ const fn c(cmd: Cmd, name: &'static str, group: Group, keys: &'static [Shortcut]
 
 use Group as G;
 use crate::bake::MaskFrom as MF;
+use crate::texset::FilterKind as FK;
 
 /// The age and wear the palette offers: none, part way, all the way.
 pub const LEVELS: [f32; 3] = [0.0, 0.5, 1.0];
@@ -371,6 +374,11 @@ pub const COMMANDS: &[Command] = &[
     // Layers
     c(Cmd::NewPaintLayer, "New paint layer", G::Layers, &[], "add create blank empty", "Add an empty layer above the selected one, for the brush"),
     c(Cmd::NewFillLayer, "New fill layer", G::Layers, &[], "add create solid base", "Add a layer of one colour and material everywhere"),
+    c(Cmd::NewFilter(FK::Blur), "New filter: Blur", G::Layers, &[], "filter blur soften smooth gaussian defocus layer", "Add a filter that softens what's under it; change or hide it any time"),
+    c(Cmd::NewFilter(FK::Sharpen), "New filter: Sharpen", G::Layers, &[], "filter sharpen crisp unsharp detail layer", "Add a filter that crisps up the detail under it; change or hide it any time"),
+    c(Cmd::NewFilter(FK::Levels), "New filter: Levels", G::Layers, &[], "filter levels contrast black white point gamma roughness height layer", "Add a filter that sets black, white and the tones between, for colour, roughness, metal or height"),
+    c(Cmd::NewFilter(FK::HueSaturation), "New filter: Hue and saturation", G::Layers, &[], "filter hue saturation vivid brightness colour color shift tint layer", "Add a filter that turns the hue and changes how vivid and bright the colour under it is"),
+    c(Cmd::NewFilter(FK::Warp), "New filter: Warp", G::Layers, &[], "filter warp distort noise wobble displace layer", "Add a filter that pushes what's under it about, by a noise or along the painted height"),
     c(Cmd::Generator, "Pattern generator…", G::Brush, &[], "procedural pattern generate bricks planks tiles hexagons stones cobblestones cobbles paving noise stripes checker dots tile", "Make bricks, planks, tiles, stones, stripes and more from a few settings, then paint or fill with them"),
     c(Cmd::FillNewLayer, "New material layer", G::Layers, &[], "fill material texture steel rust wood leather concrete layer whole", "A new layer filled with the brush's material or texture, inside the selection if there is one"),
     c(Cmd::MaterialAge(0), "Material age: as new", G::Layers, &[], "age new clean fresh shiny untarnished material layer", "The selected layer's starter material as it comes, with no tarnish, rust, fading or grime"),

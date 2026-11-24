@@ -129,8 +129,8 @@ impl BlendMode {
     }
 }
 
-/// Which channels a fill layer sets.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// Which channels a fill layer sets, or a filter changes.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Channels {
     pub colour: bool,
     pub rough: bool,
@@ -165,6 +165,96 @@ pub enum LayerKind {
     /// visibility, opacity and mask apply to all of them, and they blend with what's under
     /// the folder as they would loose (a pass-through folder).
     Folder,
+    /// Changes what's under it (in its folder, or the whole stack below): blurs, sharpens,
+    /// levels, shifts hue, warps. It has no paint of its own; its settings stay editable.
+    Filter(Filter),
+}
+
+/// What a filter layer does to what's under it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum FilterKind {
+    #[default]
+    Blur,
+    Sharpen,
+    Levels,
+    HueSaturation,
+    Warp,
+}
+
+impl FilterKind {
+    pub const ALL: [FilterKind; 5] = [FilterKind::Blur, FilterKind::Sharpen, FilterKind::Levels, FilterKind::HueSaturation, FilterKind::Warp];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FilterKind::Blur => "Blur",
+            FilterKind::Sharpen => "Sharpen",
+            FilterKind::Levels => "Levels",
+            FilterKind::HueSaturation => "Hue and saturation",
+            FilterKind::Warp => "Warp",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            FilterKind::Blur => "Soften what's under it: colour, roughness, metal and height",
+            FilterKind::Sharpen => "Crisp up the detail under it",
+            FilterKind::Levels => "Set black, white and the tones between, for colour, roughness, metal or height",
+            FilterKind::HueSaturation => "Turn the hue, and change how vivid and bright the colour under it is",
+            FilterKind::Warp => "Push what's under it about, by a noise or along the painted height",
+        }
+    }
+
+    /// Whether it reads texels round the one it writes (so it can't work tile by tile).
+    pub fn reaches(self) -> bool {
+        matches!(self, FilterKind::Blur | FilterKind::Sharpen | FilterKind::Warp)
+    }
+
+    /// Whether it needs the stack blurred first (into the compositor's scratch textures).
+    pub fn blurs(self) -> bool {
+        matches!(self, FilterKind::Blur | FilterKind::Sharpen)
+    }
+}
+
+/// A filter layer's settings. Distances are in texels of a 2048 set, so a filter looks the
+/// same at any size.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    pub kind: FilterKind,
+    /// Which channels it changes (hue and saturation only ever changes colour).
+    pub channels: Channels,
+    /// Blur and sharpen: how far it reaches.
+    pub radius: f32,
+    /// Sharpen: how strongly. Warp: how far it pushes.
+    pub amount: f32,
+    /// Warp: how many noise blobs across the texture.
+    pub scale: f32,
+    /// Warp: which noise.
+    pub seed: u32,
+    /// Warp along the slopes of the height under it, rather than by a noise.
+    pub by_height: bool,
+    /// Levels: shadows, highlights, midtones (as 1/gamma: above 1 lifts them).
+    pub levels: [f32; 3],
+    /// Hue (turns, -0.5..0.5), saturation (0 grey, 1 as it was, 2 twice), brightness (added).
+    pub hsv: [f32; 3],
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter { kind: FilterKind::Blur, channels: Channels::ALL, radius: 8.0, amount: 1.0, scale: 8.0, seed: 1, by_height: false, levels: [0.0, 1.0, 1.0], hsv: [0.0, 1.0, 0.0] }
+    }
+}
+
+impl Filter {
+    /// A filter of this kind with its usual settings.
+    pub fn new(kind: FilterKind) -> Self {
+        match kind {
+            FilterKind::Sharpen => Filter { kind, radius: 2.0, amount: 1.0, ..Default::default() },
+            FilterKind::Warp => Filter { kind, amount: 16.0, ..Default::default() },
+            FilterKind::HueSaturation => Filter { kind, channels: Channels { colour: true, rough: false, metal: false, height: false }, ..Default::default() },
+            _ => Filter { kind, ..Default::default() },
+        }
+    }
 }
 
 /// The textures a paint layer owns, all at its set's size.
@@ -488,6 +578,18 @@ impl Layer {
         self.kind == LayerKind::Folder
     }
 
+    /// A filter layer, named after what it does.
+    pub fn filter(filter: Filter) -> Self {
+        Self { kind: LayerKind::Filter(filter), ..Self::fill(filter.kind.name(), Fill { colour: Color32::WHITE, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL }) }
+    }
+
+    pub fn filter_settings(&self) -> Option<&Filter> {
+        match &self.kind {
+            LayerKind::Filter(f) => Some(f),
+            _ => None,
+        }
+    }
+
     pub fn fill(name: impl Into<String>, fill: Fill) -> Self {
         Self {
             name: name.into(),
@@ -535,6 +637,7 @@ impl Layer {
             LayerKind::Paint => "Paint",
             LayerKind::Fill(_) => "Fill",
             LayerKind::Folder => return "Folder".into(),
+            LayerKind::Filter(f) => return format!("Filter · {}", f.kind.name()),
         };
         format!("{kind} · {}", self.blend.name())
     }
@@ -544,7 +647,7 @@ impl Layer {
             LayerKind::Fill(f) if f.channels.colour => Some(f.colour),
             LayerKind::Fill(_) => Some(Color32::from_gray(0x80)),
             LayerKind::Paint => self.swatch,
-            LayerKind::Folder => None,
+            LayerKind::Folder | LayerKind::Filter(_) => None,
         }
     }
 
@@ -969,6 +1072,27 @@ struct LayerParams {
     _pad: u32,
 }
 
+/// A filter step's settings (see `shaders/filter.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct FilterParams {
+    channels: [f32; 4],
+    levels: [f32; 4],
+    hsv: [f32; 4],
+    kind: u32,
+    group: u32,
+    extras: u32,
+    mask_invert: u32,
+    folder_mask_invert: u32,
+    opacity: f32,
+    radius: f32,
+    amount: f32,
+    scale: f32,
+    seed: u32,
+    by_height: u32,
+    _pad: u32,
+}
+
 const PARAM_STRIDE: u64 = 256;
 
 /// Shared GPU state for flattening layer stacks. One per app; works on any texture set.
@@ -983,6 +1107,13 @@ struct Kept {
 }
 
 type View = wgpu::TextureView;
+
+/// One step of a composite: a layer blended on, or a filter (blurred along rows first, if it
+/// blurs) laid over what's there.
+enum Pass {
+    Blend(wgpu::BindGroup),
+    Filter(Option<wgpu::BindGroup>, wgpu::BindGroup),
+}
 
 pub struct Compositor {
     blend: wgpu::ComputePipeline,
@@ -1012,6 +1143,14 @@ pub struct Compositor {
     compact: wgpu::ComputePipeline,
     /// For folders that blend as one: colour, material and coverage, a pair per set size.
     group_accum: std::collections::HashMap<u32, [(View, View, View, View, View, View); 2]>,
+    /// Filter layers: blur along rows, then blur down and lay on (or lay on alone).
+    filter_across: wgpu::ComputePipeline,
+    filter_apply: wgpu::ComputePipeline,
+    /// The stack blurred along its rows, for a blur or sharpen filter: colour and material,
+    /// for each size, only while such a filter shows.
+    scratch: std::collections::HashMap<u32, [View; 2]>,
+    /// And coverage, while one is in a folder that blends as one.
+    scratch_cov: std::collections::HashMap<u32, View>,
     /// Stand-ins for the coverage a folder being built reads and writes.
     no_cov_read: wgpu::TextureView,
     no_cov_write: wgpu::TextureView,
@@ -1050,6 +1189,12 @@ impl Compositor {
             })
         };
         let blend = pipeline(&module, "blend_layer");
+        let filter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("filter"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/filter.wgsl").into()),
+        });
+        let filter_across = pipeline(&filter_module, "blur_across");
+        let filter_apply = pipeline(&filter_module, "apply");
         let resolve = pipeline(&module, "resolve");
         let mips = [("rgba8unorm", "srgb"), ("rgba16float", "linear"), ("rgba8unorm", "normal"), ("rgba8unorm", "linear")].map(|(fmt, mode)| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1197,6 +1342,10 @@ impl Compositor {
                 pipeline(&module, "compact")
             },
             group_accum: Default::default(),
+            filter_across,
+            filter_apply,
+            scratch: Default::default(),
+            scratch_cov: Default::default(),
             no_cov_read: layer_texture(device, "no folder coverage", ACCUM_FORMAT, 1).create_view(&Default::default()),
             no_cov_write: layer_texture(device, "no folder coverage out", ACCUM_FORMAT, 1).create_view(&Default::default()),
             resolve_params,
@@ -1667,7 +1816,16 @@ impl Compositor {
         let only_top = painting_kept && set.painted == top_layer && self.kept.get(&set.size).is_some_and(|k| k.layer == top_layer);
         self.only_top = only_top;
         // And only where the stroke reached since the last composite.
-        let marks = self.painting.as_ref().filter(|(n, _)| painting_kept && *n == set.size).map(|(_, b)| b.clone());
+        // A filter that reads round each texel (a blur, say) reads the stack under it beyond the
+        // tiles a stroke reached, which only a whole composite has right.
+        let filters = || {
+            steps.iter().filter_map(|st| match st {
+                Step::Layer(l, _, group) => l.filter_settings().map(|f| (f.kind, *group)),
+                _ => None,
+            })
+        };
+        let reaches = filters().any(|(k, _)| k.reaches());
+        let marks = self.painting.as_ref().filter(|(n, _)| painting_kept && *n == set.size && !reaches).map(|(_, b)| b.clone());
         self.only_tiles = marks.is_some();
         let tl = self.tile_lists(device, set.size);
         let (list, args) = if marks.is_some() { (&tl.dirty, &tl.dirty_args) } else { (&tl.all, &tl.all_args) };
@@ -1695,14 +1853,36 @@ impl Compositor {
             }
             p
         };
-        let params: Vec<LayerParams> = steps
+        let texel_scale = set.size as f32 / 2048.0;
+        let filter_params = |layer: &Layer, f: &Filter, folder: Option<&Layer>, group: bool| FilterParams {
+            channels: if f.kind == FilterKind::HueSaturation { [1.0, 0.0, 0.0, 0.0] } else { f.channels.as_vec4() },
+            levels: [f.levels[0], f.levels[1], f.levels[2], 0.0],
+            hsv: [f.hsv[0], f.hsv[1], f.hsv[2], 0.0],
+            kind: f.kind as u32,
+            group: group as u32,
+            extras: stack_extras as u32,
+            mask_invert: layer.mask_invert as u32,
+            folder_mask_invert: folder.is_some_and(|f| f.mask_invert) as u32,
+            opacity: (layer.opacity * folder.map_or(1.0, |f| f.opacity)).clamp(0.0, 1.0),
+            radius: f.radius * texel_scale,
+            amount: if f.kind == FilterKind::Warp { f.amount * texel_scale } else { f.amount },
+            scale: f.scale,
+            seed: f.seed,
+            by_height: f.by_height as u32,
+            _pad: 0,
+        };
+        // Each step's settings: a layer's blend, or a filter's.
+        let params: Vec<Vec<u8>> = steps
             .iter()
             .map(|st| match st {
-                Step::Clear(group) => LayerParams { group: *group as u32, extras: stack_bit, ..Default::default() },
-                Step::Layer(l, f, group) => layer_params(l, *f, *group),
+                Step::Clear(group) => bytemuck::bytes_of(&LayerParams { group: *group as u32, extras: stack_bit, ..Default::default() }).to_vec(),
+                Step::Layer(l, f, group) => match l.filter_settings() {
+                    Some(filter) => bytemuck::bytes_of(&filter_params(l, filter, *f, *group)).to_vec(),
+                    None => bytemuck::bytes_of(&layer_params(l, *f, *group)).to_vec(),
+                },
                 // The folder built, laid on like one layer, with the folder's own colour
                 // adjustments over all of it (and its alpha, effects and anisotropy, if kept).
-                Step::Folder(f) => LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false) },
+                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 }, ..layer_params(f, None, false) }).to_vec(),
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -1712,7 +1892,7 @@ impl Compositor {
         let mut bytes = vec![0u8; params.len() * PARAM_STRIDE as usize];
         for (i, p) in params.iter().enumerate() {
             let at = i * PARAM_STRIDE as usize;
-            bytes[at..at + size_of::<LayerParams>()].copy_from_slice(bytemuck::bytes_of(p));
+            bytes[at..at + p.len()].copy_from_slice(p);
         }
         queue.write_buffer(&self.params, 0, &bytes);
         queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), stack_extras as u32 as f32, 0.0, 0.0]));
@@ -1747,6 +1927,23 @@ impl Compositor {
             });
         }
         let group_accum = self.group_accum.get(&size);
+        // Blur and sharpen filters' scratch, made while one shows.
+        if filters().any(|(k, _)| k.blurs()) {
+            self.scratch.entry(size).or_insert_with(|| ["filter colour", "filter material"].map(|l| layer_texture(device, l, ACCUM_FORMAT, size).create_view(&Default::default())));
+        } else {
+            self.scratch.remove(&size);
+        }
+        if filters().any(|(k, group)| k.blurs() && group) {
+            self.scratch_cov.entry(size).or_insert_with(|| layer_texture(device, "filter coverage", ACCUM_FORMAT, size).create_view(&Default::default()));
+        } else {
+            self.scratch_cov.remove(&size);
+        }
+        let scratch = self.scratch.get(&size);
+        let scratch_cov = self.scratch_cov.get(&size).unwrap_or(&self.no_cov_read);
+        let scratch_cov_out = self.scratch_cov.get(&size).unwrap_or(&self.no_cov_write);
+        let padding = set.padding.as_ref().unwrap_or(&self.no_padding);
+        let filter_across = self.filter_across.get_bind_group_layout(0);
+        let filter_apply = self.filter_apply.get_bind_group_layout(0);
 
         let layout = self.blend.get_bind_group_layout(0);
         let (mut main_i, mut group_i) = (0usize, 0usize);
@@ -1796,7 +1993,65 @@ impl Compositor {
                     (&built.0, &built.1, &built.2, &built.3, &built.4, &built.5, f.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), &self.white)
                 }
             };
-            groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            if let Step::Layer(l, f, _) = st
+                && let Some(filter) = l.filter_settings()
+            {
+                let param = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.params,
+                    offset: i as u64 * PARAM_STRIDE,
+                    size: wgpu::BufferSize::new(size_of::<FilterParams>() as u64),
+                });
+                let blurring = filter.kind.blurs().then(|| scratch.expect("made above"));
+                let across = blurring.map(|half| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("filter across"),
+                        layout: &filter_across,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: param.clone() },
+                            wgpu::BindGroupEntry { binding: 1, resource: view(src.0) },
+                            wgpu::BindGroupEntry { binding: 2, resource: view(src.1) },
+                            wgpu::BindGroupEntry { binding: 3, resource: view(src_cov) },
+                            wgpu::BindGroupEntry { binding: 15, resource: view(padding) },
+                            wgpu::BindGroupEntry { binding: 19, resource: view(&half[0]) },
+                            wgpu::BindGroupEntry { binding: 20, resource: view(&half[1]) },
+                            wgpu::BindGroupEntry { binding: 21, resource: view(scratch_cov_out) },
+                            wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
+                        ],
+                    })
+                });
+                let (half_c, half_m) = blurring.map_or((&self.no_cov_read, &self.no_cov_read), |h| (&h[0], &h[1]));
+                let mask = l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white);
+                let folder_mask = f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white);
+                let apply = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter apply"),
+                    layout: &filter_apply,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: param },
+                        wgpu::BindGroupEntry { binding: 1, resource: view(src.0) },
+                        wgpu::BindGroupEntry { binding: 2, resource: view(src.1) },
+                        wgpu::BindGroupEntry { binding: 3, resource: view(src_cov) },
+                        wgpu::BindGroupEntry { binding: 4, resource: view(src.2) },
+                        wgpu::BindGroupEntry { binding: 5, resource: view(src.3) },
+                        wgpu::BindGroupEntry { binding: 6, resource: view(src.4) },
+                        wgpu::BindGroupEntry { binding: 7, resource: view(dst.0) },
+                        wgpu::BindGroupEntry { binding: 8, resource: view(dst.1) },
+                        wgpu::BindGroupEntry { binding: 9, resource: view(dst_cov) },
+                        wgpu::BindGroupEntry { binding: 10, resource: view(dst.2) },
+                        wgpu::BindGroupEntry { binding: 11, resource: view(dst.3) },
+                        wgpu::BindGroupEntry { binding: 12, resource: view(dst.4) },
+                        wgpu::BindGroupEntry { binding: 13, resource: view(mask) },
+                        wgpu::BindGroupEntry { binding: 14, resource: view(folder_mask) },
+                        wgpu::BindGroupEntry { binding: 15, resource: view(padding) },
+                        wgpu::BindGroupEntry { binding: 16, resource: view(half_c) },
+                        wgpu::BindGroupEntry { binding: 17, resource: view(half_m) },
+                        wgpu::BindGroupEntry { binding: 18, resource: view(scratch_cov) },
+                        wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
+                    ],
+                });
+                groups.push(Pass::Filter(across, apply));
+                continue;
+            }
+            groups.push(Pass::Blend(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blend layer"),
                 layout: &layout,
                 entries: &[
@@ -1830,7 +2085,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 32, resource: view(dst.4) },
                     wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                 ],
-            }));
+            })));
         }
 
         let last = &accum[(main_i - 1) % 2];
@@ -1903,11 +2158,24 @@ impl Compositor {
                 label: Some("composite"),
                 timestamp_writes: timer.as_ref().map(crate::stats::Slot::compute),
             });
-            pass.set_pipeline(&self.blend);
             // Painting the top of the stack: everything under it is as it was.
             let from = if only_top { groups.len() - 1 } else { 0 };
             for g in &groups[from..] {
-                pass.set_bind_group(0, g, &[]);
+                match g {
+                    Pass::Blend(bg) => {
+                        pass.set_pipeline(&self.blend);
+                        pass.set_bind_group(0, bg, &[]);
+                    }
+                    Pass::Filter(across, apply) => {
+                        if let Some(across) = across {
+                            pass.set_pipeline(&self.filter_across);
+                            pass.set_bind_group(0, across, &[]);
+                            pass.dispatch_workgroups_indirect(args, 0);
+                        }
+                        pass.set_pipeline(&self.filter_apply);
+                        pass.set_bind_group(0, apply, &[]);
+                    }
+                }
                 pass.dispatch_workgroups_indirect(args, 0);
             }
             pass.set_pipeline(&self.resolve);
@@ -2609,6 +2877,168 @@ pub(crate) mod tests {
         assert_eq!(read_texel(&device, &queue, color, n / 4, n / 2, 4), vec![0; 4], "nothing to fetch stays clear");
         let old = &layer.pixels.as_ref().unwrap().color;
         assert_eq!(read_texel(&device, &queue, old, n / 4, n / 2, 4), vec![255, 0, 0, 255], "the old layer is untouched, for undo");
+    }
+
+    /// A set (2048) with black under red paint on its left half.
+    fn edge_set(device: &wgpu::Device, queue: &wgpu::Queue, comp: &Compositor) -> TextureSet {
+        let n = 2048;
+        let mut set = comp.new_set(device, queue, &mesh::Material::named("t"), n);
+        let paint = Layer::paint(device, "red", n);
+        let half: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0; 4] }).collect();
+        write_full(queue, &paint.pixels.as_ref().unwrap().color, &half, 4);
+        set.layers = vec![Layer::fill("black", fill(Color32::BLACK)), paint];
+        set
+    }
+
+    fn red_at(device: &wgpu::Device, queue: &wgpu::Queue, set: &TextureSet, x: u32) -> u8 {
+        read_texel(device, queue, set.output_textures()[0], x, 1000, 4)[0]
+    }
+
+    #[test]
+    fn blur_filter_softens_what_is_under_it_and_hides() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = edge_set(&device, &queue, &comp);
+        comp.update(&device, &queue, &mut set);
+        assert_eq!((red_at(&device, &queue, &set, 1023), red_at(&device, &queue, &set, 1024)), (255, 0), "a hard edge to start with");
+
+        set.layers.push(Layer::filter(Filter::new(FilterKind::Blur)));
+        assert!(comp.update(&device, &queue, &mut set));
+        let (a, b) = (red_at(&device, &queue, &set, 1023), red_at(&device, &queue, &set, 1024));
+        assert!((100..=160).contains(&a) && (95..=155).contains(&b), "the edge blurs: {a} {b}");
+        assert_eq!(red_at(&device, &queue, &set, 900), 255, "far from the edge it's as it was");
+        assert_eq!(red_at(&device, &queue, &set, 1200), 0);
+        // Wider reaches further.
+        let near = red_at(&device, &queue, &set, 1034);
+        if let LayerKind::Filter(f) = &mut set.layers[2].kind {
+            f.radius = 32.0;
+        }
+        comp.update(&device, &queue, &mut set);
+        assert!(red_at(&device, &queue, &set, 1034) > near + 20, "a wider blur reaches further");
+        // Only colour: roughness keeps its edge (both layers' roughness is the same here, so
+        // check colour is untouched when switched off instead).
+        if let LayerKind::Filter(f) = &mut set.layers[2].kind {
+            f.channels.colour = false;
+        }
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(red_at(&device, &queue, &set, 1024), 0, "colour switched off leaves colour alone");
+        // Hidden, it drops out.
+        set.layers[2].visible = false;
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(red_at(&device, &queue, &set, 1023), 255);
+    }
+
+    #[test]
+    fn blur_filter_in_a_folder_spreads_paint_out() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = edge_set(&device, &queue, &comp);
+        // The red paint and a blur in a folder that blends as one: the paint spreads out over
+        // the black, rather than darkening towards nothing at its edge.
+        let mut folder = Layer::folder("f");
+        folder.blends_alone = true;
+        let mut red = set.layers.pop().unwrap();
+        red.in_folder = true;
+        let mut blur = Layer::filter(Filter::new(FilterKind::Blur));
+        blur.in_folder = true;
+        set.layers.extend([red, blur, folder]);
+        comp.update(&device, &queue, &mut set);
+        let px = read_texel(&device, &queue, set.output_textures()[0], 1026, 1000, 4);
+        assert!(px[0] > 40 && px[0] < 200, "paint spreads past its edge: {px:?}");
+        assert_eq!(px[1], 0, "and stays red, not muddied: {px:?}");
+        assert_eq!(red_at(&device, &queue, &set, 900), 255);
+    }
+
+    #[test]
+    fn sharpen_levels_and_hue_filters() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), 2048);
+        let grey = Layer::fill("grey", Fill { colour: Color32::from_gray(128), rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL });
+        set.layers = vec![grey];
+        // Levels: black at 0.5 takes mid grey down to black; roughness 0.5 too.
+        let mut levels = Filter::new(FilterKind::Levels);
+        levels.levels = [0.51, 1.0, 1.0];
+        set.layers.push(Layer::filter(levels));
+        comp.update(&device, &queue, &mut set);
+        assert_eq!(read_texel(&device, &queue, set.output_textures()[0], 5, 5, 4)[0], 0);
+        let mat = read_texel(&device, &queue, set.output_textures()[1], 5, 5, 8);
+        assert!(f16_to_f32(mat[0], mat[1]) < 0.01, "roughness levelled too");
+        // At half opacity, half way.
+        set.layers[1].opacity = 0.5;
+        comp.update(&device, &queue, &mut set);
+        let v = read_texel(&device, &queue, set.output_textures()[0], 5, 5, 4)[0];
+        assert!((60..=68).contains(&v), "{v}");
+
+        // Hue: red turned a third of the way round is green.
+        set.layers = vec![Layer::fill("red", fill(Color32::from_rgb(255, 0, 0)))];
+        let mut hue = Filter::new(FilterKind::HueSaturation);
+        hue.hsv = [1.0 / 3.0, 1.0, 0.0];
+        set.layers.push(Layer::filter(hue));
+        comp.update(&device, &queue, &mut set);
+        let px = read_texel(&device, &queue, set.output_textures()[0], 5, 5, 4);
+        assert!(px[1] > 200 && px[0] < 40 && px[2] < 40, "{px:?}");
+
+        // Sharpen: the edge overshoots on both sides.
+        let mut set = edge_set(&device, &queue, &comp);
+        set.layers[0] = Layer::fill("grey", fill(Color32::from_gray(64)));
+        let mut sharpen = Filter::new(FilterKind::Sharpen);
+        sharpen.channels.colour = true;
+        set.layers.push(Layer::filter(sharpen));
+        comp.update(&device, &queue, &mut set);
+        let px = read_texel(&device, &queue, set.output_textures()[0], 1024, 1000, 4);
+        assert!(px[0] < 40, "beside the red, the grey side loses red: {px:?}");
+        assert_eq!(red_at(&device, &queue, &set, 900), 255);
+    }
+
+    #[test]
+    fn warp_filter_moves_what_is_under_it() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = edge_set(&device, &queue, &comp);
+        let mut warp = Filter::new(FilterKind::Warp);
+        warp.amount = 0.0;
+        set.layers.push(Layer::filter(warp));
+        comp.update(&device, &queue, &mut set);
+        let row = |set: &TextureSet| -> Vec<u8> { (0..2048).step_by(1).map(|y| read_texel(&device, &queue, set.output_textures()[0], 1024 - 8, y, 4)[0]).collect() };
+        let still = row(&set);
+        assert!(still.iter().all(|&r| r == 255), "no push, no change");
+        if let LayerKind::Filter(f) = &mut set.layers[2].kind {
+            f.amount = 32.0;
+        }
+        comp.update(&device, &queue, &mut set);
+        let moved = row(&set);
+        let changed = moved.iter().filter(|&&r| r < 128).count();
+        assert!(changed > 50 && changed < 1900, "the edge wobbles: {changed} of 2048 texels along it went black");
+    }
+
+    /// How long a composite takes with each filter on top of a few layers, at 2K and 4K.
+    #[test]
+    #[ignore = "timing; run by hand"]
+    fn filter_timing() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        for n in [2048, 4096] {
+            let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+            set.layers = vec![Layer::fill("a", fill(Color32::GRAY)), Layer::paint(&device, "b", n), Layer::paint(&device, "c", n)];
+            let mut time = |set: &mut TextureSet, what: &str| {
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..8 {
+                    set.touch();
+                    let t0 = std::time::Instant::now();
+                    comp.update(&device, &queue, set);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    best = best.min(t0.elapsed());
+                }
+                eprintln!("{n}: {what}: {best:?}");
+            };
+            time(&mut set, "no filter");
+            for (kind, radius) in [(FilterKind::Blur, 8.0), (FilterKind::Blur, 64.0), (FilterKind::Sharpen, 2.0), (FilterKind::Levels, 0.0), (FilterKind::Warp, 0.0)] {
+                set.layers.truncate(3);
+                set.layers.push(Layer::filter(Filter { radius, ..Filter::new(kind) }));
+                time(&mut set, &format!("{} {radius}", kind.name()));
+            }
+        }
     }
 
     #[test]

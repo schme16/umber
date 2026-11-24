@@ -28,6 +28,7 @@ pub const ARROW_DOWN: char = '\u{e046}';
 pub const CHEVRON_DOWN: char = '\u{e071}';
 pub const SEARCH: char = '\u{e155}';
 pub const LIGHTBULB: char = '\u{e1c2}';
+pub const FILTER: char = '\u{e29a}'; // sliders-horizontal
 pub const SUN: char = '\u{e17c}';
 pub const SETTINGS: char = '\u{e158}';
 pub const FOLDER: char = '\u{e0dc}';

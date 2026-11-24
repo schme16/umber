@@ -319,6 +319,8 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("Mask of {n}")
     } else if b.adjust != a.adjust {
         format!("Adjusted colour of {n}")
+    } else if let (Some(fb), Some(fa)) = (b.filter_settings(), a.filter_settings()) {
+        if fb.kind != fa.kind { format!("Made {n} a {} filter", fa.kind.name().to_lowercase()) } else { format!("{} settings", fa.kind.name()) }
     } else {
         format!("Changed {n}")
     }

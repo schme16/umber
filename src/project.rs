@@ -120,6 +120,9 @@ struct LayerInfo {
     /// A folder that blends as one, with its own blend mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blends_alone: bool,
+    /// A filter layer's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter: Option<crate::texset::Filter>,
 }
 
 /// A layer's [`crate::texset::Placement`], without its texture (drawn again on opening).
@@ -632,7 +635,7 @@ fn temp_path(path: &Path) -> PathBuf {
 
 fn layer_info(layer: &Layer) -> LayerInfo {
     let fill = match &layer.kind {
-        LayerKind::Paint | LayerKind::Folder => None,
+        LayerKind::Paint | LayerKind::Folder | LayerKind::Filter(_) => None,
         LayerKind::Fill(f) => Some(FillInfo {
             colour: f.colour.to_array(),
             rough: f.rough,
@@ -656,6 +659,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         collapsed: layer.collapsed,
         in_folder: layer.in_folder,
         blends_alone: layer.blends_alone,
+        filter: layer.filter_settings().copied(),
     }
 }
 
@@ -813,7 +817,7 @@ fn read_layer<R: Read + std::io::Seek>(
 ) -> Result<(Option<[Vec<u8>; 6]>, Option<Vec<u8>>)> {
     let dir = format!("sets/{s}/{l}");
     let texels = (size * size) as usize;
-    let pixels = if info.fill.is_none() && !info.folder {
+    let pixels = if info.fill.is_none() && !info.folder && info.filter.is_none() {
         let colour = png_entry(zip, &format!("{dir}/colour.png"), false, size)?;
         let material = entry_bytes(zip, &format!("{dir}/material.rgba16f"))?;
         let coverage = png_entry(zip, &format!("{dir}/coverage.png"), false, size)?;
@@ -951,6 +955,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     let info = l.info;
     let mut layer = match (info.fill, made) {
         _ if info.folder => Layer::folder(info.name),
+        _ if let Some(filter) = info.filter => Layer { name: info.name, ..Layer::filter(filter) },
         (Some(f), _) => Layer::fill(
             info.name,
             Fill {
@@ -1124,6 +1129,12 @@ mod tests {
         folder.blends_alone = true;
         folder.blend = BlendMode::Multiply;
         set.layers.push(folder);
+        let mut warp = crate::texset::Filter::new(crate::texset::FilterKind::Warp);
+        (warp.amount, warp.seed, warp.by_height, warp.channels.metal) = (40.0, 7, true, false);
+        let mut filter = Layer::filter(warp);
+        filter.name = "Wobble".into();
+        filter.opacity = 0.75;
+        set.layers.push(filter);
 
         let settings = Settings { active_set: 0, export_size: Some(1024), view_mode: "Normals".into(), ..Default::default() };
         let dir = std::env::temp_dir().join(format!("umber-test-{}", std::process::id()));
@@ -1146,7 +1157,10 @@ mod tests {
         let set2 = &sets2[0];
         assert_eq!(set2.size, n);
         assert_eq!(set2.selected, 1);
-        assert_eq!(set2.layers.len(), 3);
+        assert_eq!(set2.layers.len(), 4);
+        let w = &set2.layers[3];
+        assert_eq!((w.name.as_str(), w.opacity, w.filter_settings()), ("Wobble", 0.75, Some(&warp)), "the filter and its settings came back");
+        assert!(w.pixels.is_none());
         let f = &set2.layers[2];
         assert!(f.is_folder() && f.collapsed && f.opacity == 0.5 && f.pixels.is_none(), "folder came back");
         assert!(f.blends_alone && f.blend == BlendMode::Multiply, "the folder's own blend came back");
