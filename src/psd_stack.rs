@@ -707,7 +707,7 @@ mod tests {
         let material: Vec<u8> = (0..count).flat_map(|_| [rough[0], rough[1], 0, 0, 0, 0, 0, 0]).collect();
         let coverage: Vec<u8> = (0..count).flat_map(|i| [if (i as u32 % n) < 32 { 255 } else { 0 }, 0, 0, 0]).collect();
         let none = vec![0u8; count * 4];
-        let mut paint = Layer::paint_from("Rust", PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &none, &none, &none]));
+        let mut paint = Layer::paint_from("Rust", PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &none, &none, &none, &none]));
         paint.blend = BlendMode::Multiply;
         paint.opacity = 0.5;
         paint.in_folder = true;

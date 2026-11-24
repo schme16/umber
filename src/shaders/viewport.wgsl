@@ -76,13 +76,19 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(4) var overlay_tex: texture_2d<f32>;
 // The selection: white is selected, alpha 0 when there's none.
 @group(1) @binding(5) var selection_tex: texture_2d<f32>;
-// Alpha in red: below a half, the surface is cut away.
+// Alpha in red: below a half, the surface is cut away; clear coat in green; transmission in
+// blue (how much light passes through).
 @group(1) @binding(6) var extra_tex: texture_2d<f32>;
 // Sheen in red, subsurface in green.
 @group(1) @binding(7) var effects_tex: texture_2d<f32>;
 // Anisotropy in red, its grain's direction across the texture as a doubled angle in green and
 // blue (cosine and sine, 0.5 for zero).
 @group(1) @binding(8) var aniso_tex: texture_2d<f32>;
+// How this material's see-through parts bend and hold light: index of refraction, then how
+// thick it is as a fraction of the model's size.
+@group(1) @binding(9) var<uniform> glass: vec4<f32>;
+// What's behind the see-through surfaces: the scene without them, blurred a level a mip.
+@group(3) @binding(0) var behind_tex: texture_2d<f32>;
 // Occlusion from the view, at half resolution: ambient occlusion in red, the main light's
 // contact shadow in green (both 1 for none).
 @group(2) @binding(0) var ao_tex: texture_2d<f32>;
@@ -312,8 +318,47 @@ fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: v
     return uv + shift * (-0.5);
 }
 
+/// The surface as lit, everything opaque (a view without see-through surfaces).
 @fragment
 fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade_frag(i, front, 0u);
+}
+
+/// The scene a see-through surface is seen against: its front faces left out, its back faces
+/// (the far wall of a bottle) as they are.
+@fragment
+fn fs_behind(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade_frag(i, front, 1u);
+}
+
+/// The front faces of see-through surfaces alone, over what's behind them.
+@fragment
+fn fs_see(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade_frag(i, front, 2u);
+}
+
+/// Below this much transmission a surface is drawn as opaque.
+const SEE_MIN: f32 = 0.02;
+
+/// How much of a see-through surface's colour is what's behind it, bent and blurred: the point
+/// where the light leaves (after `thickness`, along the refracted ray) is where on screen the
+/// scene is read from, and its roughness picks how soft.
+fn see_behind(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32) -> vec3<f32> {
+    let ior = max(glass.x, 1.0);
+    var rd = refract(-v, n, 1.0 / ior);
+    if (dot(rd, rd) < 0.5) {
+        rd = -v;
+    }
+    let thick = glass.y * 2.0 * g.ibl.y;
+    let c = g.view_proj * vec4<f32>(world + rd * thick, 1.0);
+    let uv = clamp(vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5), vec2<f32>(0.002), vec2<f32>(0.998));
+    // Rough surfaces scatter what they pass: up to a very soft picture at full roughness.
+    let lod = min(rough * rough * 1.6 + rough * 0.4, 1.0) * max(f32(textureNumLevels(behind_tex)) - 3.0, 0.0);
+    return textureSampleLevel(behind_tex, env_samp, uv, lod).rgb;
+}
+
+/// `stage`: 0 everything opaque, 1 the scene behind see-through surfaces, 2 those surfaces.
+fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     var ng = normalize(i.normal);
     if (!front) {
         ng = -ng;
@@ -336,6 +381,15 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         discard;
     }
     let coat = extra.g;
+    // See-through front faces are left out of the scene they're seen against, and are the only
+    // thing the pass over it draws.
+    let sees = extra.b > SEE_MIN && front;
+    if ((stage == 1u && sees) || (stage == 2u && !sees)) {
+        discard;
+    }
+    // The far wall of a see-through surface lets the scene through it too, over the clear view.
+    let far_wall = stage == 1u && !front && extra.b > SEE_MIN;
+    let trans = select(0.0, extra.b, stage == 2u || far_wall);
     let fx = textureSampleGrad(effects_tex, samp, uv, duv_dx, duv_dy);
     let an = textureSampleGrad(aniso_tex, samp, uv, duv_dx, duv_dy);
     let sheen = fx.r;
@@ -368,6 +422,8 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let ao = select(mat.a * occ.r, 1.0, mode == 2u);
     let contact = select(occ.g * key_lit(i.world, ng), 1.0, mode == 2u);
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
+    // Transmission takes the place of diffuse light, as in glTF.
+    let albedo_d = albedo * (1.0 - trans);
 
     let key = g.key_dir.xyz;
     let fill = g.fill_dir.xyz;
@@ -406,7 +462,7 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         // some comes through from behind, warmed.
         let e_soft = mix(e, irradiance(ng) * 0.6 + e * 0.4, subsurface * 0.6);
         let through = irradiance(-n) * albedo * vec3<f32>(1.0, 0.55, 0.4) * subsurface * 0.35;
-        let diffuse = kd * albedo * e_soft / 3.14159265 + through / 3.14159265;
+        let diffuse = kd * albedo_d * e_soft / 3.14159265 + through * (1.0 - trans) / 3.14159265;
         let spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
         color = (diffuse * ao + spec * spec_ao) * contact;
         // Sheen: the soft light along cloth's edges, strongest at grazing angles.
@@ -416,17 +472,17 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         }
     } else {
         if (aniso > 0.0) {
-            color = shade_aniso(n, v, key, g.key_col.rgb, albedo, f0, rough, metal, gr, aniso) * contact;
-            color += shade_aniso(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal, gr, aniso);
-            color += shade_aniso(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal, gr, aniso);
+            color = shade_aniso(n, v, key, g.key_col.rgb, albedo_d, f0, rough, metal, gr, aniso) * contact;
+            color += shade_aniso(n, v, fill, g.fill_col.rgb, albedo_d, f0, rough, metal, gr, aniso);
+            color += shade_aniso(n, v, rim, g.rim_col.rgb, albedo_d, f0, rough, metal, gr, aniso);
         } else {
-            color = shade(n, v, key, g.key_col.rgb, albedo, f0, rough, metal) * contact;
-            color += shade(n, v, fill, g.fill_col.rgb, albedo, f0, rough, metal);
-            color += shade(n, v, rim, g.rim_col.rgb, albedo, f0, rough, metal);
+            color = shade(n, v, key, g.key_col.rgb, albedo_d, f0, rough, metal) * contact;
+            color += shade(n, v, fill, g.fill_col.rgb, albedo_d, f0, rough, metal);
+            color += shade(n, v, rim, g.rim_col.rgb, albedo_d, f0, rough, metal);
         }
         let hemi = mix(g.ground.rgb, g.sky.rgb, n.y * 0.5 + 0.5);
         let env_spec = mix(g.ground.rgb, g.sky.rgb * 1.4, r.y * 0.5 + 0.5) * f_schlick(f0, max(dot(n, v), 0.0)) * (1.0 - rough * 0.7);
-        color += (hemi * albedo * (1.0 - metal) + env_spec) * ao;
+        color += (hemi * albedo_d * (1.0 - metal) + env_spec) * ao;
         let nv = clamp(dot(n, v), 0.0, 1.0);
         color += sheen * pow(1.0 - nv, 2.5) * (hemi + g.key_col.rgb * 0.3) * mix(vec3<f32>(1.0), albedo, 0.4) * 1.8 * ao;
         // Subsurface under a rig: light wraps past the terminator, warmed, and a little comes
@@ -454,7 +510,26 @@ fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
             color = color * (vec3<f32>(1.0) - fc) + coat_light * fc;
         }
     }
-    return with_selection(with_mask(aces(color * g.misc.x), uv), uv, i.clip.xy);
+    var shown = aces(color * g.misc.x);
+    if (far_wall) {
+        // Drawn over what's behind it, which shows through by what it lets pass.
+        let f0t = pow((glass.x - 1.0) / (glass.x + 1.0), 2.0);
+        let nvt = clamp(dot(n, v), 0.0, 1.0);
+        let reflected = f0t + (1.0 - f0t) * pow(1.0 - nvt, 5.0);
+        let pass_through = trans * (1.0 - reflected) * (1.0 - metal);
+        var out = with_selection(with_mask(shown, uv), uv, i.clip.xy);
+        out.a = 1.0 - pass_through * dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+        return out;
+    }
+    if (trans > 0.0) {
+        // What's behind, tinted by the surface's colour and let through by what it doesn't
+        // reflect (Fresnel, from the index of refraction).
+        let f0t = pow((glass.x - 1.0) / (glass.x + 1.0), 2.0);
+        let nvt = clamp(dot(n, v), 0.0, 1.0);
+        let reflected = f0t + (1.0 - f0t) * pow(1.0 - nvt, 5.0);
+        shown += see_behind(i.world, n, v, rough) * albedo * trans * (1.0 - reflected) * (1.0 - metal);
+    }
+    return with_selection(with_mask(shown, uv), uv, i.clip.xy);
 }
 
 /// The view's occlusion here (ambient, contact), from the half-resolution buffer: of the four

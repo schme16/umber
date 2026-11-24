@@ -205,13 +205,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let r = {};
     let m = {};
     let h = {};
+    let t = {};
     textureStore(out_colour, vec2<i32>(gid.xy), vec4<f32>(c, 1.0));
-    textureStore(out_surface, vec2<i32>(gid.xy), vec4<f32>(clamp(vec3<f32>(h, r, m), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    // The surface's alpha is how solid it is: how much light passes through is taken from one.
+    textureStore(out_surface, vec2<i32>(gid.xy), vec4<f32>(clamp(vec3<f32>(h, r, m), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - clamp(t, 0.0, 1.0)));
 }}"#,
         read(0),
         read(1),
         read(2),
-        read(3)
+        read(3),
+        read(4)
     );
     Some((s, sources))
 }
@@ -552,7 +555,7 @@ impl GraphGpu {
             height: Image { width: size, height: size, rgba: surface },
             rough_map: true,
             metal_map: true,
-            found: vec!["colour", "height", "roughness", "metal"],
+            found: g.found(),
         })
     }
 }
@@ -578,6 +581,21 @@ mod tests {
                 assert!(off * 100 <= a.len(), "{name}: {off} of {} {what} bytes differ by more than 3", a.len());
             }
         }
+    }
+
+    /// The Transmission socket lands in the surface's alpha on the GPU as it does on the CPU.
+    #[test]
+    fn gpu_draws_transmission() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut gpu = GraphGpu::default();
+        let mut g = Graph::default();
+        let value = g.nodes.len();
+        g.nodes.push(crate::graph::Placed { node: Node::Value(0.75), at: [0.0; 2] });
+        let out = g.output().unwrap();
+        assert!(g.connect((value, 0), (out, 4)));
+        let px = gpu.render(&device, &queue, &g, 32).expect("drew on the GPU");
+        assert!(px.height.rgba.chunks_exact(4).all(|p| p[3].abs_diff(64) <= 1));
+        assert!(px.found.contains(&"transmission"));
     }
 }
 

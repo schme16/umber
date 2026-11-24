@@ -178,6 +178,13 @@ a hand-off.
   `WINEPREFIX` (it draws on the RTX through Vulkan). Godot can load exported shaders headless:
   `Godot --headless --path <project> -s check.gd`.
 
+See-through paint (glass, water, frosted plastic) is drawn against what's behind it, so look at it
+under an environment as well as the rig. `scripts/transmission-looks.sh` takes the before and after
+stills for three starting points under both; `scripts/captures/transmission-sphere.sh` is the one
+run (`STARTING_POINT` 0 to 5, `UMBER_ENV_FILE` for an environment), and
+`scripts/captures/transmission-export.sh` writes the same sphere to a Godot project in
+`UMBER_EXPORT_DIR`. A Godot 4.7 headless load of the `.tres` should print `refraction_enabled=true`.
+
 ## Unit tests
 
 `cargo test`. The pressure curve and XInput2 fixed-point maths are in `src/pen.rs`; unwrap,

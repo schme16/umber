@@ -251,6 +251,10 @@ struct BrushSettings {
     /// stroke goes (brushed metal, hair, satin), `aniso` of it.
     paint_aniso: bool,
     aniso: f32,
+    /// The brush paints transmission: how much light passes through (glass, water, frosted
+    /// plastic), `transmission` of it. The colour painted with it is the tint.
+    paint_transmission: bool,
+    transmission: f32,
     paint_height: bool,
     /// Paint with `texture` rather than the colour.
     use_texture: bool,
@@ -365,6 +369,8 @@ impl Default for BrushSettings {
             subsurface: 1.0,
             paint_aniso: false,
             aniso: 0.8,
+            paint_transmission: false,
+            transmission: 1.0,
             paint_height: false,
             use_texture: false,
             texture: None,
@@ -1681,7 +1687,7 @@ impl UmberApp {
                         None => texset::PaintPixels::new(device, n),
                     };
                     if px.extras().is_some() {
-                        fresh.ensure_extras(device);
+                        fresh.ensure_extras_like(device, px);
                     }
                     for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
                         texset::resample(device, queue, from, to);
@@ -2145,6 +2151,7 @@ impl UmberApp {
             let name = mesh.materials.get(kept + k).map_or_else(String::new, |m| m.name.clone());
             let mut set = self.compositor.set_with(device, name, Vec::new(), 0, size);
             set.baked_ao = self.sets.get(from).is_some_and(|s| s.baked_ao);
+            set.glass = self.sets.get(from).map_or_else(Default::default, |s| s.glass);
             self.sets.push(set);
         }
         for (set, material) in self.sets.iter_mut().zip(&mesh.materials) {
@@ -3600,6 +3607,7 @@ impl UmberApp {
             Cmd::PaintSheen => b.paint_sheen,
             Cmd::PaintSubsurface => b.paint_subsurface,
             Cmd::PaintAniso => b.paint_aniso,
+            Cmd::PaintTransmission => b.paint_transmission,
             Cmd::BrushTexture => b.use_texture,
             Cmd::ReachAll => b.stroke_reach == Reach::All,
             Cmd::ReachFace => b.stroke_reach == Reach::Face,
@@ -3926,6 +3934,7 @@ impl UmberApp {
             Cmd::PaintSheen => self.brush.paint_sheen = !self.brush.paint_sheen,
             Cmd::PaintSubsurface => self.brush.paint_subsurface = !self.brush.paint_subsurface,
             Cmd::PaintAniso => self.brush.paint_aniso = !self.brush.paint_aniso,
+            Cmd::PaintTransmission => self.brush.paint_transmission = !self.brush.paint_transmission,
             Cmd::NewPaintLayer => self.add_layer(false),
             Cmd::NewFillLayer => self.add_layer(true),
             Cmd::NewFilter(kind) => self.add_filter(kind),
@@ -5686,6 +5695,7 @@ impl UmberApp {
             sheen: b.paint_sheen.then_some(b.sheen),
             subsurface: b.paint_subsurface.then_some(b.subsurface),
             aniso: b.paint_aniso.then_some(b.aniso),
+            transmission: b.paint_transmission.then_some(b.transmission),
             hardness: b.hardness,
             fill_opacity: b.opacity,
             texture: self.texture_paint(),
@@ -7238,7 +7248,8 @@ impl UmberApp {
                     let b = &mut self.brush;
                     let height = px.found.iter().any(|f| f.starts_with("height"));
                     let mut on = Vec::new();
-                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal")] {
+                    let see_through = px.found.contains(&"transmission");
+                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal"), (see_through, &mut b.paint_transmission, "Transmission")] {
                         if has && !*flag {
                             *flag = true;
                             on.push(label);
@@ -8094,6 +8105,7 @@ impl UmberApp {
             sheen: None,
             subsurface: None,
             aniso: None,
+            transmission: None,
             hardness: 0.98,
             fill_opacity: 1.0,
             texture: None,
@@ -8466,6 +8478,7 @@ impl UmberApp {
                 let layers = self.compositor.transfer_by_lookup(device, queue, src, l);
                 let mut set = self.compositor.set_with(device, material.name.clone(), layers, src.selected, l.size);
                 set.baked_ao = src.baked_ao;
+                set.glass = src.glass;
                 if let Some(n) = self.export_sizes.get(&src.name).copied() {
                     self.export_sizes.entry(material.name.clone()).or_insert(n);
                 }
@@ -9720,6 +9733,15 @@ impl UmberApp {
                                 .on_hover_text("Highlights stretched across a grain that runs the way you stroke: brushed metal, hair, satin. Needs some roughness to show.")
                                 .on_disabled_hover_text("Turn on Anisotropy under Effects in the brush bar to paint it");
                         });
+                        ui.add_enabled_ui(b.paint_transmission, |ui| {
+                            labelled_slider(ui, "Transmission", &mut b.transmission, bd.transmission, 0.0..=1.0, w, |v| match v {
+                                v if v < 0.05 => "0.00 opaque".to_owned(),
+                                v if v > 0.95 => format!("{v:.2} clear"),
+                                v => format!("{v:.2}"),
+                            })
+                            .on_hover_text("How much light gets through: glass, water, ice and frosted plastic. The colour you paint is the tint, and Rough makes it frosted or murky.")
+                            .on_disabled_hover_text("Turn on Transmission under Effects in the brush bar to paint it");
+                        });
                     }
                 });
             });
@@ -10611,13 +10633,14 @@ impl UmberApp {
             (b.paint_sheen, "Sheen"),
             (b.paint_subsurface, "Subsurface"),
             (b.paint_aniso, "Anisotropy"),
+            (b.paint_transmission, "Transmission"),
         ]
             .into_iter()
             .filter_map(|(o, n)| o.then_some(n))
             .collect();
         let label = if on.is_empty() { "Effects".to_owned() } else { format!("Effects: {}", on.join(", ")) };
         let mut lit = !on.is_empty();
-        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen, subsurface and anisotropy: what else the brush paints");
+        let r = widgets::chip(ui, &label, &mut lit).on_hover_text("Glow, alpha, clear coat, sheen, subsurface, anisotropy and transmission: what else the brush paints");
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(300.0);
             for (cmd, label) in [
@@ -10627,6 +10650,7 @@ impl UmberApp {
                 (Cmd::PaintSheen, "Sheen: the soft rim of cloth"),
                 (Cmd::PaintSubsurface, "Subsurface: light passing into skin, wax, leaves"),
                 (Cmd::PaintAniso, "Anisotropy: brushed metal, hair, satin"),
+                (Cmd::PaintTransmission, "Transmission: glass, water, frosted plastic"),
             ] {
                 let b = &mut self.brush;
                 let flag = match cmd {
@@ -10635,12 +10659,63 @@ impl UmberApp {
                     Cmd::PaintCoat => &mut b.paint_coat,
                     Cmd::PaintSheen => &mut b.paint_sheen,
                     Cmd::PaintSubsurface => &mut b.paint_subsurface,
+                    Cmd::PaintTransmission => &mut b.paint_transmission,
                     _ => &mut b.paint_aniso,
                 };
                 ui.checkbox(flag, label).on_hover_text(commands::get(cmd).about);
             }
+            if self.brush.paint_transmission {
+                self.glass_controls(ui);
+            }
             ui.label(egui::RichText::new("How much of each: Brush paints, beside the colour").color(pal().text_3).size(12.0));
         });
+    }
+
+    /// What the Effects chip shows once Transmission is on: a few starting points, and how the
+    /// material bends light and how thick it is (the colour painted is the tint, and Rough
+    /// makes it frosted or murky).
+    fn glass_controls(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        widgets::caps_label(ui, "See-through starting points");
+        // Tint, roughness, transmission, IOR and depth for each: the brush takes the first three.
+        const STARTS: [(&str, [u8; 3], f32, f32, f32, f32); 6] = [
+            ("Clear glass", [236, 246, 242], 0.03, 1.0, 1.5, 0.05),
+            ("Water", [200, 228, 240], 0.02, 1.0, 1.33, 0.3),
+            ("Frosted plastic", [240, 244, 246], 0.55, 0.9, 1.5, 0.03),
+            ("Green bottle", [70, 140, 90], 0.04, 1.0, 1.5, 0.05),
+            ("Tea", [196, 112, 44], 0.05, 0.9, 1.33, 0.25),
+            ("Milk", [246, 243, 234], 0.6, 0.55, 1.33, 0.15),
+        ];
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (n, start) in STARTS.iter().enumerate() {
+                if ui.small_button(start.0).on_hover_text("Set the brush colour, roughness and transmission, and this material's bend and depth").clicked() {
+                    chosen = Some(n);
+                }
+            }
+        });
+        if let Some(n) = chosen {
+            let (_, c, rough, trans, ior, depth) = STARTS[n];
+            self.primary = Color32::from_rgb(c[0], c[1], c[2]);
+            let b = &mut self.brush;
+            (b.paint_colour, b.paint_rough, b.rough, b.paint_transmission, b.transmission) = (true, true, rough, true, trans);
+            if let Some(set) = self.sets.get_mut(self.active_set) {
+                set.glass = texset::Glass { ior, depth };
+            }
+        }
+        if let Some(set) = self.sets.get_mut(self.active_set) {
+            ui.horizontal(|ui| {
+                ui.add_sized([70.0, 18.0], egui::Label::new("Bend (IOR)"));
+                ui.add(egui::Slider::new(&mut set.glass.ior, texset::Glass::IOR_RANGE).fixed_decimals(2).show_value(true))
+                    .on_hover_text("How much light bends going in: water 1.33, glass 1.5, diamond 2.4. This material's, not the brush's.");
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([70.0, 18.0], egui::Label::new("Depth"));
+                ui.add(egui::Slider::new(&mut set.glass.depth, texset::Glass::DEPTH_RANGE).fixed_decimals(2).show_value(true))
+                    .on_hover_text("How thick it is, against the model's size: 0 is a thin pane that bends nothing, more bends and tints more. This material's, not the brush's.");
+            });
+        }
+        ui.label(egui::RichText::new("The colour you paint is the tint: green for bottle glass, amber for tea").color(pal().text_3).size(12.0));
     }
 
     /// Pressure curve settings, opened from the curve thumbnail in the brush bar.

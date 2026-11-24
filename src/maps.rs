@@ -62,6 +62,7 @@ impl Preset {
                 MapSpec { name: "clearcoat", channels: &[Coat], srgb: false },
                 MapSpec { name: "sheen", channels: &[Sheen], srgb: false },
                 MapSpec { name: "subsurface", channels: &[Subsurface], srgb: false },
+                MapSpec { name: "transmission", channels: &[Transmission], srgb: false },
                 // Godot's anisotropy flowmap: the direction in red and green, how much in alpha.
                 MapSpec { name: "anisotropy", channels: &[FlowX, FlowY, Zero, Aniso], srgb: false },
             ],
@@ -87,6 +88,7 @@ impl Preset {
                 MapSpec { name: "Height", channels: &[Height], srgb: false },
                 MapSpec { name: "Emissive", channels: GLOW, srgb: true },
                 MapSpec { name: "ClearCoat", channels: &[Coat], srgb: false },
+                MapSpec { name: "Transmission", channels: &[Transmission], srgb: false },
             ],
             Preset::Separate => &[
                 MapSpec { name: "BaseColor", channels: &[R, G, B], srgb: true },
@@ -100,6 +102,7 @@ impl Preset {
                 MapSpec { name: "ClearCoat", channels: &[Coat], srgb: false },
                 MapSpec { name: "Sheen", channels: &[Sheen], srgb: false },
                 MapSpec { name: "Subsurface", channels: &[Subsurface], srgb: false },
+                MapSpec { name: "Transmission", channels: &[Transmission], srgb: false },
                 // glTF's layout: the direction in red and green, how much in blue.
                 MapSpec { name: "Anisotropy", channels: &[FlowX, FlowY, Aniso], srgb: false },
             ],
@@ -158,6 +161,8 @@ pub enum Ch {
     Alpha,
     /// How much clear coat.
     Coat,
+    /// How much light passes through: glass, water, frosted plastic.
+    Transmission,
     Sheen,
     Subsurface,
     /// Anisotropy: how much; then the way its highlights stretch (across the grain) in tangent
@@ -192,7 +197,7 @@ pub struct Raw {
     mat: Vec<u8>,
     /// RGBA8 OpenGL normal.
     normal: Vec<u8>,
-    /// RGBA8, alpha in red.
+    /// RGBA8, alpha in red, clear coat in green, transmission in blue.
     extra: Vec<u8>,
     /// RGBA8, sheen in red, subsurface in green.
     effects: Vec<u8>,
@@ -244,6 +249,7 @@ impl Raw {
             Ch::Zero => 0.0,
             Ch::Alpha => byte(&self.extra, 0),
             Ch::Coat => byte(&self.extra, 1),
+            Ch::Transmission => byte(&self.extra, 2),
             Ch::Sheen => byte(&self.effects, 0),
             Ch::Subsurface => byte(&self.effects, 1),
             Ch::Aniso | Ch::FlowX | Ch::FlowY => {
@@ -391,7 +397,7 @@ mod tests {
         // UDIM tiles: the number where {udim} is, off the material's name.
         let plan = Plan::new(Path::new("/x"), "{model}_{material}_{map}.{udim}", "hero.fbx", &["Body 1001", "Body 1002"], Preset::Godot, Format::Png);
         assert_eq!(plan.files[0].2, "hero_albedo.1001.png");
-        assert_eq!(plan.files[9].2, "hero_albedo.1002.png");
+        assert_eq!(plan.files[10].2, "hero_albedo.1002.png");
         assert_eq!(file_name("{material}/{map}", "", "", "N"), "N", "no folders sneak in");
     }
 
@@ -399,9 +405,9 @@ mod tests {
     fn several_materials_get_their_own_files() {
         let plan = Plan::new(Path::new("/tmp/x"), DEFAULT_TEMPLATE, "crate.glb", &["wood", "iron"], Preset::Unreal, Format::Tga);
         let names: Vec<&str> = plan.files.iter().map(|(_, _, f)| f.as_str()).collect();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 14);
         assert_eq!(names[0], "crate_wood_BaseColor.tga");
-        assert_eq!(names[7], "crate_iron_ORM.tga");
+        assert_eq!(names[8], "crate_iron_ORM.tga");
         // A template without {material} still gives every file its own name.
         let plan = Plan::new(Path::new("/tmp/x"), "{map}", "crate.glb", &["wood", "iron"], Preset::Godot, Format::Png);
         let unique: std::collections::HashSet<_> = plan.files.iter().map(|(_, _, f)| f.clone()).collect();
@@ -417,6 +423,10 @@ mod tests {
         assert!((raw.get(Ch::Smooth, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::Ao, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::NyFlipped, 0) - (1.0 - 200.0 / 255.0)).abs() < 1e-3);
+        // Transmission rides in the extra map's blue.
+        let see_through = Raw { extra: vec![255, 0, 128, 255], ..Raw { size: 1, color: vec![0; 4], mat: vec![0; 8], normal: vec![0; 4], extra: vec![], effects: vec![0; 4], aniso: vec![0; 4] } };
+        assert!((see_through.get(Ch::Transmission, 0) - 128.0 / 255.0).abs() < 1e-3);
+        assert!(Preset::Godot.maps().iter().any(|m| m.channels == [Ch::Transmission]), "Godot gets a transmission map");
         let hdrp = Preset::UnityHdrp.maps()[1];
         assert_eq!(hdrp.channels, &[Ch::Metal, Ch::Ao, Ch::Zero, Ch::Smooth]);
     }
