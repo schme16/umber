@@ -3196,6 +3196,40 @@ pub(crate) mod tests {
         assert!(column(1024 + 8).iter().all(|&r| r == 0), "the black island keeps its black");
     }
 
+    /// The practice barrel's rims are thin islands of their own: a strong warp over a blue body
+    /// mustn't put any blue on them.
+    #[test]
+    fn warp_keeps_the_barrel_body_off_its_rims() {
+        use wgpu::util::DeviceExt;
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let m = mesh::load(std::path::Path::new("assets/practice/barrel.glb")).unwrap();
+        let n = 2048u32;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        let init = |contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });
+        let vb = init(bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX);
+        let ids = init(bytemuck::cast_slice(&m.uv_island_of_vertices()), wgpu::BufferUsages::VERTEX);
+        let ib = init(bytemuck::cast_slice(&m.indices), wgpu::BufferUsages::INDEX);
+        comp.set_islands(&device, &queue, &mut set, &vb, &ids, &ib, &[0..m.indices.len() as u32]);
+        // Blue on the body's three strips, white on everything else.
+        let paint = Layer::paint(&device, "blue body", n);
+        let px: Vec<u8> = (0..n * n).flat_map(|i| if (i % n) < n * 430 / 1000 { [0, 0, 255, 255] } else { [255, 255, 255, 255] }).collect();
+        write_full(&queue, &paint.pixels.as_ref().unwrap().color, &px, 4);
+        let mut warp = Filter::new(FilterKind::Warp);
+        (warp.amount, warp.scale) = (84.0, 13.0);
+        set.layers = vec![paint, Layer::filter(warp)];
+        comp.update(&device, &queue, &mut set);
+        let (w, out) = read_level(&device, &queue, set.output_textures()[0], 0, 4);
+        let mut bad = 0;
+        for y in 0..w {
+            for x in w * 440 / 1000..w * 620 / 1000 {
+                let t = &out[((y * w + x) * 4) as usize..][..4];
+                if t[2] > 200 && t[0] < 100 { bad += 1; }
+            }
+        }
+        assert_eq!(bad, 0, "blue texels on the rims");
+    }
+
     /// How long a composite takes with each filter on top of a few layers, at 2K and 4K.
     #[test]
     #[ignore = "timing; run by hand"]
