@@ -193,6 +193,23 @@ impl Mesh {
         self.indices.chunks_exact(3).map(|idx| find(&mut parent, corner[idx[0] as usize])).collect()
     }
 
+    /// An island number for every vertex, counted from 1 (corners with the same position and
+    /// UV are one island however they're split). The numbers wrap past 65535, as the 16-bit
+    /// island map that filters read keeps them.
+    pub fn uv_island_of_vertices(&self) -> Vec<u32> {
+        let tri = self.uv_islands();
+        let mut number = std::collections::HashMap::new();
+        let mut of = vec![0u32; self.vertices.len()];
+        for (t, idx) in self.indices.chunks_exact(3).enumerate() {
+            let next = number.len() as u32;
+            let n = *number.entry(tri[t]).or_insert(next);
+            for &k in idx {
+                of[k as usize] = n % 65535 + 1;
+            }
+        }
+        of
+    }
+
     /// A face number for every triangle, the way a person would see faces: neighbouring
     /// triangles (sharing an edge in space, whatever their UVs) are one face when they bend
     /// less than `edge_degrees` from each other. A shallow curve stays one face; a box corner

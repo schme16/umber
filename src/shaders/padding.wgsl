@@ -2,25 +2,33 @@
 // cover with its own coordinates (packed x | y << 16); everything else starts empty. A jump
 // flood then gives every texel the coordinates of the nearest covered one, which the
 // compositor's resolve reads from instead, so filtering and mips never pull in the colour
-// from outside an island.
+// from outside an island. The same pass writes which island covers each texel (0 where none
+// does), so filters that read round a texel keep to its own island.
 
 const NO_SEED: u32 = 0xffffffffu;
 
 struct IslandOut {
     @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) island: u32,
 };
 
 @vertex
-fn vs_islands(@location(0) uv: vec2<f32>) -> IslandOut {
+fn vs_islands(@location(0) uv: vec2<f32>, @location(1) island: u32) -> IslandOut {
     var o: IslandOut;
     o.clip = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.island = island;
     return o;
 }
 
+struct Seeds {
+    @location(0) seed: u32,
+    @location(1) island: u32,
+};
+
 @fragment
-fn fs_islands(i: IslandOut) -> @location(0) u32 {
+fn fs_islands(i: IslandOut) -> Seeds {
     let t = vec2<u32>(floor(i.clip.xy));
-    return t.x | (t.y << 16u);
+    return Seeds(t.x | (t.y << 16u), i.island);
 }
 
 struct Step {

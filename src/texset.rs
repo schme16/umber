@@ -77,6 +77,8 @@ pub fn raise_limits(adapter: &wgpu::Adapter, limits: &mut wgpu::Limits) {
 }
 /// Layer masks and selections: one channel, grey.
 pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Which UV island covers a texel (0: none), read by filters so they keep to it.
+const ISLAND_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Uint;
 /// "No island texel near here" in the padding map.
 const NO_SEED: u32 = u32::MAX;
 /// A full 0 to 1 height step across one texel, scaled so a ramp over ~1 % of a 2048 map
@@ -812,6 +814,8 @@ pub struct TextureSet {
     padding_texture: Option<wgpu::Texture>,
     /// The padding map read back, for padding selections the same way.
     padding_cpu: std::cell::OnceCell<Option<std::rc::Rc<Vec<u32>>>>,
+    /// Which UV island covers each texel (0 where none does), made with the padding map.
+    islands: Option<wgpu::TextureView>,
 }
 
 struct Outputs {
@@ -1226,6 +1230,7 @@ pub struct Compositor {
     empty_color: wgpu::TextureView,
     empty_mat: wgpu::TextureView,
     no_padding: wgpu::TextureView,
+    no_islands: wgpu::TextureView,
     no_ao: wgpu::TextureView,
     no_normal: wgpu::TextureView,
     no_height: wgpu::TextureView,
@@ -1279,6 +1284,7 @@ impl Compositor {
         let empty_color = tiny("empty colour", COLOR_FORMAT, &[0; 4]);
         let empty_mat = tiny("empty mat", MAT_FORMAT, &[0; 8]);
         let no_padding = tiny("no padding", wgpu::TextureFormat::R32Uint, &NO_SEED.to_le_bytes());
+        let no_islands = tiny("no islands", ISLAND_FORMAT, &[0, 0]);
         let no_ao = tiny("no baked occlusion", MASK_FORMAT, &[255]);
         let no_normal = tiny("no baked normal", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let no_height = tiny("no baked height", MASK_FORMAT, &[128]);
@@ -1300,25 +1306,32 @@ impl Compositor {
                 module: &padding,
                 entry_point: Some("vs_islands"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<mesh::Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x2,
-                        offset: std::mem::offset_of!(mesh::Vertex, uv) as u64,
-                        shader_location: 0,
-                    }],
-                })],
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<mesh::Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: std::mem::offset_of!(mesh::Vertex, uv) as u64,
+                            shader_location: 0,
+                        }],
+                    }),
+                    // Each vertex's island number (see [`mesh::Mesh::uv_island_of_vertices`]).
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 4,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 0, shader_location: 1 }],
+                    }),
+                ],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &padding,
                 entry_point: Some("fs_islands"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R32Uint,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Uint, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(wgpu::ColorTargetState { format: ISLAND_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                ],
             }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
             depth_stencil: None,
@@ -1420,6 +1433,7 @@ impl Compositor {
             empty_color,
             empty_mat,
             no_padding,
+            no_islands,
             no_ao,
             no_normal,
             no_height,
@@ -1483,6 +1497,7 @@ impl Compositor {
             padding: None,
             padding_texture: None,
             padding_cpu: Default::default(),
+            islands: None,
         }
     }
 
@@ -1569,13 +1584,16 @@ impl Compositor {
     /// Work out where the set's UV islands are, so the maps get padded past their edges and
     /// filtering never pulls in colour from outside an island (the seam lines you'd otherwise
     /// see). Draws the set's triangles in UV space, then a jump flood finds, for every texel,
-    /// the nearest texel inside an island.
+    /// the nearest texel inside an island. `island_ids` holds each vertex's island number
+    /// ([`mesh::Mesh::uv_island_of_vertices`]), drawn into the map filters keep to.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_islands(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         set: &mut TextureSet,
         vertices: &wgpu::Buffer,
+        island_ids: &wgpu::Buffer,
         indices: &wgpu::Buffer,
         ranges: &[std::ops::Range<u32>],
     ) {
@@ -1597,23 +1615,25 @@ impl Compositor {
         };
         let textures = [make("padding a"), make("padding b")];
         let ping = [textures[0].create_view(&Default::default()), textures[1].create_view(&Default::default())];
+        let island_map = layer_texture(device, "uv island numbers", ISLAND_FORMAT, size).create_view(&Default::default());
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("uv islands") });
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("uv islands"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &ping[0],
+            let clear = |view, r: f64| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: NO_SEED as f64, g: 0.0, b: 0.0, a: 0.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r, g: 0.0, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                })
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("uv islands"),
+                color_attachments: &[clear(&ping[0], NO_SEED as f64), clear(&island_map, 0.0)],
                 ..Default::default()
             });
             pass.set_pipeline(&self.islands);
             pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_vertex_buffer(1, island_ids.slice(..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             for r in ranges {
                 pass.draw_indexed(r.clone(), 0, 0..1);
@@ -1660,6 +1680,7 @@ impl Compositor {
         set.padding = Some(if cur == 0 { a } else { b });
         set.padding_texture = Some(if cur == 0 { ta } else { tb });
         set.padding_cpu = Default::default();
+        set.islands = Some(island_map);
         set.touch();
     }
 
@@ -2060,6 +2081,7 @@ impl Compositor {
         let scratch_cov = self.scratch_cov.get(&size).unwrap_or(&self.no_cov_read);
         let scratch_cov_out = self.scratch_cov.get(&size).unwrap_or(&self.no_cov_write);
         let padding = set.padding.as_ref().unwrap_or(&self.no_padding);
+        let islands = set.islands.as_ref().unwrap_or(&self.no_islands);
         let filter_across = self.filter_across.get_bind_group_layout(0);
         let filter_apply = self.filter_apply.get_bind_group_layout(0);
 
@@ -2133,6 +2155,7 @@ impl Compositor {
                             wgpu::BindGroupEntry { binding: 2, resource: view(src.1) },
                             wgpu::BindGroupEntry { binding: 3, resource: view(src_cov) },
                             wgpu::BindGroupEntry { binding: 15, resource: view(padding) },
+                            wgpu::BindGroupEntry { binding: 22, resource: view(islands) },
                             wgpu::BindGroupEntry { binding: 19, resource: view(&half[0]) },
                             wgpu::BindGroupEntry { binding: 20, resource: view(&half[1]) },
                             wgpu::BindGroupEntry { binding: 21, resource: view(scratch_cov_out) },
@@ -2166,6 +2189,7 @@ impl Compositor {
                         wgpu::BindGroupEntry { binding: 16, resource: view(half_c) },
                         wgpu::BindGroupEntry { binding: 17, resource: view(half_m) },
                         wgpu::BindGroupEntry { binding: 18, resource: view(scratch_cov) },
+                        wgpu::BindGroupEntry { binding: 22, resource: view(islands) },
                         wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                     ],
                 });
@@ -2797,7 +2821,7 @@ fn view(v: &wgpu::TextureView) -> wgpu::BindingResource<'_> {
 fn layer_texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, size: u32) -> wgpu::Texture {
     // One-channel masks are only drawn into and read, never stored to from a compute pass
     // (which 8-bit red can't be).
-    let storage = if format == MASK_FORMAT { wgpu::TextureUsages::empty() } else { wgpu::TextureUsages::STORAGE_BINDING };
+    let storage = if format == MASK_FORMAT || format == ISLAND_FORMAT { wgpu::TextureUsages::empty() } else { wgpu::TextureUsages::STORAGE_BINDING };
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
@@ -3139,6 +3163,39 @@ pub(crate) mod tests {
         assert!(changed > 50 && changed < 1900, "the edge wobbles: {changed} of 2048 texels along it went black");
     }
 
+    /// Two UV islands meeting down the middle of the set, the left half and the right.
+    fn two_islands(device: &wgpu::Device, queue: &wgpu::Queue, comp: &Compositor, set: &mut TextureSet) {
+        use wgpu::util::DeviceExt;
+        let v = |u: f32, w: f32| mesh::Vertex { pos: [u, w, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, w], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(0.0, 0.0), v(0.5, 0.0), v(0.5, 1.0), v(0.0, 1.0), v(0.5, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.5, 1.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let init = |contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });
+        let vb = init(bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX);
+        let ids = init(bytemuck::cast_slice(&[1u32, 1, 1, 1, 2, 2, 2, 2]), wgpu::BufferUsages::VERTEX);
+        let ib = init(bytemuck::cast_slice(&idx), wgpu::BufferUsages::INDEX);
+        comp.set_islands(device, queue, set, &vb, &ids, &ib, &[0..12]);
+    }
+
+    #[test]
+    fn filters_keep_to_their_own_island() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = edge_set(&device, &queue, &comp);
+        two_islands(&device, &queue, &comp, &mut set);
+        set.layers.push(Layer::filter(Filter::new(FilterKind::Blur)));
+        comp.update(&device, &queue, &mut set);
+        assert_eq!((red_at(&device, &queue, &set, 1023), red_at(&device, &queue, &set, 1024)), (255, 0), "a blur doesn't cross the seam");
+
+        set.layers.pop();
+        let mut warp = Filter::new(FilterKind::Warp);
+        warp.amount = 32.0;
+        set.layers.push(Layer::filter(warp));
+        comp.update(&device, &queue, &mut set);
+        let column = |x| (0..2048).map(|y| read_texel(&device, &queue, set.output_textures()[0], x, y, 4)[0]).collect::<Vec<u8>>();
+        assert!(column(1023 - 8).iter().all(|&r| r == 255), "the red island keeps its red");
+        assert!(column(1024 + 8).iter().all(|&r| r == 0), "the black island keeps its black");
+    }
+
     /// How long a composite takes with each filter on top of a few layers, at 2K and 4K.
     #[test]
     #[ignore = "timing; run by hand"]
@@ -3148,6 +3205,9 @@ pub(crate) mod tests {
         for n in [2048, 4096] {
             let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
             set.layers = vec![Layer::fill("a", fill(Color32::GRAY)), Layer::paint(&device, "b", n), Layer::paint(&device, "c", n)];
+            if std::env::var_os("UMBER_NO_ISLANDS").is_none() {
+                two_islands(&device, &queue, &comp, &mut set);
+            }
             let mut time = |set: &mut TextureSet, what: &str| {
                 let mut best = std::time::Duration::MAX;
                 for _ in 0..8 {

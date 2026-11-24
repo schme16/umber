@@ -2208,7 +2208,8 @@ mod tests {
         comp.update(&device, &queue, &mut set);
         let color = set.output_textures()[0].clone();
         assert_eq!(read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4), vec![0, 0, 255, 0], "unpadded first");
-        comp.set_islands(&device, &queue, &mut set, &vb, &ib, &[0..6]);
+        let ids = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[1u32; 6]), usage: wgpu::BufferUsages::VERTEX });
+        comp.set_islands(&device, &queue, &mut set, &vb, &ids, &ib, &[0..6]);
         comp.update(&device, &queue, &mut set);
         let px = read_texel(&device, &queue, &color, size() * 3 / 4, size() / 2, 4);
         assert_eq!(px, vec![10, 200, 30, 0], "outside the island takes the nearest island colour");

@@ -1797,9 +1797,18 @@ impl UmberApp {
         let Some(mesh) = &self.mesh else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.renderer.set_mesh(&self.rs, mesh, &self.sets);
+        // Which island each vertex is on, so filters keep to the island they're on.
+        let island_ids = egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &egui_wgpu::wgpu::util::BufferInitDescriptor {
+                label: Some("uv island numbers"),
+                contents: bytemuck::cast_slice(&mesh.uv_island_of_vertices()),
+                usage: egui_wgpu::wgpu::BufferUsages::VERTEX,
+            },
+        );
         for (i, set) in self.sets.iter_mut().enumerate() {
             if let Some(draw) = self.renderer.mesh_draw(i) {
-                self.compositor.set_islands(device, queue, set, draw.vertices, draw.indices, &draw.ranges);
+                self.compositor.set_islands(device, queue, set, draw.vertices, &island_ids, draw.indices, &draw.ranges);
             }
         }
         self.islands = None;

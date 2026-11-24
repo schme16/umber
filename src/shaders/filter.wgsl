@@ -5,7 +5,8 @@
 // Blur and sharpen blur in two passes: `blur_across` blurs along rows into the scratch
 // textures, then `apply` blurs those down the columns and lays the result on. Every sample
 // goes through the padding map, so a blur near an island's edge takes in the island's own
-// texels and not the empty space round it.
+// texels and not the empty space round it, and the island map, so it leaves out texels of
+// other islands that sit close by in the layout. A warp keeps to its island the same way.
 //
 // Inside a folder that blends as one, the stack keeps how much of each channel is covered;
 // blurs then weigh each texel by that, so paint spreads out instead of darkening at its edges.
@@ -55,6 +56,9 @@ struct FilterParams {
 @group(0) @binding(19) var half_color_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(20) var half_mat_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(21) var half_cov_out: texture_storage_2d<rgba16float, write>;
+// Which UV island covers each texel (0 where none does); a 1x1 stand-in before the mesh's
+// islands are worked out.
+@group(0) @binding(22) var islands: texture_2d<u32>;
 @group(0) @binding(40) var<storage, read> work_tiles: array<u32>;
 
 fn work_texel(g: vec3<u32>) -> vec2<u32> {
@@ -72,6 +76,14 @@ fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
         return cc;
     }
     return vec2<i32>(i32(v & 0xffffu), i32(v >> 16u));
+}
+
+// The island a (padded) texel belongs to; 0 when there's no island map.
+fn island(q: vec2<i32>, dims: vec2<i32>) -> u32 {
+    if (any(vec2<i32>(textureDimensions(islands)) != dims)) {
+        return 0u;
+    }
+    return textureLoad(islands, q, 0).r;
 }
 
 // A texel of the stack: colour, material, and how much of colour, rough, metal and height is
@@ -116,14 +128,20 @@ fn blur_across(@builtin(global_invocation_id) g: vec3<u32>) {
     let c = vec2<i32>(gid);
     let n = taps();
     let spacing = max(p.radius, 1.0) / f32(n);
+    let own = island(padded(c, dims), dims);
+    let keep = own != 0u;
     var col = vec4<f32>(0.0);
     var mat = vec3<f32>(0.0);
     var cov = vec4<f32>(0.0);
     var total = 0.0;
     for (var k = -n; k <= n; k++) {
         let off = round(f32(k) * spacing);
+        let q = padded(c + vec2<i32>(i32(off), 0), dims);
+        if (keep && k != 0 && textureLoad(islands, q, 0).r != own) {
+            continue;
+        }
         let w = weight(off);
-        let s = load_px(padded(c + vec2<i32>(i32(off), 0), dims));
+        let s = load_px(q);
         col += w * vec4<f32>(s.col * s.cov.x, s.cov.x);
         mat += w * s.mat * s.cov.yzw;
         cov += w * s.cov;
@@ -140,14 +158,19 @@ fn blur_across(@builtin(global_invocation_id) g: vec3<u32>) {
 fn blurred(c: vec2<i32>, dims: vec2<i32>) -> Px {
     let n = taps();
     let spacing = max(p.radius, 1.0) / f32(n);
+    let own = island(padded(c, dims), dims);
+    let keep = own != 0u;
     var col = vec4<f32>(0.0);
     var mat = vec3<f32>(0.0);
     var cov = vec4<f32>(0.0);
     var total = 0.0;
     for (var k = -n; k <= n; k++) {
         let off = round(f32(k) * spacing);
-        let w = weight(off);
         let q = padded(c + vec2<i32>(0, i32(off)), dims);
+        if (keep && k != 0 && textureLoad(islands, q, 0).r != own) {
+            continue;
+        }
+        let w = weight(off);
         col += w * textureLoad(half_color, q, 0);
         mat += w * textureLoad(half_mat, q, 0).xyz;
         if (p.group != 0u) {
@@ -236,19 +259,52 @@ fn warp_offset(c: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
     return vec2<f32>(fbm(uv, p.seed), fbm(uv, p.seed + 7919u)) * p.amount;
 }
 
-// The stack at a point between texels, blended from the four round it.
-fn bilinear(at: vec2<f32>, dims: vec2<i32>) -> Px {
+// How far along its push a warp can look and stay on texel `c`'s own island: all of it, or
+// the longest of a half, a quarter or an eighth that does, or none. So paint near a seam
+// smears along its own piece instead of fetching the colour of the piece next to it.
+fn keep_to_island(c: vec2<i32>, push: vec2<f32>, dims: vec2<i32>) -> vec2<f32> {
+    let own = island(padded(c, dims), dims);
+    let start = vec2<f32>(c) + vec2<f32>(0.5);
+    var t = 1.0;
+    for (var k = 0; k < 4; k++) {
+        if (island(padded(vec2<i32>(floor(start + push * t)), dims), dims) == own) {
+            return push * t;
+        }
+        t *= 0.5;
+    }
+    return vec2<f32>(0.0);
+}
+
+// The stack at a point between texels, blended from the four round it that are on island
+// `own` (all four, with no island map).
+fn bilinear(at: vec2<f32>, dims: vec2<i32>, own: u32) -> Px {
     let x = at - vec2<f32>(0.5);
     let i = vec2<i32>(floor(x));
     let f = fract(x);
-    let a = load_px(padded(i, dims));
-    let b = load_px(padded(i + vec2<i32>(1, 0), dims));
-    let c = load_px(padded(i + vec2<i32>(0, 1), dims));
-    let d = load_px(padded(i + vec2<i32>(1, 1), dims));
     var s: Px;
-    s.col = mix(mix(a.col, b.col, f.x), mix(c.col, d.col, f.x), f.y);
-    s.mat = mix(mix(a.mat, b.mat, f.x), mix(c.mat, d.mat, f.x), f.y);
-    s.cov = mix(mix(a.cov, b.cov, f.x), mix(c.cov, d.cov, f.x), f.y);
+    s.col = vec3<f32>(0.0);
+    s.mat = vec3<f32>(0.0);
+    s.cov = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1u);
+        let q = padded(i + o, dims);
+        if (island(q, dims) != own) {
+            continue;
+        }
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let t = load_px(q);
+        s.col += w * t.col;
+        s.mat += w * t.mat;
+        s.cov += w * t.cov;
+        total += w;
+    }
+    if (total <= 0.0) {
+        return load_px(padded(vec2<i32>(floor(at)), dims));
+    }
+    s.col /= total;
+    s.mat /= total;
+    s.cov /= total;
     return s;
 }
 
@@ -285,8 +341,8 @@ fn apply(@builtin(global_invocation_id) g: vec3<u32>) {
             f.col = hue_saturation(o.col);
         }
         default: {
-            let at = vec2<f32>(c) + vec2<f32>(0.5) + warp_offset(c, dims);
-            f = bilinear(at, dims);
+            let at = vec2<f32>(c) + vec2<f32>(0.5) + keep_to_island(c, warp_offset(c, dims), dims);
+            f = bilinear(at, dims, island(padded(c, dims), dims));
             look = padded(vec2<i32>(floor(at)), dims);
         }
     }
