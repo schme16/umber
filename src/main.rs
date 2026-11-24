@@ -30,6 +30,8 @@ mod mesh;
 mod pen;
 mod practice;
 mod project;
+mod psd;
+mod psd_stack;
 mod renderer;
 mod selection;
 mod smart;

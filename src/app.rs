@@ -1,6 +1,7 @@
 //! Application state and the Graphite shell: top bar, full-bleed viewport, floating panels.
 
 mod bench;
+mod psd_job;
 pub use bench::STARTED;
 
 use std::path::{Path, PathBuf};
@@ -1242,6 +1243,8 @@ pub struct UmberApp {
     /// And the model as an .fbx, for Unity, Unreal and Godot's FBX import.
     maps_with_fbx: bool,
     maps_job: Option<MapsJob>,
+    /// A Photoshop file being written or read.
+    psd_job: Option<psd_job::PsdJob>,
     export_job: Option<ExportJob>,
     /// What the last export wrote, and when.
     last_export: Option<(String, f64)>,
@@ -1543,6 +1546,7 @@ impl UmberApp {
             maps_with_model: true,
             maps_with_fbx: true,
             maps_job: None,
+            psd_job: None,
             export_job: None,
             last_export: None,
             project_path: None,
@@ -3292,6 +3296,8 @@ impl UmberApp {
             Cmd::Export if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::Export if self.export_job.is_some() => Some("Already exporting".into()),
             Cmd::ExportMaps if model.is_none() => no_model(),
+            Cmd::ExportPsd(_) => self.psd_unavailable(false),
+            Cmd::ImportPsd(_) => self.psd_unavailable(true),
             Cmd::Bake | Cmd::MarkSeams if model.is_none() => no_model(),
             Cmd::UpdateModel if model.is_none() => Some("Open the model or project to update first".into()),
             Cmd::UpdateModel if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: the paint is found again through its UVs".into()),
@@ -3474,6 +3480,8 @@ impl UmberApp {
             }
             Cmd::Export => self.export_to_godot(),
             Cmd::ExportMaps => self.export_maps(),
+            Cmd::ExportPsd(map) => self.export_psd(map),
+            Cmd::ImportPsd(map) => self.import_psd(map),
             Cmd::Bake => self.bake_maps(),
             Cmd::BakeHighPoly => self.choose_high_poly(),
             Cmd::ExportGraphShader => self.export_graph_shader(),
@@ -13629,6 +13637,7 @@ impl eframe::App for UmberApp {
         self.poll_material_maker();
         self.poll_export(&ctx);
         self.poll_maps(&ctx);
+        self.poll_psd(&ctx);
         self.poll_saves(&ctx);
         self.poll_opening();
         self.poll_remodeling();

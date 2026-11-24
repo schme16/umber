@@ -47,6 +47,7 @@ Linux only for now. You need a Vulkan driver.
 | Bake mesh maps | **Bake** under Mesh maps in the UV workspace: occlusion (darkens creases in the material), curvature, thickness and normals; a layer's mask can come **From…** its Edges, Crevices or Thin parts | |
 | Materials | The colour circles, Texture: steel, rust, wood, leather and ten more paint colour, height, roughness and metal at once; **Fill a new layer** (or **New material layer**) covers the model, or just the selection | |
 | Images as layers | Drop images on the window, or **Add images as layers…**: each is laid along the UVs; a texture set comes in as one with all its maps | |
+| Layers in Photoshop | **Export layers as PSD: Colour…** (or Roughness, Metal, Height) writes the selected material's layers as a .psd for Photoshop, Krita, GIMP or Affinity: names, blend modes, opacity, masks and folders carry over, filter layers are left out. **Import layers from PSD…** brings a file's layers in on top of the stack, groups as folders | |
 | Adjust a layer's colour | **Adjust colour** under a layer's opacity: hue, saturation, brightness, contrast | |
 | Export to Godot | **Export to Godot** (asks for a folder the first time) | Ctrl+E |
 

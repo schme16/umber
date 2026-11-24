@@ -3577,6 +3577,7 @@ dependencies = [
  "eframe",
  "egui",
  "env_logger",
+ "flate2",
  "glam",
  "gltf",
  "half",
