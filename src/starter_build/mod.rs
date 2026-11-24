@@ -38,6 +38,17 @@ fn write_starter_files() {
     }
 }
 
+/// A starter exports to Godot as one baked colour picture and one surface picture.
+#[test]
+fn a_starter_exports_to_godot_baked() {
+    let dir = std::env::temp_dir().join(format!("umber-starter-shader-{}", std::process::id()));
+    let files = build(Material::Rust).write_godot_shader(&dir, "Rust").unwrap();
+    assert_eq!(files.len(), 4);
+    let shader = std::fs::read_to_string(dir.join("rust.gdshader")).unwrap();
+    assert!(shader.contains("ALBEDO = texture(colour_tex, uv).rgb;"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn shipped_starters_are_what_the_builder_writes() {
     for m in Material::ALL {
