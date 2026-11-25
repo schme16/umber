@@ -41,6 +41,11 @@ mod fabric;
 mod flesh;
 mod food;
 mod glass;
+mod ground;
+mod liquids;
+mod mesh;
+mod other;
+mod plastic;
 mod wood;
 mod plants;
 mod clay;
@@ -48,7 +53,24 @@ mod paper;
 mod brick;
 mod skin;
 
-const FAMILIES: &[fn() -> Vec<Entry>] = &[glass::entries, wood::entries, plants::entries, clay::entries, paper::entries, brick::entries, skin::entries, flesh::entries, food::entries, animal::entries, fabric::entries];
+const FAMILIES: &[fn() -> Vec<Entry>] = &[
+    glass::entries,
+    liquids::entries,
+    plastic::entries,
+    wood::entries,
+    plants::entries,
+    clay::entries,
+    paper::entries,
+    brick::entries,
+    ground::entries,
+    mesh::entries,
+    skin::entries,
+    flesh::entries,
+    food::entries,
+    animal::entries,
+    fabric::entries,
+    other::entries,
+];
 
 /// A seed from a name, so each material's weathering and finish fall differently.
 fn seed(slug: &str, salt: u32) -> u32 {
