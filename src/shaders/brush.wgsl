@@ -572,6 +572,53 @@ fn stroke_value(i: UvOut, m: f32, fp: f32) -> f32 {
     return select(-1.0, r.x, r.y > 0.5);
 }
 
+/// Whether a dab, or one of its mirror images, lands near this texel on screen: a cheap test
+/// that lets the texels nowhere near the brush stop before sampling the brush texture and the
+/// grain (most of the layer, most frames). It errs wide by a few footprints, so a texel the
+/// brush does reach keeps its neighbours alive for the derivatives taken after. Takes
+/// derivatives, so it runs before anything branches.
+fn near_dabs(i: UvOut) -> bool {
+    let mode = u32(s.viewport.w);
+    if (mode == MODE_FILL || mode == MODE_CLEAR) {
+        return true;
+    }
+    let p = screen_px(placed(i));
+    var hit = near_px(p, max(length(dpdx(p)), length(dpdy(p))));
+    let axes = u32(s.mirror.w + 0.5);
+    if (axes > 0u && !flat() && !standing_in()) {
+        for (var k = 1u; k < 8u; k++) {
+            if ((k & axes) != k) {
+                continue;
+            }
+            var w = i.world;
+            for (var a = 0u; a < 3u; a++) {
+                if ((k & (1u << a)) != 0u) {
+                    w[a] = 2.0 * s.mirror[a] - w[a];
+                }
+            }
+            let q = screen_px(w);
+            let f = max(length(dpdx(q)), length(dpdy(q)));
+            hit = near_px(q, f) || hit;
+        }
+    }
+    return hit;
+}
+
+/// Whether some dab's reach (a stamp's corners, a tilted dab's long axis), widened by a few
+/// footprints `fp`, takes in screen point `px`.
+fn near_px(px: vec2<f32>, fp: f32) -> bool {
+    let count = u32(s.viewport.z);
+    for (var k = 0u; k < count; k++) {
+        let dab = dabs[k];
+        let far = max(dab.params.x, 0.5) * 1.5 * max(dab.params.y, 1.0) + 3.0 * fp + 2.0;
+        let rel = px - dab.center_axis.xy;
+        if (dot(rel, rel) < far * far) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn mark_tile(texel: vec2<i32>) {
     let n = u32(s.copy.x);
     let t = vec2<u32>(texel) / TILE;
@@ -610,6 +657,9 @@ fn fs_layer3(i: UvOut) -> LayerOut3 {
 }
 
 fn layer_out(i: UvOut) -> LayerOut {
+    if (!near_dabs(i)) {
+        discard;
+    }
     let k = ink(i);
     let fp = footprint(i);
     let g = grain(i);
@@ -712,6 +762,9 @@ fn layer_out(i: UvOut) -> LayerOut {
 /// Layer masks: greyscale in red, painted towards the brush's grey value.
 @fragment
 fn fs_mask(i: UvOut) -> @location(0) vec4<f32> {
+    if (!near_dabs(i)) {
+        discard;
+    }
     let k = ink(i);
     let fp = footprint(i);
     let g = grain(i);
