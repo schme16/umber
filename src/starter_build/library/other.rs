@@ -32,7 +32,7 @@ fn faceted(g: &mut G, n: i32, seed: u32, dark: [f32; 3], light: [f32; 3], pass: 
     let m = g.k(0.0);
     let t = g.sum(pass, &[(facet, -0.25), (lines, 0.1), (spark, 0.1)]);
     let ages = Weathering { dull: 0.3, grime: 0.4, film: Some(look([0.7, 0.7, 0.68], 0.6, 0.0)), reach: 0.4, patches: 6, scuff: Some(look([0.8, 0.8, 0.8], 0.4, 0.0)), polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn ruby(g: &mut G) -> Made {
@@ -74,7 +74,7 @@ fn emerald(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.6, &[(shade, -0.2), (inc, -0.2)]);
     let ages = Weathering { dull: 0.3, grime: 0.4, film: Some(look([0.6, 0.65, 0.6], 0.6, 0.0)), reach: 0.4, patches: 6, scuff: Some(look([0.75, 0.8, 0.75], 0.4, 0.0)), polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn amethyst(g: &mut G) -> Made {
@@ -112,7 +112,7 @@ fn pearl(g: &mut G) -> Made {
     let r = g.sum(0.12, &[(rings, 0.08)]);
     let m = g.k(0.25);
     let ages = Weathering { dull: 0.4, fade: 0.1, grime: 0.5, film: Some(look([0.78, 0.7, 0.55], 0.6, 0.0)), reach: 0.5, patches: 5, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn mother_of_pearl(g: &mut G) -> Made {
@@ -140,7 +140,7 @@ fn mother_of_pearl(g: &mut G) -> Made {
     let r = g.sum(0.2, &[(layers, 0.08), (tab, 0.05)]);
     let m = g.k(0.15);
     let ages = Weathering { dull: 0.4, grime: 0.5, film: Some(look([0.75, 0.7, 0.6], 0.6, 0.0)), reach: 0.5, patches: 5, scuff: Some(look([0.88, 0.86, 0.82], 0.4, 0.0)), polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Wax of a colour: soft lumps and the run of melting, `pass` of the light through it.
@@ -158,7 +158,7 @@ fn wax(g: &mut G, dark: [f32; 3], light: [f32; 3], pass: f32, rough: f32, seed: 
     let m = g.k(0.0);
     let t = g.sum(pass, &[(body, -0.2), (fine, -0.05)]);
     let ages = Weathering { tone: [1.0, 0.97, 0.88], dull: 0.3, fade: 0.1, grime: 0.6, film: Some(look([0.75, 0.68, 0.45], 0.6, 0.0)), reach: 0.5, patches: 5, scuff: Some(look([0.95, 0.93, 0.85], 0.5, 0.0)), polish: 0.0, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn candle_wax(g: &mut G) -> Made {
@@ -196,7 +196,7 @@ fn enamel(g: &mut G) -> Made {
     let m = g.k(0.0);
     let iron = look([0.17, 0.16, 0.16], 0.55, 0.9);
     let ages = Weathering { tone: [0.97, 0.97, 0.97], dull: 0.2, fade: 0.1, film: Some(look([0.5, 0.45, 0.4], 0.8, 0.0)), reach: 0.3, patches: 5, grime: 0.45, under: Some(iron), under_rusts: true, scuff: None, polish: 0.1, chips: 16, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

@@ -347,7 +347,17 @@ impl Node {
 
     pub fn inputs(&self) -> &'static [(&'static str, Kind)] {
         match self {
-            Node::Output => &[("Colour", Kind::Colour), ("Roughness", Kind::Value), ("Metal", Kind::Value), ("Height", Kind::Value), ("Transmission", Kind::Value)],
+            Node::Output => &[
+                ("Colour", Kind::Colour),
+                ("Roughness", Kind::Value),
+                ("Metal", Kind::Value),
+                ("Height", Kind::Value),
+                ("Transmission", Kind::Value),
+                ("Glow", Kind::Value),
+                ("Sheen", Kind::Value),
+                ("Subsurface", Kind::Value),
+                ("Cut-out", Kind::Value),
+            ],
             Node::Mix => &[("A", Kind::Colour), ("B", Kind::Colour), ("Factor", Kind::Value)],
             Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Edges { .. } => &[("In", Kind::Value)],
             Node::SlopeBlur { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
@@ -419,6 +429,9 @@ impl Node {
             (Node::Output, 2) => Val::V(0.0),
             (Node::Output, 3) => Val::V(0.5),
             (Node::Output, 4) => Val::V(0.0),
+            (Node::Output, 5..=7) => Val::V(0.0),
+            // Cut-out is how solid it is: nothing plugged in keeps all of it.
+            (Node::Output, 8) => Val::V(1.0),
             (Node::Mix, 0) => Val::C([0.0; 3]),
             (Node::Mix, 1) => Val::C([1.0; 3]),
             (Node::Blend(_), 2) => Val::V(1.0),
@@ -635,23 +648,30 @@ impl Graph {
         }
         let sh = Shared { sources: &sources, softs: &softs, size: size as usize };
         let out = self.output();
-        let mut texels = vec![[0u8; 8]; (size * size) as usize];
+        let mut texels = vec![[0u8; 12]; (size * size) as usize];
         self.par_texels(&mut texels, size, &sh, |cx, p, t| {
             let input = |i: usize| out.map_or(Node::Output.default_input(i), |o| self.input(o, i, p, cx, 0));
             let c = input(0).colour();
             let (r, m, h, tr) = (input(1).value(), input(2).value(), input(3).value(), input(4).value());
+            let (glow, sheen, sss, cut) = (input(5).value(), input(6).value(), input(7).value(), input(8).value());
             // The surface's alpha is how solid it is, so nothing plugged in leaves it opaque as
-            // it always was.
-            *t = [to8(c[0]), to8(c[1]), to8(c[2]), 255, to8(h), to8(r), to8(m), 255 - to8(tr)];
+            // it always was. The colour's alpha is the cut-out, likewise.
+            *t = [to8(c[0]), to8(c[1]), to8(c[2]), to8(cut), to8(h), to8(r), to8(m), 255 - to8(tr), to8(glow), to8(sheen), to8(sss), 255];
         });
+        let effects = self.has_effects();
         let (mut colour, mut surface) = (Vec::with_capacity(texels.len() * 4), Vec::with_capacity(texels.len() * 4));
+        let mut fx = Vec::with_capacity(if effects { texels.len() * 4 } else { 0 });
         for t in &texels {
             colour.extend_from_slice(&t[..4]);
-            surface.extend_from_slice(&t[4..]);
+            surface.extend_from_slice(&t[4..8]);
+            if effects {
+                fx.extend_from_slice(&t[8..]);
+            }
         }
         Pixels {
             colour: Image { width: size, height: size, rgba: colour },
             height: Image { width: size, height: size, rgba: surface },
+            effects: effects.then(|| Image { width: size, height: size, rgba: fx }),
             rough_map: true,
             metal_map: true,
             found: self.found(),
@@ -661,10 +681,22 @@ impl Graph {
     /// The maps the output's inputs bring, in words: Transmission only when something feeds it.
     pub(crate) fn found(&self) -> Vec<&'static str> {
         let mut found = vec!["colour", "height", "roughness", "metal"];
-        if self.output().is_some_and(|o| self.links.iter().any(|l| l.to == (o, 4))) {
-            found.push("transmission");
+        for (j, word) in [(4, "transmission"), (5, "glow"), (6, "sheen"), (7, "subsurface"), (8, "cut-out")] {
+            if self.fed(j) {
+                found.push(word);
+            }
         }
         found
+    }
+
+    /// Whether something feeds the output's input `j`.
+    pub(crate) fn fed(&self, j: usize) -> bool {
+        self.output().is_some_and(|o| self.links.iter().any(|l| l.to == (o, j)))
+    }
+
+    /// Whether glow, sheen or subsurface is fed, so the material needs its effects map.
+    pub(crate) fn has_effects(&self) -> bool {
+        (5..=7).any(|j| self.fed(j))
     }
 
     /// `f` on every texel of a `size` square, rows shared out over every core: each texel is
@@ -1091,6 +1123,38 @@ mod tests {
         let text = std::fs::read_to_string(shader.iter().find(|f| f.extension().is_some_and(|e| e == "gdshader")).unwrap()).unwrap();
         assert!(text.contains("ALPHA = 1.0 - clamp("), "{text}");
     }
+
+    /// Glow, sheen and subsurface ride in an effects map only a graph that feeds one of them
+    /// has; the cut-out rides in the colour's alpha, solid with nothing plugged in. The Godot
+    /// shader gets emission, rim, subsurface and a sharp alpha for them.
+    #[test]
+    fn the_output_glows_shines_lets_light_in_and_cuts_out() {
+        let mut g = Graph::default();
+        let px = g.render(16);
+        assert!(px.effects.is_none(), "no effects map with nothing plugged in");
+        assert!(px.colour.rgba.chunks_exact(4).all(|p| p[3] == 255), "solid with nothing plugged in");
+        let out = g.output().unwrap();
+        for (j, v) in [(5, 0.5), (6, 0.25), (7, 0.75), (8, 0.0)] {
+            let n = g.nodes.len();
+            g.nodes.push(Placed { node: Node::Value(v), at: [0.0; 2] });
+            assert!(g.connect((n, 0), (out, j)));
+        }
+        let px = g.render(16);
+        for w in ["glow", "sheen", "subsurface", "cut-out"] {
+            assert!(px.found.contains(&w), "{w} is in what the graph brings");
+        }
+        assert_eq!(px.maps_of_effects(), [true; 4]);
+        let fx = px.effects.as_ref().expect("an effects map");
+        assert!(fx.rgba.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 1 && p[1].abs_diff(64) <= 1 && p[2].abs_diff(191) <= 1), "glow, sheen, subsurface");
+        assert!(px.colour.rgba.chunks_exact(4).all(|p| p[3] == 0), "cut right out");
+        let dir = std::env::temp_dir().join(format!("umber-effects-{}", std::process::id()));
+        let shader = g.write_godot_shader(&dir, "Ember").unwrap();
+        let text = std::fs::read_to_string(shader.iter().find(|f| f.extension().is_some_and(|e| e == "gdshader")).unwrap()).unwrap();
+        for line in ["EMISSION = ", "RIM = ", "SSS_STRENGTH = ", "ALPHA_SCISSOR_THRESHOLD = 0.5;"] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 // ---------------------------------------------------------------- Godot shader
@@ -1315,9 +1379,7 @@ impl Graph {
             input(out, 0, Kind::Colour),
             input(out, 1, Kind::Value),
             input(out, 2, Kind::Value),
-            // Where light passes through, the surface lets what's behind show: Godot blends by
-            // alpha once it's written.
-            if self.links.iter().any(|l| l.to == (out, 4)) { format!("\tALPHA = 1.0 - clamp({}, 0.0, 1.0);\n", input(out, 4, Kind::Value)) } else { String::new() }
+            self.godot_extras(&|j| self.fed(j).then(|| input(out, j, Kind::Value)), &input(out, 0, Kind::Colour))
         );
         let shader_file = format!("{base}.gdshader");
         std::fs::write(dir.join(&shader_file), shader)?;
@@ -1334,6 +1396,33 @@ impl Graph {
 }
 
 impl Graph {
+    /// The Godot lines for whichever of transmission, glow, sheen, subsurface and cut-out the
+    /// output is fed (`fed` gives each one's expression), after ALBEDO is `albedo`.
+    fn godot_extras(&self, fed: &dyn Fn(usize) -> Option<String>, albedo: &str) -> String {
+        let mut s = String::new();
+        // Where light passes through, the surface lets what's behind show, and a cut-out's holes
+        // go: Godot blends by alpha once it's written. A cut-out alone is cut sharp, so it
+        // stays in the depth pass.
+        match (fed(4), fed(8)) {
+            (None, None) => {}
+            (Some(t), None) => s += &format!("\tALPHA = 1.0 - clamp({t}, 0.0, 1.0);\n"),
+            (None, Some(c)) => s += &format!("\tALPHA = clamp({c}, 0.0, 1.0);\n\tALPHA_SCISSOR_THRESHOLD = 0.5;\n"),
+            (Some(t), Some(c)) => s += &format!("\tALPHA = clamp({c}, 0.0, 1.0) * (1.0 - clamp({t}, 0.0, 1.0));\n"),
+        }
+        // Glow is light of the surface's own colour, as bright as the viewport shows it.
+        if let Some(g) = fed(5) {
+            s += &format!("\tEMISSION = ({albedo}) * clamp({g}, 0.0, 1.0) * {:.1};\n", crate::export::GLOW_STRENGTH);
+        }
+        // Sheen as Godot's rim, half tinted by the colour, as the texture-set export has it.
+        if let Some(r) = fed(6) {
+            s += &format!("\tRIM = clamp({r}, 0.0, 1.0);\n\tRIM_TINT = 0.5;\n");
+        }
+        if let Some(u) = fed(7) {
+            s += &format!("\tSSS_STRENGTH = clamp({u}, 0.0, 1.0);\n");
+        }
+        s
+    }
+
     /// The whole graph drawn once into a colour picture and a surface picture (height,
     /// roughness and metal), with a Godot 4 shader that reads them: for graphs of more nodes
     /// than a shader can redo, like the starter materials'.
@@ -1343,15 +1432,48 @@ impl Graph {
         let (colour_file, surface_file) = (format!("{base}_colour.png"), format!("{base}_surface.png"));
         image::RgbaImage::from_raw(size, size, px.colour.rgba).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&colour_file))?;
         image::RgbaImage::from_raw(size, size, px.height.rgba).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&surface_file))?;
-        let shader = "// Made in Umber from a material graph, drawn into two pictures: colour, and height,\n// roughness and metal in red, green and blue.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\nuniform sampler2D colour_tex : source_color, repeat_enable, filter_linear_mipmap;\nuniform sampler2D surface_tex : repeat_enable, filter_linear_mipmap;\n\nvoid fragment() {\n\tvec2 uv = UV * tiling;\n\tALBEDO = texture(colour_tex, uv).rgb;\n\tvec3 s = texture(surface_tex, uv).rgb;\n\tROUGHNESS = s.g;\n\tMETALLIC = s.b;\n}\n";
+        let mut files = vec![colour_file.clone(), surface_file.clone()];
+        // Glow, sheen and subsurface in a third picture, when the graph has any.
+        let effects_file = format!("{base}_effects.png");
+        if let Some(fx) = px.effects {
+            image::RgbaImage::from_raw(size, size, fx.rgba).ok_or_else(|| anyhow::anyhow!("image size"))?.save(dir.join(&effects_file))?;
+            files.push(effects_file.clone());
+        }
+        let has_fx = files.len() == 3;
+        let read = |j: usize| -> Option<String> {
+            self.fed(j).then(|| {
+                match j {
+                    // How solid it is rides in the surface's alpha, the cut-out in the colour's.
+                    4 => "(1.0 - st.a)",
+                    5 => "fx.r",
+                    6 => "fx.g",
+                    7 => "fx.b",
+                    _ => "c.a",
+                }
+                .to_owned()
+            })
+        };
+        let shader = format!(
+            "// Made in Umber from a material graph, drawn into pictures: colour, and height,\n// roughness and metal in red, green and blue{}.\nshader_type spatial;\n\nuniform vec2 tiling = vec2(1.0);\nuniform sampler2D colour_tex : source_color, repeat_enable, filter_linear_mipmap;\nuniform sampler2D surface_tex : repeat_enable, filter_linear_mipmap;\n{}\nvoid fragment() {{\n\tvec2 uv = UV * tiling;\n\tvec4 c = texture(colour_tex, uv);\n\tALBEDO = c.rgb;\n\tvec4 st = texture(surface_tex, uv);\n\tROUGHNESS = st.g;\n\tMETALLIC = st.b;\n{}{}}}\n",
+            if has_fx { "; then glow, sheen and subsurface" } else { "" },
+            if has_fx { "uniform sampler2D effects_tex : repeat_enable, filter_linear_mipmap;\n" } else { "" },
+            if has_fx { "\tvec3 fx = texture(effects_tex, uv).rgb;\n" } else { "" },
+            self.godot_extras(&read, "c.rgb")
+        );
         let shader_file = format!("{base}.gdshader");
         std::fs::write(dir.join(&shader_file), shader)?;
-        let tres = format!(
-            "[gd_resource type=\"ShaderMaterial\" load_steps=4 format=3]\n\n[ext_resource type=\"Shader\" path=\"{shader_file}\" id=\"1\"]\n[ext_resource type=\"Texture2D\" path=\"{colour_file}\" id=\"2\"]\n[ext_resource type=\"Texture2D\" path=\"{surface_file}\" id=\"3\"]\n\n[resource]\nshader = ExtResource(\"1\")\nshader_parameter/colour_tex = ExtResource(\"2\")\nshader_parameter/surface_tex = ExtResource(\"3\")\n"
-        );
+        let mut ext = format!("[ext_resource type=\"Shader\" path=\"{shader_file}\" id=\"1\"]\n");
+        let mut params = String::from("shader = ExtResource(\"1\")\n");
+        for (k, (f, param)) in files.iter().zip(["colour_tex", "surface_tex", "effects_tex"]).enumerate() {
+            ext += &format!("[ext_resource type=\"Texture2D\" path=\"{f}\" id=\"{}\"]\n", k + 2);
+            params += &format!("shader_parameter/{param} = ExtResource(\"{}\")\n", k + 2);
+        }
+        let tres = format!("[gd_resource type=\"ShaderMaterial\" load_steps={} format=3]\n\n{ext}\n[resource]\n{params}", files.len() + 2);
         let tres_file = format!("{base}.tres");
         std::fs::write(dir.join(&tres_file), tres)?;
-        Ok([colour_file, surface_file, shader_file, tres_file].iter().map(|f| dir.join(f)).collect())
+        files.push(shader_file);
+        files.push(tres_file);
+        Ok(files.iter().map(|f| dir.join(f)).collect())
     }
 }
 

@@ -1455,6 +1455,7 @@ fn maps(colour: Vec<u8>, surface: Vec<u8>, n: u32) -> Pixels {
     Pixels {
         colour: Image { width: n, height: n, rgba: colour },
         height: Image { width: n, height: n, rgba: surface },
+        effects: None,
         rough_map: true,
         metal_map: true,
         found: vec!["colour", "height", "roughness", "metal"],

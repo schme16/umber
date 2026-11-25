@@ -102,14 +102,14 @@ fn wool(g: &mut G) -> Made {
     let r = g.sum(0.93, &[(ridge, -0.03), (fuzz, 0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.88, 0.8], dull: 0.02, fade: 0.4, film: Some(look([0.65, 0.6, 0.5], 0.98, 0.0)), reach: 0.4, patches: 9, grime: 0.5, polish: 0.0, flatten: 0.7, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Cotton: a fine, even plain weave, soft and matt, a little fuzzy.
 fn cotton(g: &mut G) -> Made {
     let t = plain(g, &Plain { count: 90, seed: 911, warp: [[0.84, 0.84, 0.82], [0.95, 0.95, 0.93]], weft: [[0.82, 0.83, 0.83], [0.93, 0.93, 0.92]], slub: 0.4, fuzz: 0.25, rough: 0.88, depth: 0.08 });
     let ages = Weathering { tone: [0.95, 0.93, 0.86], dull: 0.05, fade: 0.5, film: Some(look([0.72, 0.65, 0.5], 0.9, 0.0)), reach: 0.35, patches: 8, grime: 0.55, polish: 0.1, flatten: 0.4, ..AGES };
-    Made { tex: t, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: t, trans: None, ages }
 }
 
 /// Linen: a slightly coarser weave of uneven flax threads, thick and thin, flecked and
@@ -117,14 +117,14 @@ fn cotton(g: &mut G) -> Made {
 fn linen(g: &mut G) -> Made {
     let t = plain(g, &Plain { count: 72, seed: 921, warp: [[0.55, 0.48, 0.36], [0.74, 0.67, 0.52]], weft: [[0.58, 0.5, 0.37], [0.78, 0.71, 0.55]], slub: 0.7, fuzz: 0.2, rough: 0.82, depth: 0.07 });
     let ages = Weathering { tone: [0.95, 0.92, 0.84], dull: 0.05, fade: 0.55, film: Some(look([0.5, 0.42, 0.3], 0.9, 0.0)), reach: 0.4, patches: 8, grime: 0.5, polish: 0.1, flatten: 0.4, ..AGES };
-    Made { tex: t, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: t, trans: None, ages }
 }
 
 /// Canvas: a heavy, tight plain weave of thick khaki thread, stiff and flat.
 fn canvas(g: &mut G) -> Made {
     let t = plain(g, &Plain { count: 38, seed: 931, warp: [[0.4, 0.36, 0.24], [0.62, 0.56, 0.38]], weft: [[0.44, 0.4, 0.27], [0.66, 0.6, 0.42]], slub: 0.5, fuzz: 0.12, rough: 0.85, depth: 0.1 });
     let ages = Weathering { tone: [0.92, 0.9, 0.82], dull: 0.05, fade: 0.6, film: Some(look([0.4, 0.36, 0.26], 0.92, 0.0)), reach: 0.45, patches: 7, grime: 0.6, scuff: Some(look([0.65, 0.6, 0.45], 0.85, 0.0)), polish: 0.2, flatten: 0.3, ..AGES };
-    Made { tex: t, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: t, trans: None, ages }
 }
 
 /// Denim: washed blue twill, the diagonal rib standing out, pale weft showing through where
@@ -152,7 +152,7 @@ fn denim(g: &mut G) -> Made {
     let r = g.sum(0.86, &[(fibre, 0.06), (fade, -0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.96, 0.98], dull: 0.05, fade: 0.8, film: Some(look([0.7, 0.74, 0.8], 0.9, 0.0)), reach: 0.5, patches: 6, grime: 0.45, scuff: Some(look([0.82, 0.84, 0.84], 0.85, 0.0)), polish: 0.5, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Silk: satin in peacock teal, threads too fine to see, soft folds draping across, and a
@@ -170,7 +170,7 @@ fn silk(g: &mut G) -> Made {
     let r = g.sum(0.4, &[(t, -0.22), (thread, 0.1), (sheen, -0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.9, 0.82], dull: 0.15, fade: 0.55, film: Some(look([0.5, 0.45, 0.36], 0.7, 0.0)), reach: 0.3, patches: 8, grime: 0.35, polish: 0.0, flatten: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Nylon ripstop: a very fine, tight orange weave with a heavier thread every few threads in a
@@ -188,7 +188,7 @@ fn nylon(g: &mut G) -> Made {
     t.h = g.sum(0.0, &[(t.h, 1.0), (grid, 0.025)]);
     t.r = g.sum(0.0, &[(t.r, 1.0), (grid, -0.1)]);
     let ages = Weathering { tone: [0.95, 0.92, 0.88], dull: 0.2, fade: 0.55, film: Some(look([0.55, 0.38, 0.2], 0.7, 0.0)), reach: 0.3, patches: 8, grime: 0.4, scuff: Some(look([0.92, 0.6, 0.3], 0.55, 0.0)), polish: 0.2, ..AGES };
-    Made { tex: t, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: t, trans: None, ages }
 }
 
 /// Polyester: a fine jersey knit in a heathered grey, the tiny V stitches lying flat and a
@@ -207,7 +207,7 @@ fn polyester(g: &mut G) -> Made {
     let r = g.sum(0.58, &[(ridge, -0.14), (heather, 0.08), (pill, 0.15)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.95, 0.95], dull: 0.15, fade: 0.5, film: Some(look([0.62, 0.62, 0.62], 0.9, 0.0)), reach: 0.3, patches: 9, grime: 0.45, polish: 0.0, flatten: 0.5, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Felt: wool pressed into a mat, no threads at all, only a haze of fibres lying every way,
@@ -227,7 +227,7 @@ fn felt(g: &mut G) -> Made {
     let r = g.sum(0.95, &[(mat, -0.03)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.9, 0.85], dull: 0.02, fade: 0.55, film: Some(look([0.5, 0.52, 0.4], 0.98, 0.0)), reach: 0.35, patches: 10, grime: 0.55, polish: 0.0, flatten: 0.6, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Velvet: a short dense pile in deep burgundy, brushed patches where it's been crushed one
@@ -244,7 +244,7 @@ fn velvet(g: &mut G) -> Made {
     let r = g.sum(0.9, &[(crush, -0.2), (pile, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.88, 0.86], dull: 0.05, fade: 0.5, film: Some(look([0.35, 0.18, 0.18], 0.9, 0.0)), reach: 0.35, patches: 8, grime: 0.5, polish: 0.0, flatten: 0.8, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

@@ -72,7 +72,7 @@ fn pot(g: &mut G, b: &Body, glaze: Option<&Glaze>) -> Made {
         let m = g.k(0.0);
         // Fired clay dries and dusts; soil settles in it; wear shows paler clay.
         let ages = Weathering { tone: [0.95, 0.92, 0.88], dull: 0.08, fade: 0.25, film: Some(look([0.8, 0.78, 0.72], 0.9, 0.0)), reach: 0.4, patches: 6, grime: 0.55, scuff: Some(look([b.lo[0] * 0.95, b.lo[1] * 0.95, b.lo[2] * 0.95], b.rough, 0.0)), polish: 0.0, chips: 12, ..AGES };
-        return Made { tex: Tex { c, h, r, m }, trans: None, ages };
+        return Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages };
     };
 
     // Glaze: runs thicker, and darker, in the dips between wheel rings and in broad pools.
@@ -96,7 +96,7 @@ fn pot(g: &mut G, b: &Body, glaze: Option<&Glaze>) -> Made {
     // clay under it.
     let under = look([b.lo[0] * 0.92, b.lo[1] * 0.92, b.lo[2] * 0.92], 0.9, 0.0);
     let ages = Weathering { tone: [0.97, 0.95, 0.9], dull: 0.08, grime: 0.6, under: Some(under), chips: 14, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Modelling clay: soft and a little damp, a thumb pressed in here and there, fingerprints
@@ -128,7 +128,7 @@ fn modelling(g: &mut G) -> Made {
     let m = g.k(0.0);
     // It dries and cracks, collects dust and fluff, and is dented by handling.
     let ages = Weathering { tone: [0.9, 0.88, 0.84], dull: 0.3, fade: 0.4, film: Some(look([0.72, 0.68, 0.6], 0.95, 0.0)), reach: 0.5, patches: 7, grime: 0.5, scuff: Some(look([0.7, 0.62, 0.52], 0.8, 0.0)), polish: 0.4, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

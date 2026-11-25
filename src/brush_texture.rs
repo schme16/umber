@@ -123,6 +123,9 @@ impl Projection {
 pub struct Pixels {
     pub colour: Image,
     pub height: Image,
+    /// Glow in red, sheen in green, subsurface in blue, when a graph's output feeds any of
+    /// them; `None` for everything else, which leaves those to the brush's sliders.
+    pub effects: Option<Image>,
     /// Roughness and metalness come from the texture, not the brush's sliders.
     pub rough_map: bool,
     pub metal_map: bool,
@@ -139,6 +142,14 @@ impl Pixels {
         self.height.rgba.chunks_exact(4).any(|p| p[3] < 250)
     }
 
+    /// Which of glow, sheen and subsurface the effects map carries, and whether the colour's
+    /// alpha is a cut-out (how solid, painted as the layer's alpha) rather than how much of
+    /// the texture lands.
+    pub fn maps_of_effects(&self) -> [bool; 4] {
+        let has = |w| self.effects.is_some() && self.found.contains(&w);
+        [has("glow"), has("sheen"), has("subsurface"), self.found.contains(&"cut-out")]
+    }
+
     /// Height from brightness, for images that don't come with one.
     pub fn from_image(colour: Image) -> Self {
         let rgba = colour
@@ -152,7 +163,7 @@ impl Pixels {
             })
             .collect();
         let height = Image { width: colour.width, height: colour.height, rgba };
-        Self { colour, height, rough_map: false, metal_map: false, found: Vec::new() }
+        Self { colour, height, effects: None, rough_map: false, metal_map: false, found: Vec::new() }
     }
 }
 
@@ -269,6 +280,10 @@ pub struct GpuTexture {
     pub maps: [bool; 2],
     /// The surface's alpha says how much light passes through (see [`Pixels::has_transmission`]).
     pub trans: bool,
+    /// Glow, sheen and subsurface, for the ones `fx` says it has.
+    pub effects: wgpu::TextureView,
+    /// See [`Pixels::maps_of_effects`].
+    pub fx: [bool; 4],
 }
 
 impl GpuTexture {
@@ -278,6 +293,8 @@ impl GpuTexture {
             height: upload(device, queue, "brush texture surface", &px.height),
             maps: [px.rough_map, px.metal_map],
             trans: px.has_transmission(),
+            effects: upload(device, queue, "brush texture effects", px.effects.as_ref().unwrap_or(&Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] })),
+            fx: px.maps_of_effects(),
         }
     }
 }
@@ -393,6 +410,7 @@ fn draw_pattern(p: Pattern) -> Pixels {
     Pixels {
         colour: Image { width: n, height: n, rgba: colour },
         height: Image { width: n, height: n, rgba: height },
+        effects: None,
         rough_map: false,
         metal_map: false,
         found: Vec::new(),

@@ -46,7 +46,8 @@ fn a_starter_exports_to_godot_baked() {
     let files = build(Material::Rust).write_godot_shader(&dir, "Rust").unwrap();
     assert_eq!(files.len(), 4);
     let shader = std::fs::read_to_string(dir.join("rust.gdshader")).unwrap();
-    assert!(shader.contains("ALBEDO = texture(colour_tex, uv).rgb;"));
+    assert!(shader.contains("ALBEDO = c.rgb;"), "{shader}");
+    assert!(!shader.contains("ALPHA"), "a solid starter writes no alpha: {shader}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

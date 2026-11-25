@@ -62,7 +62,7 @@ fn muscle(g: &mut G) -> Made {
     let r = g.sum(0.4, &[(t, -0.1), (shine, -0.22), (sinew, 0.1), (seam, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.8, 0.62, 0.58], dull: 0.45, fade: 0.2, film: Some(look([0.3, 0.12, 0.08], 0.75, 0.0)), reach: 0.7, patches: 6, grime: 0.2, polish: 0.0, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Fat: pale cream lobes packed together, thin membranes between them, soft and slick.
@@ -93,7 +93,7 @@ fn fat(g: &mut G) -> Made {
     let r = g.sum(0.3, &[(edge, 0.1), (shine, -0.14), (small, 0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [1.0, 0.95, 0.78], dull: 0.3, fade: 0.1, film: Some(look([0.72, 0.58, 0.3], 0.7, 0.0)), reach: 0.6, patches: 5, grime: 0.15, polish: 0.0, flatten: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// The white of an eye: smooth, wet, a little yellow towards the edges, with fine red veins
@@ -141,7 +141,7 @@ fn eye(g: &mut G) -> Made {
     let r = g.sum(0.14, &[(shine, -0.07), (n32, 0.05), (veins, 0.06)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [1.0, 0.95, 0.82], dull: 0.35, fade: 0.0, film: Some(look([0.72, 0.58, 0.34], 0.6, 0.0)), reach: 0.5, patches: 5, grime: 0.15, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Pale skin with the veins showing through it, blue-grey and soft-edged, branching where they
@@ -199,7 +199,7 @@ fn raw_meat(g: &mut G) -> Made {
     let r = g.sum(0.4, &[(shine, -0.2), (marble, -0.05), (t, -0.08)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.75, 0.6, 0.55], dull: 0.5, fade: 0.2, film: Some(look([0.35, 0.18, 0.12], 0.8, 0.0)), reach: 0.75, patches: 7, grime: 0.15, polish: 0.0, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// An organ, liver-like: deep maroon, smooth, slippery wet, in broad soft lobes with fine
@@ -233,7 +233,7 @@ fn organ(g: &mut G) -> Made {
     let r = g.sum(0.15, &[(shine, -0.08), (mottle, 0.07), (crease, 0.06)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.7, 0.55, 0.5], dull: 0.5, fade: 0.1, film: Some(look([0.25, 0.14, 0.1], 0.8, 0.0)), reach: 0.75, patches: 6, grime: 0.2, polish: 0.0, flatten: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

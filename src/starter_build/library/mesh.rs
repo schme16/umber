@@ -30,7 +30,7 @@ fn metal_mesh(g: &mut G, mask: V, h: V, tone: V, shade: [f32; 3], rough: f32, ro
     // Smooth in the holes, so what's behind is seen sharp through them, not blurred.
     let r = g.mulv(r0, mask);
     let hole = g.inv(mask);
-    Made { tex: Tex { c, h, r, m: mask }, trans: Some(hole), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m: mask }, trans: Some(hole), ages }
 }
 
 fn chain_link(g: &mut G) -> Made {
@@ -165,7 +165,7 @@ fn fabric_mesh(g: &mut G) -> Made {
     let r = g.mulv(r0, yarn);
     let m = g.k(0.0);
     let ages = Weathering { fade: 0.5, dull: 0.1, grime: 0.55, film: Some(look([0.35, 0.34, 0.32], 0.9, 0.0)), reach: 0.4, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(hole), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(hole), ages }
 }
 
 fn plastic_mesh(g: &mut G) -> Made {
@@ -192,7 +192,7 @@ fn plastic_mesh(g: &mut G) -> Made {
     let m = g.k(0.0);
     let hole = g.inv(mask);
     let ages = Weathering { fade: 0.6, dull: 0.2, grime: 0.55, film: Some(look([0.45, 0.4, 0.3], 0.9, 0.0)), reach: 0.45, patches: 5, scuff: Some(look([0.85, 0.6, 0.4], 0.5, 0.0)), polish: 0.1, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(hole), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(hole), ages }
 }
 
 pub fn entries() -> Vec<Entry> {

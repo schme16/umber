@@ -39,7 +39,7 @@ fn leaf(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.22, &[(tone, 0.1), (veins, -0.1), (mid, -0.1)]);
     let ages = Weathering { tone: [1.45, 1.1, 0.55], dull: 0.3, fade: 0.2, film: Some(look([0.45, 0.3, 0.1], 0.8, 0.0)), reach: 0.7, patches: 9, grime: 0.25, under: Some(look([0.38, 0.26, 0.1], 0.9, 0.0)), chips: 9, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 /// A bracket fungus: a shelf of growth zones, each a ring of its own shade (orange, tan,
@@ -72,7 +72,7 @@ fn bracket(g: &mut G) -> Made {
     let r = g.sum(0.8, &[(nap, 0.12), (rim, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.88, 0.8], dull: 0.1, fade: 0.3, film: Some(look([0.32, 0.42, 0.2], 0.9, 0.0)), reach: 0.5, patches: 8, grime: 0.4, under: Some(look([0.78, 0.7, 0.54], 0.9, 0.0)), chips: 8, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// A mushroom's cap: smooth and brown, fibres running out from the middle, a few cracks that
@@ -100,7 +100,7 @@ fn cap(g: &mut G) -> Made {
     let r = g.sum(0.36, &[(fibre, 0.12), (fleck, 0.2), (crack, 0.2)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.8, 0.7], dull: 0.15, fade: 0.2, film: Some(look([0.22, 0.14, 0.08], 0.5, 0.0)), reach: 0.5, patches: 7, grime: 0.3, under: Some(look([0.8, 0.72, 0.58], 0.8, 0.0)), chips: 10, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// A mushroom's gills: thin pale blades side by side, each edge catching the light, dark in the
@@ -126,7 +126,7 @@ fn gills(g: &mut G) -> Made {
     let r = g.sum(0.82, &[(dust, 0.1), (blade, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.85, 0.75], dull: 0.1, fade: 0.2, film: Some(look([0.3, 0.22, 0.14], 0.9, 0.0)), reach: 0.5, patches: 7, grime: 0.4, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

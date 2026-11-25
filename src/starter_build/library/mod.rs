@@ -25,6 +25,22 @@ pub struct Made {
     pub tex: Tex,
     pub trans: Option<V>,
     pub ages: Weathering,
+    pub fx: Fx,
+}
+
+/// What else a library material's output is fed, past colour, roughness, metal, height and
+/// transmission: glow (lava's cracks), sheen (velvet), subsurface (skin, wax, leaves), and a
+/// cut-out (1 solid, 0 a hole: a leaf's outline, a mesh's holes).
+#[derive(Clone, Copy)]
+pub struct Fx {
+    pub glow: Option<V>,
+    pub sheen: Option<V>,
+    pub subsurface: Option<V>,
+    pub cut: Option<V>,
+}
+
+impl Fx {
+    pub const NONE: Fx = Fx { glow: None, sheen: None, subsurface: None, cut: None };
 }
 
 /// Every library material, family by family, in shelf order.
@@ -85,7 +101,7 @@ fn seed(slug: &str, salt: u32) -> u32 {
 pub fn build(e: &Entry) -> Graph {
     let mut g = G::new();
     let made = (e.build)(&mut g);
-    g.finish_with(made.tex, made.trans, made.ages, seed(e.slug, 1), seed(e.slug, 2))
+    g.finish_more(made.tex, made.trans, made.fx, made.ages, seed(e.slug, 1), seed(e.slug, 2))
 }
 
 /// The file a library material is shipped as.

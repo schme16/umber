@@ -93,7 +93,7 @@ pub(super) fn skin(g: &mut G, t: Tone) -> Made {
         polish: 0.0,
         ..AGES
     };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

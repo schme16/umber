@@ -64,6 +64,9 @@ fn input_kind(node: &Node, j: usize) -> Kind {
 const PRELUDE: &str = r#"
 @group(0) @binding(0) var out_colour: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(1) var out_surface: texture_storage_2d<rgba8unorm, write>;
+// Glow, sheen and subsurface, written only by a graph that feeds one of them. Past where the
+// sources and softs go.
+@group(0) @binding(40) var out_effects: texture_storage_2d<rgba8unorm, write>;
 
 fn remi(a: i32, n: i32) -> i32 {
     return ((a % n) + n) % n;
@@ -351,7 +354,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let m = {};
     let h = {};
     let t = {};
-    textureStore(out_colour, vec2<i32>(gid.xy), vec4<f32>(c, 1.0));
+    let cut = {};
+{}    textureStore(out_colour, vec2<i32>(gid.xy), vec4<f32>(c, clamp(cut, 0.0, 1.0)));
     // The surface's alpha is how solid it is: how much light passes through is taken from one.
     textureStore(out_surface, vec2<i32>(gid.xy), vec4<f32>(clamp(vec3<f32>(h, r, m), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - clamp(t, 0.0, 1.0)));
 }}"#,
@@ -360,7 +364,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         read(1),
         read(2),
         read(3),
-        read(4)
+        read(4),
+        read(8),
+        if g.has_effects() {
+            format!("    textureStore(out_effects, vec2<i32>(gid.xy), vec4<f32>(clamp(vec3<f32>({}, {}, {}), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));\n", read(5), read(6), read(7))
+        } else {
+            String::new()
+        }
     );
     // Each Soften node's input, drawn over the whole square before the picture is.
     for &n in &softs {
@@ -750,6 +760,7 @@ impl GraphGpu {
             store(0, wgpu::TextureFormat::Rgba8Unorm),
             store(1, wgpu::TextureFormat::Rgba8Unorm),
             store(2, wgpu::TextureFormat::R32Float),
+            store(40, wgpu::TextureFormat::Rgba8Unorm),
             wgpu::BindGroupLayoutEntry {
                 binding: 3,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -844,7 +855,12 @@ impl GraphGpu {
         let store_read = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
         let out = [tex("graph colour", size, size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), tex("graph surface", size, size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)];
         // Stand-ins for the outputs a pass doesn't write.
-        let dummy = [tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING), tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING), tex("graph unused", 1, 1, wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING)];
+        let dummy = [
+            tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING),
+            tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING),
+            tex("graph unused", 1, 1, wgpu::TextureFormat::R32Float, wgpu::TextureUsages::STORAGE_BINDING),
+            tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING),
+        ];
         let upload = |img: &Image| {
             let t = tex("graph source", img.width, img.height, rgba, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
             queue.write_texture(t.as_image_copy(), &img.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 4), rows_per_image: Some(img.height) }, t.size());
@@ -875,8 +891,8 @@ impl GraphGpu {
         let soft_views: Vec<wgpu::TextureView> = stage_textures.iter().map(|t| view(&t[2])).collect();
         let compiled = &self.pipelines[&prog.code];
         // The bind group a pass uses: its three targets, then everything it may read.
-        let group = |targets: [&wgpu::TextureView; 3]| {
-            let mut entries: Vec<wgpu::BindGroupEntry> = targets.iter().enumerate().map(|(b, v)| wgpu::BindGroupEntry { binding: b as u32, resource: wgpu::BindingResource::TextureView(v) }).collect();
+        let group = |targets: [&wgpu::TextureView; 4]| {
+            let mut entries: Vec<wgpu::BindGroupEntry> = targets.iter().enumerate().map(|(b, v)| wgpu::BindGroupEntry { binding: if b == 3 { 40 } else { b as u32 }, resource: wgpu::BindingResource::TextureView(v) }).collect();
             entries.push(wgpu::BindGroupEntry { binding: 3, resource: live_buffer.as_entire_binding() });
             for (b, v) in source_views.iter().chain(&soft_views).enumerate() {
                 entries.push(wgpu::BindGroupEntry { binding: 4 + b as u32, resource: wgpu::BindingResource::TextureView(v) });
@@ -884,6 +900,10 @@ impl GraphGpu {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("material graph"), layout: &compiled.layout, entries: &entries })
         };
         let dummy_views: Vec<wgpu::TextureView> = dummy.iter().map(view).collect();
+        // Only drawn full size when the graph has glow, sheen or subsurface.
+        let fx_size = if g.has_effects() { size } else { 1 };
+        let fx = tex("graph effects", fx_size, fx_size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
+        let fx_view = view(&fx);
         let out_views: Vec<wgpu::TextureView> = out.iter().map(view).collect();
         let groups = size.div_ceil(8);
         let mut enc = device.create_command_encoder(&Default::default());
@@ -900,7 +920,7 @@ impl GraphGpu {
             let taps_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soften taps"), contents: bytemuck::cast_slice(&taps), usage: wgpu::BufferUsages::STORAGE });
             let [raw, rows, done] = &stage_textures[k];
             {
-                let bg = group([&dummy_views[0], &dummy_views[1], &view(raw)]);
+                let bg = group([&dummy_views[0], &dummy_views[1], &view(raw), &dummy_views[3]]);
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&compiled.stages[k]);
                 pass.set_bind_group(0, &bg, &[]);
@@ -926,7 +946,8 @@ impl GraphGpu {
             }
         }
         {
-            let bg = group([&out_views[0], &out_views[1], &dummy_views[2]]);
+            let effects = if g.has_effects() { &fx_view } else { &dummy_views[3] };
+            let bg = group([&out_views[0], &out_views[1], &dummy_views[2], effects]);
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&compiled.main);
             pass.set_bind_group(0, &bg, &[]);
@@ -935,9 +956,11 @@ impl GraphGpu {
         queue.submit([enc.finish()]);
         let (_, colour) = crate::texset::read_level(device, queue, &out[0], 0, 4);
         let (_, surface) = crate::texset::read_level(device, queue, &out[1], 0, 4);
+        let effects = g.has_effects().then(|| Image { width: size, height: size, rgba: crate::texset::read_level(device, queue, &fx, 0, 4).1 });
         Some(Pixels {
             colour: Image { width: size, height: size, rgba: colour },
             height: Image { width: size, height: size, rgba: surface },
+            effects,
             rough_map: true,
             metal_map: true,
             found: g.found(),
@@ -966,6 +989,29 @@ mod tests {
                 assert!(off * 100 <= a.len(), "{name}: {off} of {} {what} bytes differ by more than 3", a.len());
             }
         }
+    }
+
+    /// Glow, sheen, subsurface and the cut-out come out the same on the GPU as on the CPU, and
+    /// a graph without them has no effects map on either.
+    #[test]
+    fn gpu_draws_effects_and_cut_out() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut gpu = GraphGpu::default();
+        let mut g = Graph::default();
+        assert!(gpu.render(&device, &queue, &g, 16).unwrap().effects.is_none());
+        let out = g.output().unwrap();
+        let noise = g.nodes.len();
+        g.nodes.push(crate::graph::Placed { node: Node::Noise { scale: 4, detail: 2, seed: 3 }, at: [0.0; 2] });
+        for j in 5..=8 {
+            assert!(g.connect((noise, 0), (out, j)));
+        }
+        let (cpu, on_gpu) = (g.render(32), gpu.render(&device, &queue, &g, 32).unwrap());
+        let (a, b) = (cpu.effects.clone().unwrap().rgba, on_gpu.effects.clone().expect("the GPU draws the effects map").rgba);
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 3), "effects match");
+        let alpha = |px: &Pixels| px.colour.rgba.chunks_exact(4).map(|p| p[3]).collect::<Vec<u8>>();
+        assert!(alpha(&cpu).iter().zip(alpha(&on_gpu)).all(|(x, y)| x.abs_diff(y) <= 3), "cut-out matches");
+        assert!(alpha(&on_gpu).iter().any(|&x| x < 200), "and it does cut");
     }
 
     /// The Transmission socket lands in the surface's alpha on the GPU as it does on the CPU.

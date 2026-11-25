@@ -446,6 +446,7 @@ pub fn pixels(g: &Generator) -> Pixels {
     Pixels {
         colour: Image { width: n, height: n, rgba: colour },
         height: Image { width: n, height: n, rgba: surface },
+        effects: None,
         rough_map: true,
         metal_map: false,
         found: vec!["colour", "height", "roughness"],
