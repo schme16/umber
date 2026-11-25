@@ -954,9 +954,9 @@ impl GraphGpu {
             pass.dispatch_workgroups(groups, groups, 1);
         }
         queue.submit([enc.finish()]);
-        let (_, colour) = crate::texset::read_level(device, queue, &out[0], 0, 4);
-        let (_, surface) = crate::texset::read_level(device, queue, &out[1], 0, 4);
-        let effects = g.has_effects().then(|| Image { width: size, height: size, rgba: crate::texset::read_level(device, queue, &fx, 0, 4).1 });
+        let mut read = crate::texset::read_levels(device, queue, &[&out[0], &out[1], &fx], 0, 4).into_iter();
+        let (colour, surface, fx) = (read.next().expect("three"), read.next().expect("three"), read.next().expect("three"));
+        let effects = g.has_effects().then(|| Image { width: size, height: size, rgba: fx });
         Some(Pixels {
             colour: Image { width: size, height: size, rgba: colour },
             height: Image { width: size, height: size, rgba: surface },

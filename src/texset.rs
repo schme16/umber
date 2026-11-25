@@ -3164,32 +3164,52 @@ pub fn read_texel(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Textur
 /// Read a whole mip level back as tightly packed rows. Returns its width (the maps are square).
 pub fn read_level(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, level: u32, bpp: u32) -> (u32, Vec<u8>) {
     let size = (tex.width() >> level).max(1);
-    let row = size * bpp;
-    let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("read level"),
-        size: padded as u64 * size as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    (size, read_levels(device, queue, &[tex], level, bpp).pop().expect("one asked"))
+}
+
+/// [`read_level`] of several square textures the same `bpp`, copied together and waited for
+/// once.
+pub fn read_levels(device: &wgpu::Device, queue: &wgpu::Queue, textures: &[&wgpu::Texture], level: u32, bpp: u32) -> Vec<Vec<u8>> {
     let mut enc = device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(size) },
-        },
-        wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-    );
+    let reads: Vec<(u32, u32, wgpu::Buffer)> = textures
+        .iter()
+        .map(|tex| {
+            let size = (tex.width() >> level).max(1);
+            let padded = (size * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("read level"),
+                size: padded as u64 * size as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(size) },
+                },
+                wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            );
+            (size, padded, buffer)
+        })
+        .collect();
     queue.submit([enc.finish()]);
-    buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-    let mapped = buffer.slice(..).get_mapped_range().expect("mapped");
-    let mut out = Vec::with_capacity((row * size) as usize);
-    for y in 0..size as usize {
-        out.extend_from_slice(&mapped[y * padded as usize..y * padded as usize + row as usize]);
+    for (_, _, buffer) in &reads {
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
     }
-    (size, out)
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    reads
+        .iter()
+        .map(|(size, padded, buffer)| {
+            let (row, padded) = ((size * bpp) as usize, *padded as usize);
+            let mapped = buffer.slice(..).get_mapped_range().expect("mapped");
+            let mut out = Vec::with_capacity(row * *size as usize);
+            for y in 0..*size as usize {
+                out.extend_from_slice(&mapped[y * padded..y * padded + row]);
+            }
+            out
+        })
+        .collect()
 }
 
 /// A half float's bits as f32.

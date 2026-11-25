@@ -7282,7 +7282,13 @@ impl UmberApp {
 
     /// Paint with `source` from now on.
     fn choose_texture(&mut self, source: Source) {
-        match self.texture_pixels(&source) {
+        let px = self.texture_pixels(&source);
+        self.choose_texture_pixels(source, px);
+    }
+
+    /// [`Self::choose_texture`] with its pixels already drawn.
+    fn choose_texture_pixels(&mut self, source: Source, px: anyhow::Result<brush_texture::Pixels>) {
+        match px {
             Ok(px) => {
                 // Say what a texture set brought, when it's newly picked.
                 // Say what a texture set brought, when it's newly picked, and switch on the
@@ -8935,15 +8941,17 @@ impl UmberApp {
             self.brush.opacity = 1.0;
             (self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height) = (true, true, true, true);
             self.active_set = set;
-            // Loaded onto the GPU now, so the fill lays the material rather than plain colour.
-            self.choose_texture(Source::Material(part.material.into()));
-            self.fill_new_layer();
-            // The layer's picture in the list: the material's average colour.
-            let swatch = self.texture_pixels(&Source::Material(part.material.into())).ok().map(|px| {
+            // Drawn once: its average colour is the layer's picture in the list, and it's
+            // loaded onto the GPU now, so the fill lays the material rather than plain colour.
+            let source = Source::Material(part.material.into());
+            let px = self.texture_pixels(&source);
+            let swatch = px.as_ref().ok().map(|px| {
                 let n = (px.colour.rgba.len() / 4).max(1) as u64;
                 let sum = px.colour.rgba.chunks_exact(4).fold([0u64; 3], |a, c| [a[0] + c[0] as u64, a[1] + c[1] as u64, a[2] + c[2] as u64]);
                 Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
             });
+            self.choose_texture_pixels(source, px);
+            self.fill_new_layer();
             if let Some((mask, invert)) = part.mask {
                 self.mask_from_bake(mask);
                 let s = &mut self.sets[set];
@@ -11122,7 +11130,9 @@ impl UmberApp {
     /// on the way the brush lays it; inside the selection if there is one.
     fn fill_new_layer(&mut self) {
         let Some(source) = self.brush.texture.clone() else { return };
-        if self.texture_pixels(&source).is_err() {
+        // The brush holds it once chosen; only a file or the model's own texture can have
+        // gone since. Anything else isn't drawn again just to check.
+        if matches!(source, Source::File(_) | Source::Model(_)) && self.texture_pixels(&source).is_err() {
             return;
         }
         self.set_down_decal();
