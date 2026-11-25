@@ -277,6 +277,26 @@ fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: v
     if (len > 0.05) {
         shift *= 0.05 / len;
     }
+    // Shortened so neither end of the ray leaves the island: the shift then goes to nothing
+    // smoothly at the edge. Stopping the march where it ran off instead sent every pixel
+    // whose ray crossed the edge to the same few texels there, a smeared band along it.
+    let off_top = textureSampleLevel(normal_tex, samp, uv + shift * 0.5, 0.0).a < 0.5;
+    let off_bottom = textureSampleLevel(normal_tex, samp, uv - shift * 0.5, 0.0).a < 0.5;
+    if (off_top || off_bottom) {
+        var ok = 0.0;
+        var bad = 1.0;
+        for (var j = 0; j < 6; j++) {
+            let mid = (ok + bad) * 0.5;
+            let a = textureSampleLevel(normal_tex, samp, uv + shift * (0.5 * mid), 0.0).a;
+            let b = textureSampleLevel(normal_tex, samp, uv - shift * (0.5 * mid), 0.0).a;
+            if (a >= 0.5 && b >= 0.5) {
+                ok = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        shift *= ok;
+    }
     // From the top of the range (height 1) down to the bottom (0); the uv at height h is
     // uv + shift * (h - 0.5).
     // A step per screen pixel the shift spans is all the march needs (the halving below
