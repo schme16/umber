@@ -30,6 +30,7 @@ mod materials;
 mod icons;
 mod mesh;
 mod palette;
+mod photo_material;
 mod pen;
 mod practice;
 mod project;
