@@ -44,7 +44,7 @@ fn dry_dirt(g: &mut G) -> Made {
     let r = g.sum(0.86, &[(crumb, 0.08), (dust, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.97, 0.95, 0.92], dull: 0.05, fade: 0.2, film: Some(SOIL), reach: 0.4, patches: 5, grime: 0.3, polish: 0.0, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn wet_dirt(g: &mut G) -> Made {
@@ -65,7 +65,7 @@ fn wet_dirt(g: &mut G) -> Made {
     let r = g.sum(0.6, &[(crumb, 0.1), (shine, -0.42), (pebble, -0.15)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.93, 0.9], dull: 0.15, fade: 0.1, film: Some(look([0.26, 0.2, 0.14], 0.85, 0.0)), reach: 0.4, patches: 5, grime: 0.3, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn mud(g: &mut G) -> Made {
@@ -89,7 +89,7 @@ fn mud(g: &mut G) -> Made {
     let r = g.sum(0.4, &[(wet, -0.34), (lump, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.97, 0.93, 0.88], dull: 0.3, fade: 0.2, film: Some(look([0.4, 0.3, 0.2], 0.9, 0.0)), reach: 0.7, patches: 4, grime: 0.2, polish: 0.0, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn clay_soil(g: &mut G) -> Made {
@@ -110,13 +110,13 @@ fn clay_soil(g: &mut G) -> Made {
     let r = g.sum(0.7, &[(grain, 0.06), (dust, 0.15), (lump, -0.12)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.97, 0.94, 0.9], dull: 0.1, fade: 0.2, film: Some(look([0.62, 0.45, 0.32], 0.92, 0.0)), reach: 0.5, patches: 5, grime: 0.3, polish: 0.0, flatten: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn lava(g: &mut G) -> Made {
     // Cooled crust in black plates, rough and ropey, split by cracks that still glow: orange
-    // in the cracks, going yellow-white where they're widest. (Colour only: there's no
-    // emission to make it light the room.)
+    // in the cracks, going yellow-white where they're widest, and glowing there: brightest in
+    // the wide hot cracks, fainter in the fine ones.
     let (_, gap, id) = g.cells(6, 941, None);
     let wob = g.noise(30, 3, 942);
     let wide = g.sum(0.0, &[(gap, 1.0), (wob, 0.03)]);
@@ -144,7 +144,8 @@ fn lava(g: &mut G) -> Made {
     let r = g.sum(0.9, &[(glow, -0.5), (plate, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.93, 0.92], dull: 0.05, fade: 0.0, film: Some(look([0.38, 0.37, 0.36], 0.95, 0.0)), reach: 0.5, patches: 5, grime: 0.2, polish: 0.0, chips: 20, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    let shine = g.sum(0.0, &[(lit, 0.85), (hot, 0.15)]);
+    Made { fx: super::Fx { glow: Some(shine), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn ash(g: &mut G) -> Made {
@@ -169,7 +170,7 @@ fn ash(g: &mut G) -> Made {
     let r = g.sum(0.93, &[(powder, 0.05), (coal, -0.2)]);
     let m = g.k(0.0);
     let ages = Weathering { dull: 0.0, fade: 0.2, film: Some(look([0.5, 0.5, 0.48], 0.95, 0.0)), reach: 0.5, patches: 5, grime: 0.3, polish: 0.0, flatten: 0.4, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

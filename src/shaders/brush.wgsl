@@ -97,6 +97,8 @@ const NO_SLOT: u32 = 0xffffffffu;
 @group(0) @binding(19) var<storage, read_write> frame_tiles: array<atomic<u32>>;
 @group(0) @binding(8) var brush_colour: texture_2d<f32>;
 @group(0) @binding(9) var brush_height: texture_2d<f32>;
+// Glow, sheen and subsurface, for a texture that brings them (s.stand_in.w says which).
+@group(0) @binding(22) var brush_effects: texture_2d<f32>;
 @group(0) @binding(10) var brush_sampler: sampler;
 @group(0) @binding(11) var tip_stamp: texture_2d<f32>;
 @group(0) @binding(12) var grain_tex: texture_2d<f32>;
@@ -171,7 +173,14 @@ struct Ink {
     metal: f32,
     // How much light passes through: the slider, or the texture's own where it has some.
     trans: f32,
+    // Glow, sheen and subsurface from the texture's effects map (0 without one).
+    fx: vec3<f32>,
 };
+
+/// Which of glow, sheen, subsurface and cut-out (1, 2, 4, 8) the brush texture brings.
+fn has_fx(bit: u32) -> bool {
+    return (u32(s.stand_in.w) & bit) != 0u;
+}
 
 fn turn(c: vec2<f32>) -> vec2<f32> {
     let cs = s.tex.zw;
@@ -188,6 +197,7 @@ fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
     k.rough = surface.g;
     k.metal = surface.b;
     k.trans = select(s.aniso.w, 1.0 - surface.a, s.stand_in.y > 0.5);
+    k.fx = textureSampleGrad(brush_effects, brush_sampler, at, turn(dx), turn(dy)).rgb;
     return k;
 }
 
@@ -224,6 +234,7 @@ fn ink(i: UvOut) -> Ink {
     k.rough = s.material.x;
     k.metal = s.material.y;
     k.trans = s.aniso.w;
+    k.fx = vec3<f32>(0.0);
     if (mode == 1u) {
         // Three projections blended by which way the surface faces. Up stays up on walls.
         var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
@@ -243,6 +254,7 @@ fn ink(i: UvOut) -> Ink {
         k.rough = a.rough * w.x + b.rough * w.y + c.rough * w.z;
         k.metal = a.metal * w.x + b.metal * w.y + c.metal * w.z;
         k.trans = a.trans * w.x + b.trans * w.y + c.trans * w.z;
+        k.fx = a.fx * w.x + b.fx * w.y + c.fx * w.z;
     } else if (mode == 2u) {
         k = ink_at(u, dux, duy);
     } else if (mode == 3u) {
@@ -320,6 +332,7 @@ fn ink(i: UvOut) -> Ink {
         k.rough = surface.g;
         k.metal = surface.b;
         k.trans = select(s.aniso.w, 1.0 - surface.a, s.stand_in.y > 0.5);
+        k.fx = textureSampleGrad(brush_effects, edge_sampler, d, ddx, ddy).rgb;
     }
     return k;
 }
@@ -642,8 +655,11 @@ fn layer_out(i: UvOut) -> LayerOut {
         o.trans = vec4<f32>(bt.r, bt.g * (1.0 - clamp(m * trans_on, 0.0, 1.0)), bt.ba);
         return o;
     }
-    // Where the texture is see-through, the brush lays nothing down.
-    let a = clamp(m * k.colour.a * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
+    // Where the texture is see-through, the brush lays nothing down; but a cut-out painted
+    // with alpha lands everywhere, its holes painted as the layer's alpha.
+    let cutting = has_fx(8u) && alpha_on > 0.5;
+    let land = select(k.colour.a, 1.0, cutting);
+    let a = clamp(m * land * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
     // A texture set's roughness and metal maps stand in for the sliders.
     let textured = u32(s.tex.x) != 0u;
     let rough = select(s.material.x, k.rough, textured && s.shape.z > 0.5);
@@ -655,36 +671,38 @@ fn layer_out(i: UvOut) -> LayerOut {
     o.color = vec4<f32>(select(bc.rgb, rgb, ca > 0.0), ca);
     let cv = a.yzw + bv.xyz * (vec3<f32>(1.0) - a.yzw);
     let mv = (material * a.yzw + bm.xyz * bv.xyz * (vec3<f32>(1.0) - a.yzw)) / max(cv, vec3<f32>(1e-5));
-    let ga = clamp(m * k.colour.a * glow_on, 0.0, 1.0);
+    let ga = clamp(m * land * glow_on, 0.0, 1.0);
     let gc = ga + bv.w * (1.0 - ga);
-    let gv = (s.material.w * ga + bm.w * bv.w * (1.0 - ga)) / max(gc, 1e-5);
+    // A texture's own glow scales the slider's.
+    let glow = s.material.w * select(1.0, k.fx.r, has_fx(1u));
+    let gv = (glow * ga + bm.w * bv.w * (1.0 - ga)) / max(gc, 1e-5);
     o.mat = vec4<f32>(select(bm.xyz, mv, cv > vec3<f32>(0.0)), select(bm.w, gv, gc > 0.0));
     o.cov = vec4<f32>(cv, gc);
     // The texture's own see-through parts don't paint alpha either.
-    let xa = clamp(m * k.colour.a * alpha_on, 0.0, 1.0);
+    let xa = clamp(m * land * alpha_on, 0.0, 1.0);
     let xc = xa + bx.g * (1.0 - xa);
-    let xv = (s.colour.a * xa + bx.r * bx.g * (1.0 - xa)) / max(xc, 1e-5);
+    let xv = (s.colour.a * select(1.0, k.colour.a, cutting) * xa + bx.r * bx.g * (1.0 - xa)) / max(xc, 1e-5);
     // Clear coat: its amount in blue, its coverage in alpha.
-    let ka = clamp(m * k.colour.a * s.coat.x, 0.0, 1.0);
+    let ka = clamp(m * land * s.coat.x, 0.0, 1.0);
     let kc = ka + bx.a * (1.0 - ka);
     let kv = (s.coat.y * ka + bx.b * bx.a * (1.0 - ka)) / max(kc, 1e-5);
     o.extra = vec4<f32>(select(bx.r, xv, xc > 0.0), xc, select(bx.b, kv, kc > 0.0), kc);
     // Sheen and subsurface, the same way.
-    let sa = clamp(m * k.colour.a * sheen_on, 0.0, 1.0);
+    let sa = clamp(m * land * sheen_on, 0.0, 1.0);
     let sc2 = sa + be.g * (1.0 - sa);
-    let sv = (max(s.coat.z, 0.0) * sa + be.r * be.g * (1.0 - sa)) / max(sc2, 1e-5);
-    let ua = clamp(m * k.colour.a * sss_on, 0.0, 1.0);
+    let sv = (max(s.coat.z, 0.0) * select(1.0, k.fx.g, has_fx(2u)) * sa + be.r * be.g * (1.0 - sa)) / max(sc2, 1e-5);
+    let ua = clamp(m * land * sss_on, 0.0, 1.0);
     let uc = ua + be.a * (1.0 - ua);
-    let uv2 = (max(s.coat.w, 0.0) * ua + be.b * be.a * (1.0 - ua)) / max(uc, 1e-5);
+    let uv2 = (max(s.coat.w, 0.0) * select(1.0, k.fx.b, has_fx(4u)) * ua + be.b * be.a * (1.0 - ua)) / max(uc, 1e-5);
     o.effects = vec4<f32>(select(be.r, sv, sc2 > 0.0), sc2, select(be.b, uv2, uc > 0.0), uc);
     // Anisotropy and the way its grain runs, the same way.
-    let aa = clamp(m * k.colour.a * aniso_on, 0.0, 1.0);
+    let aa = clamp(m * land * aniso_on, 0.0, 1.0);
     let ac = aa + ba.a * (1.0 - aa);
     let way2 = vec2<f32>(grain_way.x * grain_way.x - grain_way.y * grain_way.y, 2.0 * grain_way.x * grain_way.y) * 0.5 + vec2<f32>(0.5);
     let av = (vec3<f32>(max(s.aniso.x, 0.0), way2) * aa + ba.rgb * ba.a * (1.0 - aa)) / max(ac, 1e-5);
     o.aniso = vec4<f32>(select(ba.rgb, av, ac > 0.0), ac);
     // Transmission, the same way: its amount in red, its coverage in green.
-    let ta = clamp(m * k.colour.a * trans_on, 0.0, 1.0);
+    let ta = clamp(m * land * trans_on, 0.0, 1.0);
     let tc = ta + bt.g * (1.0 - ta);
     let tv = (max(k.trans, 0.0) * ta + bt.r * bt.g * (1.0 - ta)) / max(tc, 1e-5);
     o.trans = vec4<f32>(select(bt.r, tv, tc > 0.0), tc, 0.0, 0.0);

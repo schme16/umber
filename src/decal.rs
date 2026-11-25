@@ -1099,6 +1099,7 @@ fn built_in(kind: Kind) -> Pixels {
     let px = Pixels {
         colour: Image { width: w, height: n, rgba: colour },
         height: Image { width: w, height: n, rgba: surface },
+        effects: None,
         rough_map: true,
         metal_map: true,
         found: vec!["colour", "height", "roughness", "metal"],
@@ -1532,6 +1533,7 @@ fn text_pixels(text: &str, style: TextStyle, colour: [u8; 3]) -> anyhow::Result<
     let surface: Vec<u8> = cover.iter().flat_map(|&a| [128 + a / 24, 150, 0, 255]).collect();
     Ok(Pixels {
         colour: Image { width: w, height: h, rgba: colour_rgba },
+        effects: None,
         height: Image { width: w, height: h, rgba: surface },
         rough_map: true,
         metal_map: true,

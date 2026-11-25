@@ -57,7 +57,7 @@ fn water(g: &mut G, shallow: [f32; 3], deep: [f32; 3], pass: f32, amp: f32, cell
     let r = g.sum(0.03, &[(rip, 0.03)]);
     let m = g.k(0.0);
     let t = g.sum(pass, &[(depth, -0.15), (rip, -0.08)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.4, 0.5, 0.35], 0.5, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.4, 0.5, 0.35], 0.5, 0.0)) }
 }
 
 fn clear_water(g: &mut G) -> Made {
@@ -111,7 +111,7 @@ fn puddle(g: &mut G) -> Made {
     let r = g.lerp(dry, wet, pool);
     let m = g.k(0.0);
     let t = g.mul(pool, 0.7);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: Weathering { tone: [0.95, 0.93, 0.9], film: Some(look([0.3, 0.27, 0.22], 0.7, 0.0)), reach: 0.4, patches: 5, polish: 0.0, ..AGES } }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: Weathering { tone: [0.95, 0.93, 0.9], film: Some(look([0.3, 0.27, 0.22], 0.7, 0.0)), reach: 0.4, patches: 5, polish: 0.0, ..AGES } }
 }
 
 fn ocean(g: &mut G) -> Made {
@@ -135,7 +135,7 @@ fn ocean(g: &mut G) -> Made {
     let r = g.sum(0.05, &[(foam, 0.5)]);
     let m = g.k(0.0);
     let t = g.sum(0.35, &[(depth, -0.1), (foam, -0.35)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.8, 0.85, 0.85], 0.7, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.8, 0.85, 0.85], 0.7, 0.0)) }
 }
 
 fn lake(g: &mut G) -> Made {
@@ -149,7 +149,7 @@ fn lake(g: &mut G) -> Made {
     let r = g.k(0.02);
     let m = g.k(0.0);
     let t = g.sum(0.58, &[(depth, -0.2)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.35, 0.5, 0.3], 0.5, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.35, 0.5, 0.3], 0.5, 0.0)) }
 }
 
 fn river(g: &mut G) -> Made {
@@ -173,7 +173,7 @@ fn river(g: &mut G) -> Made {
     let r = g.sum(0.05, &[(rapids, 0.4)]);
     let m = g.k(0.0);
     let t = g.sum(0.55, &[(depth, -0.15), (rapids, -0.4)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.45, 0.55, 0.35], 0.5, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.45, 0.55, 0.35], 0.5, 0.0)) }
 }
 
 fn pond(g: &mut G) -> Made {
@@ -212,7 +212,7 @@ fn muddy_water(g: &mut G) -> Made {
     let r = g.sum(0.1, &[(swirl, 0.1)]);
     let m = g.k(0.0);
     let t = g.sum(0.12, &[(swirl, -0.1)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.4, 0.32, 0.2], 0.9, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.4, 0.32, 0.2], 0.9, 0.0)) }
 }
 
 fn oil(g: &mut G) -> Made {
@@ -225,7 +225,7 @@ fn oil(g: &mut G) -> Made {
     let r = g.k(0.04);
     let m = g.k(0.0);
     let t = g.sum(0.1, &[(thin, 0.12)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.15, 0.1, 0.06], 0.5, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.15, 0.1, 0.06], 0.5, 0.0)) }
 }
 
 fn oil_slick(g: &mut G) -> Made {
@@ -253,7 +253,7 @@ fn oil_slick(g: &mut G) -> Made {
     let r = g.k(0.04);
     let m = g.k(0.0);
     let tr = g.sum(0.08, &[(film, -0.05)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(tr), ages: ages(look([0.1, 0.1, 0.1], 0.5, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(tr), ages: ages(look([0.1, 0.1, 0.1], 0.5, 0.0)) }
 }
 
 fn slime(g: &mut G) -> Made {
@@ -271,7 +271,7 @@ fn slime(g: &mut G) -> Made {
     let r = g.sum(0.07, &[(dome, -0.03), (n12, 0.05)]);
     let m = g.k(0.0);
     let t = g.sum(0.4, &[(body, -0.2), (rim, 0.1)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: Weathering { tone: [0.9, 1.0, 0.8], dull: 0.3, film: Some(look([0.3, 0.4, 0.15], 0.8, 0.0)), reach: 0.6, patches: 5, polish: 0.0, ..AGES } }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: Weathering { tone: [0.9, 1.0, 0.8], dull: 0.3, film: Some(look([0.3, 0.4, 0.15], 0.8, 0.0)), reach: 0.6, patches: 5, polish: 0.0, ..AGES } }
 }
 
 fn milk(g: &mut G) -> Made {
@@ -284,7 +284,7 @@ fn milk(g: &mut G) -> Made {
     let r = g.sum(0.1, &[(cream, 0.05)]);
     let m = g.k(0.0);
     let t = g.k(0.0);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.95, 0.9, 0.78], 0.6, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.95, 0.9, 0.78], 0.6, 0.0)) }
 }
 
 fn tea(g: &mut G) -> Made {
@@ -297,7 +297,7 @@ fn tea(g: &mut G) -> Made {
     let r = g.k(0.03);
     let m = g.k(0.0);
     let t = g.sum(0.5, &[(depth, -0.15)]);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.4, 0.28, 0.14], 0.7, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.4, 0.28, 0.14], 0.7, 0.0)) }
 }
 
 fn coffee(g: &mut G) -> Made {
@@ -322,7 +322,7 @@ fn coffee(g: &mut G) -> Made {
     let r = g.sum(0.05, &[(crema, 0.15)]);
     let m = g.k(0.0);
     let t = g.k(0.0);
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.35, 0.2, 0.1], 0.8, 0.0)) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages: ages(look([0.35, 0.2, 0.1], 0.8, 0.0)) }
 }
 
 pub fn entries() -> Vec<Entry> {

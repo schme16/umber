@@ -26,7 +26,7 @@ fn glass(g: &mut G, tint: [f32; 3], pass: f32, rough: f32, frost: f32) -> Made {
     let m = g.k(0.0);
     let t = g.sum(pass, &[(grain, -0.1 * frost), (seeds, -0.1)]);
     let ages = Weathering { dull: 0.2, grime: 0.5, film: Some(look([0.8, 0.8, 0.78], 0.6, 0.0)), reach: 0.4, patches: 6, scuff: Some(look([0.85, 0.87, 0.88], 0.5, 0.0)), polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 pub fn entries() -> Vec<Entry> {

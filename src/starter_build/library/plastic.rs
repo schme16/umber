@@ -33,7 +33,7 @@ fn shiny(g: &mut G) -> Made {
     let r = g.sum(0.07, &[(sc, 0.2), (fl, 0.03)]);
     let m = g.k(0.0);
     let ages = Weathering { fade: 0.45, dull: 0.35, grime: 0.35, scuff: Some(look([0.7, 0.75, 0.85], 0.4, 0.0)), polish: 0.1, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn matte(g: &mut G) -> Made {
@@ -48,7 +48,7 @@ fn matte(g: &mut G) -> Made {
     let r = g.sum(0.68, &[(stipple, 0.1), (hand, -0.18)]);
     let m = g.k(0.0);
     let ages = Weathering { fade: 0.4, dull: 0.1, grime: 0.5, scuff: Some(look([0.6, 0.64, 0.63], 0.5, 0.0)), polish: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn clear(g: &mut G) -> Made {
@@ -65,7 +65,7 @@ fn clear(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.93, &[(scr, -0.4), (fl, -0.04)]);
     let ages = Weathering { fade: 0.3, dull: 0.4, grime: 0.4, film: Some(look([0.8, 0.78, 0.6], 0.5, 0.0)), reach: 0.4, scuff: Some(look([0.85, 0.88, 0.9], 0.45, 0.0)), polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn translucent(g: &mut G) -> Made {
@@ -78,7 +78,7 @@ fn translucent(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.75, &[(cloud, -0.4), (fine, -0.05)]);
     let ages = Weathering { fade: 0.4, dull: 0.2, grime: 0.4, film: Some(look([0.78, 0.74, 0.55], 0.5, 0.0)), reach: 0.4, polish: 0.1, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn opaque(g: &mut G) -> Made {
@@ -96,7 +96,7 @@ fn opaque(g: &mut G) -> Made {
     let r = g.sum(0.38, &[(skin, 0.1), (n, 0.08)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [1.0, 0.96, 0.82], fade: 0.2, dull: 0.2, grime: 0.55, film: Some(look([0.62, 0.52, 0.28], 0.6, 0.0)), reach: 0.55, patches: 5, scuff: Some(look([0.75, 0.74, 0.7], 0.5, 0.0)), polish: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn black_rubber(g: &mut G) -> Made {
@@ -117,7 +117,7 @@ fn black_rubber(g: &mut G) -> Made {
     let r = g.sum(0.7, &[(dust, 0.15), (stipple, 0.1), (n, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.95, 0.95], dull: 0.15, fade: 0.55, film: Some(look([0.36, 0.36, 0.35], 0.92, 0.0)), reach: 0.5, patches: 6, grime: 0.3, scuff: Some(look([0.3, 0.3, 0.3], 0.55, 0.0)), polish: 0.4, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn natural_rubber(g: &mut G) -> Made {
@@ -134,7 +134,7 @@ fn natural_rubber(g: &mut G) -> Made {
     let r = g.sum(0.45, &[(skin, 0.12), (cloud, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.85, 0.75], dull: 0.3, fade: 0.1, film: Some(look([0.3, 0.2, 0.1], 0.85, 0.0)), reach: 0.7, patches: 4, grime: 0.4, scuff: Some(look([0.5, 0.36, 0.2], 0.6, 0.0)), polish: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn silicone(g: &mut G) -> Made {
@@ -153,7 +153,7 @@ fn silicone(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.36, &[(cloud, -0.2), (bloom, -0.1)]);
     let ages = Weathering { dull: 0.25, fade: 0.2, grime: 0.45, film: Some(look([0.7, 0.72, 0.68], 0.7, 0.0)), reach: 0.5, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn foam_rubber(g: &mut G) -> Made {
@@ -180,7 +180,7 @@ fn foam_rubber(g: &mut G) -> Made {
     let r = g.sum(0.82, &[(dent, 0.1), (skin, 0.06)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.95, 0.95], dull: 0.1, fade: 0.5, film: Some(look([0.4, 0.38, 0.34], 0.95, 0.0)), reach: 0.5, patches: 6, grime: 0.6, polish: 0.0, flatten: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

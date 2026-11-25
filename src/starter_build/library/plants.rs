@@ -1,5 +1,7 @@
 //! Plants and fungi: a leaf with its veins, a bracket fungus, and a mushroom's cap and gills.
-//! (Grass is already a starter.) Leaves let a little light through; the rest are opaque.
+//! (Grass is already a starter.) Leaves let a little light through and glow with it from
+//! inside; the rest are opaque. The leaf comes tiling, and as one whole leaf with its outline
+//! cut out, for cards of foliage.
 
 use super::super::dsl::{G, Tex};
 use super::{Entry, Made};
@@ -11,6 +13,16 @@ const SWAP: [f32; 4] = [0.0, 1.0, 1.0, 0.0];
 /// a fine net of small veins, and the blade puffed up between them. Thin, so a little light
 /// comes through, less along the veins.
 fn leaf(g: &mut G) -> Made {
+    leaf_with(g, false)
+}
+
+fn leaf_card(g: &mut G) -> Made {
+    leaf_with(g, true)
+}
+
+/// The leaf, tiling or (`outline`) one whole leaf down the middle of the square, pointed at
+/// the top, with a short stalk below, everything outside it cut out.
+fn leaf_with(g: &mut G, outline: bool) -> Made {
     let sd = 3000;
     let x = g.waves(true, 1.0, 0.0, None);
     let away = g.diff_k(x, 0.5);
@@ -39,7 +51,30 @@ fn leaf(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.22, &[(tone, 0.1), (veins, -0.1), (mid, -0.1)]);
     let ages = Weathering { tone: [1.45, 1.1, 0.55], dull: 0.3, fade: 0.2, film: Some(look([0.45, 0.3, 0.1], 0.8, 0.0)), reach: 0.7, patches: 9, grime: 0.25, under: Some(look([0.38, 0.26, 0.1], 0.9, 0.0)), chips: 9, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    // Light that gets in comes out softened and green: less through the veins.
+    let sss = g.sum(0.55, &[(veins, -0.2)]);
+    let cut = outline.then(|| {
+        // Half as wide as the square at most, swelling from the tip to below the middle and
+        // rounding off above the stalk.
+        let y = g.waves(true, 0.0, 1.0, None);
+        let shift = g.k(-0.2744);
+        let bell = g.waves(false, 0.0, 0.5 / 0.82, Some(shift));
+        let bell = g.pow(bell, 0.6);
+        let reach = g.mul(bell, 0.46);
+        let out = g.sum(0.0, &[(away, 1.0), (reach, -1.0)]);
+        let blade = g.ss(out, 0.004, -0.004);
+        let top = g.ss(y, 0.03, 0.05);
+        let bottom = g.ss(y, 0.87, 0.85);
+        let blade = g.mulv(blade, top);
+        let blade = g.mulv(blade, bottom);
+        let stalk = g.ss(away, 0.009, 0.005);
+        let low = g.ss(y, 0.8, 0.82);
+        let end = g.ss(y, 0.97, 0.95);
+        let stalk = g.mulv(stalk, low);
+        let stalk = g.mulv(stalk, end);
+        g.max_v(blade, stalk)
+    });
+    Made { fx: super::Fx { subsurface: Some(sss), cut, ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 /// A bracket fungus: a shelf of growth zones, each a ring of its own shade (orange, tan,
@@ -72,7 +107,7 @@ fn bracket(g: &mut G) -> Made {
     let r = g.sum(0.8, &[(nap, 0.12), (rim, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.88, 0.8], dull: 0.1, fade: 0.3, film: Some(look([0.32, 0.42, 0.2], 0.9, 0.0)), reach: 0.5, patches: 8, grime: 0.4, under: Some(look([0.78, 0.7, 0.54], 0.9, 0.0)), chips: 8, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// A mushroom's cap: smooth and brown, fibres running out from the middle, a few cracks that
@@ -100,7 +135,7 @@ fn cap(g: &mut G) -> Made {
     let r = g.sum(0.36, &[(fibre, 0.12), (fleck, 0.2), (crack, 0.2)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.8, 0.7], dull: 0.15, fade: 0.2, film: Some(look([0.22, 0.14, 0.08], 0.5, 0.0)), reach: 0.5, patches: 7, grime: 0.3, under: Some(look([0.8, 0.72, 0.58], 0.8, 0.0)), chips: 10, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// A mushroom's gills: thin pale blades side by side, each edge catching the light, dark in the
@@ -126,7 +161,7 @@ fn gills(g: &mut G) -> Made {
     let r = g.sum(0.82, &[(dust, 0.1), (blade, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.85, 0.75], dull: 0.1, fade: 0.2, film: Some(look([0.3, 0.22, 0.14], 0.9, 0.0)), reach: 0.5, patches: 7, grime: 0.4, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {
@@ -134,6 +169,7 @@ pub fn entries() -> Vec<Entry> {
     const F: &[&str] = &["fungus", "nature"];
     vec![
         Entry { slug: "plants-leaf", name: "Leaf", group: "Plants", tags: P, build: leaf },
+        Entry { slug: "plants-leaf-card", name: "Leaf card", group: "Plants", tags: P, build: leaf_card },
         Entry { slug: "plants-bracket-fungus", name: "Bracket fungus", group: "Plants", tags: F, build: bracket },
         Entry { slug: "plants-mushroom-cap", name: "Mushroom cap", group: "Plants", tags: F, build: cap },
         Entry { slug: "plants-mushroom-gills", name: "Mushroom gills", group: "Plants", tags: F, build: gills },

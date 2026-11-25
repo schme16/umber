@@ -251,13 +251,22 @@ impl G {
 
     /// The same finishing by rules and seeds of its own, for a material that is only a graph;
     /// `trans`, when there is one, goes straight to the output's Transmission.
-    pub fn finish_with(mut self, t: Tex, trans: Option<V>, rules: crate::materials::Weathering, weather_seed: u32, finish_seed: u32) -> Graph {
+    pub fn finish_with(self, t: Tex, trans: Option<V>, rules: crate::materials::Weathering, weather_seed: u32, finish_seed: u32) -> Graph {
+        self.finish_more(t, trans, super::library::Fx::NONE, rules, weather_seed, finish_seed)
+    }
+
+    /// [`G::finish_with`], with glow, sheen, subsurface and a cut-out going straight to the
+    /// output's sockets for them, past the weathering.
+    pub fn finish_more(mut self, t: Tex, trans: Option<V>, fx: super::library::Fx, rules: crate::materials::Weathering, weather_seed: u32, finish_seed: u32) -> Graph {
         let soft = self.soften(t.h);
         let w = self.put(Node::Weather { rules, seed: weather_seed, age: 0.0, wear: 0.0 }, &[(0, t.c), (1, t.r), (2, t.m), (3, t.h), (4, soft)]);
         let soft2 = self.soften((w, 3));
         let f = self.put(Node::Finish { seed: finish_seed }, &[(0, (w, 0)), (1, (w, 1)), (2, (w, 2)), (3, (w, 3)), (4, soft2)]);
         let mut ins = vec![(0, (f, 0)), (1, (f, 1)), (2, (f, 2)), (3, (f, 3))];
         ins.extend(trans.map(|v| (4, v)));
+        for (j, v) in [(5, fx.glow), (6, fx.sheen), (7, fx.subsurface), (8, fx.cut)] {
+            ins.extend(v.map(|v| (j, v)));
+        }
         self.put(Node::Output, &ins);
         let mut g = self.g;
         // Whatever a variant's sums worked out and then didn't use goes.

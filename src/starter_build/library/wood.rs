@@ -308,7 +308,7 @@ fn wood(g: &mut G, s: &Species, cut: Cut, finish: Finish) -> Made {
         ages.grime = 0.8;
         ages.scuff = None;
     }
-    Made { tex, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex, trans: None, ages }
 }
 
 /// Paint over pine: the grain shows through as texture and a little tone, brush marks run with
@@ -328,7 +328,7 @@ fn painted(g: &mut G, paint: [f32; 3], gloss: f32) -> Made {
     let r = g.sum(gloss, &[(parts.pore, 0.12), (brush, -0.06)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.93, 0.93, 0.9], dull: 0.25, fade: 0.5, film: Some(look([0.3, 0.32, 0.22], 0.9, 0.0)), reach: 0.35, patches: 6, grime: 0.5, under: Some(look([0.6, 0.45, 0.28], 0.75, 0.0)), chips: 16, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Medium-density fibreboard: pressed fibre with no grain at all, even and a little dusty.
@@ -344,7 +344,7 @@ fn mdf(g: &mut G) -> Made {
     let r = g.sum(0.8, &[(fine, 0.08), (flecks, 0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.9, 0.9], dull: 0.1, fade: 0.3, film: Some(look([0.3, 0.26, 0.2], 0.9, 0.0)), reach: 0.3, patches: 6, grime: 0.5, scuff: Some(look([0.72, 0.58, 0.4], 0.85, 0.0)), polish: 0.1, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

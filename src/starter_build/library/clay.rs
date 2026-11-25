@@ -72,7 +72,7 @@ fn pot(g: &mut G, b: &Body, glaze: Option<&Glaze>) -> Made {
         let m = g.k(0.0);
         // Fired clay dries and dusts; soil settles in it; wear shows paler clay.
         let ages = Weathering { tone: [0.95, 0.92, 0.88], dull: 0.08, fade: 0.25, film: Some(look([0.8, 0.78, 0.72], 0.9, 0.0)), reach: 0.4, patches: 6, grime: 0.55, scuff: Some(look([b.lo[0] * 0.95, b.lo[1] * 0.95, b.lo[2] * 0.95], b.rough, 0.0)), polish: 0.0, chips: 12, ..AGES };
-        return Made { tex: Tex { c, h, r, m }, trans: None, ages };
+        return Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages };
     };
 
     // Glaze: runs thicker, and darker, in the dips between wheel rings and in broad pools.
@@ -96,11 +96,18 @@ fn pot(g: &mut G, b: &Body, glaze: Option<&Glaze>) -> Made {
     // clay under it.
     let under = look([b.lo[0] * 0.92, b.lo[1] * 0.92, b.lo[2] * 0.92], 0.9, 0.0);
     let ages = Weathering { tone: [0.97, 0.95, 0.9], dull: 0.08, grime: 0.6, under: Some(under), chips: 14, polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Modelling clay: soft and a little damp, a thumb pressed in here and there, fingerprints
 /// of fine whorls round them, tool marks and a slight sheen from handling.
+/// Porcelain is thin and glassy enough inside to let a little light in and glow with it.
+fn porcelain(g: &mut G, glaze: Option<&Glaze>) -> Made {
+    let mut made = pot(g, &PORCELAIN, glaze);
+    made.fx.subsurface = Some(g.k(0.35));
+    made
+}
+
 fn modelling(g: &mut G) -> Made {
     let sd = 4000;
     let (f1, _, id) = g.cells(4, sd + 1, None);
@@ -128,7 +135,7 @@ fn modelling(g: &mut G) -> Made {
     let m = g.k(0.0);
     // It dries and cracks, collects dust and fluff, and is dented by handling.
     let ages = Weathering { tone: [0.9, 0.88, 0.84], dull: 0.3, fade: 0.4, film: Some(look([0.72, 0.68, 0.6], 0.95, 0.0)), reach: 0.5, patches: 7, grime: 0.5, scuff: Some(look([0.7, 0.62, 0.52], 0.8, 0.0)), polish: 0.4, flatten: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {
@@ -139,9 +146,9 @@ pub fn entries() -> Vec<Entry> {
         Entry { slug: "clay-earthenware", name: "Earthenware", group: "Clay and pottery", tags: C, build: |g| pot(g, &EARTHENWARE, None) },
         Entry { slug: "clay-terracotta", name: "Terracotta", group: "Clay and pottery", tags: C, build: |g| pot(g, &TERRACOTTA, None) },
         Entry { slug: "clay-stoneware", name: "Stoneware", group: "Clay and pottery", tags: C, build: |g| pot(g, &STONEWARE, None) },
-        Entry { slug: "clay-porcelain", name: "Porcelain", group: "Clay and pottery", tags: C, build: |g| pot(g, &PORCELAIN, None) },
+        Entry { slug: "clay-porcelain", name: "Porcelain", group: "Clay and pottery", tags: C, build: |g| porcelain(g, None) },
         Entry { slug: "clay-earthenware-glazed", name: "Glazed earthenware", group: "Clay and pottery", tags: G, build: |g| pot(g, &EARTHENWARE, Some(&GLAZE_EARTHENWARE)) },
         Entry { slug: "clay-stoneware-glazed", name: "Glazed stoneware", group: "Clay and pottery", tags: G, build: |g| pot(g, &STONEWARE, Some(&GLAZE_STONEWARE)) },
-        Entry { slug: "clay-porcelain-glazed", name: "Glazed porcelain", group: "Clay and pottery", tags: G, build: |g| pot(g, &PORCELAIN, Some(&GLAZE_PORCELAIN)) },
+        Entry { slug: "clay-porcelain-glazed", name: "Glazed porcelain", group: "Clay and pottery", tags: G, build: |g| porcelain(g, Some(&GLAZE_PORCELAIN)) },
     ]
 }

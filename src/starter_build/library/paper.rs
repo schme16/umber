@@ -63,7 +63,7 @@ fn paper_ages(tone: [f32; 3], fox: [f32; 3]) -> Weathering {
 
 fn plain(g: &mut G, s: &Sheet, tone: [f32; 3]) -> Made {
     let (tex, _) = sheet(g, s);
-    Made { tex, trans: None, ages: paper_ages(tone, [0.5, 0.36, 0.2]) }
+    Made { fx: super::Fx::NONE, tex, trans: None, ages: paper_ages(tone, [0.5, 0.36, 0.2]) }
 }
 
 /// Newsprint: grey paper with the ghost of columns of print.
@@ -86,7 +86,7 @@ fn newsprint(g: &mut G) -> Made {
     let c = g.tint(t.c, f);
     let h = g.sum(0.0, &[(t.h, 1.0), (text, -0.004)]);
     let r = g.sum(0.0, &[(t.r, 1.0), (text, -0.05)]);
-    Made { tex: Tex { c, h, r, m: t.m }, trans: None, ages: paper_ages([1.0, 0.86, 0.6], [0.55, 0.42, 0.24]) }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m: t.m }, trans: None, ages: paper_ages([1.0, 0.86, 0.6], [0.55, 0.42, 0.24]) }
 }
 
 /// Corrugated cardboard seen on its flutes: rounded arches side by side with sharp valleys,
@@ -115,7 +115,7 @@ fn corrugated(g: &mut G) -> Made {
     let r = g.sum(0.82, &[(fibre, 0.08), (fine, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.88, 0.82], dull: 0.08, fade: 0.2, film: Some(look([0.3, 0.24, 0.17], 0.9, 0.0)), reach: 0.4, patches: 7, grime: 0.55, scuff: Some(look([0.72, 0.58, 0.4], 0.85, 0.0)), polish: 0.0, flatten: 0.4, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Parchment: scraped skin, cream to honey, stained darker in patches, with the faint
@@ -143,7 +143,7 @@ fn parchment(g: &mut G) -> Made {
     let m = g.k(0.0);
     let t = g.sum(0.14, &[(stain, -0.08), (tone, 0.04)]);
     let ages = Weathering { tone: [0.95, 0.85, 0.65], dull: 0.15, fade: 0.0, film: Some(look([0.42, 0.28, 0.14], 0.8, 0.0)), reach: 0.3, patches: 14, grime: 0.4, scuff: Some(look([0.86, 0.78, 0.6], 0.7, 0.0)), polish: 0.0, flatten: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 pub fn entries() -> Vec<Entry> {

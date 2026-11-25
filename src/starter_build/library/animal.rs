@@ -37,7 +37,7 @@ fn suede(g: &mut G) -> Made {
     let r = g.sum(0.9, &[(t, -0.06), (fine, 0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.8, 0.74], dull: 0.05, fade: 0.4, film: Some(look([0.3, 0.2, 0.12], 0.95, 0.0)), reach: 0.5, patches: 7, grime: 0.55, scuff: Some(look([0.68, 0.5, 0.34], 0.9, 0.0)), polish: 0.3, flatten: 0.5, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.3)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Patent leather: black, hard-coated and mirror-glossy, the grain of the hide only faintly
@@ -56,7 +56,7 @@ fn patent(g: &mut G) -> Made {
     let r = g.sum(0.05, &[(crease, 0.15), (pebble, 0.015)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.95, 0.95], dull: 0.55, fade: 0.0, film: Some(look([0.2, 0.2, 0.22], 0.7, 0.0)), reach: 0.4, patches: 10, grime: 0.3, under: Some(look([0.28, 0.2, 0.15], 0.55, 0.0)), chips: 14, scuff: Some(look([0.35, 0.33, 0.33], 0.4, 0.0)), polish: 0.0, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Saddle leather: vegetable-tanned, a warm tan that has darkened and burnished with handling,
@@ -82,7 +82,7 @@ fn saddle(g: &mut G) -> Made {
     let r = g.sum(0.5, &[(grain, -0.08), (burnish, -0.15), (scar, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.82, 0.74, 0.66], dull: 0.15, fade: 0.2, film: Some(look([0.28, 0.17, 0.09], 0.7, 0.0)), reach: 0.45, patches: 6, grime: 0.4, scuff: Some(look([0.78, 0.6, 0.4], 0.6, 0.0)), polish: 0.7, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Crocodile skin: big squarish scutes with deep grooves round each, a pit off-centre in each
@@ -114,7 +114,7 @@ fn crocodile(g: &mut G) -> Made {
     let r = g.sum(0.42, &[(groove, 0.4), (dome, -0.1), (pit, 0.15), (n60, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.88, 0.85, 0.78], dull: 0.2, fade: 0.1, film: Some(look([0.3, 0.26, 0.15], 0.85, 0.0)), reach: 0.45, patches: 8, grime: 0.5, scuff: Some(look([0.5, 0.45, 0.3], 0.7, 0.0)), polish: 0.3, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Snake scales: small overlapping scales in rows, with a pattern of dark-edged diamonds
@@ -143,7 +143,7 @@ fn snake(g: &mut G) -> Made {
     let r = g.sum(0.5, &[(rise, -0.25)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.88, 0.82], dull: 0.35, fade: 0.3, film: Some(look([0.45, 0.4, 0.3], 0.8, 0.0)), reach: 0.4, patches: 9, grime: 0.35, polish: 0.2, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Fish scales: wide rounded scales lying in overlapping rows, silvery with a pearly sheen of
@@ -171,7 +171,7 @@ fn fish(g: &mut G) -> Made {
     let r = g.sum(0.3, &[(rise, -0.15), (rings, 0.05)]);
     let m = g.k(0.25);
     let ages = Weathering { tone: [0.9, 0.9, 0.88], dull: 0.3, fade: 0.2, film: Some(look([0.5, 0.48, 0.42], 0.7, 0.0)), reach: 0.5, patches: 7, grime: 0.4, scuff: Some(look([0.8, 0.82, 0.84], 0.4, 0.2)), polish: 0.4, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Feathers: rows of rounded feathers lying over each other like breast plumage, each with a
@@ -218,7 +218,7 @@ fn feathers(g: &mut G) -> Made {
     let r = g.sum(0.8, &[(rise, -0.15), (barb, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.82, 0.76], dull: 0.15, fade: 0.5, film: Some(look([0.35, 0.3, 0.22], 0.9, 0.0)), reach: 0.4, patches: 8, grime: 0.5, polish: 0.0, flatten: 0.4, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Short dense fur: fine hairs all brushed one way, a darker undercoat, paler tips, clumping
@@ -240,7 +240,7 @@ fn fur(g: &mut G) -> Made {
     let r = g.sum(0.8, &[(hair, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.8, 0.75], dull: 0.1, fade: 0.5, film: Some(look([0.4, 0.34, 0.26], 0.9, 0.0)), reach: 0.4, patches: 8, grime: 0.5, polish: 0.0, flatten: 0.6, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.22)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Horn: layers of keratin in long amber and brown bands with fine ridges and hairline
@@ -264,7 +264,7 @@ fn horn(g: &mut G) -> Made {
     let r = g.sum(0.26, &[(fine, 0.12), (split, 0.25), (drift, -0.06)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.88, 0.8], dull: 0.3, fade: 0.2, film: Some(look([0.5, 0.42, 0.28], 0.65, 0.0)), reach: 0.4, patches: 6, grime: 0.4, polish: 0.7, chips: 8, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Tortoiseshell: glossy blotches of amber, brown and near-black melting into each other with
@@ -292,7 +292,7 @@ fn tortoiseshell(g: &mut G) -> Made {
     let r = g.sum(0.12, &[(fine, 0.06), (dark, -0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.88, 0.75], dull: 0.35, fade: 0.2, film: Some(look([0.5, 0.38, 0.2], 0.55, 0.0)), reach: 0.4, patches: 7, grime: 0.3, scuff: Some(look([0.75, 0.6, 0.35], 0.45, 0.0)), polish: 0.5, ..AGES };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

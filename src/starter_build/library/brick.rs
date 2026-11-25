@@ -220,7 +220,7 @@ const HEX: Pieces = Pieces { lo: [0.86, 0.86, 0.84], hi: [0.93, 0.93, 0.91], spr
 
 fn brick(g: &mut G, p: &Pieces, ages: Weathering) -> Made {
     let layout = courses(g, 8.0, 4.0, true, 0.02, p.seed);
-    Made { tex: pieces(g, layout, p), trans: None, ages }
+    Made { fx: super::Fx::NONE, tex: pieces(g, layout, p), trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {
@@ -232,15 +232,15 @@ pub fn entries() -> Vec<Entry> {
         Entry { slug: "brick-painted", name: "Painted brick", group: "Brick and tile", tags: B, build: |g| brick(g, &PAINTED, Weathering { tone: [0.94, 0.93, 0.9], dull: 0.2, fade: 0.4, film: Some(look([0.34, 0.38, 0.24], 0.92, 0.0)), reach: 0.35, patches: 7, grime: 0.55, under: Some(look([0.58, 0.27, 0.18], 0.88, 0.0)), chips: 18, polish: 0.0, ..AGES }) },
         Entry { slug: "tile-glazed-wall", name: "Glazed wall tiles", group: "Brick and tile", tags: T, build: |g| {
             let layout = courses(g, 6.0, 6.0, false, 0.0, WALL.seed);
-            Made { tex: pieces(g, layout, &WALL), trans: None, ages: Weathering { tone: [0.97, 0.96, 0.92], dull: 0.06, grime: 0.7, under: Some(look([0.84, 0.76, 0.64], 0.9, 0.0)), chips: 14, polish: 0.0, ..AGES } }
+            Made { fx: super::Fx::NONE, tex: pieces(g, layout, &WALL), trans: None, ages: Weathering { tone: [0.97, 0.96, 0.92], dull: 0.06, grime: 0.7, under: Some(look([0.84, 0.76, 0.64], 0.9, 0.0)), chips: 14, polish: 0.0, ..AGES } }
         } },
         Entry { slug: "tile-terracotta-floor", name: "Terracotta tiles", group: "Brick and tile", tags: T, build: |g| {
             let layout = courses(g, 4.0, 4.0, false, 0.03, FLOOR.seed);
-            Made { tex: pieces(g, layout, &FLOOR), trans: None, ages: Weathering { tone: [0.93, 0.9, 0.86], dull: 0.05, fade: 0.2, film: Some(SOIL), reach: 0.5, patches: 8, grime: 0.6, under: Some(look([0.72, 0.5, 0.36], 0.85, 0.0)), chips: 8, polish: 0.7, flatten: 0.4, ..AGES } }
+            Made { fx: super::Fx::NONE, tex: pieces(g, layout, &FLOOR), trans: None, ages: Weathering { tone: [0.93, 0.9, 0.86], dull: 0.05, fade: 0.2, film: Some(SOIL), reach: 0.5, patches: 8, grime: 0.6, under: Some(look([0.72, 0.5, 0.36], 0.85, 0.0)), chips: 8, polish: 0.7, flatten: 0.4, ..AGES } }
         } },
         Entry { slug: "tile-hexagon", name: "Hexagon tiles", group: "Brick and tile", tags: T, build: |g| {
             let layout = hexes(g, 8.0, 0.0, HEX.seed);
-            Made { tex: pieces(g, layout, &HEX), trans: None, ages: Weathering { tone: [0.97, 0.96, 0.92], dull: 0.06, grime: 0.8, under: Some(look([0.84, 0.76, 0.64], 0.9, 0.0)), chips: 14, polish: 0.0, ..AGES } }
+            Made { fx: super::Fx::NONE, tex: pieces(g, layout, &HEX), trans: None, ages: Weathering { tone: [0.97, 0.96, 0.92], dull: 0.06, grime: 0.8, under: Some(look([0.84, 0.76, 0.64], 0.9, 0.0)), chips: 14, polish: 0.0, ..AGES } }
         } },
     ]
 }

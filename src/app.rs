@@ -7294,7 +7294,26 @@ impl UmberApp {
                             on.push(label);
                         }
                     }
-                    let switched = if on.is_empty() { String::new() } else { format!(" Switched on {}.", on.join(" and ")) };
+                    // Glow, sheen, subsurface and a cut-out come from the material's own maps,
+                    // which scale the slider: switched on, the slider goes to full.
+                    let [glow, sheen, sss, cut] = px.maps_of_effects();
+                    for (has, flag, value, label) in [
+                        (glow, &mut b.paint_glow, &mut b.glow, "Glow"),
+                        (sheen, &mut b.paint_sheen, &mut b.sheen, "Sheen"),
+                        (sss, &mut b.paint_subsurface, &mut b.subsurface, "Subsurface"),
+                        (cut, &mut b.paint_alpha, &mut b.alpha, "Alpha"),
+                    ] {
+                        if has && !*flag {
+                            *flag = true;
+                            *value = 1.0;
+                            on.push(label);
+                        }
+                    }
+                    let switched = match on.len() {
+                        0 => String::new(),
+                        1 => format!(" Switched on {}.", on[0]),
+                        n => format!(" Switched on {} and {}.", on[..n - 1].join(", "), on[n - 1]),
+                    };
                     self.toast = Some((format!("Painting with {name}: {}.{switched}", px.found.join(", ")), self.now));
                 }
                 let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
@@ -9033,7 +9052,7 @@ impl UmberApp {
         let one_px = (inv.project_point3(ndc + glam::Vec3::new(2.0 / size[0] as f32, 0.0, 0.0)) - inv.project_point3(ndc)).length();
         let span = bw.max(bh) as f32 * one_px;
         let image = |rgba| mesh::Image { width: bw as u32, height: bh as u32, rgba };
-        let px = brush_texture::Pixels { colour: image(rgba), height: image(surface), rough_map: channels[1], metal_map: channels[2], found: vec!["colour", "height", "roughness", "metal"] };
+        let px = brush_texture::Pixels { colour: image(rgba), height: image(surface), effects: None, rough_map: channels[1], metal_map: channels[2], found: vec!["colour", "height", "roughness", "metal"] };
         let source = decal::copy(px);
         self.clipboard = Some(Clipboard { source, size: span, at: centre, channels });
         let key = commands::key_label(Cmd::Paste).unwrap_or_default();

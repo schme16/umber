@@ -960,6 +960,10 @@ pub struct BrushEngine {
     /// Whether the brush texture's and the decal's surface alpha is their transmission.
     texture_trans: bool,
     decal_trans: bool,
+    /// The brush texture's and the decal's glow, sheen and subsurface, and which of them they
+    /// have (see [`crate::brush_texture::Pixels::maps_of_effects`]).
+    texture_fx: (wgpu::TextureView, [bool; 4]),
+    decal_fx: (wgpu::TextureView, [bool; 4]),
     /// The decal's colour and surface, and whether its roughness and metalness maps paint.
     decal: (wgpu::TextureView, wgpu::TextureView),
     decal_maps: [bool; 2],
@@ -1073,6 +1077,7 @@ impl BrushEngine {
                 tex(17),
                 tex(18),
                 tex(21),
+                filterable(22),
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -1212,6 +1217,8 @@ impl BrushEngine {
             no_dist: texture("no distance", DIST_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
             decal: (plain.colour.clone(), plain.height.clone()),
             decal_maps: [false; 2],
+            texture_fx: (plain.effects.clone(), [false; 4]),
+            decal_fx: (plain.effects.clone(), [false; 4]),
             texture: (plain.colour, plain.height),
             texture_maps: [false; 2],
             texture_trans: false,
@@ -1247,13 +1254,21 @@ impl BrushEngine {
 
     /// The brush texture as it is now, to put back after painting with another.
     pub fn texture(&self) -> crate::brush_texture::GpuTexture {
-        crate::brush_texture::GpuTexture { colour: self.texture.0.clone(), height: self.texture.1.clone(), maps: self.texture_maps, trans: self.texture_trans }
+        crate::brush_texture::GpuTexture {
+            colour: self.texture.0.clone(),
+            height: self.texture.1.clone(),
+            maps: self.texture_maps,
+            trans: self.texture_trans,
+            effects: self.texture_fx.0.clone(),
+            fx: self.texture_fx.1,
+        }
     }
 
     pub fn set_texture(&mut self, texture: &crate::brush_texture::GpuTexture) {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
         self.texture_trans = texture.trans;
+        self.texture_fx = (texture.effects.clone(), texture.fx);
     }
 
     /// The picture a decal lays down when [`Paint::decal`] is set.
@@ -1261,6 +1276,7 @@ impl BrushEngine {
         self.decal = (decal.colour.clone(), decal.height.clone());
         self.decal_maps = decal.maps;
         self.decal_trans = decal.trans;
+        self.decal_fx = (decal.effects.clone(), decal.fx);
     }
 
     /// Whether the decal's roughness and metalness replace the brush's own.
@@ -1475,7 +1491,18 @@ impl BrushEngine {
             along: if view.flat { [0.0, 0.0, 0.0, 2.0] } else { view.along.map_or([0.0; 4], |d| d.normalize_or(Vec3::Z).extend(1.0).to_array()) },
             // Whether the texture's surface alpha is how much light passes through; then whether
             // the top's rows run front to back.
-            stand_in: [0.0, (if paint.decal { self.decal_trans } else { paint.texture.is_some() && self.texture_trans }) as u32 as f32, mesh.long_z as u32 as f32, 0.0],
+            // Then which of glow, sheen, subsurface and cut-out the texture brings, as a mask
+            // (1, 2, 4, 8).
+            stand_in: [0.0, (if paint.decal { self.decal_trans } else { paint.texture.is_some() && self.texture_trans }) as u32 as f32, mesh.long_z as u32 as f32, {
+                let fx = if paint.decal {
+                    self.decal_fx.1
+                } else if paint.texture.is_some() {
+                    self.texture_fx.1
+                } else {
+                    [false; 4]
+                };
+                fx.iter().enumerate().map(|(k, &on)| (on as u32) << k).sum::<u32>() as f32
+            }],
             copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, 0.0],
             gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
             gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
@@ -1491,7 +1518,7 @@ impl BrushEngine {
         let active = self.active.as_ref().expect("checked above");
         let copy = &self.sized.copy;
         let base = |i: usize| copy.base[i].as_ref().map_or(&self.white, |b| &b.1);
-        let ink = if paint.decal { (&self.decal.0, &self.decal.1) } else { (&self.texture.0, &self.texture.1) };
+        let ink = if paint.decal { (&self.decal.0, &self.decal.1, &self.decal_fx.0) } else { (&self.texture.0, &self.texture.1, &self.texture_fx.0) };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("brush"),
             layout: &self.layout,
@@ -1518,6 +1545,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 19, resource: self.sized.frame_tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ink.0) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ink.1) },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(ink.2) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.stamp) },
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.grain) },
@@ -2309,6 +2337,62 @@ mod tests {
         brush.end(&device, &queue);
     }
 
+    /// A texture with an effects map paints its own glow, sheen and subsurface, per texel,
+    /// scaling the sliders; and with alpha painted, a cut-out lands everywhere, its holes
+    /// painted as the layer's alpha rather than left unpainted.
+    #[test]
+    fn texture_paints_its_own_glow_and_cut_out() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        // 8 x 8: the left half solid and glowing, the right half a hole with no glow; sheen and
+        // subsurface a half everywhere.
+        let (mut rgba, mut surface, mut fx) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..8 {
+            for x in 0..8 {
+                let left = x < 4;
+                rgba.extend_from_slice(&[200, 200, 200, if left { 255 } else { 0 }]);
+                surface.extend_from_slice(&[128, 128, 0, 255]);
+                fx.extend_from_slice(&[if left { 255 } else { 0 }, 128, 128, 255]);
+            }
+        }
+        let image = |rgba| crate::mesh::Image { width: 8, height: 8, rgba };
+        let px = crate::brush_texture::Pixels {
+            colour: image(rgba),
+            height: image(surface),
+            effects: Some(image(fx)),
+            rough_map: true,
+            metal_map: false,
+            found: vec!["colour", "glow", "sheen", "subsurface", "cut-out"],
+        };
+        let tex = crate::brush_texture::GpuTexture::upload(&device, &queue, &px);
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.set_texture(&tex);
+        let textured = Paint {
+            mode: Mode::Fill,
+            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2] }),
+            glow: Some(1.0),
+            alpha: Some(1.0),
+            sheen: Some(1.0),
+            subsurface: Some(0.5),
+            ..paint()
+        };
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &textured, &[]);
+        let (l, r) = (size() / 4, size() * 3 / 4);
+        let mid = size() / 2;
+        let glow = |x| half::f16::from_le_bytes(read_texel(&device, &queue, &pixels.mat, x, mid, 8)[6..8].try_into().unwrap()).to_f32();
+        assert!((glow(l) - 1.0).abs() < 0.02 && glow(r).abs() < 0.02, "glow where the map glows: {} {}", glow(l), glow(r));
+        assert_eq!(read_texel(&device, &queue, &pixels.color, r, mid, 4)[3], 255, "a cut-out's colour lands in its holes too");
+        let extras = pixels.extras().expect("alpha makes the textures");
+        let (al, ar) = (read_texel(&device, &queue, &extras.extra, l, mid, 4), read_texel(&device, &queue, &extras.extra, r, mid, 4));
+        assert_eq!((al[0], al[1], ar[0], ar[1]), (255, 255, 0, 255), "solid on the left, a hole on the right, both painted");
+        let e = read_texel(&device, &queue, &extras.effects, l, mid, 4);
+        assert!(e[0].abs_diff(128) <= 2 && e[2].abs_diff(64) <= 2, "sheen and subsurface are the map's times the slider's: {e:?}");
+        brush.end(&device, &queue);
+    }
+
     /// A texture whose surface alpha is how solid it is (a graph's Transmission output) paints
     /// that much transmission, per texel, in place of the slider.
     #[test]
@@ -2325,7 +2409,7 @@ mod tests {
             }
         }
         let image = |rgba| crate::mesh::Image { width: 8, height: 8, rgba };
-        let px = crate::brush_texture::Pixels { colour: image(rgba), height: image(surface), rough_map: true, metal_map: false, found: vec!["colour", "transmission"] };
+        let px = crate::brush_texture::Pixels { colour: image(rgba), height: image(surface), effects: None, rough_map: true, metal_map: false, found: vec!["colour", "transmission"] };
         assert!(px.has_transmission());
         let tex = crate::brush_texture::GpuTexture::upload(&device, &queue, &px);
         let pixels = texset::PaintPixels::new(&device, size());

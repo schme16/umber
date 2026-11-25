@@ -1,6 +1,7 @@
 //! Skin, from very light to very dark. One recipe, run with a colour for the lit surface and a
-//! warmer, deeper undertone that shows in the pores, creases and shadows (the graph has no
-//! subsurface, so the glow of blood and flesh under the skin has to be painted into the colour).
+//! warmer, deeper undertone that shows in the pores, creases and shadows, and subsurface so
+//! light gets in and comes back warm (a little less in the creases). The view tints what comes
+//! back by the skin's own colour, so each tone glows its own way.
 //! The finish pass never lets a surface go below about 0.12 in any colour channel, so the darkest
 //! tones keep their warmth by sitting just above that floor in red.
 
@@ -93,7 +94,7 @@ pub(super) fn skin(g: &mut G, t: Tone) -> Made {
         polish: 0.0,
         ..AGES
     };
-    Made { tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { subsurface: Some(g.sum(0.6, &[(fold, -0.15)])), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

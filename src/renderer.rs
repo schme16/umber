@@ -1095,8 +1095,14 @@ impl ViewportRenderer {
                 extra.extend_from_slice(&[colour[i + 3], 0, trans, 255]);
             }
         }
-        // No glow on a preview.
-        let colour: Vec<u8> = colour.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 0]).collect();
+        // Glow, sheen and subsurface from the material's effects map, when it has one: glow
+        // rides in the colour's alpha, as a layer's does.
+        let fx = px.effects.as_ref().map(small);
+        let colour: Vec<u8> = colour.chunks_exact(4).enumerate().flat_map(|(i, p)| [p[0], p[1], p[2], fx.as_ref().map_or(0, |f| f[i * 4])]).collect();
+        let effects: Vec<u8> = match &fx {
+            Some(f) => f.chunks_exact(4).flat_map(|e| [e[1], e[2], 0, 0]).collect(),
+            None => vec![0u8; texels * 4],
+        };
         let upload = |label, format: wgpu::TextureFormat, bytes: &[u8], bpp: u32| {
             device
                 .create_texture_with_data(
@@ -1120,8 +1126,8 @@ impl ViewportRenderer {
         let mat_view = upload("preview material", wgpu::TextureFormat::Rgba16Float, &mat, 8);
         let normal_view = upload("preview normal", wgpu::TextureFormat::Rgba8Unorm, &normal, 4);
         let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &extra, 4);
-        // No sheen or subsurface on a preview.
-        let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &vec![0u8; texels * 4], 4);
+        let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &effects, 4);
+        let no_aniso = upload("preview anisotropy", wgpu::TextureFormat::Rgba8Unorm, &vec![0u8; texels * 4], 4);
         let preview_glass = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("preview glass"),
             contents: bytemuck::cast_slice(&[1.5f32, 0.05, 0.0, 0.0]),
@@ -1139,8 +1145,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&extra_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&effects_view) },
-                // No anisotropy either: the same empty texture.
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&effects_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&no_aniso) },
                 wgpu::BindGroupEntry { binding: 9, resource: preview_glass.as_entire_binding() },
             ],
         });
