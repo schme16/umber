@@ -7298,18 +7298,22 @@ impl UmberApp {
                     let name = self.my_materials.iter().find(|m| m.maps_path().map(Source::File).as_ref() == Some(&source)).map_or_else(|| source.name(&[]), |m| m.name.clone());
                     let b = &mut self.brush;
                     let height = px.found.iter().any(|f| f.starts_with("height"));
-                    let mut on = Vec::new();
+                    let (mut on, mut off) = (Vec::new(), Vec::new());
                     let see_through = px.found.contains(&"transmission");
-                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal"), (see_through, &mut b.paint_transmission, "Transmission")] {
+                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal")] {
                         if has && !*flag {
                             *flag = true;
                             on.push(label);
                         }
                     }
-                    // Glow, sheen, subsurface and a cut-out come from the material's own maps,
-                    // which scale the slider: switched on, the slider goes to full.
+                    // The effects follow the material: on with the maps it has, which scale the
+                    // slider (so it goes to full), and off without them, so alpha cut away or
+                    // glass left on from the last one doesn't hide this one.
                     let [glow, sheen, sss, cut] = px.maps_of_effects();
+                    // Transmission is the texture's alpha, not the slider scaled: its slider stays.
+                    let mut slider_kept = b.transmission;
                     for (has, flag, value, label) in [
+                        (see_through, &mut b.paint_transmission, &mut slider_kept, "Transmission"),
                         (glow, &mut b.paint_glow, &mut b.glow, "Glow"),
                         (sheen, &mut b.paint_sheen, &mut b.sheen, "Sheen"),
                         (sss, &mut b.paint_subsurface, &mut b.subsurface, "Subsurface"),
@@ -7319,13 +7323,22 @@ impl UmberApp {
                             *flag = true;
                             *value = 1.0;
                             on.push(label);
+                        } else if !has && *flag {
+                            *flag = false;
+                            off.push(label);
                         }
                     }
-                    let switched = match on.len() {
-                        0 => String::new(),
-                        1 => format!(" Switched on {}.", on[0]),
-                        n => format!(" Switched on {} and {}.", on[..n - 1].join(", "), on[n - 1]),
+                    let list = |l: &[&str]| match l.len() {
+                        1 => l[0].to_owned(),
+                        n => format!("{} and {}", l[..n - 1].join(", "), l[n - 1]),
                     };
+                    let mut switched = String::new();
+                    if !on.is_empty() {
+                        switched += &format!(" Switched on {}.", list(&on));
+                    }
+                    if !off.is_empty() {
+                        switched += &format!(" Switched off {}, which it doesn't have.", list(&off));
+                    }
                     self.toast = Some((format!("Painting with {name}: {}.{switched}", px.found.join(", ")), self.now));
                 }
                 let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
