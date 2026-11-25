@@ -222,7 +222,7 @@ impl TileCopy {
     /// when there wasn't the video memory. Room doubles up to half the texture, then goes
     /// straight to the whole of it: a stroke reaching a third of the tiles holds half, not
     /// all, and while it grows the old copy and the new are both held, never more than one
-    /// and a half whole copies. When even that doesn't fit, a small copy waits in main memory
+    /// and a half whole copies. When even that doesn't fit, the copy waits in main memory
     /// while the new one is made.
     fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, slots: u32) -> u32 {
         let cols = self.cols;
@@ -236,8 +236,9 @@ impl TileCopy {
         // Short of memory, as much room as there is.
         let tries: Vec<u32> = std::iter::successors(Some(rows), |r| Some(r / 2)).take_while(|r| *r > self.rows).collect();
         let Some((made, rows)) = tries.iter().find_map(|&r| self.make(device, r).map(|m| (m, r))) else {
-            // Setting a big copy aside would hold up a frame too long: it stays as it is.
-            return if Self::small(cols, self.rows) { self.grow_through_memory(device, queue, &tries) } else { cols * self.rows };
+            // A big copy set aside holds up a frame, but a stroke that stopped short would leave
+            // the rest of its tiles unpainted.
+            return self.grow_through_memory(device, queue, &tries);
         };
         let held = wgpu::Extent3d { width: cols * TILE, height: self.rows * TILE, depth_or_array_layers: 1 };
         for (old, new) in self.textures().into_iter().zip(&made) {
@@ -245,12 +246,6 @@ impl TileCopy {
         }
         self.put(made, rows);
         cols * rows
-    }
-
-    /// Whether `rows` is a small copy, an eighth of the texture or 64 tiles: small enough to
-    /// set aside in main memory while it grows.
-    fn small(cols: u32, rows: u32) -> bool {
-        cols * rows <= (cols * cols / 8).max(64)
     }
 
     /// Every texture held, the stroke's first.
@@ -262,6 +257,10 @@ impl TileCopy {
     /// isn't the video memory.
     fn make(&self, device: &wgpu::Device, rows: u32) -> Option<Vec<(wgpu::Texture, wgpu::TextureView)>> {
         let cols = self.cols;
+        #[cfg(test)]
+        if tests::ROOM_ROWS.get().is_some_and(|room| self.rows + rows > room) {
+            return None;
+        }
         in_memory(device, || {
             let mut made = vec![Self::stroke_texture(device, cols, rows)];
             for (i, b) in self.base.iter().enumerate() {
@@ -327,6 +326,8 @@ impl TileCopy {
         for t in self.textures() {
             t.destroy();
         }
+        // Nothing held now.
+        self.rows = 0;
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let Some((made, rows)) = tries.iter().chain([&old]).find_map(|&r| self.make(device, r).map(|m| (m, r))) else {
             log::error!("no video memory for the stroke's copy of the layer, even as it was");
@@ -2649,6 +2650,30 @@ mod tests {
         let idx: Vec<u32> = sphere().1[..32 * 6].to_vec();
         let (copied, of) = same_with_boxes(&verts, &idx, None, &View { flat: true, ..quad(&gpu().0).2 }, &Paint { mode: Mode::Fill, ..paint() }, &[vec![]]);
         assert!(copied <= of / 8, "copied {copied} of {of} tiles");
+    }
+
+    thread_local! {
+        /// Rows of copy the video memory has room for, old and new together, when set.
+        pub static ROOM_ROWS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_big_copy_with_no_room_beside_it_still_grows() {
+        // 8K's copy stopped at half the texture when the whole one didn't fit beside it, and
+        // the stroke left the rest of its tiles unpainted.
+        let (device, queue) = gpu();
+        let mut copy = TileCopy::new(&device, 4096);
+        assert!(copy.ensure(&device, 1, false));
+        let all = copy.cols * copy.cols;
+        let mut enc = device.create_command_encoder(&Default::default());
+        assert_eq!(copy.grow(&device, &queue, &mut enc, all / 2), all / 2);
+        queue.submit([enc.finish()]);
+        ROOM_ROWS.set(Some(copy.cols));
+        let mut enc = device.create_command_encoder(&Default::default());
+        let room = copy.grow(&device, &queue, &mut enc, all / 2 + 1);
+        queue.submit([enc.finish()]);
+        ROOM_ROWS.set(None);
+        assert_eq!(room, all, "the copy holds every tile");
     }
 
     #[test]
