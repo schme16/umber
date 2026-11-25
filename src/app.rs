@@ -10029,6 +10029,8 @@ impl UmberApp {
         });
         if let Some(src) = chosen {
             self.choose_texture(src);
+            // Picked, the popover's done: it sits over the model.
+            self.colour_open = false;
         }
         if open {
             self.open_brush_texture();
@@ -13871,10 +13873,15 @@ impl UmberApp {
         let mut retag: Option<(String, String, bool)> = None;
         let mut smart: Option<Cmd> = None;
         let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
+        // How wide the panel came out last frame: a row of buttons can push it past `width`,
+        // and the header lays out first, so the close button goes by this to sit at the edge.
+        let wide_id = egui::Id::unique("material library width");
+        let wide = ctx.data(|d| d.get_temp::<f32>(wide_id)).unwrap_or(width).max(width);
         egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
             theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(width);
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(wide, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_width(wide);
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = widgets::icon_button(ui, icons::X, false, 28.0, "Close, back to painting (Esc)").clicked();
@@ -14180,6 +14187,7 @@ impl UmberApp {
                         }
                     });
                 });
+                ctx.data_mut(|d| d.insert_temp(wide_id, ui.min_rect().width()));
             });
         });
         if let Some(src) = chosen {
@@ -14219,6 +14227,8 @@ impl UmberApp {
         }
         if let Some(cmd) = smart {
             self.run(cmd);
+            // To see the folder it adds: the shelf covers the model.
+            self.workspace = Workspace::Paint;
         }
         if let Some(name) = forget {
             if let Err(e) = library::remove(&name) {
