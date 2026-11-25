@@ -63,6 +63,11 @@ pub fn load(key: &str) -> Option<image::RgbaImage> {
     image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok().map(|i| i.into_rgba8())
 }
 
+/// Whether a picture is kept for `key`, without reading it.
+pub fn has(key: &str) -> bool {
+    dir().is_some_and(|d| d.join(format!("{}.png", name(key))).is_file())
+}
+
 /// Keep `img` for `key`. Written under a temporary name and renamed, so a picture is never
 /// read half written; failing to keep one only means drawing it again next time.
 pub fn store(key: &str, img: &image::RgbaImage) {

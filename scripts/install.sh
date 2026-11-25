@@ -64,6 +64,13 @@ cp scripts/umber-mime.xml "$MIME/packages/umber.xml"
 update-mime-database "$MIME" 2>/dev/null || true
 xdg-mime default umber.desktop application/x-umber 2>/dev/null || true
 
+# Draw every material's ball on the shelf now, on a hidden display, so the first start after
+# installing has them all at once. Without xvfb-run Umber draws them itself in the background.
+if command -v xvfb-run >/dev/null; then
+    echo "Drawing the material shelf..."
+    UMBER_BAKE_SHELF=1 WGPU_BACKEND=vulkan timeout 600 xvfb-run -a -s "-screen 0 1280x800x24" "$DEST/umber" >/dev/null 2>&1 || echo "Couldn't draw the shelf ahead; Umber will draw it when it starts."
+fi
+
 # Tell the desktop the theme and the launcher changed.
 touch "$THEME"
 gtk-update-icon-cache -f -t "$THEME" >/dev/null 2>&1 || true

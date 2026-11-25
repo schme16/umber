@@ -987,6 +987,10 @@ pub struct UmberApp {
     previews: Vec<(Source, egui::TextureHandle)>,
     previews_light: Option<PathBuf>,
     previews_this_frame: u32,
+    /// How far drawing every shelf ball ahead has got, and the light it's drawing them under
+    /// (see [`Self::bake_shelf`]).
+    shelf_bake: usize,
+    shelf_bake_light: String,
     thumbs_generation: u64,
     /// The tip on the GPU and its thumbnail, and the grain on the GPU.
     brush_stamp: Option<(brush_tip::Tip, egui::TextureHandle)>,
@@ -1433,6 +1437,8 @@ impl UmberApp {
             previews: Vec::new(),
             previews_light: None,
             previews_this_frame: 0,
+            shelf_bake: 0,
+            shelf_bake_light: String::new(),
             brush_stamp: None,
             brush_grain: Grain::None,
             tip_thumbs: Vec::new(),
@@ -7562,6 +7568,74 @@ impl UmberApp {
         let t = self.ctx.load_texture("material preview", img, egui::TextureOptions::LINEAR);
         self.previews.push((source.clone(), t.clone()));
         Some(t)
+    }
+
+    /// Draw the shelf's balls ahead of time, into the disk cache, so the shelf is whole the first
+    /// time it's opened instead of filling in over a minute or more. One ball a frame, only while
+    /// nothing is being painted or dragged and the shelf isn't open (it draws its own then); the
+    /// starters' maps are drawn on their worker meanwhile. Under a new light it starts again.
+    /// `all_now` draws one after another without waiting, for UMBER_BAKE_SHELF. Returns whether
+    /// every ball is drawn.
+    fn bake_shelf(&mut self, all_now: bool) -> bool {
+        // Under the light it will have once the environment it starts with has loaded.
+        if self.env_loading.is_some() {
+            return false;
+        }
+        let starters = materials::Material::ALL.len();
+        let total = starters + library_sources().len();
+        let light = self.lighting();
+        let light_key = format!("{:?} {} {} {} {:?}", light.preset, light.yaw, light.exposure, light.env, self.env_path);
+        if light_key != self.shelf_bake_light {
+            self.shelf_bake_light = light_key;
+            self.shelf_bake = 0;
+        }
+        if self.shelf_bake >= total {
+            return true;
+        }
+        if !all_now && (self.workspace == Workspace::Materials || self.stroke.is_some() || self.ctx.input(|i| i.pointer.any_down())) {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return false;
+        }
+        // Balls kept from an earlier session are only looked for, which is quick.
+        while self.shelf_bake < total {
+            let i = self.shelf_bake;
+            let source = if i < starters { Source::Material(materials::Material::ALL[i].into()) } else { library_sources()[i - starters].clone() };
+            let Some(key) = self.preview_key(&source, &light) else {
+                self.shelf_bake += 1;
+                continue;
+            };
+            if crate::disk_cache::has(&key) {
+                self.shelf_bake += 1;
+                continue;
+            }
+            let px = match &source {
+                Source::Material(m) if all_now => Some(materials::pixels(*m)),
+                Source::Material(m) => {
+                    // Every starter still to draw goes on the worker's list at once, so it
+                    // keeps drawing while the balls are rendered here.
+                    for m in &materials::Material::ALL[i..] {
+                        let _ = materials::pixels_ready(*m);
+                    }
+                    materials::pixels_ready(*m)
+                }
+                _ => self.texture_pixels(&source).ok(),
+            };
+            let Some(px) = px else {
+                // Its maps are still being drawn.
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return false;
+            };
+            let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
+            if let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect()) {
+                crate::disk_cache::store(&key, &rgba);
+            }
+            self.shelf_bake += 1;
+            if !all_now {
+                self.ctx.request_repaint();
+                return false;
+            }
+        }
+        true
     }
 
     /// What a starter material's ball on the shelf depends on, as a key for the disk cache;
@@ -13799,7 +13873,7 @@ impl UmberApp {
                         }
                     });
                 });
-                ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one, then paint with it or fill a new layer.").color(pal().text_2));
+                ui.label(egui::RichText::new("Each paints its colour, height, roughness and metal at once. Pick one to paint with it; right-click one to fill a new layer with it.").color(pal().text_2));
                 ui.add_space(10.0);
                 // Smart materials: a folder of these, masked from the model's shape.
                 widgets::caps_label(ui, "Smart materials");
@@ -13984,11 +14058,19 @@ impl UmberApp {
                                         if let Some(c) = t.mine.as_ref().and_then(|m| m.credit.as_ref()) {
                                             hover.push_str(&format!("\nby {c}"));
                                         }
-                                        let resp = resp.on_hover_text(format!("{hover}\nRight-click (or hold) for favourite, share and more"));
+                                        let resp = resp.on_hover_text(format!("{hover}\nClick to paint with it. Right-click (or hold) to fill a new layer, favourite, share and more"));
+                                        // Picked, it's straight to painting with it: the shelf
+                                        // covers the model, so staying here looked like nothing happened.
                                         if widgets::tapped(&resp) {
                                             chosen = Some(t.src.clone().into_owned());
+                                            paint = true;
                                         }
                                         resp.context_menu(|ui| {
+                                            if ui.button("Fill a new layer with it").clicked() {
+                                                chosen = Some(t.src.clone().into_owned());
+                                                fill = true;
+                                                ui.close();
+                                            }
                                             if ui.button(if fav { "Remove from favourites" } else { "Add to favourites" }).clicked() {
                                                 star = Some(t.key.clone());
                                                 ui.close();
@@ -14061,8 +14143,8 @@ impl UmberApp {
                 ui.horizontal(|ui| {
                     let picked = self.brush.texture.clone().filter(|s| matches!(s, Source::Material(_) | Source::Graph(_)) || self.my_materials.iter().any(|m| m.maps_path().map(Source::File).as_ref() == Some(s)));
                     ui.add_enabled_ui(picked.is_some(), |ui| {
-                        paint = widgets::button(ui, "Paint with it", false, 34.0).clicked();
-                        fill = widgets::button(ui, "Fill a new layer", true, 34.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
+                        paint |= widgets::button(ui, "Paint with it", false, 34.0).clicked();
+                        fill |= widgets::button(ui, "Fill a new layer", true, 34.0).on_hover_text(commands::get(Cmd::FillNewLayer).about).clicked();
                     });
                     if let Some(p) = &picked {
                         let saved = match p {
@@ -14090,6 +14172,8 @@ impl UmberApp {
         }
         if fill {
             self.fill_new_layer();
+            // To see it filled: the shelf covers the model.
+            self.workspace = Workspace::Paint;
         }
         if paint {
             self.workspace = Workspace::Paint;
@@ -14569,6 +14653,16 @@ impl eframe::App for UmberApp {
         }
         // UMBER_LIBRARY_BALLS=dir: each library material's shelf ball as dir/<group>/<name>.png
         // (just the groups in UMBER_LIBRARY_ONLY, comma separated, if given), then close.
+        // UMBER_BAKE_SHELF=1: draw every shelf ball into the disk cache, then close (for
+        // scripts/install.sh, so the first start has them all).
+        if std::env::var_os("UMBER_BAKE_SHELF").is_some() {
+            static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let started = *STARTED.get_or_init(std::time::Instant::now);
+            if self.bake_shelf(true) {
+                log::info!("drew the shelf in {:.1} s", started.elapsed().as_secs_f32());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         if let Ok(dir) = std::env::var("UMBER_LIBRARY_BALLS") {
             self.library_balls(std::path::Path::new(&dir));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -14578,6 +14672,7 @@ impl eframe::App for UmberApp {
             self.bake_maps();
         }
         self.poll_baking();
+        self.bake_shelf(false);
         self.step_smart();
         self.take_out_trash();
         self.poll_resize();
