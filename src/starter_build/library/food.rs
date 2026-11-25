@@ -68,7 +68,7 @@ fn ice_cream(g: &mut G, dark: [f32; 3], light: [f32; 3], speck: [f32; 3], specks
     let r = g.sum(0.52, &[(air, 0.1), (grain, 0.1), (body, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [1.0, 0.98, 0.94], dull: 0.0, film: Some(look(melt, 0.18, 0.0)), reach: 0.8, patches: 5, grime: 0.0, polish: 0.0, flatten: 0.7, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { subsurface: Some(g.k(0.5)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Watermelon rind: dark green stripes with ragged edges over a light green, fine veining,
@@ -133,7 +133,7 @@ fn watermelon_flesh(g: &mut G) -> Made {
     let r = g.sum(0.3, &[(shine, -0.2), (n100, 0.1), (seed, -0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.7, 0.62], dull: 0.4, fade: 0.2, film: Some(look([0.45, 0.22, 0.16], 0.8, 0.0)), reach: 0.7, patches: 6, grime: 0.1, polish: 0.0, flatten: 0.3, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { subsurface: Some(g.k(0.6)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Rockmelon rind: a web of raised, corky cream netting over a dull green-tan skin.
@@ -189,7 +189,7 @@ fn rockmelon_flesh(g: &mut G) -> Made {
     let r = g.sum(0.34, &[(shine, -0.2), (fibre, 0.08), (n90, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.82, 0.62], dull: 0.35, fade: 0.2, film: Some(look([0.5, 0.3, 0.12], 0.8, 0.0)), reach: 0.7, patches: 6, grime: 0.1, polish: 0.0, flatten: 0.3, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { subsurface: Some(g.k(0.55)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Avocado skin: dark green going to black-purple, covered in a pebbly bump of rounded warts,
@@ -300,7 +300,7 @@ fn cheese(g: &mut G) -> Made {
     let r = g.sum(0.36, &[(sweat, -0.14), (holes, 0.2), (n60, 0.06)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [1.0, 0.9, 0.7], dull: 0.3, fade: 0.1, film: Some(look([0.65, 0.4, 0.12], 0.7, 0.0)), reach: 0.55, patches: 6, grime: 0.2, scuff: Some(look([0.88, 0.68, 0.28], 0.5, 0.0)), polish: 0.0, flatten: 0.2, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { subsurface: Some(g.k(0.35)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

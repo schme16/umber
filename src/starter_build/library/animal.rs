@@ -37,7 +37,7 @@ fn suede(g: &mut G) -> Made {
     let r = g.sum(0.9, &[(t, -0.06), (fine, 0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.8, 0.74], dull: 0.05, fade: 0.4, film: Some(look([0.3, 0.2, 0.12], 0.95, 0.0)), reach: 0.5, patches: 7, grime: 0.55, scuff: Some(look([0.68, 0.5, 0.34], 0.9, 0.0)), polish: 0.3, flatten: 0.5, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.3)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Patent leather: black, hard-coated and mirror-glossy, the grain of the hide only faintly
@@ -240,7 +240,7 @@ fn fur(g: &mut G) -> Made {
     let r = g.sum(0.8, &[(hair, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.85, 0.8, 0.75], dull: 0.1, fade: 0.5, film: Some(look([0.4, 0.34, 0.26], 0.9, 0.0)), reach: 0.4, patches: 8, grime: 0.5, polish: 0.0, flatten: 0.6, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.22)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Horn: layers of keratin in long amber and brown bands with fine ridges and hairline

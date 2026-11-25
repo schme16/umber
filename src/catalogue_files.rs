@@ -51,6 +51,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("Wood", include_str!("../assets/library/wood-painted-green.umbermat")),
     ("Wood", include_str!("../assets/library/wood-painted-red.umbermat")),
     ("Plants", include_str!("../assets/library/plants-leaf.umbermat")),
+    ("Plants", include_str!("../assets/library/plants-leaf-card.umbermat")),
     ("Plants", include_str!("../assets/library/plants-bracket-fungus.umbermat")),
     ("Plants", include_str!("../assets/library/plants-mushroom-cap.umbermat")),
     ("Plants", include_str!("../assets/library/plants-mushroom-gills.umbermat")),

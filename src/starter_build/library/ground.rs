@@ -115,8 +115,8 @@ fn clay_soil(g: &mut G) -> Made {
 
 fn lava(g: &mut G) -> Made {
     // Cooled crust in black plates, rough and ropey, split by cracks that still glow: orange
-    // in the cracks, going yellow-white where they're widest. (Colour only: there's no
-    // emission to make it light the room.)
+    // in the cracks, going yellow-white where they're widest, and glowing there: brightest in
+    // the wide hot cracks, fainter in the fine ones.
     let (_, gap, id) = g.cells(6, 941, None);
     let wob = g.noise(30, 3, 942);
     let wide = g.sum(0.0, &[(gap, 1.0), (wob, 0.03)]);
@@ -144,7 +144,8 @@ fn lava(g: &mut G) -> Made {
     let r = g.sum(0.9, &[(glow, -0.5), (plate, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.95, 0.93, 0.92], dull: 0.05, fade: 0.0, film: Some(look([0.38, 0.37, 0.36], 0.95, 0.0)), reach: 0.5, patches: 5, grime: 0.2, polish: 0.0, chips: 20, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    let shine = g.sum(0.0, &[(lit, 0.85), (hot, 0.15)]);
+    Made { fx: super::Fx { glow: Some(shine), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn ash(g: &mut G) -> Made {

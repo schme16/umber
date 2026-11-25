@@ -101,6 +101,13 @@ fn pot(g: &mut G, b: &Body, glaze: Option<&Glaze>) -> Made {
 
 /// Modelling clay: soft and a little damp, a thumb pressed in here and there, fingerprints
 /// of fine whorls round them, tool marks and a slight sheen from handling.
+/// Porcelain is thin and glassy enough inside to let a little light in and glow with it.
+fn porcelain(g: &mut G, glaze: Option<&Glaze>) -> Made {
+    let mut made = pot(g, &PORCELAIN, glaze);
+    made.fx.subsurface = Some(g.k(0.35));
+    made
+}
+
 fn modelling(g: &mut G) -> Made {
     let sd = 4000;
     let (f1, _, id) = g.cells(4, sd + 1, None);
@@ -139,9 +146,9 @@ pub fn entries() -> Vec<Entry> {
         Entry { slug: "clay-earthenware", name: "Earthenware", group: "Clay and pottery", tags: C, build: |g| pot(g, &EARTHENWARE, None) },
         Entry { slug: "clay-terracotta", name: "Terracotta", group: "Clay and pottery", tags: C, build: |g| pot(g, &TERRACOTTA, None) },
         Entry { slug: "clay-stoneware", name: "Stoneware", group: "Clay and pottery", tags: C, build: |g| pot(g, &STONEWARE, None) },
-        Entry { slug: "clay-porcelain", name: "Porcelain", group: "Clay and pottery", tags: C, build: |g| pot(g, &PORCELAIN, None) },
+        Entry { slug: "clay-porcelain", name: "Porcelain", group: "Clay and pottery", tags: C, build: |g| porcelain(g, None) },
         Entry { slug: "clay-earthenware-glazed", name: "Glazed earthenware", group: "Clay and pottery", tags: G, build: |g| pot(g, &EARTHENWARE, Some(&GLAZE_EARTHENWARE)) },
         Entry { slug: "clay-stoneware-glazed", name: "Glazed stoneware", group: "Clay and pottery", tags: G, build: |g| pot(g, &STONEWARE, Some(&GLAZE_STONEWARE)) },
-        Entry { slug: "clay-porcelain-glazed", name: "Glazed porcelain", group: "Clay and pottery", tags: G, build: |g| pot(g, &PORCELAIN, Some(&GLAZE_PORCELAIN)) },
+        Entry { slug: "clay-porcelain-glazed", name: "Glazed porcelain", group: "Clay and pottery", tags: G, build: |g| porcelain(g, Some(&GLAZE_PORCELAIN)) },
     ]
 }

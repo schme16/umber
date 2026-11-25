@@ -102,7 +102,7 @@ fn wool(g: &mut G) -> Made {
     let r = g.sum(0.93, &[(ridge, -0.03), (fuzz, 0.04)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.88, 0.8], dull: 0.02, fade: 0.4, film: Some(look([0.65, 0.6, 0.5], 0.98, 0.0)), reach: 0.4, patches: 9, grime: 0.5, polish: 0.0, flatten: 0.7, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.18)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Cotton: a fine, even plain weave, soft and matt, a little fuzzy.
@@ -170,7 +170,7 @@ fn silk(g: &mut G) -> Made {
     let r = g.sum(0.4, &[(t, -0.22), (thread, 0.1), (sheen, -0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.9, 0.82], dull: 0.15, fade: 0.55, film: Some(look([0.5, 0.45, 0.36], 0.7, 0.0)), reach: 0.3, patches: 8, grime: 0.35, polish: 0.0, flatten: 0.2, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.3)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Nylon ripstop: a very fine, tight orange weave with a heavier thread every few threads in a
@@ -227,7 +227,7 @@ fn felt(g: &mut G) -> Made {
     let r = g.sum(0.95, &[(mat, -0.03)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.9, 0.9, 0.85], dull: 0.02, fade: 0.55, film: Some(look([0.5, 0.52, 0.4], 0.98, 0.0)), reach: 0.35, patches: 10, grime: 0.55, polish: 0.0, flatten: 0.6, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.15)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 /// Velvet: a short dense pile in deep burgundy, brushed patches where it's been crushed one
@@ -244,7 +244,7 @@ fn velvet(g: &mut G) -> Made {
     let r = g.sum(0.9, &[(crush, -0.2), (pile, 0.05)]);
     let m = g.k(0.0);
     let ages = Weathering { tone: [0.92, 0.88, 0.86], dull: 0.05, fade: 0.5, film: Some(look([0.35, 0.18, 0.18], 0.9, 0.0)), reach: 0.35, patches: 8, grime: 0.5, polish: 0.0, flatten: 0.8, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { sheen: Some(g.k(0.4)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

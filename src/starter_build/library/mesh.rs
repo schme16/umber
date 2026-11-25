@@ -1,15 +1,11 @@
 //! Meshes and perforated sheets: chain-link fence, perforated metal, woven wire, expanded metal,
-//! fabric mesh and plastic mesh. There is no cut-out in a texture, so the gaps are see-through
-//! (transmission 1) and the wire or metal is opaque.
+//! fabric mesh and plastic mesh. The gaps are cut out (painted with alpha, they're holes, and
+//! a game draws them with a sharp alpha cut), and the wire or metal is solid.
 
 use super::super::dsl::{G, Tex, V};
 use super::{Entry, Made};
 use crate::graph::{MathOp, Node};
 use crate::materials::{AGES, RUST, Weathering, look};
-
-/// What the holes are: white, as transmission is tinted by the colour, so a dark hole would block
-/// the light it should let through.
-const HOLE: [f32; 3] = [1.0, 1.0, 1.0];
 
 /// |a - b|, of two values.
 fn apart(g: &mut G, a: V, b: V) -> V {
@@ -21,16 +17,13 @@ fn square(g: &mut G, a: V) -> V {
     g.mulv(a, a)
 }
 
-/// The surface of a metal mesh: bright metal where `mask` is, the rest dark and see-through.
+/// The surface of a metal mesh: bright metal where `mask` is, the rest cut out. The holes keep
+/// the metal's colour and roughness, so its edges don't pick up a fringe from them.
 fn metal_mesh(g: &mut G, mask: V, h: V, tone: V, shade: [f32; 3], rough: f32, rough_var: V, ages: Weathering) -> Made {
-    let dark = g.col(HOLE);
-    let metal_c = g.scol(tone, shade);
-    let c = g.mixc(dark, metal_c, mask);
-    let r0 = g.sum(rough, &[(rough_var, 0.25)]);
-    // Smooth in the holes, so what's behind is seen sharp through them, not blurred.
-    let r = g.mulv(r0, mask);
-    let hole = g.inv(mask);
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m: mask }, trans: Some(hole), ages }
+    let c = g.scol(tone, shade);
+    let r = g.sum(rough, &[(rough_var, 0.25)]);
+    let m = g.k(1.0);
+    Made { fx: super::Fx { cut: Some(mask), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn chain_link(g: &mut G) -> Made {
@@ -157,15 +150,12 @@ fn fabric_mesh(g: &mut G) -> Made {
     let fibre = g.one(Node::Fibres { count: 400, length: 0.1, seed: 1041 }, &[]);
     let fine = g.noise(160, 1, 1042);
     let tone = g.sum(0.8, &[(fibre, 0.3), (fine, 0.15), (f, -0.05)]);
-    let dark = g.col(HOLE);
-    let cloth = g.scol(tone, [0.55, 0.62, 0.72]);
-    let c = g.mixc(dark, cloth, yarn);
+    let c = g.scol(tone, [0.55, 0.62, 0.72]);
     let h = g.sum(0.45, &[(yarn, 0.05), (fibre, 0.01), (f, 0.02)]);
-    let r0 = g.sum(0.8, &[(fine, 0.1)]);
-    let r = g.mulv(r0, yarn);
+    let r = g.sum(0.8, &[(fine, 0.1)]);
     let m = g.k(0.0);
     let ages = Weathering { fade: 0.5, dull: 0.1, grime: 0.55, film: Some(look([0.35, 0.34, 0.32], 0.9, 0.0)), reach: 0.4, polish: 0.0, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(hole), ages }
+    Made { fx: super::Fx { cut: Some(yarn), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn plastic_mesh(g: &mut G) -> Made {
@@ -183,16 +173,12 @@ fn plastic_mesh(g: &mut G) -> Made {
     let n = g.noise(5, 4, 1051);
     let skin = g.noise(140, 1, 1052);
     let tone = g.sum(0.9, &[(n, 0.1), (skin, 0.06), (knot, 0.06)]);
-    let dark = g.col(HOLE);
-    let orange = g.scol(tone, [0.95, 0.42, 0.1]);
-    let c = g.mixc(dark, orange, mask);
+    let c = g.scol(tone, [0.95, 0.42, 0.1]);
     let h = g.sum(0.45, &[(mask, 0.04), (top, 0.03), (knot, 0.04), (skin, 0.004)]);
-    let r0 = g.sum(0.42, &[(skin, 0.1), (n, 0.1)]);
-    let r = g.mulv(r0, mask);
+    let r = g.sum(0.42, &[(skin, 0.1), (n, 0.1)]);
     let m = g.k(0.0);
-    let hole = g.inv(mask);
     let ages = Weathering { fade: 0.6, dull: 0.2, grime: 0.55, film: Some(look([0.45, 0.4, 0.3], 0.9, 0.0)), reach: 0.45, patches: 5, scuff: Some(look([0.85, 0.6, 0.4], 0.5, 0.0)), polish: 0.1, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(hole), ages }
+    Made { fx: super::Fx { cut: Some(mask), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 pub fn entries() -> Vec<Entry> {

@@ -112,7 +112,7 @@ fn pearl(g: &mut G) -> Made {
     let r = g.sum(0.12, &[(rings, 0.08)]);
     let m = g.k(0.25);
     let ages = Weathering { dull: 0.4, fade: 0.1, grime: 0.5, film: Some(look([0.78, 0.7, 0.55], 0.6, 0.0)), reach: 0.5, patches: 5, polish: 0.0, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: None, ages }
+    Made { fx: super::Fx { subsurface: Some(g.k(0.2)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: None, ages }
 }
 
 fn mother_of_pearl(g: &mut G) -> Made {
@@ -158,7 +158,7 @@ fn wax(g: &mut G, dark: [f32; 3], light: [f32; 3], pass: f32, rough: f32, seed: 
     let m = g.k(0.0);
     let t = g.sum(pass, &[(body, -0.2), (fine, -0.05)]);
     let ages = Weathering { tone: [1.0, 0.97, 0.88], dull: 0.3, fade: 0.1, grime: 0.6, film: Some(look([0.75, 0.68, 0.45], 0.6, 0.0)), reach: 0.5, patches: 5, scuff: Some(look([0.95, 0.93, 0.85], 0.5, 0.0)), polish: 0.0, flatten: 0.3, ..AGES };
-    Made { fx: super::Fx::NONE, tex: Tex { c, h, r, m }, trans: Some(t), ages }
+    Made { fx: super::Fx { subsurface: Some(g.k(0.75)), ..super::Fx::NONE }, tex: Tex { c, h, r, m }, trans: Some(t), ages }
 }
 
 fn candle_wax(g: &mut G) -> Made {
