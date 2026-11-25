@@ -1112,6 +1112,8 @@ pub struct UmberApp {
     /// favourites, else a tag), and the favourites.
     shelf_search: String,
     shelf_filter: String,
+    /// The library sections of the shelf opened this session (they start folded).
+    shelf_open: std::collections::HashSet<String>,
     favourites: std::collections::HashSet<String>,
     /// Editing one of your materials' tags or folder: its name, the text, whether it's the folder.
     retagging: Option<(String, String, bool)>,
@@ -1511,6 +1513,7 @@ impl UmberApp {
             thumb_for_offer: None,
             shelf_search: String::new(),
             shelf_filter: String::new(),
+            shelf_open: Default::default(),
             favourites: library::favourites(),
             retagging: None,
             save_name: None,
@@ -13827,7 +13830,8 @@ impl UmberApp {
                 struct Tile {
                     key: String,
                     name: String,
-                    src: Source,
+                    /// Borrowed for the library's, so a long library isn't copied every frame.
+                    src: std::borrow::Cow<'static, Source>,
                     tags: Vec<String>,
                     mine: Option<library::Saved>,
                     starter: Option<materials::Material>,
@@ -13839,17 +13843,17 @@ impl UmberApp {
                     .map(|m| Tile {
                         key: format!("starter:{}", m.name()),
                         name: m.name().to_owned(),
-                        src: Source::Material((*m).into()),
+                        src: std::borrow::Cow::Owned(Source::Material((*m).into())),
                         tags: m.tags().iter().map(|t| t.to_string()).collect(),
                         mine: None,
                         starter: Some(*m),
                         lib: None,
                     })
                     .collect();
-                tiles.extend(crate::catalogue::all().iter().map(|m| Tile {
+                tiles.extend(crate::catalogue::all().iter().zip(library_sources()).map(|(m, src)| Tile {
                     key: format!("library:{}", m.name),
                     name: m.name.clone(),
-                    src: Source::Graph(m.graph.clone()),
+                    src: std::borrow::Cow::Borrowed(src),
                     tags: m.tags.clone(),
                     mine: None,
                     starter: None,
@@ -13858,7 +13862,7 @@ impl UmberApp {
                 tiles.extend(self.my_materials.iter().map(|m| Tile {
                     key: format!("mine:{}", m.name),
                     name: m.name.clone(),
-                    src: m.maps_path().map_or_else(|| Source::Graph(m.graph.clone()), Source::File),
+                    src: std::borrow::Cow::Owned(m.maps_path().map_or_else(|| Source::Graph(m.graph.clone()), Source::File)),
                     tags: m.tags.clone(),
                     mine: Some(m.clone()),
                     starter: None,
@@ -13877,7 +13881,10 @@ impl UmberApp {
                     words_match && filter_match
                 };
                 let narrowed = !query.is_empty() || !filter.is_empty();
+                // Each section's heading, its tiles, and whether it folds (the library's do, so a
+                // long library stays out of the way until it's wanted).
                 let mut sections: Vec<(String, Vec<&Tile>)> = Vec::new();
+                let mut folding: Vec<String> = Vec::new();
                 if narrowed {
                     let found: Vec<&Tile> = tiles.iter().filter(|t| shown(t)).collect();
                     sections.push((if found.is_empty() { "Nothing matches".to_owned() } else { format!("Found {}", found.len()) }, found));
@@ -13889,6 +13896,7 @@ impl UmberApp {
                     sections.push(("Starters".into(), tiles.iter().filter(|t| t.starter.is_some()).collect()));
                     for g in crate::catalogue::groups() {
                         sections.push((g.to_owned(), tiles.iter().filter(|t| t.lib.is_some_and(|m| m.folder == g)).collect()));
+                        folding.push(g.to_owned());
                     }
                     let mut folders: Vec<String> = self.my_materials.iter().map(|m| m.folder.clone()).collect();
                     folders.sort();
@@ -13903,7 +13911,26 @@ impl UmberApp {
                 let mut star = None;
                 egui::ScrollArea::vertical().max_height((vp.height() - 260.0).max(240.0)).auto_shrink([false, true]).show(ui, |ui| {
                     for (heading, list) in &sections {
-                        ui.label(egui::RichText::new(heading).font(theme::medium(13.0)).color(pal().text_2));
+                        if folding.contains(heading) {
+                            let open = self.shelf_open.contains(heading);
+                            // One row to click: the chevron, the heading, how many are in it.
+                            let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
+                            let hot = r.hovered();
+                            let p = ui.painter();
+                            let chevron = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
+                            p.text(rect.left_center() + egui::vec2(6.0, 0.0), Align2::CENTER_CENTER, chevron, theme::icon_font(13.0), if hot { pal().text } else { pal().text_3 });
+                            let name = p.text(rect.left_center() + egui::vec2(18.0, 0.0), Align2::LEFT_CENTER, heading, theme::medium(13.0), if hot { pal().text } else { pal().text_2 });
+                            p.text(name.right_center() + egui::vec2(8.0, 1.0), Align2::LEFT_CENTER, list.len().to_string(), egui::FontId::proportional(12.0), pal().text_3);
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !self.shelf_open.remove(heading) {
+                                self.shelf_open.insert(heading.clone());
+                            }
+                            if !open {
+                                ui.add_space(6.0);
+                                continue;
+                            }
+                        } else {
+                            ui.label(egui::RichText::new(heading).font(theme::medium(13.0)).color(pal().text_2));
+                        }
                         ui.add_space(4.0);
                         for row in list.chunks(cols) {
                             ui.horizontal(|ui| {
@@ -13923,7 +13950,7 @@ impl UmberApp {
                                             // Still being drawn.
                                             ui.painter().rect_filled(rect, CornerRadius::same(10), pal().seg_bg);
                                         }
-                                        let on = self.brush.texture.as_ref() == Some(&t.src);
+                                        let on = self.brush.texture.as_ref() == Some(&*t.src);
                                         if on {
                                             ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
                                         } else if resp.hovered() {
@@ -13940,7 +13967,7 @@ impl UmberApp {
                                         }
                                         let resp = resp.on_hover_text(format!("{hover}\nRight-click (or hold) for favourite, share and more"));
                                         if widgets::tapped(&resp) {
-                                            chosen = Some(t.src.clone());
+                                            chosen = Some(t.src.clone().into_owned());
                                         }
                                         resp.context_menu(|ui| {
                                             if ui.button(if fav { "Remove from favourites" } else { "Add to favourites" }).clicked() {
@@ -15269,4 +15296,10 @@ mod tests {
         assert!(old.palette.is_none(), "no palette key means keep the one you have");
         assert!((old.size - 30.0).abs() < 1e-6);
     }
+}
+
+/// The library's materials as sources to paint with, made once, in the catalogue's order.
+fn library_sources() -> &'static [Source] {
+    static ALL: std::sync::OnceLock<Vec<Source>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| crate::catalogue::all().iter().map(|m| Source::Graph(m.graph.clone())).collect())
 }
