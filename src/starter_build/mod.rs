@@ -3,6 +3,7 @@
 //! from it, and a test keeps the files the same as what this writes.
 
 mod dsl;
+pub mod library;
 mod metals;
 mod organic;
 mod stone;

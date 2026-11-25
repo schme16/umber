@@ -1076,6 +1076,9 @@ impl ViewportRenderer {
         let mut mat = Vec::with_capacity(texels * 8);
         let mut normal = Vec::with_capacity(texels * 4);
         let mut extra = Vec::with_capacity(texels * 4);
+        // How much light passes, in the surface's alpha (how solid it is): glass, water, the
+        // holes in a mesh.
+        let mut sees = false;
         for y in 0..n as i64 {
             for x in 0..n as i64 {
                 let i = (y as usize * n as usize + x as usize) * 4;
@@ -1087,7 +1090,9 @@ impl ViewportRenderer {
                 let (dx, dy) = ((h(x + 1, y) - h(x - 1, y)) * 0.5, (h(x, y + 1) - h(x, y - 1)) * 0.5);
                 let nv = Vec3::new(-dx * k, dy * k, 1.0).normalize();
                 normal.extend_from_slice(&[(nv.x * 127.5 + 127.5) as u8, (nv.y * 127.5 + 127.5) as u8, (nv.z * 127.5 + 127.5) as u8, 255]);
-                extra.extend_from_slice(&[colour[i + 3], 0, 0, 255]);
+                let trans = 255 - surface[i + 3];
+                sees |= trans as f32 / 255.0 > 0.02;
+                extra.extend_from_slice(&[colour[i + 3], 0, trans, 255]);
             }
         }
         // No glow on a preview.
@@ -1198,18 +1203,62 @@ impl ViewportRenderer {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &material, &[]);
             pass.set_bind_group(2, self.ssao.none(), &[]);
-            pass.set_bind_group(3, &self.no_behind, &[]);
             pass.set_vertex_buffer(0, vertex.slice(..));
             pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+            if sees {
+                // A see-through ball is seen against a soft checker, as the viewport's glass is
+                // against the scene: its far wall first, then its front over it.
+                let behind = self.preview_backdrop(rs, size);
+                pass.set_bind_group(3, &behind, &[]);
+                pass.set_pipeline(&self.behind_pipeline);
+                pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+                pass.set_pipeline(&self.see_pipeline);
+                pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+            } else {
+                pass.set_bind_group(3, &self.no_behind, &[]);
+                pass.set_pipeline(&self.pipeline);
+                pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+            }
         }
         queue.submit([encoder.finish()]);
         let (_, rgba) = crate::texset::read_level(device, queue, &resolve, 0, 4);
         egui::ColorImage::from_rgba_premultiplied([size as usize, size as usize], &rgba)
+    }
+
+    /// What a see-through preview ball is seen against: a soft dark checker the size of the
+    /// picture, with its blurrier levels for rough glass.
+    fn preview_backdrop(&self, rs: &egui_wgpu::RenderState, size: u32) -> wgpu::BindGroup {
+        let levels = 32 - size.max(1).leading_zeros();
+        let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview backdrop"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let check = (size / 8).max(1);
+        let mut img = image::RgbaImage::from_fn(size, size, |x, y| {
+            let v = if ((x / check) + (y / check)) % 2 == 0 { 0x5a } else { 0x2c };
+            image::Rgba([v, v - 4, v - 8, 255])
+        });
+        for l in 0..levels {
+            let w = img.width();
+            rs.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: l, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                img.as_raw(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                wgpu::Extent3d { width: w, height: img.height(), depth_or_array_layers: 1 },
+            );
+            img = image::imageops::resize(&img, (w / 2).max(1), (img.height() / 2).max(1), image::imageops::FilterType::Triangle);
+        }
+        let view = texture.create_view(&Default::default());
+        rs.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview backdrop"), layout: &self.behind_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] })
     }
 
     /// The model as painted, unlit, with no selection drawn and nothing behind it (alpha 0):

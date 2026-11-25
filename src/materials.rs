@@ -254,14 +254,14 @@ pub struct Look {
     pub metal: f32,
 }
 
-const fn look(colour: [f32; 3], rough: f32, metal: f32) -> Look {
+pub const fn look(colour: [f32; 3], rough: f32, metal: f32) -> Look {
     Look { colour, rough, metal }
 }
 
-const RUST: Look = look([0.42, 0.2, 0.09], 0.88, 0.0);
+pub const RUST: Look = look([0.42, 0.2, 0.09], 0.88, 0.0);
 const BARE_STEEL: Look = look([0.58, 0.58, 0.6], 0.3, 1.0);
-const LICHEN: Look = look([0.6, 0.62, 0.47], 0.92, 0.0);
-const SOIL: Look = look([0.29, 0.23, 0.17], 0.95, 0.0);
+pub const LICHEN: Look = look([0.6, 0.62, 0.47], 0.92, 0.0);
+pub const SOIL: Look = look([0.29, 0.23, 0.17], 0.95, 0.0);
 
 /// How a material ages and wears: the rules a Weather node in a graph carries.
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
