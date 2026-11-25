@@ -24,6 +24,7 @@ mod highpoly;
 mod remodel;
 mod history;
 mod maps;
+mod catalogue;
 mod library;
 mod material_maker;
 mod materials;

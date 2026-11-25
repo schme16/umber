@@ -44,7 +44,8 @@ impl G {
         id
     }
 
-    fn one(&mut self, node: Node, ins: &[V]) -> V {
+    /// Any node, its inputs wired in order, giving its first output.
+    pub fn one(&mut self, node: Node, ins: &[V]) -> V {
         let ins: Vec<(usize, V)> = ins.iter().copied().enumerate().collect();
         (self.put(node, &ins), 0)
     }
@@ -244,15 +245,20 @@ impl G {
     }
 
     /// The finishing every starter gets: age and wear by the material's rules, then the finish.
-    pub fn finish(mut self, material: Material, t: Tex) -> Graph {
+    pub fn finish(self, material: Material, t: Tex) -> Graph {
+        self.finish_with(t, None, crate::materials::weathering(material), crate::materials::weather_seed(material), crate::materials::finish_seed(material))
+    }
+
+    /// The same finishing by rules and seeds of its own, for a material that is only a graph;
+    /// `trans`, when there is one, goes straight to the output's Transmission.
+    pub fn finish_with(mut self, t: Tex, trans: Option<V>, rules: crate::materials::Weathering, weather_seed: u32, finish_seed: u32) -> Graph {
         let soft = self.soften(t.h);
-        let w = self.put(
-            Node::Weather { rules: crate::materials::weathering(material), seed: crate::materials::weather_seed(material), age: 0.0, wear: 0.0 },
-            &[(0, t.c), (1, t.r), (2, t.m), (3, t.h), (4, soft)],
-        );
+        let w = self.put(Node::Weather { rules, seed: weather_seed, age: 0.0, wear: 0.0 }, &[(0, t.c), (1, t.r), (2, t.m), (3, t.h), (4, soft)]);
         let soft2 = self.soften((w, 3));
-        let f = self.put(Node::Finish { seed: crate::materials::finish_seed(material) }, &[(0, (w, 0)), (1, (w, 1)), (2, (w, 2)), (3, (w, 3)), (4, soft2)]);
-        self.put(Node::Output, &[(0, (f, 0)), (1, (f, 1)), (2, (f, 2)), (3, (f, 3))]);
+        let f = self.put(Node::Finish { seed: finish_seed }, &[(0, (w, 0)), (1, (w, 1)), (2, (w, 2)), (3, (w, 3)), (4, soft2)]);
+        let mut ins = vec![(0, (f, 0)), (1, (f, 1)), (2, (f, 2)), (3, (f, 3))];
+        ins.extend(trans.map(|v| (4, v)));
+        self.put(Node::Output, &ins);
         let mut g = self.g;
         // Whatever a variant's sums worked out and then didn't use goes.
         let out = g.output().expect("the output was just added");
