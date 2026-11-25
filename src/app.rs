@@ -13866,6 +13866,7 @@ impl UmberApp {
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
         let (mut chosen, mut paint, mut fill, mut generator, mut photo) = (None, false, false, false, false);
         let (mut edit, mut forget, mut share) = (None, None, None);
+        let mut close = false;
         // Tags or a folder to change: the material's name, the text, and whether it's the folder.
         let mut retag: Option<(String, String, bool)> = None;
         let mut smart: Option<Cmd> = None;
@@ -13876,6 +13877,7 @@ impl UmberApp {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = widgets::icon_button(ui, icons::X, false, 28.0, "Close, back to painting (Esc)").clicked();
                         photo = widgets::button(ui, "Material from a photo…", false, 28.0).on_hover_text(commands::get(Cmd::PhotoMaterial).about).clicked();
                         let mut tab = 0;
                         if widgets::segmented(ui, &mut tab, &[(0, "Shelf"), (1, "Browse")], 28.0) && tab == 1 {
@@ -14012,7 +14014,11 @@ impl UmberApp {
                 let cols = ((width + 10.0) / 98.0).floor().max(3.0) as usize;
                 let side = ((width - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
                 let mut star = None;
-                egui::ScrollArea::vertical().max_height((vp.height() - 260.0).max(240.0)).auto_shrink([false, true]).show(ui, |ui| {
+                // Down to the foot of the view from wherever the tags end, less the row of
+                // buttons under it, so the shelf never grows past it and gets pushed up over the
+                // workspace switcher.
+                let room = vp.bottom() - 16.0 - 16.0 - 56.0 - ui.cursor().top();
+                egui::ScrollArea::vertical().max_height(room.max(160.0)).auto_shrink([false, true]).show(ui, |ui| {
                     for (heading, list) in &sections {
                         if folding.contains(heading) {
                             let open = self.shelf_open.contains(heading);
@@ -14188,6 +14194,11 @@ impl UmberApp {
         if paint {
             self.workspace = Workspace::Paint;
             self.tool = Tool::Brush;
+        }
+        // Esc closes it too, unless it's for the search box or a menu.
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) && !ctx.any_popup_open() && self.retagging.is_none() && !self.palette.open;
+        if close || esc {
+            self.workspace = Workspace::Paint;
         }
         if generator {
             self.workspace = Workspace::Paint;
