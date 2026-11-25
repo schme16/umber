@@ -279,7 +279,15 @@ fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: v
     }
     // From the top of the range (height 1) down to the bottom (0); the uv at height h is
     // uv + shift * (h - 0.5).
-    let steps = mix(64.0, 16.0, vt.z);
+    // A step per screen pixel the shift spans is all the march needs (the halving below
+    // finds the crossing between steps), up to 64 at grazing views and 16 face-on. From afar
+    // the whole height range is a pixel or two across, and dozens of steps there were spent
+    // inside one pixel; under a quarter of a pixel the shift can't be seen at all.
+    let pixels = length(shift) / max(max(length(dx), length(dy)), 1e-7);
+    if (pixels < 0.25) {
+        return uv;
+    }
+    let steps = clamp(ceil(pixels), 4.0, mix(64.0, 16.0, vt.z));
     let n = i32(steps);
     var prev_h = 1.0;
     var prev_d = 1.0 - textureSampleGrad(mat_tex, samp, uv + shift * 0.5, dx, dy).b;

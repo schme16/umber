@@ -370,8 +370,10 @@ impl Ssao {
         queue.write_buffer(&self.key_buf, 0, bytemuck::bytes_of(&key));
         if let Some(k) = f.key.filter(|k| self.drawn.as_ref() != Some(k)) {
             self.drawn = Some(k);
+            let timer = crate::stats::timestamps("Key shadow");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("key shadow"),
+                timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.shadow_map,
@@ -385,8 +387,10 @@ impl Ssao {
             draw(&mut pass);
         }
         {
+            let timer = crate::stats::timestamps("Occlusion depth");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ssao buffers"),
+                timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &t.normal,
                     depth_slice: None,
@@ -405,8 +409,10 @@ impl Ssao {
             draw(&mut pass);
         }
         for (pipeline, group, target, label) in [(&self.ao, &t.ao_group, &t.raw, "ssao"), (&self.blur, &t.blur_group, &t.ao, "ssao blur")] {
+            let timer = crate::stats::timestamps(if label == "ssao" { "Occlusion" } else { "Occlusion blur" });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
+                timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,

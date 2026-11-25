@@ -870,8 +870,6 @@ impl ViewportRenderer {
                 }
             });
             let frame = crate::ssao::Frame { view_proj: p.proj * p.view, eye: p.eye, light, contact, radius: l.floor.1 * 0.15, key };
-            let timer = crate::stats::timestamps("Occlusion");
-            let _ = &timer;
             self.ssao.run(&rs.device, &rs.queue, &mut encoder, size, &self.globals_bg, &frame, |pass| {
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
