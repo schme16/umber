@@ -2904,8 +2904,7 @@ impl UmberApp {
         self.install(mesh, sets);
         // Fills that can be changed again get their textures back.
         for (si, li, info) in placed {
-            let Ok(px) = self.texture_pixels(&info.source) else { continue };
-            let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
+            let Ok(gpu) = self.texture_gpu(&info.source) else { continue };
             if let Some(layer) = self.sets.get_mut(si).and_then(|s| s.layers.get_mut(li)) {
                 layer.placed = Some(info.placement(gpu));
             }
@@ -7258,6 +7257,50 @@ impl UmberApp {
         materials::pixels(st)
     }
 
+    /// A source drawn and loaded onto the GPU to paint with. Starters and graphs are drawn there
+    /// and stay there, mips and all; everything else is drawn on the CPU and uploaded.
+    fn texture_gpu(&self, source: &Source) -> anyhow::Result<brush_texture::GpuTexture> {
+        match self.graph_on_gpu(source) {
+            Some((gpu, _)) => Ok(gpu),
+            None => Ok(brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &self.texture_pixels(source)?)),
+        }
+    }
+
+    /// [`Self::texture_gpu`] with what picking it needs: what it brought, and a small copy of its
+    /// colour (only that much is read back from the GPU).
+    fn texture_chosen(&self, source: &Source) -> anyhow::Result<brush_texture::Chosen> {
+        let Some((gpu, colour)) = self.graph_on_gpu(source) else {
+            return Ok(brush_texture::Chosen::upload(&self.rs.device, &self.rs.queue, &self.texture_pixels(source)?));
+        };
+        let level = colour.mip_level_count().saturating_sub(8);
+        let n = (colour.width() >> level).max(1);
+        let rgba = texset::read_levels(&self.rs.device, &self.rs.queue, &[&colour], level, 4).pop().expect("one");
+        let found = match source {
+            Source::Graph(g) => g.found(),
+            Source::Material(m) => crate::starters::aged(*m).found(),
+            _ => unreachable!("only graphs and starters are drawn on the GPU"),
+        };
+        Ok(brush_texture::Chosen { gpu, found, small: crate::mesh::Image { width: n, height: n, rgba } })
+    }
+
+    /// A starter or a graph drawn at 2048 on the GPU and left there, with its colour texture;
+    /// `None` for anything else, or one the GPU can't draw.
+    fn graph_on_gpu(&self, source: &Source) -> Option<(brush_texture::GpuTexture, eframe::egui_wgpu::wgpu::Texture)> {
+        if !self.starters_on_gpu() {
+            return None;
+        }
+        let aged;
+        let g = match source {
+            Source::Material(m) => {
+                aged = crate::starters::aged(*m);
+                &aged
+            }
+            Source::Graph(g) => g,
+            _ => return None,
+        };
+        self.graph_gpu.borrow_mut().render_texture(&self.rs.device, &self.rs.queue, g, 2048)
+    }
+
     /// Whether starters are drawn from their graphs on the GPU (`UMBER_GRAPH_CPU=1` says no).
     fn starters_on_gpu(&self) -> bool {
         std::env::var_os("UMBER_GRAPH_CPU").is_none()
@@ -7282,12 +7325,12 @@ impl UmberApp {
 
     /// Paint with `source` from now on.
     fn choose_texture(&mut self, source: Source) {
-        let px = self.texture_pixels(&source);
+        let px = self.texture_chosen(&source);
         self.choose_texture_pixels(source, px);
     }
 
-    /// [`Self::choose_texture`] with its pixels already drawn.
-    fn choose_texture_pixels(&mut self, source: Source, px: anyhow::Result<brush_texture::Pixels>) {
+    /// [`Self::choose_texture`] with it already drawn.
+    fn choose_texture_pixels(&mut self, source: Source, px: anyhow::Result<brush_texture::Chosen>) {
         match px {
             Ok(px) => {
                 // Say what a texture set brought, when it's newly picked.
@@ -7300,7 +7343,7 @@ impl UmberApp {
                     let height = px.found.iter().any(|f| f.starts_with("height"));
                     let (mut on, mut off) = (Vec::new(), Vec::new());
                     let see_through = px.found.contains(&"transmission");
-                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.rough_map, &mut b.paint_rough, "Rough"), (px.metal_map, &mut b.paint_metal, "Metal")] {
+                    for (has, flag, label) in [(height, &mut b.paint_height, "Height"), (px.gpu.maps[0], &mut b.paint_rough, "Rough"), (px.gpu.maps[1], &mut b.paint_metal, "Metal")] {
                         if has && !*flag {
                             *flag = true;
                             on.push(label);
@@ -7309,7 +7352,7 @@ impl UmberApp {
                     // The effects follow the material: on with the maps it has, which scale the
                     // slider (so it goes to full), and off without them, so alpha cut away or
                     // glass left on from the last one doesn't hide this one.
-                    let [glow, sheen, sss, cut] = px.maps_of_effects();
+                    let [glow, sheen, sss, cut] = px.gpu.fx;
                     // Transmission is the texture's alpha, not the slider scaled: its slider stays.
                     let mut slider_kept = b.transmission;
                     for (has, flag, value, label) in [
@@ -7341,9 +7384,8 @@ impl UmberApp {
                     }
                     self.toast = Some((format!("Painting with {name}: {}.{switched}", px.found.join(", ")), self.now));
                 }
-                let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
-                self.brush_engine.set_texture(&gpu);
-                let thumb = self.ctx.load_texture("brush texture", brush_texture::thumbnail(&px.colour, 64), egui::TextureOptions::LINEAR);
+                self.brush_engine.set_texture(&px.gpu);
+                let thumb = self.ctx.load_texture("brush texture", brush_texture::thumbnail(&px.small, 64), egui::TextureOptions::LINEAR);
                 if let Source::File(path) = &source {
                     self.tips.remember_texture(path, true);
                 }
@@ -8957,12 +8999,8 @@ impl UmberApp {
             // Drawn once: its average colour is the layer's picture in the list, and it's
             // loaded onto the GPU now, so the fill lays the material rather than plain colour.
             let source = Source::Material(part.material.into());
-            let px = self.texture_pixels(&source);
-            let swatch = px.as_ref().ok().map(|px| {
-                let n = (px.colour.rgba.len() / 4).max(1) as u64;
-                let sum = px.colour.rgba.chunks_exact(4).fold([0u64; 3], |a, c| [a[0] + c[0] as u64, a[1] + c[1] as u64, a[2] + c[2] as u64]);
-                Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
-            });
+            let px = self.texture_chosen(&source);
+            let swatch = px.as_ref().ok().map(brush_texture::Chosen::mean);
             self.choose_texture_pixels(source, px);
             self.fill_new_layer();
             if let Some((mask, invert)) = part.mask {
@@ -11259,8 +11297,7 @@ impl UmberApp {
             self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return false;
         }
-        let Ok(px) = self.texture_pixels(&source) else { return true };
-        let gpu = brush_texture::GpuTexture::upload(&self.rs.device, &self.rs.queue, &px);
+        let Ok(gpu) = self.texture_gpu(&source) else { return true };
         let set = self.active_set;
         let Some(s) = self.sets.get_mut(set) else { return true };
         let sel = s.selected;

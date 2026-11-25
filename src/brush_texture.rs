@@ -299,6 +299,32 @@ impl GpuTexture {
     }
 }
 
+/// A texture on the GPU to paint with, and what picking it needs to know: the maps it brought
+/// (see [`Pixels::found`]) and its colour, small, for the thumbnail and the layer's swatch.
+pub struct Chosen {
+    pub gpu: GpuTexture,
+    pub found: Vec<&'static str>,
+    pub small: Image,
+}
+
+impl Chosen {
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, px: &Pixels) -> Self {
+        let (mut w, mut h, mut rgba) = (px.colour.width, px.colour.height, std::borrow::Cow::Borrowed(px.colour.rgba.as_slice()));
+        while w >= 256 && h >= 256 {
+            rgba = std::borrow::Cow::Owned(halve(&rgba, w, h));
+            (w, h) = (w / 2, h / 2);
+        }
+        Self { gpu: GpuTexture::upload(device, queue, px), found: px.found.clone(), small: Image { width: w, height: h, rgba: rgba.into_owned() } }
+    }
+
+    /// The average colour, for the layer's picture in the list.
+    pub fn mean(&self) -> egui::Color32 {
+        let n = (self.small.rgba.len() / 4).max(1) as u64;
+        let sum = self.small.rgba.chunks_exact(4).fold([0u64; 3], |a, c| [a[0] + c[0] as u64, a[1] + c[1] as u64, a[2] + c[2] as u64]);
+        egui::Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
+    }
+}
+
 /// Upload with a full mip chain, so a big texture painted small doesn't sparkle.
 pub(crate) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, img: &Image) -> wgpu::TextureView {
     let levels = 32 - img.width.max(img.height).leading_zeros();

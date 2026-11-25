@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use eframe::egui_wgpu::wgpu;
 
-use crate::brush_texture::Pixels;
+use crate::brush_texture::{GpuTexture, Pixels};
 use crate::graph::{Graph, Kind, Node, Val};
 use crate::mesh::Image;
 
@@ -737,6 +737,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 pub struct GraphGpu {
     pipelines: HashMap<String, Compiled>,
     soften: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    mip: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
 }
 
 impl GraphGpu {
@@ -832,18 +833,62 @@ impl GraphGpu {
 
     /// The graph drawn `size` across, or `None` when it's one to leave to the CPU.
     pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, g: &Graph, size: u32) -> Option<Pixels> {
+        let [colour, surface, fx] = self.draw(device, queue, g, size, false)?;
+        let mut read = crate::texset::read_levels(device, queue, &[&colour, &surface, &fx], 0, 4).into_iter();
+        let (colour, surface, fx) = (read.next().expect("three"), read.next().expect("three"), read.next().expect("three"));
+        let effects = g.has_effects().then(|| Image { width: size, height: size, rgba: fx });
+        Some(Pixels {
+            colour: Image { width: size, height: size, rgba: colour },
+            height: Image { width: size, height: size, rgba: surface },
+            effects,
+            rough_map: true,
+            metal_map: true,
+            found: g.found(),
+        })
+    }
+
+    /// The graph drawn `size` across and left on the GPU, mips and all, ready to paint with:
+    /// nothing is read back or uploaded again. With it, the colour texture, to read a small
+    /// level of for a thumbnail.
+    pub fn render_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, g: &Graph, size: u32) -> Option<(GpuTexture, wgpu::Texture)> {
+        let [colour, surface, fx] = self.draw(device, queue, g, size, true)?;
+        let found = g.found();
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        // The same as [`Pixels::maps_of_effects`] and [`Pixels::has_transmission`], from the
+        // graph rather than its pixels.
+        let has = |w| g.has_effects() && found.contains(&w);
+        let effects = if g.has_effects() { view(&fx) } else { crate::brush_texture::upload(device, queue, "brush texture effects", &Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] }) };
+        let gpu = GpuTexture {
+            colour: view(&colour),
+            height: view(&surface),
+            maps: [true, true],
+            trans: found.contains(&"transmission"),
+            effects,
+            fx: [has("glow"), has("sheen"), has("subsurface"), found.contains(&"cut-out")],
+        };
+        Some((gpu, colour))
+    }
+
+    /// The graph's colour, surface and effects (1 across unless it has effects), drawn on the
+    /// GPU; with `mips`, each with a full chain of mips made the same way as
+    /// [`crate::brush_texture::upload`] makes them.
+    fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, g: &Graph, size: u32, mips: bool) -> Option<[wgpu::Texture; 3]> {
         use wgpu::util::DeviceExt as _;
         let prog = wgsl(g)?;
         if !self.compile(device, &prog) {
             return None;
         }
         self.soften_pipeline(device);
+        if mips {
+            self.mip_pipeline(device);
+        }
 
+        let levels_of = |w: u32| if mips { 32 - w.leading_zeros() } else { 1 };
         let tex = |label: &str, w: u32, h: u32, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
+                mip_level_count: if format == wgpu::TextureFormat::Rgba8Unorm && usage & wgpu::TextureUsages::COPY_SRC == wgpu::TextureUsages::COPY_SRC { levels_of(w.max(h)) } else { 1 },
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
@@ -853,7 +898,9 @@ impl GraphGpu {
         };
         let rgba = wgpu::TextureFormat::Rgba8Unorm;
         let store_read = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let out = [tex("graph colour", size, size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), tex("graph surface", size, size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)];
+        // What's kept: the colour, surface and effects, sampled when painted with.
+        let kept = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+        let out = [tex("graph colour", size, size, rgba, kept), tex("graph surface", size, size, rgba, kept)];
         // Stand-ins for the outputs a pass doesn't write.
         let dummy = [
             tex("graph unused", 1, 1, rgba, wgpu::TextureUsages::STORAGE_BINDING),
@@ -902,9 +949,11 @@ impl GraphGpu {
         let dummy_views: Vec<wgpu::TextureView> = dummy.iter().map(view).collect();
         // Only drawn full size when the graph has glow, sheen or subsurface.
         let fx_size = if g.has_effects() { size } else { 1 };
-        let fx = tex("graph effects", fx_size, fx_size, rgba, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
-        let fx_view = view(&fx);
-        let out_views: Vec<wgpu::TextureView> = out.iter().map(view).collect();
+        let fx = tex("graph effects", fx_size, fx_size, rgba, kept);
+        // Level 0 only: the levels below are made from it after.
+        let level = |t: &wgpu::Texture, mip: u32| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() });
+        let fx_view = level(&fx, 0);
+        let out_views: Vec<wgpu::TextureView> = out.iter().map(|t| level(t, 0)).collect();
         let groups = size.div_ceil(8);
         let mut enc = device.create_command_encoder(&Default::default());
         let (soften_layout, soften_pipeline) = self.soften.as_ref().expect("made above");
@@ -953,20 +1002,73 @@ impl GraphGpu {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(groups, groups, 1);
         }
+        let [colour, surface] = out;
+        if mips {
+            let (mip_layout, mip_pipeline) = self.mip.as_ref().expect("made above");
+            for t in [&colour, &surface, &fx] {
+                for mip in 1..t.mip_level_count() {
+                    let (from, to) = (level(t, mip - 1), level(t, mip));
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("graph mip"),
+                        layout: mip_layout,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&from) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&to) }],
+                    });
+                    let n = (t.width() >> mip).max(1).div_ceil(8);
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(mip_pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(n, n, 1);
+                }
+            }
+        }
         queue.submit([enc.finish()]);
-        let mut read = crate::texset::read_levels(device, queue, &[&out[0], &out[1], &fx], 0, 4).into_iter();
-        let (colour, surface, fx) = (read.next().expect("three"), read.next().expect("three"), read.next().expect("three"));
-        let effects = g.has_effects().then(|| Image { width: size, height: size, rgba: fx });
-        Some(Pixels {
-            colour: Image { width: size, height: size, rgba: colour },
-            height: Image { width: size, height: size, rgba: surface },
-            effects,
-            rough_map: true,
-            metal_map: true,
-            found: g.found(),
-        })
+        Some([colour, surface, fx])
+    }
+
+    fn mip_pipeline(&mut self, device: &wgpu::Device) {
+        self.mip.get_or_insert_with(|| {
+            let entry = |binding: u32, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("graph mip"),
+                entries: &[
+                    entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
+                    entry(1, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba8Unorm, view_dimension: wgpu::TextureViewDimension::D2 }),
+                ],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("graph mip"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("graph mip"), source: wgpu::ShaderSource::Wgsl(MIP_WGSL.into()) });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("graph mip"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (layout, pipeline)
+        });
     }
 }
+
+/// One level of mips from the one above: each texel the mean of four, rounded as
+/// [`crate::brush_texture::halve`] rounds, so it comes out the same as an upload's.
+const MIP_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dst);
+    if id.x >= size.x || id.y >= size.y {
+        return;
+    }
+    let last = vec2<i32>(textureDimensions(src)) - 1;
+    let p = vec2<i32>(id.xy) * 2;
+    let sum = textureLoad(src, min(p, last), 0) + textureLoad(src, min(p + vec2(1, 0), last), 0) + textureLoad(src, min(p + vec2(0, 1), last), 0) + textureLoad(src, min(p + vec2(1, 1), last), 0);
+    let v = floor((round(sum * 255.0) + 2.0) / 4.0);
+    textureStore(dst, vec2<i32>(id.xy), v / 255.0);
+}
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -1027,6 +1129,35 @@ mod tests {
         let px = gpu.render(&device, &queue, &g, 32).expect("drew on the GPU");
         assert!(px.height.rgba.chunks_exact(4).all(|p| p[3].abs_diff(64) <= 1));
         assert!(px.found.contains(&"transmission"));
+    }
+
+    /// Left on the GPU, a graph has the same pixels and the same mips as when it's read back and
+    /// uploaded, and the same flags as its pixels give.
+    #[test]
+    fn kept_on_the_gpu_matches_an_upload() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut gpu = GraphGpu::default();
+        let mut graphs = crate::graph::demos();
+        let mut fx = Graph::default();
+        let (out, noise) = (fx.output().unwrap(), fx.nodes.len());
+        fx.nodes.push(crate::graph::Placed { node: Node::Noise { scale: 4, detail: 2, seed: 3 }, at: [0.0; 2] });
+        for j in 4..=8 {
+            assert!(fx.connect((noise, 0), (out, j)));
+        }
+        graphs.push(("Every effect", fx));
+        for (name, g) in graphs {
+            let px = gpu.render(&device, &queue, &g, 64).unwrap();
+            let (kept, colour) = gpu.render_texture(&device, &queue, &g, 64).unwrap();
+            let up = crate::brush_texture::GpuTexture::upload(&device, &queue, &px);
+            assert_eq!((kept.maps, kept.trans, kept.fx), (up.maps, up.trans, up.fx), "{name}: flags");
+            assert_eq!(colour.mip_level_count(), 7);
+            let mut level = px.colour.rgba.clone();
+            for mip in 0..colour.mip_level_count() {
+                let n = 64 >> mip;
+                assert_eq!(crate::texset::read_levels(&device, &queue, &[&colour], mip, 4).pop().unwrap(), level, "{name}: level {mip}");
+                level = crate::brush_texture::halve(&level, n, n);
+            }
+        }
     }
 }
 
