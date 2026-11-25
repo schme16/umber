@@ -7323,6 +7323,17 @@ impl UmberApp {
         }
     }
 
+    /// Paint with `source`, picked from the popover or the shelf: a different one starts
+    /// unturned at its own scale, so a turn and scale set for the last (denim at -65°, a
+    /// quarter size) don't carry over and lay watermelon's stripes slanted and tiny.
+    fn pick_texture(&mut self, source: Source) {
+        if self.brush.texture.as_ref() != Some(&source) {
+            self.brush.texture_turn = 0.0;
+            self.brush.texture_scale = 1.0;
+        }
+        self.choose_texture(source);
+    }
+
     /// Paint with `source` from now on.
     fn choose_texture(&mut self, source: Source) {
         let px = self.texture_chosen(&source);
@@ -10079,7 +10090,7 @@ impl UmberApp {
         }
         });
         if let Some(src) = chosen {
-            self.choose_texture(src);
+            self.pick_texture(src);
             // Picked, the popover's done: it sits over the model.
             self.colour_open = false;
         }
@@ -14241,7 +14252,7 @@ impl UmberApp {
             });
         });
         if let Some(src) = chosen {
-            self.choose_texture(src);
+            self.pick_texture(src);
             self.colour_open = false;
         }
         if fill {
