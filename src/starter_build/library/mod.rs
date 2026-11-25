@@ -37,8 +37,13 @@ pub fn all() -> Vec<Entry> {
 }
 
 mod glass;
+mod wood;
+mod plants;
+mod clay;
+mod paper;
+mod brick;
 
-const FAMILIES: &[fn() -> Vec<Entry>] = &[glass::entries];
+const FAMILIES: &[fn() -> Vec<Entry>] = &[glass::entries, wood::entries, plants::entries, clay::entries, paper::entries, brick::entries];
 
 /// A seed from a name, so each material's weathering and finish fall differently.
 fn seed(slug: &str, salt: u32) -> u32 {
