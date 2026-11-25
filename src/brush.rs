@@ -707,6 +707,9 @@ pub struct TexturePaint {
     pub rotation: f32,
     /// Shift across and up, in repeats.
     pub offset: [f32; 2],
+    /// Laid in hexagons taken from different places in the texture, so its repeats don't
+    /// show as a grid.
+    pub break_up: bool,
 }
 
 /// Where the camera is, for projecting texels onto the screen.
@@ -1504,7 +1507,7 @@ impl BrushEngine {
                 };
                 fx.iter().enumerate().map(|(k, &on)| (on as u32) << k).sum::<u32>() as f32
             }],
-            copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, 0.0],
+            copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, paint.texture.is_some_and(|t| t.break_up) as u32 as f32],
             gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
             gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
         };
@@ -2326,7 +2329,7 @@ mod tests {
         let textured = Paint {
             mode: Mode::Fill,
             colour: [0.0, 1.0, 0.0],
-            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2] }),
+            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2], break_up: false }),
             ..paint()
         };
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -2372,7 +2375,7 @@ mod tests {
         brush.set_texture(&tex);
         let textured = Paint {
             mode: Mode::Fill,
-            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2] }),
+            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2], break_up: false }),
             glow: Some(1.0),
             alpha: Some(1.0),
             sheen: Some(1.0),
@@ -2418,7 +2421,7 @@ mod tests {
         brush.set_texture(&tex);
         let textured = Paint {
             mode: Mode::Fill,
-            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2] }),
+            texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2], break_up: false }),
             transmission: Some(0.0),
             ..paint()
         };

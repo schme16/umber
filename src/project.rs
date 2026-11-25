@@ -148,6 +148,9 @@ pub struct PlacedInfo {
     projection: crate::brush_texture::Projection,
     tile: f32,
     rotation: f32,
+    /// Laid in hexagons to hide its repeats (older projects: no).
+    #[serde(default)]
+    break_up: bool,
     base_tile: f32,
     scale: f32,
     turn: f32,
@@ -172,6 +175,7 @@ impl PlacedInfo {
             projection: t.projection,
             tile: t.tile,
             rotation: t.rotation,
+            break_up: t.break_up,
             base_tile: p.base_tile,
             scale: p.scale,
             turn: p.turn,
@@ -204,7 +208,7 @@ impl PlacedInfo {
                 transmission: None,
                 hardness: self.hardness,
                 fill_opacity: self.fill_opacity,
-                texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2] }),
+                texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2], break_up: self.break_up }),
                 stamped: false,
                 grain: None,
                 decal: false,

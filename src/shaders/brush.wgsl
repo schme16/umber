@@ -187,8 +187,65 @@ fn turn(c: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(c.x * cs.x - c.y * cs.y, c.x * cs.y + c.y * cs.x);
 }
 
-/// One look-up, with the footprint given so the right mip level is used.
+/// A look-up, laid in hexagons that each take the texture from a different place when the
+/// brush breaks up its repeats (`s.copy.w`), so the tile's grid doesn't show across a big
+/// surface; neighbouring hexagons blend where they meet, the higher and lighter one winning,
+/// so the join follows the material's own shapes rather than a soft cross-fade.
 fn ink_at(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
+    if (s.copy.w < 0.5) {
+        return ink_one(c, dx, dy);
+    }
+    // Hexagons about two-thirds of a repeat across: the triangle grid they are the duals of,
+    // skewed, and the three corners round this point with how near it is to each.
+    let g = c * 2.0;
+    let skewed = vec2<f32>(g.x - 0.57735027 * g.y, 1.15470054 * g.y);
+    let base = floor(skewed);
+    let f = fract(skewed);
+    let z = 1.0 - f.x - f.y;
+    var w: vec3<f32>;
+    var v0: vec2<f32>;
+    var v1: vec2<f32>;
+    var v2: vec2<f32>;
+    if (z > 0.0) {
+        w = vec3<f32>(z, f.y, f.x);
+        v0 = base;
+        v1 = base + vec2<f32>(0.0, 1.0);
+        v2 = base + vec2<f32>(1.0, 0.0);
+    } else {
+        w = vec3<f32>(-z, 1.0 - f.y, 1.0 - f.x);
+        v0 = base + vec2<f32>(1.0, 1.0);
+        v1 = base + vec2<f32>(1.0, 0.0);
+        v2 = base + vec2<f32>(0.0, 1.0);
+    }
+    let a = ink_one(c + hash22(v0), dx, dy);
+    let b = ink_one(c + hash22(v1), dx, dy);
+    let d = ink_one(c + hash22(v2), dx, dy);
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let m = vec3<f32>(a.height + dot(a.colour.rgb, lum), b.height + dot(b.colour.rgb, lum), d.height + dot(d.colour.rgb, lum)) * 0.5;
+    var k3 = pow(w, vec3<f32>(6.0)) * mix(vec3<f32>(1.0), m * 2.0 + vec3<f32>(0.05), 0.75);
+    k3 = k3 / max(k3.x + k3.y + k3.z, 1e-6);
+    var k: Ink;
+    k.colour = a.colour * k3.x + b.colour * k3.y + d.colour * k3.z;
+    k.height = a.height * k3.x + b.height * k3.y + d.height * k3.z;
+    k.rough = a.rough * k3.x + b.rough * k3.y + d.rough * k3.z;
+    k.metal = a.metal * k3.x + b.metal * k3.y + d.metal * k3.z;
+    k.trans = a.trans * k3.x + b.trans * k3.y + d.trans * k3.z;
+    k.fx = a.fx * k3.x + b.fx * k3.y + d.fx * k3.z;
+    return k;
+}
+
+/// Two numbers in 0..1 for a corner of the hexagons' grid.
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    let q = vec2<u32>(vec2<i32>(p) + vec2<i32>(4096));
+    var h = q.x * 1664525u + q.y * 1013904223u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h = h ^ (h >> 16u);
+    return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65536.0;
+}
+
+/// One look-up, with the footprint given so the right mip level is used.
+fn ink_one(c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Ink {
     var k: Ink;
     let at = turn(c) - s.shift.xy;
     k.colour = textureSampleGrad(brush_colour, brush_sampler, at, turn(dx), turn(dy));

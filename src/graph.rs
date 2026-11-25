@@ -678,6 +678,18 @@ impl Graph {
         }
     }
 
+    /// Whether it's laid out in a pattern or in big pieces (bricks, tiles, planks, a weave,
+    /// cobbles, lava's crust), which would be cut through where hexagons taken from different
+    /// places meet; fine-grained and cloudy ones (concrete, rust, granite) hide their repeats
+    /// that way instead. Ten cells or fewer across a repeat are big enough to see cut.
+    pub fn regular(&self) -> bool {
+        self.nodes.iter().any(|p| match p.node {
+            Node::Waves { .. } | Node::Twill { .. } | Node::Weave { .. } | Node::Truchet { .. } => true,
+            Node::Cells { scale, .. } => scale <= 10,
+            _ => false,
+        })
+    }
+
     /// The maps the output's inputs bring, in words: Transmission only when something feeds it.
     pub(crate) fn found(&self) -> Vec<&'static str> {
         let mut found = vec!["colour", "height", "roughness", "metal"];

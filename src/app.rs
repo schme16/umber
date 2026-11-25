@@ -267,6 +267,8 @@ struct BrushSettings {
     texture_scale: f32,
     /// Degrees.
     texture_turn: f32,
+    /// Laid in hexagons taken from different places, so a material's repeats don't show.
+    texture_break_up: bool,
     stroke_reach: Reach,
     fill_reach: Reach,
     /// Neighbouring triangles that bend more than this many degrees are different faces.
@@ -379,6 +381,7 @@ impl Default for BrushSettings {
             projection: Projection::Surface,
             texture_scale: 1.0,
             texture_turn: 0.0,
+            texture_break_up: true,
             stroke_reach: Reach::All,
             fill_reach: Reach::All,
             edge_angle: 40.0,
@@ -7243,6 +7246,7 @@ impl UmberApp {
             tile: b.projection.tile(size, self.ctx.pixels_per_point()) * b.texture_scale,
             rotation: b.texture_turn.to_radians(),
             offset: [0.0; 2],
+            break_up: b.texture_break_up,
         })
     }
 
@@ -7330,6 +7334,11 @@ impl UmberApp {
         if self.brush.texture.as_ref() != Some(&source) {
             self.brush.texture_turn = 0.0;
             self.brush.texture_scale = 1.0;
+            self.brush.texture_break_up = match &source {
+                Source::Material(m) => !crate::starters::aged(*m).regular(),
+                Source::Graph(g) => !g.regular(),
+                _ => false,
+            };
         }
         self.choose_texture(source);
     }
@@ -10121,6 +10130,9 @@ impl UmberApp {
         labelled_slider(ui, "Scale", &mut doublings, 0.0, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
         self.brush.texture_scale = doublings.exp2();
         labelled_slider(ui, "Turn", &mut self.brush.texture_turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°"));
+        ui.add_space(4.0);
+        widgets::chip(ui, "Break up repeats", &mut self.brush.texture_break_up)
+            .on_hover_text("Lays it in patches taken from different places, so it doesn't show as a grid of the same square. Picking a material sets it: on for stone, rust and the like, off for bricks, tiles, weaves and cobbles, which it would cut through");
     }
 
     /// Your colours: a strip of swatches under the brush bar that stays put while you paint.
