@@ -7703,7 +7703,10 @@ impl UmberApp {
         if self.shelf_bake >= total {
             return true;
         }
-        if !all_now && (self.workspace == Workspace::Materials || self.stroke.is_some() || self.ctx.input(|i| i.pointer.any_down())) {
+        // Each ball holds the frame up for tens of milliseconds, so only while the pointer rests:
+        // drawn under a moving brush they made it lag behind the pen.
+        let busy = self.ctx.input(|i| i.pointer.any_down() || i.pointer.time_since_last_movement() < 0.75);
+        if !all_now && (self.workspace == Workspace::Materials || self.stroke.is_some() || busy) {
             self.ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return false;
         }
