@@ -3983,7 +3983,8 @@ pub(crate) mod tests {
         let top = Layer::paint(&device, "top", size());
         let px = top.pixels.clone().unwrap();
         let s = size() as usize;
-        let colour: Vec<u8> = (0..n).flat_map(|i| [255, 255, 255, if i / s < s / 4 { 0 } else { 255 }]).collect();
+        // Rows s/4 to 3s/8 half shown, so moss and rust each show about half on the right.
+        let colour: Vec<u8> = (0..n).flat_map(|i| [255, 255, 255, if i / s < s / 4 { 0 } else if i / s < s * 3 / 8 { 128 } else { 255 }]).collect();
         write_full(&queue, &px.color, &colour, 4);
         let ids = px.ensure_live(&device);
         assert_eq!((ids.id_of(laid(&moss)), ids.id_of(laid(&rust)), ids.id_of(laid(&moss))), (1, 2, 1));
@@ -3994,10 +3995,16 @@ pub(crate) mod tests {
         let live = set.live.as_ref().expect("live");
         assert_eq!(live.now.len(), 2, "rust shared by both layers, then moss");
         let at = |x, y| u32::from_le_bytes(read_texel(&device, &queue, &live.texture, x, y, 4).try_into().unwrap());
-        let (rust_id, moss_id) = (1u32 << 24 | 65535, 2u32 << 24 | 65535);
+        // Two materials a texel, 16 bits each: the material in the top 3, how much shows in 13.
+        let (rust_id, moss_id) = (1u32 << 13 | 8191, 2u32 << 13 | 8191);
         assert_eq!(at(5, size() / 2), rust_id, "the top layer's rust on the left");
         assert_eq!(at(size() - 5, size() / 2), moss_id, "its moss on the right");
         assert_eq!(at(size() - 5, 5), rust_id, "the bottom layer's rust where the top has nothing");
+        let half = at(size() - 5, size() / 4 + 2);
+        let (first, second) = (half & 0xffff, half >> 16);
+        assert_eq!((first >> 13, second >> 13), (2, 1), "moss, showing a little more, then the rust under it");
+        let w = |h: u32| (h & 0x1fff) as f32 / 8191.0;
+        assert!((w(first) - 128.0 / 255.0).abs() < 0.002 && (w(second) - 127.0 / 255.0).abs() < 0.002, "{} {}", w(first), w(second));
     }
 
     /// A set keeps alpha, effects and anisotropy maps only while a layer has them: before,

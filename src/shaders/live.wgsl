@@ -1,7 +1,10 @@
-// Live materials: which one shows most at each texel, and how much (see live.rs). One dispatch
-// per layer, bottom first, over the tiles the composite worked on. Each texel holds the live
-// material in its top 8 bits and how much of it shows in its low 16; every layer laid over
-// covers some of it, and a live layer showing more than what's under it takes the texel.
+// Live materials: the two that show most at each texel, and how much of each (see live.rs). One
+// dispatch per layer, bottom first, over the tiles the composite worked on. Each texel holds two
+// halves of 16 bits, the one showing more in the low half: the live material in its top 3 bits
+// and how much of it shows in its low 13. Every layer laid over covers some of both; a live
+// layer adds to its own material where the texel has it, or else takes the place of the one
+// showing less, if it shows more than that. Two a texel, so where a stroke of one material
+// meets another the view knows how much of each shows on both sides and draws one edge.
 
 struct StepParams {
     kind: u32,      // 0 clear, 1 paint layer, 2 fill layer, 3 paint layer with materials of its own
@@ -80,14 +83,37 @@ fn live_step(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let a = clamp(cov * p.opacity * m * fm, 0.0, 1.0);
     let was = textureLoad(live, c).r;
-    var id = was >> 24u;
-    var w = f32(was & 0xffffu) / 65535.0 * (1.0 - a);
-    if (lid != 0u && a > 0.0 && a >= w) {
-        id = lid;
-        w = a;
+    var ia = (was >> 13u) & 7u;
+    var wa = f32(was & 0x1fffu) / 8191.0 * (1.0 - a);
+    var ib = was >> 29u;
+    var wb = f32((was >> 16u) & 0x1fffu) / 8191.0 * (1.0 - a);
+    if (lid != 0u && a > 0.0) {
+        if (lid == ia) {
+            wa += a;
+        } else if (lid == ib) {
+            wb += a;
+        } else if (wb <= wa && a >= wb) {
+            ib = lid;
+            wb = a;
+        } else if (wa < wb && a >= wa) {
+            ia = lid;
+            wa = a;
+        }
     }
-    if (w <= 0.0) {
-        id = 0u;
+    textureStore(live, c, vec4<u32>(live_pack(ia, wa, ib, wb), 0u, 0u, 0u));
+}
+
+fn live_half(id: u32, w: f32) -> u32 {
+    let q = u32(round(clamp(w, 0.0, 1.0) * 8191.0));
+    return select((id << 13u) | q, 0u, q == 0u || id == 0u);
+}
+
+/// Both materials into one texel, the one showing more in the low half.
+fn live_pack(ia: u32, wa: f32, ib: u32, wb: f32) -> u32 {
+    let a = live_half(ia, wa);
+    let b = live_half(ib, wb);
+    if (wb > wa) {
+        return b | (a << 16u);
     }
-    textureStore(live, c, vec4<u32>((id << 24u) | u32(round(clamp(w, 0.0, 1.0) * 65535.0)), 0u, 0u, 0u));
+    return a | (b << 16u);
 }

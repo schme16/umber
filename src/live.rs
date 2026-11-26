@@ -177,8 +177,9 @@ impl LayerIds {
 
 /// What a texture set's view needs to draw its live materials.
 pub struct Live {
-    /// For every texel: the live material showing most (1..=MAX_SOURCES, 0 none) in the top
-    /// 8 bits and how much of it shows (0..65535) in the low 16.
+    /// For every texel, the two live materials showing most, in 16 bits each, the one showing
+    /// more in the low half: the material (1..=MAX_SOURCES, 0 none) in its top 3 bits and how
+    /// much of it shows (0..8191) in its low 13 (see live.wgsl).
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub uniform: wgpu::Buffer,
