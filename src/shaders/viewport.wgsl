@@ -88,6 +88,222 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 // thick it is as a fraction of the model's size.
 @group(1) @binding(9) var<uniform> glass: vec4<f32>;
 // What's behind the see-through surfaces: the scene without them, blurred a level a mip.
+// Live materials (see live.rs): which one shows most at each texel and how much, in its top 8
+// and low 16 bits; what each one is; and their colour and surface (height, roughness,
+// metalness) textures.
+struct LiveSource {
+    tex: vec4<f32>,      // projection (1 surface, 2 UV), repeats per unit, cos and sin of the turn
+    shift: vec4<f32>,    // shift across and up (repeats), break up repeats (0 or 1), maps (1 rough, 2 metal)
+    material: vec4<f32>, // height slider
+};
+struct LiveUniform {
+    count: vec4<f32>,    // live materials, texture set size
+    sources: array<LiveSource, 4>,
+};
+@group(1) @binding(10) var live_at: texture_2d<u32>;
+@group(1) @binding(11) var<uniform> live: LiveUniform;
+@group(1) @binding(12) var live_c0: texture_2d<f32>;
+@group(1) @binding(13) var live_s0: texture_2d<f32>;
+@group(1) @binding(14) var live_c1: texture_2d<f32>;
+@group(1) @binding(15) var live_s1: texture_2d<f32>;
+@group(1) @binding(16) var live_c2: texture_2d<f32>;
+@group(1) @binding(17) var live_s2: texture_2d<f32>;
+@group(1) @binding(18) var live_c3: texture_2d<f32>;
+@group(1) @binding(19) var live_s3: texture_2d<f32>;
+
+/// A live material's colour (sRGB) and surface at a point in its own repeats.
+struct LiveInk {
+    colour: vec4<f32>,
+    surface: vec4<f32>,
+};
+
+fn live_one(id: u32, at: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> LiveInk {
+    var k: LiveInk;
+    switch id {
+        case 0u: {
+            k.colour = textureSampleGrad(live_c0, samp, at, dx, dy);
+            k.surface = textureSampleGrad(live_s0, samp, at, dx, dy);
+        }
+        case 1u: {
+            k.colour = textureSampleGrad(live_c1, samp, at, dx, dy);
+            k.surface = textureSampleGrad(live_s1, samp, at, dx, dy);
+        }
+        case 2u: {
+            k.colour = textureSampleGrad(live_c2, samp, at, dx, dy);
+            k.surface = textureSampleGrad(live_s2, samp, at, dx, dy);
+        }
+        default: {
+            k.colour = textureSampleGrad(live_c3, samp, at, dx, dy);
+            k.surface = textureSampleGrad(live_s3, samp, at, dx, dy);
+        }
+    }
+    return k;
+}
+
+fn live_turn(c: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(c.x * cs.x - c.y * cs.y, c.x * cs.y + c.y * cs.x);
+}
+
+fn live_hash22(p: vec2<f32>) -> vec2<f32> {
+    let q = vec2<u32>(vec2<i32>(p) + vec2<i32>(4096));
+    var h = q.x * 1664525u + q.y * 1013904223u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h = h ^ (h >> 16u);
+    return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65536.0;
+}
+
+/// One look-up as the brush makes it (brush.wgsl's ink_one and ink_at, which this must match):
+/// turned, shifted, and laid in hexagons when the material breaks up its repeats.
+fn live_at_point(id: u32, c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> LiveInk {
+    let src = live.sources[id];
+    let cs = src.tex.zw;
+    if (src.shift.z < 0.5) {
+        return live_one(id, live_turn(c, cs) - src.shift.xy, live_turn(dx, cs), live_turn(dy, cs));
+    }
+    let g = c * 2.0;
+    let skewed = vec2<f32>(g.x - 0.57735027 * g.y, 1.15470054 * g.y);
+    let base = floor(skewed);
+    let f = fract(skewed);
+    let z = 1.0 - f.x - f.y;
+    var w: vec3<f32>;
+    var v0: vec2<f32>;
+    var v1: vec2<f32>;
+    var v2: vec2<f32>;
+    if (z > 0.0) {
+        w = vec3<f32>(z, f.y, f.x);
+        v0 = base;
+        v1 = base + vec2<f32>(0.0, 1.0);
+        v2 = base + vec2<f32>(1.0, 0.0);
+    } else {
+        w = vec3<f32>(-z, 1.0 - f.y, 1.0 - f.x);
+        v0 = base + vec2<f32>(1.0, 1.0);
+        v1 = base + vec2<f32>(1.0, 0.0);
+        v2 = base + vec2<f32>(0.0, 1.0);
+    }
+    let tdx = live_turn(dx, cs);
+    let tdy = live_turn(dy, cs);
+    let a = live_one(id, live_turn(c + live_hash22(v0), cs) - src.shift.xy, tdx, tdy);
+    let b = live_one(id, live_turn(c + live_hash22(v1), cs) - src.shift.xy, tdx, tdy);
+    let d = live_one(id, live_turn(c + live_hash22(v2), cs) - src.shift.xy, tdx, tdy);
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let m = vec3<f32>(a.surface.r + dot(a.colour.rgb, lum), b.surface.r + dot(b.colour.rgb, lum), d.surface.r + dot(d.colour.rgb, lum)) * 0.5;
+    var k3 = pow(w, vec3<f32>(6.0)) * mix(vec3<f32>(1.0), m * 2.0 + vec3<f32>(0.05), 0.75);
+    k3 = k3 / max(k3.x + k3.y + k3.z, 1e-6);
+    var k: LiveInk;
+    k.colour = a.colour * k3.x + b.colour * k3.y + d.colour * k3.z;
+    k.surface = a.surface * k3.x + b.surface * k3.y + d.surface * k3.z;
+    return k;
+}
+
+/// A live material at a surface point, with the footprint given along the screen's two ways
+/// (`dx`, `dy`: how the model's point or the UV moves). Surface projection blends three looks
+/// by facing, as brush.wgsl's ink does.
+fn live_sample(id: u32, world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>, long_z: bool) -> LiveInk {
+    let src = live.sources[id];
+    let rep = src.tex.y;
+    if (src.tex.x > 1.5) {
+        return live_at_point(id, uv * rep, dx.xy * rep, dy.xy * rep);
+    }
+    let p = world * rep;
+    let px = dx * rep;
+    let py = dy * rep;
+    var w = pow(abs(normalize(normal)), vec3<f32>(4.0));
+    w = w / max(w.x + w.y + w.z, 1e-5);
+    var k: LiveInk;
+    k.colour = vec4<f32>(0.0);
+    k.surface = vec4<f32>(0.0);
+    if (w.x > 0.001) {
+        let a = live_at_point(id, vec2<f32>(p.z, -p.y), vec2<f32>(px.z, -px.y), vec2<f32>(py.z, -py.y));
+        k.colour += a.colour * w.x;
+        k.surface += a.surface * w.x;
+    }
+    if (w.y > 0.001) {
+        var b: LiveInk;
+        if (long_z) {
+            b = live_at_point(id, vec2<f32>(p.z, -p.x), vec2<f32>(px.z, -px.x), vec2<f32>(py.z, -py.x));
+        } else {
+            b = live_at_point(id, p.xz, px.xz, py.xz);
+        }
+        k.colour += b.colour * w.y;
+        k.surface += b.surface * w.y;
+    }
+    if (w.z > 0.001) {
+        let c = live_at_point(id, vec2<f32>(p.x, -p.y), vec2<f32>(px.x, -px.y), vec2<f32>(py.x, -py.y));
+        k.colour += c.colour * w.z;
+        k.surface += c.surface * w.z;
+    }
+    return k;
+}
+
+/// What the texels couldn't hold of the live material showing here: the material seen at this
+/// pixel's size less the same seen at a texel's, times how much of it shows. Zero when a
+/// texel is no bigger on screen than a pixel. Colour is sRGB; then roughness, metalness and
+/// height.
+struct LiveDetail {
+    colour: vec3<f32>,
+    surface: vec3<f32>,
+};
+
+fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f32>, dw_dy: vec3<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> LiveDetail {
+    var d: LiveDetail;
+    d.colour = vec3<f32>(0.0);
+    d.surface = vec3<f32>(0.0);
+    if (live.count.x < 0.5) {
+        return d;
+    }
+    let size = live.count.y;
+    let texel = clamp(vec2<i32>(fract(uv) * size), vec2<i32>(0), vec2<i32>(i32(size) - 1));
+    let packed = textureLoad(live_at, texel, 0).r;
+    let id = packed >> 24u;
+    let weight = f32(packed & 0xffffu) / 65535.0;
+    if (id == 0u || weight <= 0.0) {
+        return d;
+    }
+    // How the model's point moves along U and V, from how both move across the screen.
+    let det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
+    if (abs(det) < 1e-12) {
+        return d;
+    }
+    let dw_du = (dw_dx * duv_dy.y - dw_dy * duv_dx.y) / det;
+    let dw_dv = (dw_dy * duv_dx.x - dw_dx * duv_dy.x) / det;
+    let src = live.sources[id - 1u];
+    let uv_mode = src.tex.x > 1.5;
+    // A texel's footprint, as the brush saw it laying the material.
+    let tx = select(dw_du, vec3<f32>(1.0, 0.0, 0.0), uv_mode) / size;
+    let ty = select(dw_dv, vec3<f32>(0.0, 1.0, 0.0), uv_mode) / size;
+    let sx = select(dw_dx, vec3<f32>(duv_dx, 0.0), uv_mode);
+    let sy = select(dw_dy, vec3<f32>(duv_dy, 0.0), uv_mode);
+    let texel_fp = max(dot(tx, tx), dot(ty, ty));
+    let screen_fp = max(dot(sx, sx), dot(sy, sy));
+    if (screen_fp >= texel_fp) {
+        return d;
+    }
+    let long_z = glass.z > 0.5;
+    let fine = live_sample(id - 1u, world, normal, uv, sx, sy, long_z);
+    let coarse = live_sample(id - 1u, world, normal, uv, tx, ty, long_z);
+    d.colour = (fine.colour.rgb - coarse.colour.rgb) * weight;
+    let maps = u32(src.shift.w + 0.5);
+    let rough = select(0.0, fine.surface.g - coarse.surface.g, (maps & 1u) != 0u);
+    let metal = select(0.0, fine.surface.b - coarse.surface.b, (maps & 2u) != 0u);
+    // The brush lays the texture's bumps scaled by how far the height slider is from flat.
+    let height = (fine.surface.r - coarse.surface.r) * (src.material.x - 0.5) * 2.0;
+    d.surface = vec3<f32>(rough, metal, height) * weight;
+    return d;
+}
+
+fn to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn from_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((max(c, vec3<f32>(0.0)) + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 @group(3) @binding(0) var behind_tex: texture_2d<f32>;
 // Occlusion from the view, at half resolution: ambient occlusion in red, the main light's
 // contact shadow in green (both 1 for none).
@@ -399,6 +615,8 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     // Derivatives first, while every pixel of the quad is still here.
     let duv_dx = dpdx(i.uv);
     let duv_dy = dpdy(i.uv);
+    let dw_dx = dpdx(i.world);
+    let dw_dy = dpdy(i.world);
     let world_per_uv = sqrt(dot(dpdx(i.world), dpdx(i.world)) + dot(dpdy(i.world), dpdy(i.world)))
         / max(sqrt(dot(duv_dx, duv_dx) + dot(duv_dy, duv_dy)), 1e-8);
     let uv = parallax_uv(i.uv, v, t, b_up, ng, world_per_uv, duv_dx, duv_dy);
@@ -428,7 +646,13 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     var albedo = col_glow.rgb;
     // Glow: light of the surface's own colour, as strong as painted (alpha).
     let glow = col_glow.a;
-    let mat = textureSampleGrad(mat_tex, samp, uv, duv_dx, duv_dy);
+    var mat = textureSampleGrad(mat_tex, samp, uv, duv_dx, duv_dy);
+    // A live material's detail, finer than the texels.
+    let ld = live_detail(i.world, i.normal, uv, dw_dx, dw_dy, duv_dx, duv_dy);
+    if (any(ld.colour != vec3<f32>(0.0)) || any(ld.surface != vec3<f32>(0.0))) {
+        albedo = from_srgb(clamp(to_srgb(albedo) + ld.colour, vec3<f32>(0.0), vec3<f32>(1.0)));
+        mat = vec4<f32>(clamp(mat.rg + ld.surface.xy, vec2<f32>(0.0), vec2<f32>(1.0)), mat.ba);
+    }
 
     let mode = u32(g.params.z + 0.5);
     if (mode == 2u) {

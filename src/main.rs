@@ -26,6 +26,7 @@ mod history;
 mod maps;
 mod catalogue;
 mod library;
+mod live;
 mod material_maker;
 mod materials;
 mod icons;

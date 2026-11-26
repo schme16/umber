@@ -256,7 +256,8 @@ pub struct ViewportRenderer {
     overlay_inverted: bool,
     /// Per texture set, what its bind group shows: the mask and the selection (as pointers,
     /// 0 for none).
-    bound: Vec<(usize, usize, u64)>,
+    bound: Vec<(usize, usize, u64, u64)>,
+    no_live: NoLive,
 }
 
 impl ViewportRenderer {
@@ -355,6 +356,28 @@ impl ViewportRenderer {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                // Live materials (see crate::live): which shows at each texel, what each is,
+                // and their colour and surface textures.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                texture_entry(12),
+                texture_entry(13),
+                texture_entry(14),
+                texture_entry(15),
+                texture_entry(16),
+                texture_entry(17),
+                texture_entry(18),
+                texture_entry(19),
             ],
         });
         // What's behind see-through surfaces.
@@ -613,7 +636,26 @@ impl ViewportRenderer {
             &[255, 255, 255, 0],
         );
         let no_overlay = no_overlay.create_view(&Default::default());
-        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, overlay_inverted: false, bound: Vec::new() }
+        let no_live = NoLive {
+            texture: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("no live materials"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: crate::live::LIVE_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
+            uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("no live materials"),
+                contents: bytemuck::bytes_of(&crate::live::LiveUniform::default()),
+                usage: wgpu::BufferUsages::UNIFORM,
+            }),
+        };
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -702,6 +744,8 @@ impl ViewportRenderer {
     }
 
     fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, glass: &wgpu::Buffer, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+        let live = set.live.as_ref();
+        let live_tex = |i: usize, surface: bool| live.and_then(|l| l.sources.get(i)).map_or(&self.no_overlay, |t| if surface { &t.height } else { &t.colour });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material bg"),
             layout: &self.material_layout,
@@ -716,6 +760,16 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(set.effects_view()) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(set.aniso_view()) },
                 wgpu::BindGroupEntry { binding: 9, resource: glass.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(live.map_or(&self.no_live.texture, |l| &l.view)) },
+                wgpu::BindGroupEntry { binding: 11, resource: live.map_or(&self.no_live.uniform, |l| &l.uniform).as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(live_tex(0, false)) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(live_tex(0, true)) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(live_tex(1, false)) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(live_tex(1, true)) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(live_tex(2, false)) },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(live_tex(2, true)) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(live_tex(3, false)) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(live_tex(3, true)) },
             ],
         })
     }
@@ -727,13 +781,13 @@ impl ViewportRenderer {
         self.overlay_inverted = overlay.is_some_and(|(.., i)| i);
         let Some(count) = self.mesh.as_ref().map(|m| m.materials.len()) else { return };
         // What each set's glass is, for the shader, and whether anything is see-through.
-        self.glass_now = sets.iter().take(count).map(|s| [s.glass.ior, s.glass.depth, 0.0, 0.0]).collect();
+        self.glass_now = sets.iter().take(count).map(|s| [s.glass.ior, s.glass.depth, self.long_z as u32 as f32, 0.0]).collect();
         self.see = sets.iter().take(count).any(|s| s.transmissive);
-        self.bound.resize(count, (0, 0, 0));
+        self.bound.resize(count, (0, 0, 0, 0));
         for (i, set) in sets.iter().enumerate().take(count) {
             let mask = overlay.filter(|(s, ..)| *s == i).map(|(_, m, _)| m);
             let selection = set.selection.as_ref().map(|s| &s.mask);
-            let key = (mask.map_or(0, |m| Rc::as_ptr(m) as usize), selection.map_or(0, |m| Rc::as_ptr(m) as usize), set.outputs_id());
+            let key = (mask.map_or(0, |m| Rc::as_ptr(m) as usize), selection.map_or(0, |m| Rc::as_ptr(m) as usize), set.outputs_id(), set.live.as_ref().map_or(0, |l| l.id));
             if self.bound[i] == key {
                 continue;
             }
@@ -780,7 +834,7 @@ impl ViewportRenderer {
         self.mesh_sphere = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
         self.long_z = hi.z - lo.z > hi.x - lo.x;
         self.mesh_generation += 1;
-        self.bound = sets.iter().map(|s| (0, 0, s.outputs_id())).collect();
+        self.bound = sets.iter().map(|s| (0, 0, s.outputs_id(), s.live.as_ref().map_or(0, |l| l.id))).collect();
     }
 
     /// The mesh's vertex and index buffers, and the index ranges each texture set draws.
@@ -1145,6 +1199,16 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&effects_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&no_aniso) },
                 wgpu::BindGroupEntry { binding: 9, resource: preview_glass.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.no_live.texture) },
+                wgpu::BindGroupEntry { binding: 11, resource: self.no_live.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
             ],
         });
         // A sphere, the texture round it twice so its texels stay square at the equator.
@@ -1460,4 +1524,10 @@ fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, si
         out.extend_from_slice(&mapped[y * padded as usize..y * padded as usize + row as usize]);
     }
     out
+}
+
+/// Stand-ins bound while a texture set has no live materials.
+struct NoLive {
+    texture: wgpu::TextureView,
+    uniform: wgpu::Buffer,
 }

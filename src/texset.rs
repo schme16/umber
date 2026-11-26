@@ -975,6 +975,9 @@ pub struct TextureSet {
     padding_cpu: std::cell::OnceCell<Option<std::rc::Rc<Vec<u32>>>>,
     /// Which UV island covers each texel (0 where none does), made with the padding map.
     islands: Option<wgpu::TextureView>,
+    /// The live materials the view draws sharp (see [`crate::live`]); `None` while no layer
+    /// shown has one.
+    pub live: Option<crate::live::Live>,
 }
 
 struct Outputs {
@@ -1360,6 +1363,10 @@ enum Pass<'a> {
 
 pub struct Compositor {
     blend: wgpu::ComputePipeline,
+    /// Which live material shows at each texel (see [`crate::live`]).
+    live_step: wgpu::ComputePipeline,
+    live_params: wgpu::Buffer,
+    live_capacity: u64,
     resolve: wgpu::ComputePipeline,
     /// sRGB colour, linear float, normal.
     mips: [wgpu::ComputePipeline; 4],
@@ -1584,6 +1591,12 @@ impl Compositor {
             blend,
             resolve,
             mips,
+            live_step: {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("live materials"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/live.wgsl").into()) });
+                pipeline(&module, "live_step")
+            },
+            live_params: Self::params_buffer(device, 16),
+            live_capacity: 16,
             accum: Default::default(),
             accum_extras: Default::default(),
             no_extras_write,
@@ -1678,6 +1691,7 @@ impl Compositor {
             padding_texture: None,
             padding_cpu: Default::default(),
             islands: None,
+            live: None,
         }
     }
 
@@ -2543,6 +2557,98 @@ impl Compositor {
             ],
         });
 
+        // Live materials: number them from the top of the stack, then lay every layer from the
+        // lowest live one up over which shows where (see crate::live).
+        let live_ids: Vec<u32> = {
+            let mut ids = vec![0u32; steps.len()];
+            let mut list = Vec::new();
+            for (i, st) in steps.iter().enumerate().rev() {
+                if let Step::Layer(l, ..) = st
+                    && list.len() < crate::live::MAX_SOURCES
+                    && let Some(src) = crate::live::source_of(l)
+                {
+                    list.push(src);
+                    ids[i] = list.len() as u32;
+                }
+            }
+            // UMBER_LIVE_OFF draws every material as its texels, to compare.
+            if list.is_empty() || std::env::var_os("UMBER_LIVE_OFF").is_some() {
+                ids.fill(0);
+                set.live = None;
+            } else {
+                set.live.get_or_insert_with(|| crate::live::Live::new(device, size)).set_sources(queue, size, list);
+            }
+            ids
+        };
+        let live_groups: Vec<wgpu::BindGroup> = match (&set.live, live_ids.iter().position(|&id| id != 0)) {
+            (Some(live), Some(lowest)) => {
+                let mut params = vec![crate::live::StepParams::default()];
+                let mut views = vec![(&self.empty_color, &self.white, &self.white)];
+                for (i, st) in steps.iter().enumerate().skip(lowest) {
+                    let Step::Layer(l, f, _) = st else { continue };
+                    if l.filter_settings().is_some() {
+                        continue;
+                    }
+                    let fill = match &l.kind {
+                        LayerKind::Fill(fl) => Some(fl.channels.colour as u32 as f32),
+                        _ => None,
+                    };
+                    params.push(crate::live::StepParams {
+                        kind: if fill.is_some() { 2 } else { 1 },
+                        id: live_ids[i],
+                        opacity: (l.opacity * f.map_or(1.0, |f| f.opacity)).clamp(0.0, 1.0),
+                        mask_invert: l.mask_invert as u32,
+                        folder_mask_invert: f.is_some_and(|f| f.mask_invert) as u32,
+                        fill_cov: fill.unwrap_or(0.0),
+                        _pad: [0; 2],
+                    });
+                    views.push((
+                        l.pixels.as_deref().map(|p| &p.color_view).unwrap_or(&self.empty_color),
+                        l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
+                        f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
+                    ));
+                }
+                if params.len() as u64 > self.live_capacity {
+                    self.live_capacity = (params.len() as u64).next_power_of_two();
+                    self.live_params = Self::params_buffer(device, self.live_capacity);
+                }
+                let mut bytes = vec![0u8; params.len() * PARAM_STRIDE as usize];
+                for (k, p) in params.iter().enumerate() {
+                    let at = k * PARAM_STRIDE as usize;
+                    bytes[at..at + size_of::<crate::live::StepParams>()].copy_from_slice(bytemuck::bytes_of(p));
+                }
+                queue.write_buffer(&self.live_params, 0, &bytes);
+                let layout = self.live_step.get_bind_group_layout(0);
+                let storage = live.texture.create_view(&Default::default());
+                views
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (colour, mask, folder_mask))| {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("live step"),
+                            layout: &layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &self.live_params,
+                                        offset: k as u64 * PARAM_STRIDE,
+                                        size: wgpu::BufferSize::new(size_of::<crate::live::StepParams>() as u64),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry { binding: 1, resource: view(colour) },
+                                wgpu::BindGroupEntry { binding: 2, resource: view(mask) },
+                                wgpu::BindGroupEntry { binding: 3, resource: view(folder_mask) },
+                                wgpu::BindGroupEntry { binding: 4, resource: view(&storage) },
+                                wgpu::BindGroupEntry { binding: 5, resource: list.as_entire_binding() },
+                            ],
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("composite") });
         if let Some(marks) = &marks {
             // List the marked tiles and the rings round them.
@@ -2595,6 +2701,11 @@ impl Compositor {
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &resolve_group, &[]);
             pass.dispatch_workgroups_indirect(args, 0);
+            pass.set_pipeline(&self.live_step);
+            for bg in &live_groups {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups_indirect(args, 0);
+            }
             for (kind, bgs, level) in &out.mip_passes {
                 pass.set_pipeline(&self.mips[*kind]);
                 pass.set_bind_group(0, &bgs[marks.is_some() as usize], &[]);
