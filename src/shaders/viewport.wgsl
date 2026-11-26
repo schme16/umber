@@ -195,12 +195,25 @@ fn live_at_point(id: u32, c: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> LiveInk
     }
     let tdx = live_turn(dx, cs);
     let tdy = live_turn(dy, cs);
-    let a = live_one(id, live_turn(c + live_hash22(v0), cs) - src.shift.xy, tdx, tdy);
-    let b = live_one(id, live_turn(c + live_hash22(v1), cs) - src.shift.xy, tdx, tdy);
-    let d = live_one(id, live_turn(c + live_hash22(v2), cs) - src.shift.xy, tdx, tdy);
+    // Most of a hexagon is one look or two: a look weighing under a hundredth of the most is
+    // left out, unread: next to no change to what shows, for a third or more less to read.
+    let w6 = pow(w, vec3<f32>(6.0));
+    let keep = w6 >= vec3<f32>(max(max(w6.x, w6.y), w6.z) * 0.01);
+    var a: LiveInk;
+    var b: LiveInk;
+    var d: LiveInk;
+    if (keep.x) {
+        a = live_one(id, live_turn(c + live_hash22(v0), cs) - src.shift.xy, tdx, tdy);
+    }
+    if (keep.y) {
+        b = live_one(id, live_turn(c + live_hash22(v1), cs) - src.shift.xy, tdx, tdy);
+    }
+    if (keep.z) {
+        d = live_one(id, live_turn(c + live_hash22(v2), cs) - src.shift.xy, tdx, tdy);
+    }
     let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
     let m = vec3<f32>(a.surface.r + dot(a.colour.rgb, lum), b.surface.r + dot(b.colour.rgb, lum), d.surface.r + dot(d.colour.rgb, lum)) * 0.5;
-    var k3 = pow(w, vec3<f32>(6.0)) * mix(vec3<f32>(1.0), m * 2.0 + vec3<f32>(0.05), 0.75);
+    var k3 = select(vec3<f32>(0.0), w6, keep) * mix(vec3<f32>(1.0), m * 2.0 + vec3<f32>(0.05), 0.75);
     k3 = k3 / max(k3.x + k3.y + k3.z, 1e-6);
     var k: LiveInk;
     k.colour = a.colour * k3.x + b.colour * k3.y + d.colour * k3.z;

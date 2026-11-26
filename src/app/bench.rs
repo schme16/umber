@@ -52,6 +52,12 @@ enum Step {
     Memory,
     /// New paint layers on the set being painted until it has this many.
     PaintLayers(usize),
+    /// The brush's material: the nth starter.
+    BrushMaterial(usize),
+    /// The view moved this many zoom steps towards the middle of the model.
+    Zoom(f32),
+    /// The brush moved over the view in a figure of eight without painting, as hovering does.
+    Hover { name: &'static str, span: f32 },
 }
 
 impl Step {
@@ -68,6 +74,9 @@ impl Step {
             Step::Export => "export_godot",
             Step::Memory => "memory_mb",
             Step::PaintLayers(_) => "paint_layers",
+            Step::Zoom(_) => "zoom",
+            Step::BrushMaterial(_) => "brush_material",
+            Step::Hover { name, .. } => name,
         }
     }
 }
@@ -103,6 +112,29 @@ impl Bench {
         let scratch = std::env::temp_dir().join(format!("umber-bench-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&scratch);
         use Step::*;
+        // UMBER_BENCH_LIVE=1: only a live material, close up: the view, hovering and painting.
+        // Run again with UMBER_LIVE_OFF=1 for the same without it.
+        let live: Vec<Step> = vec![
+            Previews,
+            Starters,
+            Open(model.clone()),
+            Wait(10),
+            // Hovering first: the shelf's balls are drawn while the pointer rests, not under it.
+            Hover { name: "hover_before_fill", span: 0.3 },
+            View { name: "still_before_fill", orbit: false },
+            Run { name: "fill_material_layer", cmd: Cmd::FillNewLayer },
+            View { name: "still_after_fill", orbit: false },
+            Zoom(14.0),
+            Wait(10),
+            GpuView("gpu_view_live_close"),
+            Hover { name: "hover_live_close", span: 0.3 },
+            // A stroke of another live material on a layer of its own, over the first.
+            Run { name: "new_paint_layer", cmd: Cmd::NewPaintLayer },
+            BrushMaterial(6),
+            Paint { name: "paint_live_close", size: 64.0, under: false, span: 0.22 },
+            GpuView("gpu_view_live_painted"),
+            Hover { name: "hover_live_close_after_paint", span: 0.3 },
+        ];
         let steps = [
             Previews,
             Starters,
@@ -153,9 +185,10 @@ impl Bench {
             OpenProject,
             Export,
         ];
+        let steps = if std::env::var_os("UMBER_BENCH_LIVE").is_some() { live.into_iter().collect() } else { steps.into_iter().collect() };
         Some(Self {
             out,
-            steps: steps.into_iter().collect(),
+            steps,
             frames: 0,
             began: Instant::now(),
             report: Map::new(),
@@ -208,7 +241,7 @@ impl Bench {
             self.longest = self.longest.max(gap);
             // A frame past 60 fps's budget: say where, so a hitch can be found.
             if gap > 16.7 {
-                log::info!("bench: slow frame in {} at frame {}: {gap:.1} ms ({})", self.steps.front().map_or("", |s| s.name()), self.frames, app.stats.last_parts());
+                log::info!("bench: slow frame in {} at frame {}: {gap:.1} ms ({}; balls {})", self.steps.front().map_or("", |s| s.name()), self.frames, app.stats.last_parts(), app.previews_this_frame);
             }
         }
         if self.first_frame {
@@ -305,6 +338,36 @@ impl Bench {
                     self.next(app);
                 }
             }
+            Step::BrushMaterial(n) => {
+                let n = *n;
+                if self.frames == 1 {
+                    app.brush.use_texture = true;
+                    app.choose_texture(Source::Material(materials::Material::ALL[n].into()));
+                }
+                // A few frames for its maps to reach the GPU.
+                if self.frames >= 5 {
+                    self.next(app);
+                }
+            }
+            Step::Zoom(steps) => {
+                let steps = *steps;
+                app.camera.zoom(steps, None);
+                self.next(app);
+            }
+            Step::Hover { name, span } => {
+                let (rect, _) = app.view;
+                let c = rect.center();
+                let r = rect.width().min(rect.height()) * *span;
+                for j in 0..MOVES {
+                    let t = (self.frames as usize * MOVES + j) as f32 * std::f32::consts::TAU / (STROKE as f32 * MOVES as f32);
+                    self.events.push(egui::Event::PointerMoved(Pos2::new(c.x + r * t.sin(), c.y + r * 0.6 * (2.0 * t).sin())));
+                }
+                if self.frames >= FRAMES {
+                    let name = *name;
+                    self.report.insert(name.into(), app.stats.summary());
+                    self.next(app);
+                }
+            }
             Step::Paint { name, size, under, span } => {
                 let (rect, _) = app.view;
                 if self.frames == 1 {
@@ -359,7 +422,9 @@ impl Bench {
                 let run_at = if cmd == Cmd::FillNewLayer { 5 } else { 1 };
                 if cmd == Cmd::FillNewLayer && self.frames == 1 {
                     app.brush.use_texture = true;
-                    app.choose_texture(Source::Material(materials::Material::ALL[0].into()));
+                    // UMBER_BENCH_MATERIAL=n: the nth starter (0 steel, 3 rust, 8 concrete).
+                    let n = std::env::var("UMBER_BENCH_MATERIAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                    app.choose_texture(Source::Material(materials::Material::ALL[n.min(materials::Material::ALL.len() - 1)].into()));
                 }
                 if self.frames < run_at {
                     return true;
@@ -407,6 +472,14 @@ impl Bench {
                         out.insert(label.into(), json!(gpu_ms(app, 40, |app| {
                             app.renderer.render(&app.rs, size, &p);
                         })));
+                    }
+                    // UMBER_BENCH_SHOT=dir: the view as timed, as dir/<step>.png, to compare by eye.
+                    if let Some(dir) = std::env::var_os("UMBER_BENCH_SHOT") {
+                        let px = app.renderer.render_offscreen(&app.rs, size, &params, Some(pal().viewport));
+                        app.renderer.release_offscreen(&app.rs);
+                        if let Some(img) = image::RgbaImage::from_raw(size[0], size[1], px) {
+                            let _ = img.save(PathBuf::from(dir).join(format!("{name}.png")));
+                        }
                     }
                     out.insert("pixels".into(), json!(format!("{}x{}", size[0], size[1])));
                     out.insert("triangles".into(), json!(app.mesh.as_ref().map_or(0, |m| m.triangle_count())));
