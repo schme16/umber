@@ -2706,6 +2706,7 @@ impl Compositor {
                                 wgpu::BindGroupEntry { binding: 4, resource: view(&storage) },
                                 wgpu::BindGroupEntry { binding: 5, resource: list.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 6, resource: view(ids) },
+                                wgpu::BindGroupEntry { binding: 7, resource: view(set.padding.as_ref().unwrap_or(&self.no_padding)) },
                             ],
                         })
                     })

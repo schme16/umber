@@ -24,6 +24,20 @@ struct StepParams {
 @group(0) @binding(5) var<storage, read> work_tiles: array<u32>;
 // Which of its own materials each texel of a paint layer shows (see live.rs).
 @group(0) @binding(6) var layer_ids: texture_2d<u32>;
+// For every texel, the nearest one the UVs cover (see composite.wgsl): texels past an island's
+// edge take what shows there, so the view can blend the live material across them smoothly.
+@group(0) @binding(7) var padding: texture_2d<u32>;
+
+fn padded(c: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
+    if (any(vec2<i32>(textureDimensions(padding)) != dims)) {
+        return c;
+    }
+    let v = textureLoad(padding, c, 0).r;
+    if (v == 0xffffffffu) {
+        return c;
+    }
+    return vec2<i32>(i32(v & 0xffffu), i32(v >> 16u));
+}
 
 @compute @workgroup_size(8, 8)
 fn live_step(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -38,13 +52,15 @@ fn live_step(@builtin(global_invocation_id) g: vec3<u32>) {
         textureStore(live, c, vec4<u32>(0u));
         return;
     }
+    let src_at = padded(c, vec2<i32>(dims));
+    let at_from = vec2<u32>(src_at);
     var cov = p.fill_cov;
     var lid = p.id;
     if (p.kind == 1u || p.kind == 3u) {
-        cov = textureLoad(layer_color, c, 0).a;
+        cov = textureLoad(layer_color, src_at, 0).a;
     }
     if (p.kind == 3u) {
-        let local = textureLoad(layer_ids, c, 0).r;
+        let local = textureLoad(layer_ids, src_at, 0).r;
         lid = 0u;
         for (var k = 0u; k < 4u; k++) {
             if (local != 0u && p.locals[k] == local) {
@@ -53,12 +69,12 @@ fn live_step(@builtin(global_invocation_id) g: vec3<u32>) {
         }
     }
     let md = textureDimensions(mask);
-    var m = textureLoad(mask, vec2<i32>(at * md / dims), 0).r;
+    var m = textureLoad(mask, vec2<i32>(at_from * md / dims), 0).r;
     if (p.mask_invert != 0u) {
         m = 1.0 - m;
     }
     let fd = textureDimensions(folder_mask);
-    var fm = textureLoad(folder_mask, vec2<i32>(at * fd / dims), 0).r;
+    var fm = textureLoad(folder_mask, vec2<i32>(at_from * fd / dims), 0).r;
     if (p.folder_mask_invert != 0u) {
         fm = 1.0 - fm;
     }

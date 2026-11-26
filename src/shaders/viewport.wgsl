@@ -261,7 +261,40 @@ struct LiveDetail {
     height: f32,
     weight: f32,
     id: u32,
+    // How much of it the texels show here, blended between the four nearest as the colour
+    // texture is, so a hard stroke edge is a blur a texel wide; then the material at a texel's
+    // size (sRGB colour; roughness and metalness, or -1 where the material brings none). The
+    // edge is drawn again at `weight` from these (see `live_edge`).
+    blurred: f32,
+    coarse: vec3<f32>,
+    coarse_surface: vec2<f32>,
+    // The detail before it is weighed (colour, then roughness, metalness and height), the
+    // material's bumps finer than a texel, a texel's size in pixels, and the texel at the
+    // corner of the four round the point: what `live_sharpen` needs.
+    raw_colour: vec3<f32>,
+    raw_surface: vec3<f32>,
+    bump: f32,
+    px_per_texel: f32,
+    corner: vec2<i32>,
 };
+
+/// The texels' colour (sRGB) with a live material's edge drawn where `d` puts it rather than
+/// where the blur between texels does: what's under the material is worked out from the blur
+/// and the material, then the two are laid again with the sharper edge.
+fn live_edge(texels: vec3<f32>, d: LiveDetail) -> vec3<f32> {
+    let shift = live_edge_shift(d);
+    return clamp(texels + (d.coarse - texels) * shift, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+/// How far a live edge moves the texels towards the material (negative: away from it).
+fn live_edge_shift(d: LiveDetail) -> f32 {
+    if (d.id == 0u || d.weight == d.blurred) {
+        return 0.0;
+    }
+    // Past the outer half of the edge, what's under is pushed out from the blur, which gets
+    // shaky where the material covered most of the texel; held to a sensible reach.
+    return max((d.weight - d.blurred) / max(1.0 - d.blurred, 1e-3), -1.5);
+}
 
 /// How the model's point moves along U and V, from how both move across the screen; zero
 /// where the UVs don't move (a degenerate triangle).
@@ -290,17 +323,50 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     d.height = 0.0;
     d.weight = 0.0;
     d.id = 0u;
+    d.blurred = 0.0;
+    d.coarse = vec3<f32>(0.0);
+    d.coarse_surface = vec2<f32>(-1.0);
+    d.raw_colour = vec3<f32>(0.0);
+    d.raw_surface = vec3<f32>(0.0);
+    d.bump = 0.0;
+    d.px_per_texel = 0.0;
+    d.corner = vec2<i32>(0);
     if (live.count.x < 0.5) {
         return d;
     }
     let size = live.count.y;
-    let texel = clamp(vec2<i32>(fract(uv) * size), vec2<i32>(0), vec2<i32>(i32(size) - 1));
-    let packed = textureLoad(live_at, texel, 0).r;
-    let id = packed >> 24u;
-    let weight = f32(packed & 0xffffu) / 65535.0;
-    if (id == 0u || weight <= 0.0) {
+    let n = i32(size);
+    // The four texels round this point, as the colour texture blends them.
+    let f = fract(uv) * size - vec2<f32>(0.5);
+    let corner = floor(f);
+    let fr = f - corner;
+    let c0 = vec2<i32>(corner);
+    var ids: array<u32, 4>;
+    var ws: array<f32, 4>;
+    let bl = array<f32, 4>((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
+    for (var k = 0; k < 4; k++) {
+        let at = (c0 + vec2<i32>(k & 1, k >> 1) + vec2<i32>(n)) % vec2<i32>(n);
+        let packed = textureLoad(live_at, at, 0).r;
+        ids[k] = packed >> 24u;
+        ws[k] = f32(packed & 0xffffu) / 65535.0;
+    }
+    // The material showing most here, over the four.
+    var id = 0u;
+    var best = 0.0;
+    for (var k = 0; k < 4; k++) {
+        var sum = 0.0;
+        for (var j = 0; j < 4; j++) {
+            sum += select(0.0, ws[j] * bl[j], ids[j] == ids[k]);
+        }
+        if (ids[k] != 0u && sum > best) {
+            best = sum;
+            id = ids[k];
+        }
+    }
+    if (id == 0u) {
         return d;
     }
+    let blurred = best;
     let along = dw_duv(dw_dx, dw_dy, duv_dx, duv_dy);
     let dw_du = along.du;
     let dw_dv = along.dv;
@@ -322,6 +388,8 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     let long_z = glass.z > 0.5;
     let fine = live_sample(id - 1u, world, normal, uv, sx, sy, long_z);
     let coarse = live_sample(id - 1u, world, normal, uv, tx, ty, long_z);
+
+    let weight = blurred;
     d.colour = (fine.colour.rgb - coarse.colour.rgb) * weight;
     let maps = u32(src.shift.w + 0.5);
     let rough = select(0.0, fine.surface.g - coarse.surface.g, (maps & 1u) != 0u);
@@ -332,6 +400,68 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     d.height = height;
     d.weight = weight;
     d.id = id;
+    d.blurred = blurred;
+    d.coarse = coarse.colour.rgb;
+    d.coarse_surface = vec2<f32>(select(-1.0, coarse.surface.g, (maps & 1u) != 0u), select(-1.0, coarse.surface.b, (maps & 2u) != 0u));
+    d.raw_colour = fine.colour.rgb - coarse.colour.rgb;
+    d.raw_surface = vec3<f32>(rough, metal, height);
+    d.bump = fine.surface.r - coarse.surface.r;
+    // A texel's narrower side against a pixel's longer step, so a surface seen edge on, where a
+    // texel is many pixels one way and few the other, isn't sharpened into a saw along its edge.
+    d.px_per_texel = sqrt(min(dot(tx, tx), dot(ty, ty)) / screen_fp);
+    d.corner = c0;
+    return d;
+}
+
+/// How much of live material `id` the texel at `c` shows (0 where another shows), wrapping.
+fn live_w(c: vec2<i32>, id: u32, n: i32) -> f32 {
+    let packed = textureLoad(live_at, (c + vec2<i32>(n)) % vec2<i32>(n), 0).r;
+    return select(0.0, f32(packed & 0xffffu) / 65535.0, packed >> 24u == id);
+}
+
+/// The live material's edge, drawn again as sharp as the screen's pixels where the texels blur
+/// a hard one: across it the weight goes from its least to its most round about within about a
+/// texel. A soft brush's edge, spread over many texels, is left as it is. The material's bumps
+/// finer than a texel push the edge out over its high parts and back off its low ones, so
+/// rust's edge follows the rust rather than the texel grid. Only for the pixel's own colour:
+/// the parallax's steps go without it.
+fn live_sharpen(d0: LiveDetail) -> LiveDetail {
+    var d = d0;
+    if (d.id == 0u || d.px_per_texel <= 1.0) {
+        return d;
+    }
+    let n = i32(live.count.y);
+    let c0 = d.corner;
+    let id = d.id;
+    // Its most and least round about, over the four by four texels round the point (a hard
+    // edge's texels can themselves be part covered, so the four nearest alone can't say where
+    // the full step is), and the steepest step between neighbours, as a share of that.
+    let r0 = vec4<f32>(live_w(c0 + vec2<i32>(-1, -1), id, n), live_w(c0 + vec2<i32>(0, -1), id, n), live_w(c0 + vec2<i32>(1, -1), id, n), live_w(c0 + vec2<i32>(2, -1), id, n));
+    let r1 = vec4<f32>(live_w(c0 + vec2<i32>(-1, 0), id, n), live_w(c0 + vec2<i32>(0, 0), id, n), live_w(c0 + vec2<i32>(1, 0), id, n), live_w(c0 + vec2<i32>(2, 0), id, n));
+    let r2 = vec4<f32>(live_w(c0 + vec2<i32>(-1, 1), id, n), live_w(c0 + vec2<i32>(0, 1), id, n), live_w(c0 + vec2<i32>(1, 1), id, n), live_w(c0 + vec2<i32>(2, 1), id, n));
+    let r3 = vec4<f32>(live_w(c0 + vec2<i32>(-1, 2), id, n), live_w(c0 + vec2<i32>(0, 2), id, n), live_w(c0 + vec2<i32>(1, 2), id, n), live_w(c0 + vec2<i32>(2, 2), id, n));
+    let hi = max(max(max(r0, r1), max(r2, r3)), vec4<f32>(0.0));
+    let lo = min(min(r0, r1), min(r2, r3));
+    let hi1 = max(max(hi.x, hi.y), max(hi.z, hi.w));
+    let lo1 = min(min(lo.x, lo.y), min(lo.z, lo.w));
+    // Across: each texel less the one to its left; down: each row less the one above.
+    let ax = max(max(abs(r0.yzw - r0.xyz), abs(r1.yzw - r1.xyz)), max(abs(r2.yzw - r2.xyz), abs(r3.yzw - r3.xyz)));
+    let ay = max(max(abs(r1 - r0), abs(r2 - r1)), abs(r3 - r2));
+    let steepest = max(max(max(ax.x, ax.y), ax.z), max(max(ay.x, ay.y), max(ay.z, ay.w)));
+    let span = hi1 - lo1;
+    if (span <= 0.05) {
+        return d;
+    }
+    let hard = smoothstep(0.25, 0.5, steepest / span);
+    if (hard <= 0.0) {
+        return d;
+    }
+    let t = (d.blurred - lo1) / span + d.bump * 1.5 * hard;
+    let gain = mix(1.0, max(d.px_per_texel * 0.8, 1.0), hard);
+    let weight = lo1 + span * clamp(0.5 + (t - 0.5) * gain, 0.0, 1.0);
+    d.weight = weight;
+    d.colour = d.raw_colour * weight;
+    d.surface = d.raw_surface * weight;
     return d;
 }
 
@@ -749,7 +879,7 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     let glow = col_glow.a;
     var mat = textureSampleGrad(mat_tex, samp, uv, duv_dx, duv_dy);
     // A live material's detail, finer than the texels.
-    let ld = live_detail(world_at, i.normal, uv, dw_dx, dw_dy, duv_dx, duv_dy);
+    let ld = live_sharpen(live_detail(world_at, i.normal, uv, dw_dx, dw_dy, duv_dx, duv_dy));
     // Its bumps' slope across the screen, from neighbouring pixels (so out here, where every
     // pixel of the quad still runs), taken onto U and V and made as steep as the normal map
     // makes the texels' height (texset.rs's normal_strength: 20 per texel at 2048).
@@ -757,9 +887,12 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     let lh_dy = dpdyFine(ld.height);
     let lid = f32(ld.id);
     let same_id = dpdxFine(lid) == 0.0 && dpdyFine(lid) == 0.0;
-    if (any(ld.colour != vec3<f32>(0.0)) || any(ld.surface != vec3<f32>(0.0))) {
-        albedo = from_srgb(clamp(to_srgb(albedo) + ld.colour, vec3<f32>(0.0), vec3<f32>(1.0)));
-        mat = vec4<f32>(clamp(mat.rgb + ld.surface, vec3<f32>(0.0), vec3<f32>(1.0)), mat.a);
+    if (any(ld.colour != vec3<f32>(0.0)) || any(ld.surface != vec3<f32>(0.0)) || ld.weight != ld.blurred) {
+        albedo = from_srgb(clamp(live_edge(to_srgb(albedo), ld) + ld.colour, vec3<f32>(0.0), vec3<f32>(1.0)));
+        // Roughness and metalness take the same edge, where the material brings them.
+        let shift = live_edge_shift(ld);
+        let edge = select(vec2<f32>(0.0), (ld.coarse_surface - mat.rg) * shift, ld.coarse_surface >= vec2<f32>(0.0));
+        mat = vec4<f32>(clamp(mat.rgb + vec3<f32>(edge, 0.0) + ld.surface, vec3<f32>(0.0), vec3<f32>(1.0)), mat.a);
         let det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
         // Where the quad straddles two materials, or none, the difference isn't a slope.
         if (same_id && abs(det) > 1e-14) {
