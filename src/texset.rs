@@ -292,6 +292,9 @@ pub struct PaintPixels {
     /// paints one of them, since most layers never do (and they'd take 192 MB a layer at 4K).
     /// Shared with the stroke painting the layer, which may be the one to make them.
     extras: Rc<std::cell::OnceCell<Extras>>,
+    /// Which live material each texel shows (see [`crate::live::LayerIds`]): made with the
+    /// first stroke to lay one.
+    live: std::cell::OnceCell<crate::live::LayerIds>,
 }
 
 /// A paint layer's further channels (see [`PaintPixels::extras`]).
@@ -346,7 +349,17 @@ pub type ExtrasCell = Rc<std::cell::OnceCell<Extras>>;
 impl PaintPixels {
     /// GPU memory the layer's textures take.
     pub fn bytes(&self) -> u64 {
-        self.textures().into_iter().map(|(t, _)| crate::stats::texture_bytes(t)).sum()
+        self.textures().into_iter().map(|(t, _)| crate::stats::texture_bytes(t)).sum::<u64>() + self.live().map_or(0, |l| crate::stats::texture_bytes(&l.texture))
+    }
+
+    /// Which live material each texel shows, if a stroke has laid one.
+    pub fn live(&self) -> Option<&crate::live::LayerIds> {
+        self.live.get()
+    }
+
+    /// The same, made (no material anywhere) if it wasn't yet.
+    pub fn ensure_live(&self, device: &wgpu::Device) -> &crate::live::LayerIds {
+        self.live.get_or_init(|| crate::live::LayerIds::new(device, self.size()))
     }
 
     /// A fully transparent layer.
@@ -369,6 +382,7 @@ impl PaintPixels {
             mat,
             cov,
             extras: Default::default(),
+            live: Default::default(),
         }
     }
 
@@ -793,6 +807,17 @@ impl Layer {
         }
     }
 
+    /// Forget how a texture filled the layer, now it's painted on. A material it laid stays
+    /// live in the view wherever it still shows, as if a stroke had laid it.
+    pub fn unplace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let (Some(st), Some(px)) = (crate::live::stroked_of(self), &self.pixels) {
+            let ids = px.ensure_live(device);
+            let id = ids.id_of(st);
+            write_full(queue, &ids.texture, &vec![id as u8; (px.size() * px.size()) as usize], 1);
+        }
+        self.placed = None;
+    }
+
     /// A copy with its own textures (pixels copied on the GPU).
     pub fn duplicate(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let mut copy = self.clone();
@@ -802,6 +827,11 @@ impl Layer {
             let mut enc = device.create_command_encoder(&Default::default());
             for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                 enc.copy_texture_to_texture(s.as_image_copy(), d.as_image_copy(), s.size());
+            }
+            if let Some(from) = src.live() {
+                let to = dst.ensure_live(device);
+                enc.copy_texture_to_texture(from.texture.as_image_copy(), to.texture.as_image_copy(), from.texture.size());
+                *to.table.borrow_mut() = from.table.borrow().clone();
             }
             queue.submit([enc.finish()]);
             copy.pixels = Some(Rc::new(dst));
@@ -1413,6 +1443,8 @@ pub struct Compositor {
     no_marks: wgpu::Buffer,
     white: wgpu::TextureView,
     empty_color: wgpu::TextureView,
+    /// Stands in for a paint layer's live materials while it has none.
+    no_ids: wgpu::TextureView,
     empty_mat: wgpu::TextureView,
     no_padding: wgpu::TextureView,
     no_islands: wgpu::TextureView,
@@ -1622,6 +1654,7 @@ impl Compositor {
             no_marks: device.create_buffer(&wgpu::BufferDescriptor { label: Some("no marks"), size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
             white,
             empty_color,
+            no_ids: crate::live::LayerIds::new(device, 1).view,
             empty_mat,
             no_padding,
             no_islands,
@@ -2559,31 +2592,52 @@ impl Compositor {
 
         // Live materials: number them from the top of the stack, then lay every layer from the
         // lowest live one up over which shows where (see crate::live).
-        let live_ids: Vec<u32> = {
-            let mut ids = vec![0u32; steps.len()];
-            let mut list = Vec::new();
-            for (i, st) in steps.iter().enumerate().rev() {
-                if let Step::Layer(l, ..) = st
-                    && list.len() < crate::live::MAX_SOURCES
-                    && let Some(src) = crate::live::source_of(l)
-                {
+        // A paint layer's own materials (see crate::live::LayerIds) take what room is left,
+        // its latest first, and share a live material with any layer laying the same.
+        let live_ids: Vec<(u32, [u32; crate::live::MAX_SOURCES])> = {
+            let mut ids = vec![(0u32, [0u32; crate::live::MAX_SOURCES]); steps.len()];
+            let mut list: Vec<(crate::live::SourceGpu, crate::brush_texture::GpuTexture)> = Vec::new();
+            let slot_for = |list: &mut Vec<(crate::live::SourceGpu, crate::brush_texture::GpuTexture)>, src: (crate::live::SourceGpu, crate::brush_texture::GpuTexture)| {
+                if let Some(k) = list.iter().position(|(g, t)| *g == src.0 && t.colour == src.1.colour && t.height == src.1.height) {
+                    return Some(k as u32 + 1);
+                }
+                (list.len() < crate::live::MAX_SOURCES).then(|| {
                     list.push(src);
-                    ids[i] = list.len() as u32;
+                    list.len() as u32
+                })
+            };
+            for (i, st) in steps.iter().enumerate().rev() {
+                let Step::Layer(l, ..) = st else { continue };
+                if let Some(src) = crate::live::source_of(l) {
+                    ids[i].0 = slot_for(&mut list, src).unwrap_or(0);
+                } else if l.visible
+                    && l.placed.is_none()
+                    && let Some(own) = l.pixels.as_ref().and_then(|p| p.live())
+                {
+                    // Marked as having its own even when none of them gets a slot, so its
+                    // texels of them don't show another layer's material.
+                    ids[i].0 = u32::MAX;
+                    for (local, s) in own.table.borrow().iter().enumerate().rev() {
+                        let Some(g) = s.gpu() else { continue };
+                        if let Some(k) = slot_for(&mut list, (g, s.texture.clone())) {
+                            ids[i].1[k as usize - 1] = local as u32 + 1;
+                        }
+                    }
                 }
             }
             // UMBER_LIVE_OFF draws every material as its texels, to compare.
             if list.is_empty() || std::env::var_os("UMBER_LIVE_OFF").is_some() {
-                ids.fill(0);
+                ids.fill((0, [0; crate::live::MAX_SOURCES]));
                 set.live = None;
             } else {
                 set.live.get_or_insert_with(|| crate::live::Live::new(device, size)).set_sources(queue, size, list);
             }
             ids
         };
-        let live_groups: Vec<wgpu::BindGroup> = match (&set.live, live_ids.iter().position(|&id| id != 0)) {
+        let live_groups: Vec<wgpu::BindGroup> = match (&set.live, live_ids.iter().position(|&(id, _)| id != 0)) {
             (Some(live), Some(lowest)) => {
                 let mut params = vec![crate::live::StepParams::default()];
-                let mut views = vec![(&self.empty_color, &self.white, &self.white)];
+                let mut views = vec![(&self.empty_color, &self.white, &self.white, &self.no_ids)];
                 for (i, st) in steps.iter().enumerate().skip(lowest) {
                     let Step::Layer(l, f, _) = st else { continue };
                     if l.filter_settings().is_some() {
@@ -2593,9 +2647,18 @@ impl Compositor {
                         LayerKind::Fill(fl) => Some(fl.channels.colour as u32 as f32),
                         _ => None,
                     };
+                    let (id, locals) = live_ids[i];
+                    let own = id == u32::MAX;
                     params.push(crate::live::StepParams {
-                        kind: if fill.is_some() { 2 } else { 1 },
-                        id: live_ids[i],
+                        kind: if fill.is_some() {
+                            2
+                        } else if own {
+                            3
+                        } else {
+                            1
+                        },
+                        id: if own { 0 } else { id },
+                        locals,
                         opacity: (l.opacity * f.map_or(1.0, |f| f.opacity)).clamp(0.0, 1.0),
                         mask_invert: l.mask_invert as u32,
                         folder_mask_invert: f.is_some_and(|f| f.mask_invert) as u32,
@@ -2606,6 +2669,7 @@ impl Compositor {
                         l.pixels.as_deref().map(|p| &p.color_view).unwrap_or(&self.empty_color),
                         l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
                         f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
+                        l.pixels.as_deref().and_then(|p| p.live()).filter(|_| own).map_or(&self.no_ids, |x| &x.view),
                     ));
                 }
                 if params.len() as u64 > self.live_capacity {
@@ -2623,7 +2687,7 @@ impl Compositor {
                 views
                     .iter()
                     .enumerate()
-                    .map(|(k, (colour, mask, folder_mask))| {
+                    .map(|(k, (colour, mask, folder_mask, ids))| {
                         device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("live step"),
                             layout: &layout,
@@ -2641,6 +2705,7 @@ impl Compositor {
                                 wgpu::BindGroupEntry { binding: 3, resource: view(folder_mask) },
                                 wgpu::BindGroupEntry { binding: 4, resource: view(&storage) },
                                 wgpu::BindGroupEntry { binding: 5, resource: list.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: view(ids) },
                             ],
                         })
                     })
@@ -3888,6 +3953,50 @@ pub(crate) mod tests {
         let m = read_texel(&device, &queue, mat_out, 5, 5, 8);
         let f = |i: usize| half::f16::from_le_bytes([m[i * 2], m[i * 2 + 1]]).to_f32();
         assert_eq!((f(0), f(1), f(2)), (1.0, 1.0, 0.5), "roughness painted, metal and height untouched");
+    }
+
+    /// Paint layers' own materials reach the view: each texel shows the one the top layer
+    /// laid there, and layers laying the same material share it.
+    #[test]
+    fn strokes_materials_reach_the_view() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
+        let n = (size() * size()) as usize;
+        let material = |rgba: [u8; 4]| crate::brush_texture::GpuTexture::upload(&device, &queue, &crate::brush_texture::Pixels::from_image(mesh::Image { width: 1, height: 1, rgba: rgba.to_vec() }));
+        let (rust, moss) = (material([150, 70, 20, 255]), material([40, 120, 30, 255]));
+        let laid = |texture: &crate::brush_texture::GpuTexture| crate::live::Stroked {
+            source: crate::brush_texture::Source::Model(0),
+            texture: texture.clone(),
+            paint: crate::brush::TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2], break_up: false },
+            height: 0.5,
+        };
+        // Rust across all of the bottom layer.
+        let bottom = Layer::paint(&device, "bottom", size());
+        let px = bottom.pixels.clone().unwrap();
+        write_full(&queue, &px.color, &[255u8, 255, 255, 255].repeat(n), 4);
+        let ids = px.ensure_live(&device);
+        assert_eq!(ids.id_of(laid(&rust)), 1);
+        write_full(&queue, &ids.texture, &vec![1u8; n], 1);
+        // Over it, moss on the right, rust again on the left, and nothing on the top rows.
+        let top = Layer::paint(&device, "top", size());
+        let px = top.pixels.clone().unwrap();
+        let s = size() as usize;
+        let colour: Vec<u8> = (0..n).flat_map(|i| [255, 255, 255, if i / s < s / 4 { 0 } else { 255 }]).collect();
+        write_full(&queue, &px.color, &colour, 4);
+        let ids = px.ensure_live(&device);
+        assert_eq!((ids.id_of(laid(&moss)), ids.id_of(laid(&rust)), ids.id_of(laid(&moss))), (1, 2, 1));
+        let local: Vec<u8> = (0..n).map(|i| if i % s < s / 2 { 2 } else { 1 }).collect();
+        write_full(&queue, &ids.texture, &local, 1);
+        set.layers = vec![bottom, top];
+        comp.update(&device, &queue, &mut set);
+        let live = set.live.as_ref().expect("live");
+        assert_eq!(live.now.len(), 2, "rust shared by both layers, then moss");
+        let at = |x, y| u32::from_le_bytes(read_texel(&device, &queue, &live.texture, x, y, 4).try_into().unwrap());
+        let (rust_id, moss_id) = (1u32 << 24 | 65535, 2u32 << 24 | 65535);
+        assert_eq!(at(5, size() / 2), rust_id, "the top layer's rust on the left");
+        assert_eq!(at(size() - 5, size() / 2), moss_id, "its moss on the right");
+        assert_eq!(at(size() - 5, 5), rust_id, "the bottom layer's rust where the top has nothing");
     }
 
     /// A set keeps alpha, effects and anisotropy maps only while a layer has them: before,

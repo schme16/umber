@@ -134,6 +134,36 @@ struct LayerInfo {
     /// A filter layer's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filter: Option<crate::texset::Filter>,
+    /// The materials a paint layer's strokes laid, which the view draws live (see
+    /// [`crate::live::LayerIds`]): live.png says which shows at each texel, 1 the first here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    live: Vec<StrokedInfo>,
+}
+
+/// A material a stroke laid (see [`crate::live::Stroked`]), without its texture (drawn again
+/// on opening).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct StrokedInfo {
+    pub source: crate::brush_texture::Source,
+    projection: crate::brush_texture::Projection,
+    tile: f32,
+    rotation: f32,
+    offset: [f32; 2],
+    break_up: bool,
+    height: f32,
+}
+
+impl StrokedInfo {
+    fn of(s: &crate::live::Stroked) -> Self {
+        let t = &s.paint;
+        StrokedInfo { source: s.source.clone(), projection: t.projection, tile: t.tile, rotation: t.rotation, offset: t.offset, break_up: t.break_up, height: s.height }
+    }
+
+    /// The material, with `texture` standing in for its own until that's drawn again.
+    fn stroked(&self, texture: crate::brush_texture::GpuTexture) -> crate::live::Stroked {
+        let paint = crate::brush::TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: self.offset, break_up: self.break_up };
+        crate::live::Stroked { source: self.source.clone(), texture, paint, height: self.height }
+    }
 }
 
 /// A layer's [`crate::texset::Placement`], without its texture (drawn again on opening).
@@ -364,6 +394,9 @@ fn saved_textures(sets: &[TextureSet]) -> Vec<(wgpu::Texture, u32, String, Encod
                     let encoding = if bpp == 8 { Encoding::Raw } else { Encoding::Rgba8Png };
                     out.push((tex.clone(), bpp, format!("{dir}/{name}"), encoding));
                 }
+            }
+            if let Some(live) = layer.pixels.as_ref().and_then(|p| p.live()) {
+                out.push((live.texture.clone(), 1, format!("{dir}/live.png"), Encoding::RedPng));
             }
             if let Some(mask) = &layer.mask {
                 out.push((mask.texture.clone(), 1, format!("{dir}/mask.png"), Encoding::RedPng));
@@ -679,6 +712,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         in_folder: layer.in_folder,
         blends_alone: layer.blends_alone,
         filter: layer.filter_settings().copied(),
+        live: layer.pixels.as_ref().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
     }
 }
 
@@ -719,6 +753,8 @@ struct LoadedLayer {
     pixels: Option<[Vec<u8>; 7]>,
     /// RGBA8, the mask in red.
     mask: Option<Vec<u8>>,
+    /// Which live material each texel shows, a byte each.
+    live: Option<Vec<u8>>,
 }
 
 pub fn is_project(path: &Path) -> bool {
@@ -781,7 +817,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
     let finished = AtomicU32::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).max(1);
     let sets_info = &manifest.sets;
-    type Decoded = (usize, usize, Option<[Vec<u8>; 7]>, Option<Vec<u8>>);
+    type Decoded = (usize, usize, Option<[Vec<u8>; 7]>, Option<Vec<u8>>, Option<Vec<u8>>);
     let decoded: Vec<Result<Vec<Decoded>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -789,8 +825,8 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
                     let mut zip = open()?;
                     let mut out = Vec::new();
                     while let Some(&(s, l, size)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let (pixels, mask) = read_layer(&mut zip, path, s, l, &sets_info[s].layers[l], size)?;
-                        out.push((s, l, pixels, mask));
+                        let (pixels, mask, live) = read_layer(&mut zip, path, s, l, &sets_info[s].layers[l], size)?;
+                        out.push((s, l, pixels, mask, live));
                         let n = finished.fetch_add(1, Ordering::Relaxed) + 1;
                         progress.store(n * 1000 / total, Ordering::Relaxed);
                     }
@@ -800,10 +836,11 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| bail!("reading {} went wrong", display_name(path)))).collect()
     });
-    let mut pixels: std::collections::HashMap<(usize, usize), (Option<[Vec<u8>; 7]>, Option<Vec<u8>>)> = std::collections::HashMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut pixels: std::collections::HashMap<(usize, usize), (Option<[Vec<u8>; 7]>, Option<Vec<u8>>, Option<Vec<u8>>)> = std::collections::HashMap::new();
     for part in decoded {
-        for (s, l, p, mask) in part? {
-            pixels.insert((s, l), (p, mask));
+        for (s, l, p, mask, live) in part? {
+            pixels.insert((s, l), (p, mask, live));
         }
     }
 
@@ -815,8 +852,8 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .into_iter()
             .enumerate()
             .map(|(l, info)| {
-                let (pixels, mask) = pixels.remove(&(s, l)).unwrap_or((None, None));
-                LoadedLayer { info, pixels, mask }
+                let (pixels, mask, live) = pixels.remove(&(s, l)).unwrap_or((None, None, None));
+                LoadedLayer { info, pixels, mask, live }
             })
             .collect();
         sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers });
@@ -834,7 +871,7 @@ fn read_layer<R: Read + std::io::Seek>(
     l: usize,
     info: &LayerInfo,
     size: u32,
-) -> Result<(Option<[Vec<u8>; 7]>, Option<Vec<u8>>)> {
+) -> Result<(Option<[Vec<u8>; 7]>, Option<Vec<u8>>, Option<Vec<u8>>)> {
     let dir = format!("sets/{s}/{l}");
     let texels = (size * size) as usize;
     let pixels = if info.fill.is_none() && !info.folder && info.filter.is_none() {
@@ -862,7 +899,13 @@ fn read_layer<R: Read + std::io::Seek>(
         None
     };
     let mask = if info.has_mask { Some(png_entry(zip, &format!("{dir}/mask.png"), true, size)?) } else { None };
-    Ok((pixels, mask))
+    // Live materials are only shown sharper, so a project without them, or with them
+    // damaged, opens with its strokes drawn as their texels.
+    let live = match (&pixels, info.live.is_empty()) {
+        (Some(_), false) => png_entry(zip, &format!("{dir}/live.png"), true, size).ok().map(|px| px.chunks_exact(4).map(|p| p[0]).collect()),
+        _ => None,
+    };
+    Ok((pixels, mask, live))
 }
 
 /// A read project going onto the GPU a map at a time, so no one frame stalls on all of it
@@ -1009,6 +1052,14 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;
     layer.blends_alone = info.blends_alone;
+    // The live materials' textures are drawn again by the app (see crate::live::LayerIds::
+    // redraw); a plain one stands in until then, which adds no detail.
+    if let (Some(ids), Some(px)) = (l.live, &layer.pixels) {
+        let plain = crate::brush_texture::GpuTexture::upload(device, queue, &crate::brush_texture::Pixels::from_image(crate::mesh::Image { width: 1, height: 1, rgba: vec![255; 4] }));
+        let live = px.ensure_live(device);
+        live.upload(queue, &ids);
+        *live.table.borrow_mut() = info.live.iter().map(|s| s.stroked(plain.clone())).collect();
+    }
     layer
 }
 
@@ -1144,6 +1195,17 @@ mod tests {
         paint.blend = BlendMode::Overlay;
         paint.opacity = 0.4;
         paint.swatch = Some(Color32::from_rgb(1, 2, 3));
+        // Strokes of two materials, live in the view.
+        let ids: Vec<u8> = (0..texels).map(|i| (i % 3) as u8).collect();
+        {
+            let live = paint.pixels.as_ref().unwrap().ensure_live(&device);
+            let plain = crate::brush_texture::GpuTexture::upload(&device, &queue, &crate::brush_texture::Pixels::from_image(crate::mesh::Image { width: 1, height: 1, rgba: vec![9; 4] }));
+            for (k, source) in [crate::brush_texture::Source::Model(0), crate::brush_texture::Source::Model(1)].into_iter().enumerate() {
+                let paint = crate::brush::TexturePaint { projection: crate::brush_texture::Projection::Surface, tile: 0.5 + k as f32, rotation: 0.3, offset: [0.1, 0.2], break_up: true };
+                live.id_of(crate::live::Stroked { source, texture: plain.clone(), paint, height: 0.7 });
+            }
+            live.upload(&queue, &ids);
+        }
         set.layers.push(paint);
         set.selected = 1;
         if let LayerKind::Fill(f) = &mut set.layers[0].kind {
@@ -1205,6 +1267,12 @@ mod tests {
         assert!(mat_back == material, "material changed");
         assert_eq!(f16_to_f32(mat_back[8 * 500], mat_back[8 * 500 + 1]), half::f16::from_f32(500.0 / 999.0).to_f32());
         assert!(read_level(&device, &queue, &px.cov, 0, 4).1 == coverage, "coverage changed");
+        let live = px.live().expect("live materials came back");
+        assert!(read_level(&device, &queue, &live.texture, 0, 1).1 == ids, "which material shows where changed");
+        let table = live.table.borrow();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[1].source, crate::brush_texture::Source::Model(1));
+        assert_eq!((table[1].paint.tile, table[1].paint.offset, table[1].paint.break_up, table[1].height), (1.5, [0.1, 0.2], true, 0.7));
         assert!(read_level(&device, &queue, &px.extras().expect("alpha was painted").extra, 0, 4).1 == alpha, "alpha changed");
         let mask_back = l.mask.as_ref().unwrap().read_rgba(&device, &queue).1;
         assert!(mask_back.chunks_exact(4).zip(mask.chunks_exact(4)).all(|(a, b)| a[0] == b[0]), "mask changed");

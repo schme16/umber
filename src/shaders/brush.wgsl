@@ -55,6 +55,8 @@ struct Stroke {
     // A gradient's two ends in viewport pixels, then its far colour (the near one is `colour`).
     gradient: vec4<f32>,
     gradient_to: vec4<f32>,
+    // The live material the stroke lays: its id in the layer, 0 for plain colour.
+    live: vec4<u32>,
 };
 
 struct Dab {
@@ -92,6 +94,8 @@ const NO_SLOT: u32 = 0xffffffffu;
 @group(0) @binding(18) var base_aniso: texture_2d<f32>;
 // Transmission (red) and its coverage (green), likewise.
 @group(0) @binding(21) var base_trans: texture_2d<f32>;
+// Which live material each texel showed, for layers that say (see live.rs).
+@group(0) @binding(23) var base_ids: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read_write> tiles: array<atomic<u32>>;
 // The same, since the compositor last looked: it composites only these (and their neighbours).
 @group(0) @binding(19) var<storage, read_write> frame_tiles: array<atomic<u32>>;
@@ -713,6 +717,41 @@ fn fs_layer3(i: UvOut) -> LayerOut3 {
     return LayerOut3(o.color, o.mat, o.cov);
 }
 
+// The live material a texel shows once the stroke is laid (see live.rs), set by layer_out:
+// the stroke's own where its colour shows more than what was under it, else what was there.
+var<private> laid_id: u32;
+
+struct LayerOutIds {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+    @location(2) cov: vec4<f32>,
+    @location(3) extra: vec4<f32>,
+    @location(4) effects: vec4<f32>,
+    @location(5) aniso: vec4<f32>,
+    @location(6) trans: vec4<f32>,
+    @location(7) ids: vec4<u32>,
+};
+
+/// The same, for layers that say which live material each texel shows.
+@fragment
+fn fs_layer_ids(i: UvOut) -> LayerOutIds {
+    let o = layer_out(i);
+    return LayerOutIds(o.color, o.mat, o.cov, o.extra, o.effects, o.aniso, o.trans, vec4<u32>(laid_id, 0u, 0u, 0u));
+}
+
+struct LayerOut3Ids {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+    @location(2) cov: vec4<f32>,
+    @location(3) ids: vec4<u32>,
+};
+
+@fragment
+fn fs_layer3_ids(i: UvOut) -> LayerOut3Ids {
+    let o = layer_out(i);
+    return LayerOut3Ids(o.color, o.mat, o.cov, vec4<u32>(laid_id, 0u, 0u, 0u));
+}
+
 fn layer_out(i: UvOut) -> LayerOut {
     if (!near_dabs(i)) {
         discard;
@@ -738,6 +777,7 @@ fn layer_out(i: UvOut) -> LayerOut {
     let bc = textureLoad(base_color, at, 0);
     let bm = textureLoad(base_mat, at, 0);
     let bv = textureLoad(base_cov, at, 0);
+    laid_id = textureLoad(base_ids, at, 0).r;
     var o: LayerOut;
     // Glow: its amount in the material's fourth channel, its coverage in the coverage's.
     // Alpha: its value and coverage in the extra texture's red and green.
@@ -767,6 +807,9 @@ fn layer_out(i: UvOut) -> LayerOut {
     let cutting = has_fx(8u) && alpha_on > 0.5;
     let land = select(k.colour.a, 1.0, cutting);
     let a = clamp(m * land * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
+    if (a.x > 0.0 && a.x >= bc.a * (1.0 - a.x)) {
+        laid_id = s.live.x;
+    }
     // A texture set's roughness and metal maps stand in for the sliders.
     let textured = u32(s.tex.x) != 0u;
     let rough = select(s.material.x, k.rough, textured && s.shape.z > 0.5);

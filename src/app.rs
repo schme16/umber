@@ -2912,6 +2912,24 @@ impl UmberApp {
                 layer.placed = Some(info.placement(gpu));
             }
         }
+        // And so do the materials strokes laid, which the view draws live, each drawn once.
+        let mut drawn: Vec<(Source, Option<brush_texture::GpuTexture>)> = Vec::new();
+        for si in 0..self.sets.len() {
+            let tables: Vec<_> = self.sets[si].layers.iter().filter_map(|l| l.pixels.clone()).filter(|p| p.live().is_some()).collect();
+            for px in &tables {
+                px.live().unwrap_or_else(|| unreachable!()).redraw(|source| {
+                    if let Some((_, t)) = drawn.iter().find(|(s, _)| s == source) {
+                        return t.clone();
+                    }
+                    let t = self.texture_gpu(source).ok();
+                    drawn.push((source.clone(), t.clone()));
+                    t
+                });
+            }
+            if !tables.is_empty() {
+                self.sets[si].touch();
+            }
+        }
         log::info!("opened {} in {read:.0?}; the last step took {:.0?}", path.display(), started.elapsed());
         let saved_as = settings.project_path.clone();
         self.apply_settings(settings);
@@ -7231,6 +7249,18 @@ impl UmberApp {
     }
 
     /// How the brush texture is laid on, when the brush paints with one.
+    /// The live material `paint` lays on a paint layer (see crate::live): its id there, the
+    /// layer given one if it hasn't, or 0 for plain colour or a texture the view can't draw live.
+    fn live_id(&self, pixels: &texset::PaintPixels, paint: &brush::Paint) -> u32 {
+        let laying = matches!(paint.mode, brush::Mode::Paint | brush::Mode::Fill) && !paint.decal && paint.source.is_none() && paint.blur.is_none() && paint.gradient.is_none();
+        let (Some(t), Some((source, ..)), true) = (paint.texture, &self.brush_texture, laying) else { return 0 };
+        let st = crate::live::Stroked { source: source.clone(), texture: self.brush_engine.texture(), paint: t, height: paint.material[2] };
+        if st.gpu().is_none() {
+            return 0;
+        }
+        pixels.ensure_live(&self.rs.device).id_of(st)
+    }
+
     fn texture_paint(&self) -> Option<brush::TexturePaint> {
         let b = &self.brush;
         let loaded = self.brush_texture.as_ref().is_some_and(|(s, _, _)| Some(s) == b.texture.as_ref());
@@ -7805,7 +7835,7 @@ impl UmberApp {
             && matches!(self.tool, Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Eraser)
             && let Some(layer) = set.layers.get_mut(set.selected)
         {
-            layer.placed = None;
+            layer.unplace(device, queue);
         }
         match self.tool {
             // A fill layer or a folder has no paint of its own: say so and offer a paint layer,
@@ -7865,6 +7895,7 @@ impl UmberApp {
 
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return false };
+        let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
         let target = match (mask, &layer.mask, &layer.pixels) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
@@ -7876,6 +7907,7 @@ impl UmberApp {
         let selection = self.sets[set].selection.as_ref().map(|s| s.mask.view());
         self.brush_engine.set_selection(selection);
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
+        self.brush_engine.set_live(live);
         // Under way from the first stroke, for the frames after.
         let _ = self.tile_boxes(set);
         let pressure = self.pressure();
@@ -8245,6 +8277,7 @@ impl UmberApp {
             brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
+        let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
         let target = match (mask, &layer.mask, &layer.pixels) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
@@ -8252,6 +8285,7 @@ impl UmberApp {
         };
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(device, queue, target);
+        self.brush_engine.set_live(live);
         self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
             let label = self.step_label("Fill", set, self.mask_mode);
@@ -9228,7 +9262,7 @@ impl UmberApp {
         draw.reach = boxes.as_deref();
         let sel = self.sets[set].selected;
         if let Some(layer) = self.sets[set].layers.get_mut(sel) {
-            layer.placed = None;
+            layer.unplace(device, queue);
         }
         let s = &self.sets[set];
         let cam = brush::View { view_proj: glam::Mat4::IDENTITY, eye: glam::Vec3::ZERO, size: [1, 1], along: None, flat: false };

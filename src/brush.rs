@@ -99,7 +99,7 @@ impl Sized {
         }
         for (slot, &t) in self.placed.iter().enumerate().skip(first) {
             let at = self.tile_at(t);
-            for ((tex, _), base) in targets.iter().zip(self.copy.bases(targets.len(), mask)) {
+            for ((tex, _), base) in targets.iter().zip(self.copy.bases(targets, mask)) {
                 enc.copy_texture_to_texture(tile_copy(tex, at), tile_copy(base, self.copy.at(slot as u32)), tile_extent());
             }
         }
@@ -111,7 +111,7 @@ impl Sized {
     /// Put every tile the copy holds back into `targets`.
     fn put_back(&self, enc: &mut wgpu::CommandEncoder, targets: &[(wgpu::Texture, u32)], mask: bool) {
         for (slot, &t) in self.placed.iter().enumerate() {
-            for ((tex, _), base) in targets.iter().zip(self.copy.bases(targets.len(), mask)) {
+            for ((tex, _), base) in targets.iter().zip(self.copy.bases(targets, mask)) {
                 enc.copy_texture_to_texture(tile_copy(base, self.copy.at(slot as u32)), tile_copy(tex, self.tile_at(t)), tile_extent());
             }
         }
@@ -125,9 +125,10 @@ struct TileCopy {
     cols: u32,
     rows: u32,
     stroke: (wgpu::Texture, wgpu::TextureView),
-    /// Colour, material, coverage, alpha, effects, anisotropy and transmission, each made when
-    /// a stroke first paints a layer with it.
-    base: [Option<(wgpu::Texture, wgpu::TextureView)>; 7],
+    /// Colour, material, coverage, alpha, effects, anisotropy and transmission, then which live
+    /// material shows (see [`crate::live::LayerIds`]), each made when a stroke first paints a
+    /// layer with it.
+    base: [Option<(wgpu::Texture, wgpu::TextureView)>; 8],
     /// A mask's, made when a stroke first paints a mask.
     mask: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
@@ -167,12 +168,18 @@ impl TileCopy {
         Self::texture(device, "stroke", wgpu::TextureFormat::R32Float, usage, cols, rows)
     }
 
-    const LABELS: [&str; 7] = ["stroke copy colour", "stroke copy material", "stroke copy coverage", "stroke copy alpha", "stroke copy effects", "stroke copy anisotropy", "stroke copy transmission"];
+    const LABELS: [&str; 8] = ["stroke copy colour", "stroke copy material", "stroke copy coverage", "stroke copy alpha", "stroke copy effects", "stroke copy anisotropy", "stroke copy transmission", "stroke copy live materials"];
+    /// Where the live materials' copy is in `base`.
+    const IDS: usize = 7;
+
+    fn format(i: usize) -> wgpu::TextureFormat {
+        texset::PAINT_FORMATS.get(i).copied().unwrap_or(crate::live::IDS_FORMAT)
+    }
     const USAGE: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST).union(wgpu::TextureUsages::COPY_SRC);
 
-    /// Make the copies `n` targets need (a mask's own when `mask`), if they aren't made yet.
-    /// False when there wasn't the video memory.
-    fn ensure(&mut self, device: &wgpu::Device, n: usize, mask: bool) -> bool {
+    /// Make the copies `n` targets need (a mask's own when `mask`), and the live materials'
+    /// when `ids`, if they aren't made yet. False when there wasn't the video memory.
+    fn ensure(&mut self, device: &wgpu::Device, n: usize, mask: bool, ids: bool) -> bool {
         let (cols, rows) = (self.cols, self.rows);
         let had = self.base.each_ref().map(Option::is_some);
         let made = in_memory(device, || {
@@ -180,8 +187,11 @@ impl TileCopy {
                 self.mask.get_or_insert_with(|| Self::texture(device, "stroke copy mask", texset::MASK_FORMAT, Self::USAGE, cols, rows));
                 return;
             }
-            for (i, b) in self.base.iter_mut().enumerate().take(n) {
-                b.get_or_insert_with(|| Self::texture(device, Self::LABELS[i], texset::PAINT_FORMATS[i], Self::USAGE, cols, rows));
+            for (i, b) in self.base.iter_mut().enumerate().take(n.min(Self::IDS)) {
+                b.get_or_insert_with(|| Self::texture(device, Self::LABELS[i], Self::format(i), Self::USAGE, cols, rows));
+            }
+            if ids {
+                self.base[Self::IDS].get_or_insert_with(|| Self::texture(device, Self::LABELS[Self::IDS], Self::format(Self::IDS), Self::USAGE, cols, rows));
             }
         });
         if made.is_none() {
@@ -198,18 +208,24 @@ impl TileCopy {
         made.is_some()
     }
 
-    /// The copies, as many as `n` targets need (a mask's own when `mask`).
-    fn bases(&self, n: usize, mask: bool) -> Vec<&wgpu::Texture> {
+    /// The copy of each of `targets` (a mask's own when `mask`): a layer's maps in order, and
+    /// its live materials last if it has them.
+    fn bases(&self, targets: &[(wgpu::Texture, u32)], mask: bool) -> Vec<&wgpu::Texture> {
         if mask {
             return self.mask.iter().map(|(t, _)| t).collect();
         }
-        self.base.iter().take(n).flatten().map(|(t, _)| t).collect()
+        targets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (t, _))| self.base[if t.format() == crate::live::IDS_FORMAT { Self::IDS } else { i }].as_ref())
+            .map(|(t, _)| t)
+            .collect()
     }
 
     /// Video memory taken.
     fn bytes(&self) -> u64 {
         let texels = (self.cols * self.rows * TILE * TILE) as u64;
-        let held = self.base.iter().zip(texset::PAINT_FORMATS).filter(|(b, _)| b.is_some()).map(|(_, f)| f.block_copy_size(None).unwrap_or(4) as u64);
+        let held = self.base.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| Self::format(i).block_copy_size(None).unwrap_or(4) as u64);
         texels * (4 + held.sum::<u64>() + self.mask.is_some() as u64)
     }
 
@@ -265,7 +281,7 @@ impl TileCopy {
             let mut made = vec![Self::stroke_texture(device, cols, rows)];
             for (i, b) in self.base.iter().enumerate() {
                 if b.is_some() {
-                    made.push(Self::texture(device, Self::LABELS[i], texset::PAINT_FORMATS[i], Self::USAGE, cols, rows));
+                    made.push(Self::texture(device, Self::LABELS[i], Self::format(i), Self::USAGE, cols, rows));
                 }
             }
             if self.mask.is_some() {
@@ -786,6 +802,8 @@ struct Uniforms {
     /// A gradient's two ends in viewport pixels, and its far colour.
     gradient: [f32; 4],
     gradient_to: [f32; 4],
+    /// The live material the stroke lays (see [`BrushEngine::set_live`]).
+    live: [u32; 4],
 }
 
 struct Active {
@@ -793,9 +811,11 @@ struct Active {
     /// The painted layer's alpha, effects and anisotropy, which the stroke makes if it paints
     /// them and the layer has none yet.
     extras: Option<texset::ExtrasCell>,
-    /// The textures being painted, with bytes per texel.
+    /// The textures being painted, with bytes per texel: the live materials last if `ids`.
     targets: Vec<(wgpu::Texture, u32)>,
     views: Vec<wgpu::TextureView>,
+    /// The layer says which live material each texel shows (see [`crate::live::LayerIds`]).
+    ids: bool,
 }
 
 struct DistTarget {
@@ -947,6 +967,13 @@ pub struct BrushEngine {
     layer_pipeline: wgpu::RenderPipeline,
     /// For layers with only colour, material and coverage.
     layer3_pipeline: wgpu::RenderPipeline,
+    /// The same two, for layers that say which live material each texel shows.
+    layer_ids_pipeline: wgpu::RenderPipeline,
+    layer3_ids_pipeline: wgpu::RenderPipeline,
+    /// The live material this stroke lays (see [`BrushEngine::set_live`]).
+    live_id: u32,
+    /// Stands in for the live materials' copy while a layer has none.
+    no_ids: wgpu::TextureView,
     mask_pipeline: wgpu::RenderPipeline,
     dist_pipeline: wgpu::RenderPipeline,
     far_pipeline: wgpu::RenderPipeline,
@@ -1082,6 +1109,12 @@ impl BrushEngine {
                 tex(18),
                 tex(21),
                 filterable(22),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 23,
+                    visibility: frag,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
             ],
         });
         // The distance pass renders into the texture the paint pass reads, so it gets a layout
@@ -1134,6 +1167,9 @@ impl BrushEngine {
         let [cf, mf, vf, xf, ef, af, tf] = texset::PAINT_FORMATS;
         let layer_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer", &[out(cf), out(mf), out(vf), out(xf), out(ef), out(af), out(tf)], false);
         let layer3_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer3", &[out(cf), out(mf), out(vf)], false);
+        let idf = crate::live::IDS_FORMAT;
+        let layer_ids_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer_ids", &[out(cf), out(mf), out(vf), out(xf), out(ef), out(af), out(tf), out(idf)], false);
+        let layer3_ids_pipeline = pipeline("brush layer", &layout, "vs_uv", "fs_layer3_ids", &[out(cf), out(mf), out(vf), out(idf)], false);
         let mask_pipeline = pipeline("brush mask", &layout, "vs_uv", "fs_mask", &[out(texset::MASK_FORMAT)], false);
         let dist_pipeline = pipeline("brush distance", &dist_layout, "vs_dist", "fs_dist", &[out(DIST_FORMAT)], true);
         let far_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("brush farthest layout"), entries: &[tex(0)] });
@@ -1209,6 +1245,10 @@ impl BrushEngine {
             layout,
             layer_pipeline,
             layer3_pipeline,
+            layer_ids_pipeline,
+            layer3_ids_pipeline,
+            live_id: 0,
+            no_ids: texture("no live materials", crate::live::IDS_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
             mask_pipeline,
             dist_pipeline,
             far_pipeline,
@@ -1298,6 +1338,23 @@ impl BrushEngine {
         self.grain = grain.map_or_else(|| self.white.clone(), |img| crate::brush_texture::upload(device, queue, "brush grain", img));
     }
 
+    /// The live material the stroke lays where its colour shows more than what was under it:
+    /// its id in the layer (see [`crate::live::LayerIds::id_of`]), 0 for plain colour. Set
+    /// after [`Self::begin`], which sets it back to 0.
+    pub fn set_live(&mut self, id: u32) {
+        self.live_id = id;
+    }
+
+    fn pipeline_for(&self, active: &Active) -> &wgpu::RenderPipeline {
+        match (active.mask, active.targets.len() - active.ids as usize > 3, active.ids) {
+            (true, ..) => &self.mask_pipeline,
+            (_, true, false) => &self.layer_pipeline,
+            (_, false, false) => &self.layer3_pipeline,
+            (_, true, true) => &self.layer_ids_pipeline,
+            (_, false, true) => &self.layer3_ids_pipeline,
+        }
+    }
+
     /// Whether the brush texture's roughness and metalness replace the brush's own.
     pub fn texture_maps(&self) -> [bool; 2] {
         self.texture_maps
@@ -1306,16 +1363,24 @@ impl BrushEngine {
     /// Start a stroke on `target`. It keeps a copy of each tile of it as it was, taken as the
     /// stroke first reaches the tile.
     pub fn begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: Target<'_>) {
-        let (mask, targets, extras) = match target {
+        let (mask, mut targets, extras) = match target {
             Target::Layer(p) => (false, p.targets(), Some(p.extras_cell())),
             Target::Mask(m) => (true, vec![(m.texture.clone(), 1)], None),
         };
+        // Which live material each texel shows, last (see crate::live::LayerIds).
+        let live = match target {
+            Target::Layer(p) => p.live().map(|l| l.texture.clone()),
+            Target::Mask(_) => None,
+        };
+        let ids = live.is_some();
+        targets.extend(live.map(|t| (t, 1)));
+        self.live_id = 0;
         texset::before_write(device, queue, &targets.iter().map(|(t, _)| t).collect::<Vec<_>>());
         let size = targets[0].0.width();
         if self.sized.size != size {
             self.sized = Sized::new(device, size);
         }
-        if !self.sized.copy.ensure(device, targets.len(), mask) {
+        if !self.sized.copy.ensure(device, targets.len() - ids as usize, mask, ids) {
             // No room even to start: the stroke paints nothing.
             self.short_of_memory = true;
             self.active = None;
@@ -1325,7 +1390,7 @@ impl BrushEngine {
         self.clear_stroke(device, queue);
         self.whole_next = true;
         let views = targets.iter().map(|(t, _)| t.create_view(&Default::default())).collect();
-        self.active = Some(Active { mask, extras, targets, views });
+        self.active = Some(Active { mask, extras, targets, views, ids });
         self.stroke_way = [0.0; 2];
         self.stroke_from = None;
     }
@@ -1388,13 +1453,13 @@ impl BrushEngine {
     /// got them, and paint them from here on.
     fn add_extras(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let Some(active) = &mut self.active else { return };
-        if active.mask || active.targets.len() > 3 {
+        if active.mask || active.targets.len() - active.ids as usize > 3 {
             return;
         }
         let Some(cell) = &active.extras else { return };
         let size = active.targets[0].0.width();
         let extras = cell.get_or_init(|| texset::Extras::new(device, size));
-        if !self.sized.copy.ensure(device, 7, false) {
+        if !self.sized.copy.ensure(device, 7, false, active.ids) {
             self.short_of_memory = true;
             return;
         }
@@ -1406,8 +1471,10 @@ impl BrushEngine {
             for (slot, &t) in sized.placed.iter().enumerate() {
                 enc.copy_texture_to_texture(tile_copy(tex, sized.tile_at(t)), tile_copy(base, sized.copy.at(slot as u32)), tile_extent());
             }
-            active.targets.push((tex.clone(), bpp));
-            active.views.push(tex.create_view(&Default::default()));
+            // Before the live materials, which stay last.
+            let at = active.targets.len() - active.ids as usize;
+            active.targets.insert(at, (tex.clone(), bpp));
+            active.views.insert(at, tex.create_view(&Default::default()));
         }
         queue.submit([enc.finish()]);
     }
@@ -1510,6 +1577,7 @@ impl BrushEngine {
             copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, paint.texture.is_some_and(|t| t.break_up) as u32 as f32],
             gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
             gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
+            live: [self.live_id, 0, 0, 0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         if !whole && !view.flat {
@@ -1544,6 +1612,7 @@ impl BrushEngine {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(base(4)) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(base(5)) },
                 wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(base(6)) },
+                wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(copy.base[TileCopy::IDS].as_ref().map_or(&self.no_ids, |b| &b.1)) },
                 wgpu::BindGroupEntry { binding: 20, resource: self.sized.slots.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: self.sized.tiles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: self.sized.frame_tiles.as_entire_binding() },
@@ -1587,13 +1656,7 @@ impl BrushEngine {
                     timestamp_writes: timer.as_ref().map(crate::stats::Slot::render),
                     ..Default::default()
                 });
-                pass.set_pipeline(if active.mask {
-                    &self.mask_pipeline
-                } else if active.targets.len() > 3 {
-                    &self.layer_pipeline
-                } else {
-                    &self.layer3_pipeline
-                });
+                pass.set_pipeline(self.pipeline_for(active));
                 pass.set_bind_group(0, &bg, &[]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 match mesh.only {
@@ -1631,13 +1694,7 @@ impl BrushEngine {
                         })
                         .collect();
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("brush stand-ins"), color_attachments: &attachments, ..Default::default() });
-                    pass.set_pipeline(if active.mask {
-                        &self.mask_pipeline
-                    } else if active.targets.len() > 3 {
-                        &self.layer_pipeline
-                    } else {
-                        &self.layer3_pipeline
-                    });
+                    pass.set_pipeline(self.pipeline_for(active));
                     pass.set_bind_group(0, &bg, &[]);
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(0..count, 0..1);
@@ -1707,7 +1764,7 @@ impl BrushEngine {
         if touched.is_empty() {
             return None;
         }
-        let sources = sized.copy.bases(active.targets.len(), active.mask);
+        let sources = sized.copy.bases(&active.targets, active.mask);
         Some(TileSnapshot::capture_from(device, queue, &sources, active.targets, touched, &from))
     }
 
@@ -1922,6 +1979,46 @@ mod tests {
 
     fn paint() -> Paint {
         Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], material: [0.2, 1.0, 0.5], channels: [true, true, false, false], glow: None, alpha: None, coat: None, sheen: None, subsurface: None, aniso: None, transmission: None, hardness: 0.8, fill_opacity: 1.0, texture: None, stamped: false, grain: None, decal: false, square: false, source: None, smear: false, blur: None, gradient: None, mirror: None }
+    }
+
+    #[test]
+    fn strokes_mark_the_live_material_they_lay_and_undo_takes_it_back() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let img = crate::mesh::Image { width: 4, height: 4, rgba: [200, 120, 40, 255].repeat(16) };
+        let tex = crate::brush_texture::GpuTexture::upload(&device, &queue, &crate::brush_texture::Pixels::from_image(img));
+        let pixels = texset::PaintPixels::new(&device, size());
+        let ids = &pixels.ensure_live(&device).texture;
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.set_texture(&tex);
+        let rust = Paint { texture: Some(TexturePaint { projection: crate::brush_texture::Projection::Uv, tile: 1.0, rotation: 0.0, offset: [0.0; 2], break_up: false }), ..paint() };
+        let dab = |radius| Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        let (mid, ring, corner) = (size() / 2, size() / 2 + size() / 8, 10);
+        let id_at = |x, y| read_texel(&device, &queue, ids, x, y, 1)[0];
+
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.set_live(1);
+        brush.paint(&device, &queue, &mesh, &view, &rust, &[dab(60.0)]);
+        brush.end(&device, &queue).expect("painted");
+        assert_eq!((id_at(mid, mid), id_at(ring, mid), id_at(corner, corner)), (1, 1, 0), "the material where it was laid");
+
+        // Plain colour over the middle takes it there, and only there.
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab(10.0)]);
+        let undo = brush.end(&device, &queue).expect("painted");
+        assert_eq!((id_at(mid, mid), id_at(ring, mid)), (0, 1), "plain colour shows no material");
+        undo.restore(&device, &queue);
+        assert_eq!(id_at(mid, mid), 1, "undo brings the material back");
+
+        // A stroke that gives the layer its alpha on the way keeps the materials last.
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.set_live(2);
+        brush.paint(&device, &queue, &mesh, &view, &Paint { alpha: Some(0.5), ..rust }, &[dab(10.0)]);
+        brush.end(&device, &queue).expect("painted");
+        assert!(pixels.extras().is_some(), "alpha made");
+        assert_eq!((id_at(mid, mid), id_at(ring, mid)), (2, 1), "the second material in the middle");
+        assert_eq!(read_texel(&device, &queue, &pixels.extras().unwrap().extra, mid, mid, 4)[1], 255, "alpha painted too");
     }
 
     #[test]
@@ -2666,7 +2763,7 @@ mod tests {
         // the stroke left the rest of its tiles unpainted.
         let (device, queue) = gpu();
         let mut copy = TileCopy::new(&device, 4096);
-        assert!(copy.ensure(&device, 1, false));
+        assert!(copy.ensure(&device, 1, false, false));
         let all = copy.cols * copy.cols;
         let mut enc = device.create_command_encoder(&Default::default());
         assert_eq!(copy.grow(&device, &queue, &mut enc, all / 2), all / 2);
@@ -2683,7 +2780,7 @@ mod tests {
     fn a_copy_grown_through_main_memory_keeps_what_it_held() {
         let (device, queue) = gpu();
         let mut copy = TileCopy::new(&device, 2048);
-        assert!(copy.ensure(&device, 3, false));
+        assert!(copy.ensure(&device, 3, false, false));
         let rows = copy.rows;
         let colour = &copy.base[0].as_ref().expect("made").0;
         let texel = [10u8, 20, 30, 40];

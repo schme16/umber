@@ -10,7 +10,10 @@
 //! same and nothing is added.
 //!
 //! A layer is live while it holds a material placed across it (a fill a texture laid, which
-//! can still be moved, sized and turned), projected onto the surface or the UVs.
+//! can still be moved, sized and turned), projected onto the surface or the UVs. A paint layer
+//! is live where its strokes laid a material: each stroke writes, per texel, which of the
+//! layer's materials it laid (see [`LayerIds`]) wherever its colour shows more than what was
+//! under it, and a stroke of plain colour writes none.
 
 use crate::texset::Layer;
 use eframe::egui_wgpu::wgpu;
@@ -42,6 +45,22 @@ pub struct LiveUniform {
     pub sources: [SourceGpu; MAX_SOURCES],
 }
 
+/// A material laid this way, as the view looks it up: `None` when it can't be live (fixed to
+/// the view, which moves).
+pub fn gpu_of(t: &crate::brush::TexturePaint, maps: [bool; 2], height: f32) -> Option<SourceGpu> {
+    let mode = match t.projection {
+        crate::brush_texture::Projection::Surface => 1.0,
+        crate::brush_texture::Projection::Uv => 2.0,
+        crate::brush_texture::Projection::View => return None,
+    };
+    let maps = maps[0] as u32 as f32 + 2.0 * maps[1] as u32 as f32;
+    Some(SourceGpu {
+        tex: [mode, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
+        shift: [t.offset[0], t.offset[1], t.break_up as u32 as f32, maps],
+        material: [height, 0.0, 0.0, 0.0],
+    })
+}
+
 /// A layer's material, if it is live.
 pub fn source_of(layer: &Layer) -> Option<(SourceGpu, crate::brush_texture::GpuTexture)> {
     let p = layer.placed.as_ref()?;
@@ -49,20 +68,110 @@ pub fn source_of(layer: &Layer) -> Option<(SourceGpu, crate::brush_texture::GpuT
     if p.paint.decal || !layer.visible {
         return None;
     }
-    let mode = match t.projection {
-        crate::brush_texture::Projection::Surface => 1.0,
-        crate::brush_texture::Projection::Uv => 2.0,
-        crate::brush_texture::Projection::View => return None,
-    };
-    let maps = p.texture.maps[0] as u32 as f32 + 2.0 * p.texture.maps[1] as u32 as f32;
-    Some((
-        SourceGpu {
-            tex: [mode, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
-            shift: [t.offset[0], t.offset[1], t.break_up as u32 as f32, maps],
-            material: [p.paint.material[2], 0.0, 0.0, 0.0],
-        },
-        p.texture.clone(),
-    ))
+    Some((gpu_of(t, p.texture.maps, p.paint.material[2])?, p.texture.clone()))
+}
+
+/// A layer's placed material as one its strokes could have laid, for a fill painted on: it
+/// stays live where it still shows.
+pub fn stroked_of(layer: &Layer) -> Option<Stroked> {
+    let p = layer.placed.as_ref()?;
+    let paint = p.paint.texture?;
+    if p.paint.decal || !p.paint.channels[0] {
+        return None;
+    }
+    gpu_of(&paint, p.texture.maps, p.paint.material[2])?;
+    Some(Stroked { source: p.source.clone(), texture: p.texture.clone(), paint, height: p.paint.material[2] })
+}
+
+/// A material a stroke laid in a paint layer.
+#[derive(Clone)]
+pub struct Stroked {
+    /// What it was, to save and draw again on opening.
+    pub source: crate::brush_texture::Source,
+    pub texture: crate::brush_texture::GpuTexture,
+    /// How it was laid on.
+    pub paint: crate::brush::TexturePaint,
+    /// The height slider.
+    pub height: f32,
+}
+
+impl Stroked {
+    pub fn gpu(&self) -> Option<SourceGpu> {
+        gpu_of(&self.paint, self.texture.maps, self.height)
+    }
+
+    /// The same material, laid the same way.
+    fn same(&self, o: &Stroked) -> bool {
+        self.texture.colour == o.texture.colour && self.texture.height == o.texture.height && self.paint == o.paint && self.height == o.height
+    }
+}
+
+/// The id map's format: one byte a texel, 0 for none.
+pub const IDS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Uint;
+
+/// Which of a paint layer's materials each of its texels shows, made with the first stroke
+/// that lays a live material on the layer. Strokes write it as they write the layer.
+pub struct LayerIds {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    /// What ids 1, 2, .. stand for, in the order first laid. Only grows: an id undone or
+    /// painted over stays, unused.
+    pub table: std::cell::RefCell<Vec<Stroked>>,
+}
+
+impl LayerIds {
+    /// All 0: no material anywhere.
+    pub fn new(device: &wgpu::Device, size: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("layer live materials"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: IDS_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        Self { view: texture.create_view(&Default::default()), texture, table: Default::default() }
+    }
+
+    /// Write every texel's id, a byte each.
+    pub fn upload(&self, queue: &wgpu::Queue, ids: &[u8]) {
+        let size = self.texture.width();
+        if ids.len() != (size * size) as usize {
+            return;
+        }
+        queue.write_texture(
+            self.texture.as_image_copy(),
+            ids,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size), rows_per_image: Some(size) },
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Draw each material's texture again from what it was (on opening a project), with
+    /// `draw`; one that can't be drawn any more is never live again.
+    pub fn redraw(&self, mut draw: impl FnMut(&crate::brush_texture::Source) -> Option<crate::brush_texture::GpuTexture>) {
+        for s in self.table.borrow_mut().iter_mut() {
+            match draw(&s.source) {
+                Some(t) => s.texture = t,
+                None => s.paint.projection = crate::brush_texture::Projection::View,
+            }
+        }
+    }
+
+    /// The id `s` has in this layer, given one if it hasn't; 0 once the layer has 255.
+    pub fn id_of(&self, s: Stroked) -> u32 {
+        let mut table = self.table.borrow_mut();
+        if let Some(i) = table.iter().position(|t| t.same(&s)) {
+            return i as u32 + 1;
+        }
+        if table.len() >= 255 {
+            return 0;
+        }
+        table.push(s);
+        table.len() as u32
+    }
 }
 
 /// What a texture set's view needs to draw its live materials.
@@ -88,7 +197,7 @@ impl Live {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: LIVE_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -130,7 +239,8 @@ fn next_id() -> u64 {
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct StepParams {
-    /// 0 clear, 1 paint layer, 2 fill layer.
+    /// 0 clear, 1 paint layer, 2 fill layer, 3 paint layer with materials of its own (see
+    /// [`LayerIds`]).
     pub kind: u32,
     /// The layer's live material (1..=MAX_SOURCES), 0 for none.
     pub id: u32,
@@ -140,4 +250,6 @@ pub struct StepParams {
     /// A fill layer: whether it paints colour.
     pub fill_cov: f32,
     pub _pad: [u32; 2],
+    /// A paint layer's own materials: for each live material, the layer's id for it (0 none).
+    pub locals: [u32; MAX_SOURCES],
 }
