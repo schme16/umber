@@ -122,22 +122,34 @@ fn live_one(id: u32, at: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> LiveInk {
     switch id {
         case 0u: {
             k.colour = textureSampleGrad(live_c0, samp, at, dx, dy);
-            k.surface = textureSampleGrad(live_s0, samp, at, dx, dy);
+            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s0)), dx, dy);
+            k.surface = textureSampleGrad(live_s0, samp, at, dx * g, dy * g);
         }
         case 1u: {
             k.colour = textureSampleGrad(live_c1, samp, at, dx, dy);
-            k.surface = textureSampleGrad(live_s1, samp, at, dx, dy);
+            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s1)), dx, dy);
+            k.surface = textureSampleGrad(live_s1, samp, at, dx * g, dy * g);
         }
         case 2u: {
             k.colour = textureSampleGrad(live_c2, samp, at, dx, dy);
-            k.surface = textureSampleGrad(live_s2, samp, at, dx, dy);
+            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s2)), dx, dy);
+            k.surface = textureSampleGrad(live_s2, samp, at, dx * g, dy * g);
         }
         default: {
             k.colour = textureSampleGrad(live_c3, samp, at, dx, dy);
-            k.surface = textureSampleGrad(live_s3, samp, at, dx, dy);
+            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s3)), dx, dy);
+            k.surface = textureSampleGrad(live_s3, samp, at, dx * g, dy * g);
         }
     }
     return k;
+}
+
+/// How much wider to read a material's surface than the pixel: over at least two of its
+/// texels. Its height comes in 256 steps, and up close each step, lit as a slope, drew a
+/// contour line across flat stone; averaged over a few texels the steps blend away.
+fn live_surface_grad(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    let fp = max(length(dx * size), length(dy * size));
+    return max(1.0, 2.0 / max(fp, 1e-6));
 }
 
 fn live_turn(c: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
@@ -243,12 +255,41 @@ fn live_sample(id: u32, world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dx: 
 struct LiveDetail {
     colour: vec3<f32>,
     surface: vec3<f32>,
+    // The height alone, before it is weighed by how much of the material shows, and that
+    // weight: the slope of the height is taken from this, so the steps in the weight from texel
+    // to texel don't draw the texel grid into the normals. Then the live material (0 none).
+    height: f32,
+    weight: f32,
+    id: u32,
 };
+
+/// How the model's point moves along U and V, from how both move across the screen; zero
+/// where the UVs don't move (a degenerate triangle).
+struct DwDuv {
+    du: vec3<f32>,
+    dv: vec3<f32>,
+};
+
+fn dw_duv(dw_dx: vec3<f32>, dw_dy: vec3<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> DwDuv {
+    var o: DwDuv;
+    o.du = vec3<f32>(0.0);
+    o.dv = vec3<f32>(0.0);
+    let det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
+    if (abs(det) < 1e-12) {
+        return o;
+    }
+    o.du = (dw_dx * duv_dy.y - dw_dy * duv_dx.y) / det;
+    o.dv = (dw_dy * duv_dx.x - dw_dx * duv_dy.x) / det;
+    return o;
+}
 
 fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f32>, dw_dy: vec3<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> LiveDetail {
     var d: LiveDetail;
     d.colour = vec3<f32>(0.0);
     d.surface = vec3<f32>(0.0);
+    d.height = 0.0;
+    d.weight = 0.0;
+    d.id = 0u;
     if (live.count.x < 0.5) {
         return d;
     }
@@ -260,13 +301,12 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     if (id == 0u || weight <= 0.0) {
         return d;
     }
-    // How the model's point moves along U and V, from how both move across the screen.
-    let det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
-    if (abs(det) < 1e-12) {
+    let along = dw_duv(dw_dx, dw_dy, duv_dx, duv_dy);
+    let dw_du = along.du;
+    let dw_dv = along.dv;
+    if (dot(dw_du, dw_du) == 0.0) {
         return d;
     }
-    let dw_du = (dw_dx * duv_dy.y - dw_dy * duv_dx.y) / det;
-    let dw_dv = (dw_dy * duv_dx.x - dw_dx * duv_dy.x) / det;
     let src = live.sources[id - 1u];
     let uv_mode = src.tex.x > 1.5;
     // A texel's footprint, as the brush saw it laying the material.
@@ -289,6 +329,9 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     // The brush lays the texture's bumps scaled by how far the height slider is from flat.
     let height = (fine.surface.r - coarse.surface.r) * (src.material.x - 0.5) * 2.0;
     d.surface = vec3<f32>(rough, metal, height) * weight;
+    d.height = height;
+    d.weight = weight;
+    d.id = id;
     return d;
 }
 
@@ -470,15 +513,19 @@ fn with_selection(c: vec4<f32>, uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {
 /// Parallax occlusion: where the view ray really meets the height field, taking level height
 /// (0.5) as the surface the mesh draws, so flat areas stay put and raised or sunken detail
 /// shifts and hides what's behind it as the view turns.
-fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: vec3<f32>, world_per_uv: f32, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+///
+/// `parallax_shift` gives how far across the texture the ray runs over the whole height range
+/// (the uv at height h is uv + shift * (h - 0.5)), and the most steps the march takes; zero
+/// steps when there's no depth to see here.
+fn parallax_shift(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: vec3<f32>, world_per_uv: f32, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
     let relief = g.misc.y;
     if (relief <= 0.0 || g.params.z > 0.5) {
-        return uv;
+        return vec3<f32>(0.0);
     }
     // The view in texture space: +u along t, +v down the image (against b_up).
     let vt = vec3<f32>(dot(v, t), -dot(v, b_up), dot(v, ng));
     if (vt.z < 0.05) {
-        return uv;
+        return vec3<f32>(0.0);
     }
     // How far across the texture the ray moves per unit of height, at full relief. It fades
     // out towards grazing angles, where the ray would run long past the UV island's edge
@@ -513,17 +560,21 @@ fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: v
         }
         shift *= ok;
     }
-    // From the top of the range (height 1) down to the bottom (0); the uv at height h is
-    // uv + shift * (h - 0.5).
     // A step per screen pixel the shift spans is all the march needs (the halving below
     // finds the crossing between steps), up to 64 at grazing views and 16 face-on. From afar
     // the whole height range is a pixel or two across, and dozens of steps there were spent
     // inside one pixel; under a quarter of a pixel the shift can't be seen at all.
     let pixels = length(shift) / max(max(length(dx), length(dy)), 1e-7);
     if (pixels < 0.25) {
-        return uv;
+        return vec3<f32>(0.0);
     }
-    let steps = clamp(ceil(pixels), 4.0, mix(64.0, 16.0, vt.z));
+    return vec3<f32>(shift, clamp(ceil(pixels), 4.0, mix(64.0, 16.0, vt.z)));
+}
+
+/// Where the ray along `shift` first meets the texels' height field, marched in `steps`: the
+/// uv there, then the height.
+fn parallax_march(uv: vec2<f32>, shift: vec2<f32>, steps: f32, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    // From the top of the range (height 1) down to the bottom (0).
     let n = i32(steps);
     var prev_h = 1.0;
     var prev_d = 1.0 - textureSampleGrad(mat_tex, samp, uv + shift * 0.5, dx, dy).b;
@@ -532,7 +583,7 @@ fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: v
         let here = uv + shift * (h - 0.5);
         // Off the island (into padding, which belongs to no surface): stop where it was.
         if (textureSampleGrad(normal_tex, samp, here, dx, dy).a < 0.5) {
-            return uv + shift * (prev_h - 0.5);
+            return vec3<f32>(uv + shift * (prev_h - 0.5), prev_h);
         }
         let d = h - textureSampleGrad(mat_tex, samp, here, dx, dy).b;
         if (d <= 0.0) {
@@ -554,12 +605,51 @@ fn parallax_uv(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng: v
                 }
             }
             let w = d_hi / max(d_hi - d_lo, 1e-5);
-            return uv + shift * (mix(hi, lo, w) - 0.5);
+            let at = mix(hi, lo, w);
+            return vec3<f32>(uv + shift * (at - 0.5), at);
         }
         prev_h = h;
         prev_d = d;
     }
-    return uv + shift * (-0.5);
+    return vec3<f32>(uv + shift * (-0.5), 0.0);
+}
+
+/// The march's meeting point moved to where the ray meets the height with a live material's
+/// finer bumps added (`live_detail`), which the march's steps through the texels can't see.
+/// The bumps are small next to the steps, so a few secant steps from the texels' answer find
+/// it; the model's point moves with the uv, for materials laid on the surface.
+fn live_relief(uv0: vec2<f32>, hit: vec3<f32>, shift: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, along: DwDuv, dw_dx: vec3<f32>, dw_dy: vec3<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+    var h0 = hit.z;
+    var f0 = h0 - live_height_at(uv0, h0, shift, world, normal, along, dw_dx, dw_dy, dx, dy);
+    if (abs(f0) < 1e-4) {
+        return hit.xy;
+    }
+    var h1 = clamp(h0 - f0, 0.0, 1.0);
+    var f1 = h1 - live_height_at(uv0, h1, shift, world, normal, along, dw_dx, dw_dy, dx, dy);
+    for (var k = 0; k < 3; k++) {
+        if (abs(f1) < 1e-4 || abs(f1 - f0) < 1e-6) {
+            break;
+        }
+        let h2 = clamp(h1 - f1 * (h1 - h0) / (f1 - f0), 0.0, 1.0);
+        h0 = h1;
+        f0 = f1;
+        h1 = h2;
+        f1 = h1 - live_height_at(uv0, h1, shift, world, normal, along, dw_dx, dw_dy, dx, dy);
+    }
+    let at = uv0 + shift * (h1 - 0.5);
+    // Never off the island the march kept to.
+    if (textureSampleLevel(normal_tex, samp, at, 0.0).a < 0.5) {
+        return hit.xy;
+    }
+    return at;
+}
+
+/// The height, texels and live bumps together, where the ray is at height `h`.
+fn live_height_at(uv0: vec2<f32>, h: f32, shift: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, along: DwDuv, dw_dx: vec3<f32>, dw_dy: vec3<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    let d = shift * (h - 0.5);
+    let q = uv0 + d;
+    let base = textureSampleGrad(mat_tex, samp, q, dx, dy).b;
+    return base + live_detail(world + along.du * d.x + along.dv * d.y, normal, q, dw_dx, dw_dy, dx, dy).surface.z;
 }
 
 /// The surface as lit, everything opaque (a view without see-through surfaces).
@@ -619,7 +709,19 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     let dw_dy = dpdy(i.world);
     let world_per_uv = sqrt(dot(dpdx(i.world), dpdx(i.world)) + dot(dpdy(i.world), dpdy(i.world)))
         / max(sqrt(dot(duv_dx, duv_dx) + dot(duv_dy, duv_dy)), 1e-8);
-    let uv = parallax_uv(i.uv, v, t, b_up, ng, world_per_uv, duv_dx, duv_dy);
+    let along = dw_duv(dw_dx, dw_dy, duv_dx, duv_dy);
+    let pom = parallax_shift(i.uv, v, t, b_up, ng, world_per_uv, duv_dx, duv_dy);
+    var uv = i.uv;
+    if (pom.z > 0.0) {
+        let hit = parallax_march(i.uv, pom.xy, pom.z, duv_dx, duv_dy);
+        uv = hit.xy;
+        if (live.count.x > 0.5) {
+            uv = live_relief(i.uv, hit, pom.xy, i.world, i.normal, along, dw_dx, dw_dy, duv_dx, duv_dy);
+        }
+    }
+    // The model's point the ray reached, for materials laid on the surface.
+    let duv = uv - i.uv;
+    let world_at = i.world + along.du * duv.x + along.dv * duv.y;
 
     // Cut out where it was painted see-through; green is the clear coat.
     let extra = textureSampleGrad(extra_tex, samp, uv, duv_dx, duv_dy);
@@ -640,19 +742,41 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     let an = textureSampleGrad(aniso_tex, samp, uv, duv_dx, duv_dy);
     let sheen = fx.r;
     let subsurface = fx.g;
-    let nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
-    var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
+    var nt = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz * 2.0 - vec3<f32>(1.0);
     let col_glow = textureSampleGrad(color_tex, samp, uv, duv_dx, duv_dy);
     var albedo = col_glow.rgb;
     // Glow: light of the surface's own colour, as strong as painted (alpha).
     let glow = col_glow.a;
     var mat = textureSampleGrad(mat_tex, samp, uv, duv_dx, duv_dy);
     // A live material's detail, finer than the texels.
-    let ld = live_detail(i.world, i.normal, uv, dw_dx, dw_dy, duv_dx, duv_dy);
+    let ld = live_detail(world_at, i.normal, uv, dw_dx, dw_dy, duv_dx, duv_dy);
+    // Its bumps' slope across the screen, from neighbouring pixels (so out here, where every
+    // pixel of the quad still runs), taken onto U and V and made as steep as the normal map
+    // makes the texels' height (texset.rs's normal_strength: 20 per texel at 2048).
+    let lh_dx = dpdxFine(ld.height);
+    let lh_dy = dpdyFine(ld.height);
+    let lid = f32(ld.id);
+    let same_id = dpdxFine(lid) == 0.0 && dpdyFine(lid) == 0.0;
     if (any(ld.colour != vec3<f32>(0.0)) || any(ld.surface != vec3<f32>(0.0))) {
         albedo = from_srgb(clamp(to_srgb(albedo) + ld.colour, vec3<f32>(0.0), vec3<f32>(1.0)));
-        mat = vec4<f32>(clamp(mat.rg + ld.surface.xy, vec2<f32>(0.0), vec2<f32>(1.0)), mat.ba);
+        mat = vec4<f32>(clamp(mat.rgb + ld.surface, vec3<f32>(0.0), vec3<f32>(1.0)), mat.a);
+        let det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
+        // Where the quad straddles two materials, or none, the difference isn't a slope.
+        if (same_id && abs(det) > 1e-14) {
+            let dh_du = (lh_dx * duv_dy.y - lh_dy * duv_dx.y) / det;
+            let dh_dv = (lh_dy * duv_dx.x - lh_dx * duv_dy.x) / det;
+            let k = 20.0 / 2048.0 * ld.weight;
+            // Image rows run down, so V's slope flips, as in composite.wgsl.
+            var tilt = vec2<f32>(-dh_du, dh_dv) * k;
+            // No steeper than about 70 degrees, so a seam in the quad can't flip it over.
+            let lt = length(tilt);
+            if (lt > 3.0) {
+                tilt *= 3.0 / lt;
+            }
+            nt = vec3<f32>(nt.xy + tilt * nt.z, nt.z);
+        }
     }
+    var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
 
     let mode = u32(g.params.z + 0.5);
     if (mode == 2u) {

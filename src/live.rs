@@ -7,7 +7,8 @@
 //! `live.wgsl`). The view then looks that material up per screen pixel, the same way the brush
 //! laid it, and adds what the texels couldn't hold: the difference between the material seen
 //! at the pixel's size and at the texel's (see `viewport.wgsl`). Zoomed out, the two are the
-//! same and nothing is added.
+//! same and nothing is added. The material's finer bumps bend the light too, and with depth
+//! shown, the parallax finds where the view meets them rather than only the texels' height.
 //!
 //! A layer is live while it holds a material placed across it (a fill a texture laid, which
 //! can still be moved, sized and turned), projected onto the surface or the UVs. A paint layer
