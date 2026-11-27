@@ -994,6 +994,9 @@ pub struct UmberApp {
     /// (see [`Self::bake_shelf`]).
     shelf_bake: usize,
     shelf_bake_light: String,
+    /// Whether the library balls still to draw under this light have their shaders being
+    /// compiled ahead (see [`crate::graph_gpu::GraphGpu::compile_ahead`]).
+    shelf_ahead: bool,
     thumbs_generation: u64,
     /// The tip on the GPU and its thumbnail, and the grain on the GPU.
     brush_stamp: Option<(brush_tip::Tip, egui::TextureHandle)>,
@@ -1442,6 +1445,7 @@ impl UmberApp {
             previews_this_frame: 0,
             shelf_bake: 0,
             shelf_bake_light: String::new(),
+            shelf_ahead: false,
             brush_stamp: None,
             brush_grain: Grain::None,
             tip_thumbs: Vec::new(),
@@ -7739,6 +7743,7 @@ impl UmberApp {
         if light_key != self.shelf_bake_light {
             self.shelf_bake_light = light_key;
             self.shelf_bake = 0;
+            self.shelf_ahead = false;
         }
         if self.shelf_bake >= total {
             return true;
@@ -7772,7 +7777,22 @@ impl UmberApp {
                     }
                     materials::pixels_ready(*m)
                 }
-                _ => self.ball_pixels(&source),
+                _ => {
+                    if !self.shelf_ahead {
+                        // Their shaders compiled on a worker meanwhile, so each ball here costs
+                        // drawing it, not compiling too.
+                        let graphs = library_sources()[i - starters..]
+                            .iter()
+                            .filter_map(|s| match s {
+                                Source::Graph(g) if self.preview_key(s, &light).is_some_and(|k| !crate::disk_cache::has(&k)) => Some(g.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.graph_gpu.borrow_mut().compile_ahead(&self.rs.device, graphs);
+                        self.shelf_ahead = true;
+                    }
+                    self.ball_pixels(&source)
+                }
             };
             let Some(px) = px else {
                 // Its maps are still being drawn.

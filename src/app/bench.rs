@@ -192,7 +192,14 @@ impl Bench {
             OpenProject,
             Export,
         ];
-        let steps = if std::env::var_os("UMBER_BENCH_LIVE").is_some() { live.into_iter().collect() } else { steps.into_iter().collect() };
+        // UMBER_BENCH_UI=1: only the start and the panels, up to the GPU view.
+        let steps = if std::env::var_os("UMBER_BENCH_LIVE").is_some() {
+            live.into_iter().collect()
+        } else if std::env::var_os("UMBER_BENCH_UI").is_some() {
+            steps.into_iter().take_while(|s| !matches!(s, GpuView(_))).collect()
+        } else {
+            steps.into_iter().collect()
+        };
         Some(Self {
             out,
             steps,

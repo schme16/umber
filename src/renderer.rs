@@ -1205,10 +1205,7 @@ impl ViewportRenderer {
         let (device, queue) = (&rs.device, &rs.queue);
         // The maps at 256, with mips, as a texture set's outputs would be.
         let n = 256u32;
-        let small = |img: &crate::mesh::Image| {
-            let src = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).expect("sized to match");
-            image::imageops::resize(&src, n, n, image::imageops::FilterType::Triangle).into_raw()
-        };
+        let small = |img: &crate::mesh::Image| crate::brush_texture::shrink(&img.rgba, img.width, img.height, n, n);
         let colour = small(&px.colour);
         let surface = small(&px.height);
         let texels = (n * n) as usize;

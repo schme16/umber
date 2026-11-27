@@ -732,76 +732,139 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// A graph's shader compiled: its pipelines, or `None` when it doesn't compile (logged), which
+/// shouldn't take the app down.
+fn build(device: &wgpu::Device, prog: &Program) -> Option<Compiled> {
+    let tex = |binding: u32, sample_type| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    };
+    let store = |binding: u32, format| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: wgpu::TextureViewDimension::D2 },
+        count: None,
+    };
+    let mut entries = vec![
+        store(0, wgpu::TextureFormat::Rgba8Unorm),
+        store(1, wgpu::TextureFormat::Rgba8Unorm),
+        store(2, wgpu::TextureFormat::R32Float),
+        store(40, wgpu::TextureFormat::Rgba8Unorm),
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        },
+    ];
+    for k in 0..prog.sources.len() * 2 {
+        entries.push(tex(4 + k as u32, wgpu::TextureSampleType::Float { filterable: true }));
+    }
+    for k in 0..prog.softs.len() {
+        entries.push(tex(4 + prog.sources.len() as u32 * 2 + k as u32, wgpu::TextureSampleType::Float { filterable: false }));
+    }
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("material graph"), entries: &entries });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("material graph"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+    // A shader that doesn't compile shouldn't take the app down: fall back instead.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("material graph"), source: wgpu::ShaderSource::Wgsl(prog.code.as_str().into()) });
+    let make = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("material graph"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
+    let main = make("main");
+    let stages: Vec<wgpu::ComputePipeline> = prog.softs.iter().map(|n| make(&format!("stage{n}"))).collect();
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        log::error!("material graph shader: {e}");
+        #[cfg(test)]
+        eprintln!("material graph shader: {e}");
+        return None;
+    }
+    Some(Compiled { main, stages, layout })
+}
+
 /// Compiled graphs, by their shader, so dragging a slider back and forth doesn't recompile.
 #[derive(Default)]
 pub struct GraphGpu {
     pipelines: HashMap<String, Compiled>,
     soften: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     mip: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    ahead: Option<Ahead>,
+}
+
+/// Graphs being compiled on a worker ahead of being drawn (see [`GraphGpu::compile_ahead`]).
+struct Ahead {
+    done: std::sync::mpsc::Receiver<(String, Option<Compiled>)>,
+    /// Shaders the worker has still to hand over.
+    queued: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Handed over, not yet drawn.
+    ready: HashMap<String, Option<Compiled>>,
 }
 
 impl GraphGpu {
+    /// Compile these graphs' shaders on a worker, in order and a few ahead, so drawing them one
+    /// after another (the shelf's balls) doesn't spend 4 or 5 ms a graph compiling on the
+    /// caller's thread. Replaces any list still being worked through.
+    pub fn compile_ahead(&mut self, device: &wgpu::Device, graphs: Vec<Graph>) {
+        let (send, done) = std::sync::mpsc::sync_channel(3);
+        let queued = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let (device, list) = (device.clone(), queued.clone());
+        let known: std::collections::HashSet<String> = self.pipelines.keys().cloned().collect();
+        let spawned = std::thread::Builder::new().name("graph shaders".into()).spawn(move || {
+            let progs: Vec<Program> = graphs.iter().filter_map(wgsl).filter(|p| !known.contains(&p.code)).collect();
+            list.lock().expect("not poisoned").extend(progs.iter().map(|p| p.code.clone()));
+            for prog in progs {
+                let built = build(&device, &prog);
+                // Gone: the list was replaced or the app is closing.
+                if send.send((prog.code.clone(), built)).is_err() {
+                    return;
+                }
+                list.lock().expect("not poisoned").remove(&prog.code);
+            }
+        });
+        self.ahead = spawned.is_ok().then_some(Ahead { done, queued, ready: HashMap::new() });
+    }
+
+    /// The pipelines for this shader if the worker has them or is about to: waits for it rather
+    /// than compiling the same shader twice.
+    fn take_ahead(&mut self, code: &str) -> Option<Option<Compiled>> {
+        let ahead = self.ahead.as_mut()?;
+        while let Ok((c, built)) = ahead.done.try_recv() {
+            ahead.ready.insert(c, built);
+        }
+        if !ahead.ready.contains_key(code) && ahead.queued.lock().expect("not poisoned").contains(code) {
+            while let Ok((c, built)) = ahead.done.recv() {
+                let found = c == code;
+                ahead.ready.insert(c, built);
+                if found {
+                    break;
+                }
+            }
+        }
+        ahead.ready.remove(code)
+    }
+
     fn compile(&mut self, device: &wgpu::Device, prog: &Program) -> bool {
         if self.pipelines.contains_key(&prog.code) {
             return true;
         }
-        let tex = |binding: u32, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-            count: None,
+        let built = match self.take_ahead(&prog.code) {
+            Some(built) => built,
+            None => build(device, prog),
         };
-        let store = |binding: u32, format| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: wgpu::TextureViewDimension::D2 },
-            count: None,
-        };
-        let mut entries = vec![
-            store(0, wgpu::TextureFormat::Rgba8Unorm),
-            store(1, wgpu::TextureFormat::Rgba8Unorm),
-            store(2, wgpu::TextureFormat::R32Float),
-            store(40, wgpu::TextureFormat::Rgba8Unorm),
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            },
-        ];
-        for k in 0..prog.sources.len() * 2 {
-            entries.push(tex(4 + k as u32, wgpu::TextureSampleType::Float { filterable: true }));
-        }
-        for k in 0..prog.softs.len() {
-            entries.push(tex(4 + prog.sources.len() as u32 * 2 + k as u32, wgpu::TextureSampleType::Float { filterable: false }));
-        }
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("material graph"), entries: &entries });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("material graph"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
-        // A shader that doesn't compile shouldn't take the app down: fall back instead.
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("material graph"), source: wgpu::ShaderSource::Wgsl(prog.code.as_str().into()) });
-        let make = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("material graph"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let main = make("main");
-        let stages: Vec<wgpu::ComputePipeline> = prog.softs.iter().map(|n| make(&format!("stage{n}"))).collect();
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            log::error!("material graph shader: {e}");
-            #[cfg(test)]
-            eprintln!("material graph shader: {e}");
-            return false;
-        }
+        let Some(compiled) = built else { return false };
         if self.pipelines.len() > 32 {
             self.pipelines.clear();
         }
-        self.pipelines.insert(prog.code.clone(), Compiled { main, stages, layout });
+        self.pipelines.insert(prog.code.clone(), compiled);
         true
     }
 
