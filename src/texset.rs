@@ -1186,6 +1186,17 @@ pub struct SetTextures {
 }
 
 impl SetTextures {
+    /// These maps at `size` in place of the set's (a bake for export, one level each), with
+    /// `extras` when the set has any.
+    pub fn baked(&self, size: u32, outputs: [wgpu::Texture; 3], extras: Option<[wgpu::Texture; 3]>) -> SetTextures {
+        let has_extras = extras.is_some();
+        SetTextures { size, outputs, extras: extras.unwrap_or_else(|| self.extras.clone()), has_extras, glass: self.glass }
+    }
+
+    pub fn has_extras(&self) -> bool {
+        self.has_extras
+    }
+
     /// As [`TextureSet::read_extras`].
     pub fn read_extras(&self, device: &wgpu::Device, queue: &wgpu::Queue, level: u32) -> [Vec<u8>; 3] {
         self.extras.clone().map(|t| {
@@ -1222,6 +1233,12 @@ impl TextureSet {
     /// The alpha, effects and anisotropy maps' texels at mip `level`, RGBA8: read back, or
     /// filled with "solid, none, none" when nothing paints them.
     /// Handles to the set's maps, to read back on a worker.
+    /// Whether a live material shows anywhere: then the set exports sharper at more texels
+    /// than it has (see [`crate::renderer::ViewportRenderer::bake_live`]).
+    pub fn is_live(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| !l.sources.is_empty())
+    }
+
     pub fn maps(&self) -> SetTextures {
         let o = &self.outputs;
         SetTextures { size: self.size, outputs: [&o.color, &o.mat, &o.normal].map(Clone::clone), extras: [&o.extra, &o.effects, &o.aniso].map(Clone::clone), has_extras: o.extras, glass: self.glass }

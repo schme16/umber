@@ -58,6 +58,9 @@ enum Step {
     Zoom(f32),
     /// The brush moved over the view in a figure of eight without painting, as hovering does.
     Hover { name: &'static str, span: f32 },
+    /// The set being painted baked for export at this many times its size, live materials
+    /// drawn in (with UMBER_BENCH_SHOT, its maps and the set's own as pictures).
+    BakeLive(u32),
 }
 
 impl Step {
@@ -77,6 +80,7 @@ impl Step {
             Step::Zoom(_) => "zoom",
             Step::BrushMaterial(_) => "brush_material",
             Step::Hover { name, .. } => name,
+            Step::BakeLive(_) => "bake_live",
         }
     }
 }
@@ -114,6 +118,8 @@ impl Bench {
         use Step::*;
         // UMBER_BENCH_LIVE=1: only a live material, close up: the view, hovering and painting.
         // Run again with UMBER_LIVE_OFF=1 for the same without it.
+        // UMBER_BENCH_STROKE=n: the stroke's material, the nth starter (6 gold, as without it).
+        let stroke = std::env::var("UMBER_BENCH_STROKE").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
         let live: Vec<Step> = vec![
             Previews,
             Starters,
@@ -130,10 +136,11 @@ impl Bench {
             Hover { name: "hover_live_close", span: 0.3 },
             // A stroke of another live material on a layer of its own, over the first.
             Run { name: "new_paint_layer", cmd: Cmd::NewPaintLayer },
-            BrushMaterial(6),
+            BrushMaterial(stroke),
             Paint { name: "paint_live_close", size: 64.0, under: false, span: 0.22 },
             GpuView("gpu_view_live_painted"),
             Hover { name: "hover_live_close_after_paint", span: 0.3 },
+            BakeLive(2),
         ];
         let steps = [
             Previews,
@@ -348,6 +355,31 @@ impl Bench {
                 if self.frames >= 5 {
                     self.next(app);
                 }
+            }
+            Step::BakeLive(times) => {
+                let times = *times;
+                let i = app.active_set;
+                let size = app.sets[i].size * times;
+                let ms = gpu_ms(app, 3, |app| {
+                    let _ = app.renderer.bake_live(&app.rs.device, &app.rs.queue, i, &app.sets[i], size);
+                });
+                self.report.insert("bake_live".into(), json!({ "ms": ms, "size": size, "live": app.sets[i].is_live() }));
+                if let Some(dir) = std::env::var_os("UMBER_BENCH_SHOT") {
+                    let dir = PathBuf::from(dir);
+                    let save = |maps: &texset::SetTextures, tag: &str| {
+                        for (k, name) in [(0, "colour"), (2, "normal")] {
+                            let (n, px) = texset::read_level(&app.rs.device, &app.rs.queue, &maps.outputs[k], 0, 4);
+                            if let Some(img) = image::RgbaImage::from_raw(n, n, px) {
+                                let _ = img.save(dir.join(format!("bake_{tag}_{name}.png")));
+                            }
+                        }
+                    };
+                    if let Some(baked) = app.renderer.bake_live(&app.rs.device, &app.rs.queue, i, &app.sets[i], size) {
+                        save(&baked, "live");
+                    }
+                    save(&app.sets[i].maps(), "texels");
+                }
+                self.next(app);
             }
             Step::Zoom(steps) => {
                 let steps = *steps;

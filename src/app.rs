@@ -2237,9 +2237,32 @@ impl UmberApp {
 
     /// The size a material's maps are exported at: its own, or the one for everything, and
     /// never more than it's painted at.
+    /// The size `material`'s maps export at: no more than it was painted at, unless a live
+    /// material shows on it, which bakes sharp at any size.
     fn size_for(&self, material: &str) -> u32 {
-        let painted = self.sets.iter().find(|s| s.name == material).map_or_else(texset::size, |s| s.size);
-        self.export_sizes.get(material).copied().unwrap_or(self.export_size).min(painted)
+        let set = self.sets.iter().find(|s| s.name == material);
+        let most = match set {
+            Some(s) if s.is_live() => u32::MAX,
+            Some(s) => s.size,
+            None => texset::size(),
+        };
+        self.export_sizes.get(material).copied().unwrap_or(self.export_size).min(most)
+    }
+
+    /// Each set's maps at the size it exports at, baked when that is more than it has.
+    fn export_sources(&self) -> Vec<(texset::SetTextures, u32)> {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        self.sets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let size = self.size_for(&s.name);
+                match (size > s.size).then(|| self.renderer.bake_live(device, queue, i, s, size)).flatten() {
+                    Some(baked) => (baked, size),
+                    None => (s.maps(), size.min(s.size)),
+                }
+            })
+            .collect()
     }
 
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
@@ -2274,7 +2297,7 @@ impl UmberApp {
         }
         // Read back on the worker, as Export to Godot does: at 4K the three maps of one material
         // took 160 ms to come back, at 8K 675 ms, all of it with the window standing still.
-        let sources: Vec<(texset::SetTextures, u32)> = self.sets.iter().map(|s| (s.maps(), self.size_for(&s.name))).collect();
+        let sources = self.export_sources();
         // The model too, as a .glb with the maps inside, for engines that take glTF.
         let model = match (self.maps_with_model, &self.mesh) {
             (true, Some(mesh)) => Some(mesh.clone()),
@@ -2522,7 +2545,7 @@ impl UmberApp {
         }
         // Read back on the worker too: the GPU's copies queue behind what's already sent, so they
         // get the maps as composited now.
-        let sources: Vec<(texset::SetTextures, u32)> = self.sets.iter().map(|s| (s.maps(), self.size_for(&s.name))).collect();
+        let sources = self.export_sources();
         let (device, queue) = (device.clone(), queue.clone());
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
@@ -2618,7 +2641,7 @@ impl UmberApp {
 
                     widgets::caps_label(ui, "Texture size");
                     ui.add_space(6.0);
-                    let labels: Vec<(u32, String)> = export::sizes_up_to(self.sets.iter().map(|s| s.size).max().unwrap_or_else(texset::size)).into_iter().map(|s| (s, s.to_string())).collect();
+                    let labels: Vec<(u32, String)> = export::sizes_up_to(self.sets.iter().map(|s| if s.is_live() { export::SIZES[0] } else { s.size }).max().unwrap_or_else(texset::size)).into_iter().map(|s| (s, s.to_string())).collect();
                     let sizes: Vec<(u32, &str)> = labels.iter().map(|(s, l)| (*s, l.as_str())).collect();
                     if !sizes.iter().any(|(s, _)| *s == self.export_size) {
                         self.export_size = sizes.first().map_or(1024, |(s, _)| *s);
@@ -2626,6 +2649,10 @@ impl UmberApp {
                     widgets::segmented_fill(ui, &mut self.export_size, &sizes, 34.0);
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Pixels along each side of every map. Smaller suits phones and distant props.").color(pal().text_3));
+                    // Past what was painted, only live materials have more to give.
+                    if self.sets.iter().any(|s| s.is_live() && self.size_for(&s.name) > s.size) {
+                        ui.label(egui::RichText::new("Larger than you painted at: materials laid live are drawn again at this size, so they stay sharp; the rest is blended up.").color(pal().text_3));
+                    }
                     // With several materials, any of them can have a size of its own.
                     if self.sets.len() > 1 {
                         ui.add_space(4.0);

@@ -26,6 +26,7 @@ const CODE: u64 = {
     let h = fnv(h, include_bytes!("renderer.rs"));
     let h = fnv(h, include_bytes!("ibl.rs"));
     let h = fnv(h, include_bytes!("shaders/viewport.wgsl"));
+    let h = fnv(h, include_bytes!("shaders/live_view.wgsl"));
     fnv(h, include_bytes!("shaders/prefilter.wgsl"))
 };
 

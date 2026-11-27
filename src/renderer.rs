@@ -265,7 +265,7 @@ impl ViewportRenderer {
         let device = &rs.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/viewport.wgsl"), include_str!("shaders/live_view.wgsl")).into()),
         });
 
         // The frame's camera and lights, and the environment image with its sampler.
@@ -772,6 +772,95 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(live_tex(3, true)) },
             ],
         })
+    }
+
+    /// Texture set `index`'s maps at `size`, more texels than it has, with its live materials
+    /// drawn into them as sharp as the view draws them with a texel of the set this many pixels
+    /// across (see live_bake.wgsl). `None` without a model. The commands are sent; reading the
+    /// maps back waits for them.
+    pub fn bake_live(&self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize, set: &TextureSet, size: u32) -> Option<crate::texset::SetTextures> {
+        let mesh = self.mesh.as_ref()?;
+        let glass = mesh.glass.get(index)?;
+        let maps = set.maps();
+        let extras = maps.has_extras();
+        let bg = self.material_bg(device, set, glass, None, None);
+        let make = |label, format, view_formats: &'static [wgpu::TextureFormat]| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats,
+            })
+        };
+        use wgpu::TextureFormat as F;
+        let outputs = [make("baked colour", F::Rgba8Unorm, &[F::Rgba8UnormSrgb]), make("baked material", F::Rgba16Float, &[]), make("baked normal", F::Rgba8Unorm, &[])];
+        let extra = extras.then(|| [make("baked alpha", F::Rgba8Unorm, &[]), make("baked effects", F::Rgba8Unorm, &[]), make("baked anisotropy", F::Rgba8Unorm, &[])]);
+        let srgb = wgpu::TextureViewDescriptor { format: Some(F::Rgba8UnormSrgb), ..Default::default() };
+        let mut views = vec![outputs[0].create_view(&srgb), outputs[1].create_view(&Default::default()), outputs[2].create_view(&Default::default())];
+        let mut formats = vec![F::Rgba8UnormSrgb, F::Rgba16Float, F::Rgba8Unorm];
+        if let Some(e) = &extra {
+            views.extend(e.iter().map(|t| t.create_view(&Default::default())));
+            formats.extend([F::Rgba8Unorm; 3]);
+        }
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("live bake"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/live_bake.wgsl"), include_str!("shaders/live_view.wgsl")).into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("live bake"), bind_group_layouts: &[None, Some(&self.material_layout)], ..Default::default() });
+        let pipeline = |label: &str, vs: &str, fs: &str, formats: &[F], buffers: &[Option<wgpu::VertexBufferLayout>]| {
+            let targets: Vec<Option<wgpu::ColorTargetState>> = formats.iter().map(|&format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })).collect();
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &targets }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let up = pipeline("live bake: up", "vs_full", if extras { "fs_up6" } else { "fs_up3" }, &formats, &[]);
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+        };
+        let flat = pipeline("live bake: detail", "vs_flat", "fs_live", &formats[..3], &[Some(vertex)]);
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("live bake") });
+        fn attach(views: &[wgpu::TextureView], load: wgpu::LoadOp<wgpu::Color>) -> Vec<Option<wgpu::RenderPassColorAttachment<'_>>> {
+            views.iter().map(|view| Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })).collect()
+        }
+        {
+            let targets = attach(&views, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("live bake: up"), color_attachments: &targets, ..Default::default() });
+            pass.set_pipeline(&up);
+            pass.set_bind_group(1, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            views.truncate(3);
+            let targets = attach(&views, wgpu::LoadOp::Load);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("live bake: detail"), color_attachments: &targets, ..Default::default() });
+            pass.set_pipeline(&flat);
+            pass.set_bind_group(1, &bg, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+            for (range, s) in &mesh.submeshes {
+                if *s == index {
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
+        }
+        queue.submit([enc.finish()]);
+        Some(maps.baked(size, outputs, extra))
     }
 
     /// Bind `overlay` (a mask to show over texture set `set`, and whether it's inverted) and
