@@ -7384,6 +7384,19 @@ impl UmberApp {
         }
     }
 
+    /// A source's maps for its ball on the shelf, which is drawn from them at 256: a library
+    /// material's graph at 512, not the 2048 it's painted with, since drawing and reading back
+    /// 2048 held each frame a ball was drawn in up for 20 to 60 ms.
+    fn ball_pixels(&self, source: &Source) -> Option<brush_texture::Pixels> {
+        match source {
+            Source::Graph(g) => {
+                let size = std::env::var("UMBER_BALL_GRAPH_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(BALL_GRAPH_SIZE);
+                Some(self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, g, size).unwrap_or_else(|| g.render(size.min(512))))
+            }
+            _ => self.ready_pixels(source),
+        }
+    }
+
     /// Paint with `source`, picked from the popover or the shelf: a different one starts
     /// unturned at its own scale, so a turn and scale set for the last (denim at -65°, a
     /// quarter size) don't carry over and lay watermelon's stripes slanted and tiny.
@@ -7610,7 +7623,7 @@ impl UmberApp {
             if !only.is_empty() && !only.split(',').any(|o| o.trim() == m.folder.to_lowercase()) {
                 continue;
             }
-            let px = self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, &m.graph, 2048).unwrap_or_else(|| m.graph.render(512));
+            let Some(px) = self.ball_pixels(&Source::Graph(m.graph.clone())) else { continue };
             let img = self.renderer.render_preview(&self.rs, &px, &light, 256);
             let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| {
                 let a = c.a() as u32;
@@ -7695,7 +7708,7 @@ impl UmberApp {
             self.previews.push((source.clone(), t.clone()));
             return Some(t);
         }
-        let px = self.ready_pixels(source)?;
+        let px = self.ball_pixels(source)?;
         self.previews_this_frame += 1;
         let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
         if let Some(key) = &key
@@ -7759,7 +7772,7 @@ impl UmberApp {
                     }
                     materials::pixels_ready(*m)
                 }
-                _ => self.texture_pixels(&source).ok(),
+                _ => self.ball_pixels(&source),
             };
             let Some(px) = px else {
                 // Its maps are still being drawn.
@@ -15581,6 +15594,10 @@ mod tests {
 }
 
 /// The library's materials as sources to paint with, made once, in the catalogue's order.
+/// How big a library material's graph is drawn for its ball on the shelf (see
+/// [`UmberApp::ball_pixels`]).
+const BALL_GRAPH_SIZE: u32 = 512;
+
 fn library_sources() -> &'static [Source] {
     static ALL: std::sync::OnceLock<Vec<Source>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| crate::catalogue::all().iter().map(|m| Source::Graph(m.graph.clone())).collect())
