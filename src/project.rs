@@ -914,8 +914,15 @@ pub struct Uploading {
     loaded: Loaded,
     /// Paint layers made so far, by (set, layer).
     made: std::collections::HashMap<(usize, usize), PaintPixels>,
-    /// The next (set, layer, map) to write.
+    /// Masks made so far, by (set, layer), once every paint layer's maps are in.
+    masks: std::collections::HashMap<(usize, usize), Mask>,
+    /// The next (set, layer, map) to write, and the row of it to go on from.
     next: (usize, usize, usize),
+    row: u32,
+    /// How much of a map to write at once.
+    band_bytes: u32,
+    /// The next (set, layer) whose mask to write.
+    next_mask: (usize, usize),
     writes: (usize, usize),
 }
 
@@ -925,7 +932,7 @@ impl Uploading {
         let started = std::time::Instant::now();
         loop {
             let (s, l, i) = self.next;
-            let Some(set) = self.loaded.sets.get_mut(s) else { return true };
+            let Some(set) = self.loaded.sets.get_mut(s) else { break };
             let Some(layer) = set.layers.get_mut(l) else {
                 self.next = (s + 1, 0, 0);
                 continue;
@@ -947,10 +954,22 @@ impl Uploading {
                 self.next = (s, l + 1, 0);
                 continue;
             }
-            // Taken, so its memory goes as soon as it's written.
-            let bytes = std::mem::take(&mut maps[i]);
-            if !bytes.is_empty() {
-                pixels.write_map(queue, i, &bytes);
+            // A band of rows at a time, about 16 MB: a 4K map in one write is 64 to 128 MB,
+            // which holds a frame up for 10 to 20 ms.
+            if !maps[i].is_empty() {
+                let bpp = pixels.map_bpp(i).unwrap_or(4);
+                let band = (self.band_bytes / (size * bpp)).max(1);
+                let rows = self.row..(self.row + band).min(size);
+                pixels.write_map_rows(queue, i, &maps[i], rows.clone());
+                if rows.end < size {
+                    self.row = rows.end;
+                    if started.elapsed() >= budget {
+                        return false;
+                    }
+                    continue;
+                }
+                // Let go of, so its memory goes as soon as it's written.
+                maps[i] = Vec::new();
                 // Transmission came with the layer: the view draws what's behind it.
                 if i == 6
                     && let Some(x) = pixels.extras()
@@ -958,12 +977,42 @@ impl Uploading {
                     x.trans_used.set(true);
                 }
             }
+            self.row = 0;
             self.writes.0 += 1;
             self.next = (s, l, i + 1);
             if started.elapsed() >= budget {
                 return false;
             }
         }
+        // Then the masks: a 4K one is about 10 ms to write.
+        loop {
+            let (s, l) = self.next_mask;
+            let Some(set) = self.loaded.sets.get_mut(s) else { return true };
+            let Some(layer) = set.layers.get_mut(l) else {
+                self.next_mask = (s + 1, 0);
+                continue;
+            };
+            self.next_mask = (s, l + 1);
+            let Some(rgba) = layer.mask.take() else { continue };
+            self.masks.insert((s, l), Mask::upload(device, queue, set.size, &rgba));
+            self.writes.0 += 1;
+            if started.elapsed() >= budget {
+                return false;
+            }
+        }
+    }
+
+    /// The textures its fills and live materials are drawn from, each once.
+    pub fn sources(&self) -> Vec<crate::brush_texture::Source> {
+        let mut out = Vec::new();
+        for info in self.loaded.sets.iter().flat_map(|s| &s.layers).map(|l| &l.info) {
+            for source in info.placed.iter().map(|p| &p.source).chain(info.live.iter().map(|s| &s.source)) {
+                if !out.contains(source) {
+                    out.push(source.clone());
+                }
+            }
+        }
+        out
     }
 
     /// How far along, 0 to 1.
@@ -974,16 +1023,18 @@ impl Uploading {
     /// Build the texture sets from the layers now on the GPU.
     pub fn into_sets(mut self, device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor) -> (Mesh, Settings, Vec<TextureSet>, Vec<(usize, usize, PlacedInfo)>) {
         while !self.step(device, queue, std::time::Duration::MAX) {}
-        let made = std::mem::take(&mut self.made);
-        self.loaded.build(device, queue, compositor, made)
+        let (made, masks) = (std::mem::take(&mut self.made), std::mem::take(&mut self.masks));
+        self.loaded.build(device, queue, compositor, made, masks)
     }
 }
 
 impl Loaded {
     /// Start putting it on the GPU a map at a time, with [`Uploading::step`].
     pub fn start_upload(self) -> Uploading {
-        let writes = self.sets.iter().flat_map(|s| &s.layers).filter_map(|l| l.pixels.as_ref()).map(|m| 3 + if m[3..].iter().any(|x| !x.is_empty()) { 4 } else { 0 }).sum();
-        Uploading { loaded: self, made: Default::default(), next: (0, 0, 0), writes: (0, writes) }
+        let layers = || self.sets.iter().flat_map(|s| &s.layers);
+        let maps: usize = layers().filter_map(|l| l.pixels.as_ref()).map(|m| 3 + if m[3..].iter().any(|x| !x.is_empty()) { 4 } else { 0 }).sum();
+        let writes = maps + layers().filter(|l| l.mask.is_some()).count();
+        Uploading { loaded: self, made: Default::default(), masks: Default::default(), next: (0, 0, 0), row: 0, band_bytes: 16 << 20, next_mask: (0, 0), writes: (0, writes) }
     }
 
     /// Upload every layer and build the texture sets, one per material, all at once.
@@ -1001,6 +1052,7 @@ impl Loaded {
         queue: &wgpu::Queue,
         compositor: &Compositor,
         mut made: std::collections::HashMap<(usize, usize), PaintPixels>,
+        mut masks: std::collections::HashMap<(usize, usize), Mask>,
     ) -> (Mesh, Settings, Vec<TextureSet>, Vec<(usize, usize, PlacedInfo)>) {
         let mut placed = Vec::new();
         let sets = self
@@ -1013,7 +1065,7 @@ impl Loaded {
                         placed.push((si, li, p.clone()));
                     }
                 }
-                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, l, made.remove(&(si, li)), set.size)).collect();
+                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
                 made.glass = set.glass;
                 made
@@ -1023,7 +1075,7 @@ impl Loaded {
     }
 }
 
-fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, made: Option<PaintPixels>, size: u32) -> Layer {
+fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32) -> Layer {
     let info = l.info;
     let mut layer = match (info.fill, made) {
         _ if info.folder => Layer::folder(info.name),
@@ -1045,7 +1097,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.opacity = info.opacity.clamp(0.0, 1.0);
     layer.visible = info.visible;
     layer.swatch = info.swatch.map(|[r, g, b]| Color32::from_rgb(r, g, b));
-    layer.mask = l.mask.map(|rgba| std::rc::Rc::new(Mask::upload(device, queue, size, &rgba)));
+    layer.mask = mask.or_else(|| l.mask.map(|rgba| Mask::upload(device, queue, size, &rgba))).map(std::rc::Rc::new);
     layer.mask_invert = info.mask_invert;
     layer.follows = info.follows;
     layer.adjust = info.adjust;
@@ -1238,7 +1290,10 @@ mod tests {
         snapshot.write(&path, &done).unwrap();
         assert_eq!(done.load(Ordering::Relaxed), steps);
 
-        let (mesh2, settings2, sets2, _) = read(&path, &AtomicU32::new(0)).unwrap().into_sets(&device, &queue, &compositor);
+        // Written in bands of a few rows, as a big map is.
+        let mut up = read(&path, &AtomicU32::new(0)).unwrap().start_upload();
+        up.band_bytes = n * 8 * 3;
+        let (mesh2, settings2, sets2, _) = up.into_sets(&device, &queue, &compositor);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mesh2.indices, mesh.indices);
         assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&mesh2.vertices), bytemuck::cast_slice::<Vertex, u8>(&mesh.vertices));
@@ -1267,6 +1322,8 @@ mod tests {
         assert!(mat_back == material, "material changed");
         assert_eq!(f16_to_f32(mat_back[8 * 500], mat_back[8 * 500 + 1]), half::f16::from_f32(500.0 / 999.0).to_f32());
         assert!(read_level(&device, &queue, &px.cov, 0, 4).1 == coverage, "coverage changed");
+        let red: Vec<u8> = mask.chunks_exact(4).map(|p| p[0]).collect();
+        assert!(read_level(&device, &queue, &l.mask.as_ref().unwrap().texture, 0, 1).1 == red, "mask changed");
         let live = px.live().expect("live materials came back");
         assert!(read_level(&device, &queue, &live.texture, 0, 1).1 == ids, "which material shows where changed");
         let table = live.table.borrow();

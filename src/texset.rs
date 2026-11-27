@@ -442,10 +442,29 @@ impl PaintPixels {
     }
 
     /// Write map `i` (in [`Self::textures`] order) from its bytes.
+    #[cfg(test)]
     pub fn write_map(&self, queue: &wgpu::Queue, i: usize, bytes: &[u8]) {
         if let Some((tex, bpp)) = self.textures().get(i) {
             write_full(queue, tex, bytes, *bpp);
         }
+    }
+
+    /// Rows `rows` of map `i` (see [`Self::textures`]), from `bytes`, all of the map's rows.
+    pub fn write_map_rows(&self, queue: &wgpu::Queue, i: usize, bytes: &[u8], rows: std::ops::Range<u32>) {
+        let Some((tex, bpp)) = self.textures().get(i).copied() else { return };
+        let width = tex.width();
+        let row = (width * bpp) as usize;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: rows.start, z: 0 }, aspect: wgpu::TextureAspect::All },
+            &bytes[rows.start as usize * row..rows.end as usize * row],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * bpp), rows_per_image: Some(rows.len() as u32) },
+            wgpu::Extent3d { width, height: rows.len() as u32, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Bytes per texel of map `i`.
+    pub fn map_bpp(&self, i: usize) -> Option<u32> {
+        self.textures().get(i).map(|t| t.1)
     }
 
     /// The textures with their bytes per texel, in a fixed order: colour, material and

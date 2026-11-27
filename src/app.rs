@@ -614,6 +614,9 @@ struct Opening {
     started: std::time::Instant,
     /// A project read and going onto the GPU, a few maps a frame.
     uploading: Option<project::Uploading>,
+    /// The textures its fills and live materials are drawn from, drawn one a frame once its
+    /// maps are in, so the frame it goes in doesn't draw them all (3 to 5 ms each).
+    drawn: Vec<(Source, Option<brush_texture::GpuTexture>)>,
 }
 
 impl Opening {
@@ -1042,6 +1045,9 @@ pub struct UmberApp {
     /// What's wrong with the UVs a model came with, when they have some but paint can't land
     /// right on them: the unwrap card says so and offers a fresh layout.
     uv_trouble: Option<String>,
+    /// [`Self::uv_trouble`] being worked out on a worker, for the model it was asked of (it
+    /// takes tens of milliseconds on a big one, too long for the frame a model opens in).
+    uv_trouble_job: Option<(std::sync::Weak<Mesh>, mpsc::Receiver<Option<String>>)>,
     /// The UV panel's last choices, kept for the next unwrap.
     unwrap_method: UnwrapMethod,
     planar_axis: UnwrapAxis,
@@ -1471,6 +1477,7 @@ impl UmberApp {
             uv_health: None,
             no_uv_offer_dismissed: false,
             uv_trouble: None,
+            uv_trouble_job: None,
             unwrap_method: UnwrapMethod::Auto,
             planar_axis: UnwrapAxis::View,
             round_axis: UnwrapAxis::Y,
@@ -1834,9 +1841,13 @@ impl UmberApp {
         if let Some(job) = self.unwrap_job.take() {
             job.progress.cancel();
         }
-        self.sets = sets;
+        // The old work is let go of a piece a frame: at once, its undo steps alone hold the
+        // frame a project opens in up for about 30 ms.
+        let old = std::mem::replace(&mut self.sets, sets);
+        self.trash.extend(old.into_iter().map(|s| Box::new(s) as Box<dyn std::any::Any>));
         self.active_set = 0;
-        self.history.clear();
+        let steps = self.history.clear_keeping();
+        self.trash.extend(steps.into_iter().map(|c| Box::new(c) as Box<dyn std::any::Any>));
         self.saved_state = self.history.state();
         self.last_change = (self.saved_state, self.now);
         self.document += 1;
@@ -1854,12 +1865,40 @@ impl UmberApp {
             self.view_mode = ViewMode::UvCheck;
         }
         self.no_uv_offer_dismissed = false;
-        self.uv_trouble = uv_trouble(&mesh);
         self.high_poly = None;
         self.high_loading = None;
         self.stroke_end = None;
         self.mesh = Some(Arc::new(mesh));
+        self.check_uv_trouble();
         self.mesh_to_gpu(false, false);
+    }
+
+    /// Work out [`Self::uv_trouble`] for the model as it is now, on a worker; until it's in,
+    /// there's none.
+    fn check_uv_trouble(&mut self) {
+        self.uv_trouble = None;
+        self.uv_trouble_job = None;
+        let Some(mesh) = self.mesh.clone() else { return };
+        let (tx, rx) = mpsc::channel();
+        let weak = Arc::downgrade(&mesh);
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new().name("uv check".into()).spawn(move || {
+            let _ = tx.send(uv_trouble(&mesh));
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.uv_trouble_job = Some((weak, rx));
+        }
+    }
+
+    fn poll_uv_trouble(&mut self) {
+        let Some((asked, rx)) = &self.uv_trouble_job else { return };
+        let Ok(trouble) = rx.try_recv() else { return };
+        // Only for the model it was asked of: one changed since works it out again.
+        if self.mesh.as_ref().is_some_and(|m| std::sync::Weak::ptr_eq(asked, &Arc::downgrade(m))) {
+            self.uv_trouble = trouble;
+        }
+        self.uv_trouble_job = None;
     }
 
     /// Upload the current mesh and work out each set's UV islands again.
@@ -2167,6 +2206,7 @@ impl UmberApp {
         self.history.record_stack_changes(&mut self.sets);
         let Some(old) = self.mesh.replace(Arc::new(done.mesh)).map(Arc::unwrap_or_clone) else { return };
         self.uv_trouble = None;
+        self.uv_trouble_job = None;
         let mesh = self.mesh.as_ref().expect("just set");
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         // Paint only moves when it had somewhere to be: without UVs every texel sat at 0,0.
@@ -2866,7 +2906,7 @@ impl UmberApp {
             self.toast = Some((format!("Couldn't start opening {}: {e}", project::display_name(path)), self.now));
             return;
         }
-        self.opening = Some(Opening { path: path.to_owned(), recovered, progress, result: rx, started: std::time::Instant::now(), uploading: None });
+        self.opening = Some(Opening { path: path.to_owned(), recovered, progress, result: rx, started: std::time::Instant::now(), uploading: None, drawn: Vec::new() });
     }
 
     /// Put in a model or project once its worker has read it.
@@ -2878,9 +2918,19 @@ impl UmberApp {
                 self.ctx.request_repaint();
                 return;
             }
+            // A model's own texture waits for the model to be in.
+            let next = up.sources().into_iter().find(|s| !matches!(s, Source::Model(_)) && !job.drawn.iter().any(|(d, _)| d == s));
+            if let Some(source) = next {
+                let t = self.texture_gpu(&source).ok();
+                if let Some(job) = &mut self.opening {
+                    job.drawn.push((source, t));
+                }
+                self.ctx.request_repaint();
+                return;
+            }
             let Some(mut job) = self.opening.take() else { return };
             let Some(up) = job.uploading.take() else { return };
-            self.install_project(&job, up);
+            self.install_project(&mut job, up);
             return;
         }
         let read = match job.result.try_recv() {
@@ -2930,32 +2980,33 @@ impl UmberApp {
         self.toast = note.map(|n| (n, self.now));
     }
 
-    fn install_project(&mut self, job: &Opening, loaded: project::Uploading) {
+    fn install_project(&mut self, job: &mut Opening, loaded: project::Uploading) {
         let (path, recovered) = (job.path.as_path(), job.recovered);
         let read = job.started.elapsed();
         let started = std::time::Instant::now();
         let (mesh, settings, sets, placed) = loaded.into_sets(&self.rs.device, &self.rs.queue, &self.compositor);
         self.install(mesh, sets);
-        // Fills that can be changed again get their textures back.
+        // Fills that can be changed again get their textures back, and so do the materials
+        // strokes laid, which the view draws live, each drawn once (most already are).
+        let mut drawn = std::mem::take(&mut job.drawn);
+        let mut draw = |app: &Self, source: &Source| {
+            if let Some((_, t)) = drawn.iter().find(|(s, _)| s == source) {
+                return t.clone();
+            }
+            let t = app.texture_gpu(source).ok();
+            drawn.push((source.clone(), t.clone()));
+            t
+        };
         for (si, li, info) in placed {
-            let Ok(gpu) = self.texture_gpu(&info.source) else { continue };
+            let Some(gpu) = draw(self, &info.source) else { continue };
             if let Some(layer) = self.sets.get_mut(si).and_then(|s| s.layers.get_mut(li)) {
                 layer.placed = Some(info.placement(gpu));
             }
         }
-        // And so do the materials strokes laid, which the view draws live, each drawn once.
-        let mut drawn: Vec<(Source, Option<brush_texture::GpuTexture>)> = Vec::new();
         for si in 0..self.sets.len() {
             let tables: Vec<_> = self.sets[si].layers.iter().filter_map(|l| l.pixels.clone()).filter(|p| p.live().is_some()).collect();
             for px in &tables {
-                px.live().unwrap_or_else(|| unreachable!()).redraw(|source| {
-                    if let Some((_, t)) = drawn.iter().find(|(s, _)| s == source) {
-                        return t.clone();
-                    }
-                    let t = self.texture_gpu(source).ok();
-                    drawn.push((source.clone(), t.clone()));
-                    t
-                });
+                px.live().unwrap_or_else(|| unreachable!()).redraw(|source| draw(self, source));
             }
             if !tables.is_empty() {
                 self.sets[si].touch();
@@ -4234,7 +4285,7 @@ impl UmberApp {
                 // Back to (or forward to) another version of the model.
                 if self.mesh.as_ref().is_some_and(|m| m.triangle_count() != tris) {
                     self.forget_triangle_picks();
-                    self.uv_trouble = self.mesh.as_deref().and_then(uv_trouble);
+                    self.check_uv_trouble();
                 }
                 self.keep_pins(keeps_vertices);
                 self.mesh_to_gpu(same_shape, by_hand)
@@ -8848,7 +8899,7 @@ impl UmberApp {
         let rebake = self.sets.iter().any(|s| s.bakes.is_some()) || self.high_poly.is_some();
         let old_sets = std::mem::replace(&mut self.sets, sets);
         let Some(old) = self.mesh.replace(Arc::new(mesh)).map(Arc::unwrap_or_clone) else { return };
-        self.uv_trouble = self.mesh.as_deref().and_then(uv_trouble);
+        self.check_uv_trouble();
         self.forget_triangle_picks();
         // The whole list of sets swaps back on undo, since the materials may not line up.
         self.history.push_as("Updated the model", Change::Mesh { mesh: Box::new(old), stacks: Vec::new(), by_hand: false, tail: old_sets });
@@ -14876,6 +14927,7 @@ impl eframe::App for UmberApp {
         self.bake_shelf(false);
         self.step_smart();
         self.take_out_trash();
+        self.poll_uv_trouble();
         self.poll_resize();
         if self.tool == Tool::Decal {
             self.sync_decal_picture();

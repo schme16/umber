@@ -115,13 +115,9 @@ pub struct History {
 }
 
 impl History {
-    /// Forget every step: a new model or project.
-    pub fn clear(&mut self) {
-        drop(self.clear_keeping());
-    }
-
-    /// The same, handing back the steps let go, for the caller to drop a few at a time:
-    /// letting go of a long history's textures and buffers at once takes a while.
+    /// Forget every step (a new model or project), handing back the steps let go, for the
+    /// caller to drop a few at a time: letting go of a long history's textures and buffers at
+    /// once takes a while.
     pub fn clear_keeping(&mut self) -> Vec<Change> {
         let steps = self.undo.drain(..).chain(self.redo.drain(..)).map(|(_, c, _)| c).collect();
         self.dropped = false;
