@@ -3263,8 +3263,8 @@ impl UmberApp {
     /// Once a save's buffers are made, copy the work into them as it is now (between strokes)
     /// and hand it to a worker to write. A save for work that's since been closed is let go.
     fn advance_saves(&mut self) {
-        // A quarter of a gigabyte of copies a frame: about 10 ms of the GPU's time.
-        let left = texset::copy_deferred(&self.rs.device, &self.rs.queue, 256 << 20);
+        // An eighth of a gigabyte of copies a frame: about 5 ms of the GPU's time.
+        let left = texset::copy_deferred(&self.rs.device, &self.rs.queue, 128 << 20);
         for recovery_slot in [false, true] {
             let slot = if recovery_slot { &mut self.autosave_job } else { &mut self.save_job };
             let Some(mut job) = slot.take() else { continue };

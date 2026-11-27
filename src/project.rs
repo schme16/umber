@@ -480,8 +480,8 @@ impl Readback {
         (Self { file, encoding, optional, bands, size, bpp, padded_row }, copy)
     }
 
-    /// Wait for the copy and return tightly packed rows, then let the buffers go.
-    fn read(&self, device: &wgpu::Device) -> Result<Vec<u8>> {
+    /// Wait for the copy and put its tightly packed rows in `out`, then let the buffers go.
+    fn read(&self, device: &wgpu::Device, out: &mut Vec<u8>) -> Result<()> {
         let (send, recv) = std::sync::mpsc::channel();
         for (buffer, _) in &self.bands {
             let send = send.clone();
@@ -494,7 +494,8 @@ impl Readback {
             recv.recv().context("GPU readback dropped")?.context("reading a texture back")?;
         }
         let row = (self.size * self.bpp) as usize;
-        let mut out = Vec::with_capacity(row * self.size as usize);
+        out.clear();
+        out.reserve(row * self.size as usize);
         for (buffer, rows) in &self.bands {
             {
                 let mapped = buffer.slice(..).get_mapped_range().context("reading a texture back")?;
@@ -506,14 +507,14 @@ impl Readback {
             buffer.unmap();
             buffer.destroy();
         }
-        Ok(out)
+        Ok(())
     }
 }
 
 /// A map ready for the zip.
 enum Encoded {
-    /// Left out: an optional map with nothing in it.
-    Nothing,
+    /// Left out: an optional map with nothing in it. The buffer, unused.
+    Nothing(Vec<u8>),
     /// Compressed already (a PNG), stored as it is.
     Stored(Vec<u8>),
     /// A zip of one entry, deflated on the worker, copied across without compressing again.
@@ -521,26 +522,37 @@ enum Encoded {
 }
 
 impl Readback {
-    fn encode(&self, device: &wgpu::Device) -> Result<Encoded> {
-        let data = self.read(device)?;
+    /// Read the map back into `data` and encode it into `out`, both buffers kept from the
+    /// map before: a fresh 64-128 MB buffer a map is mapped, faulted in and unmapped each
+    /// time, and every one of those takes the process's memory lock, which the driver on the
+    /// UI thread waits on (17-20 ms frames while saving, before).
+    fn encode(&self, device: &wgpu::Device, data: &mut Vec<u8>, mut out: Vec<u8>) -> Result<Encoded> {
+        self.read(device, data)?;
         if self.optional && data.iter().all(|&b| b == 0) {
-            return Ok(Encoded::Nothing);
+            return Ok(Encoded::Nothing(out));
         }
-        let mut out = Vec::new();
+        out.clear();
         match self.encoding {
-            Encoding::Rgba8Png => png(&mut out, &data, self.size, image::ExtendedColorType::Rgba8)?,
+            Encoding::Rgba8Png => png(&mut out, data, self.size, image::ExtendedColorType::Rgba8)?,
             Encoding::RedPng => {
-                let red: Vec<u8> = if self.bpp == 1 { data } else { data.chunks_exact(4).map(|p| p[0]).collect() };
-                png(&mut out, &red, self.size, image::ExtendedColorType::L8)?;
+                if self.bpp == 4 {
+                    // The red of each texel, packed in place.
+                    let n = data.len() / 4;
+                    for i in 0..n {
+                        data[i] = data[i * 4];
+                    }
+                    data.truncate(n);
+                }
+                png(&mut out, data, self.size, image::ExtendedColorType::L8)?;
             }
             Encoding::Raw => {
                 let options = zip::write::SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
                     .compression_level(Some(1))
                     .large_file(data.len() as u64 >= u32::MAX as u64);
-                let mut one = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                let mut one = zip::ZipWriter::new(std::io::Cursor::new(out));
                 one.start_file(self.file.as_str(), options)?;
-                one.write_all(&data)?;
+                one.write_all(data)?;
                 return Ok(Encoded::Zipped(one.finish()?.into_inner()));
             }
         }
@@ -639,32 +651,82 @@ impl Snapshot {
         zip.write_all(&self.mesh)?;
         done.fetch_add(1, Ordering::Relaxed);
 
-        // Several maps at once, each read back and encoded on a core of its own, then written
-        // in order. A window at a time keeps how much is held in memory bounded.
-        let window = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
-        let mut textures = self.textures;
-        while !textures.is_empty() {
-            let batch: Vec<Readback> = textures.drain(..window.min(textures.len())).collect();
-            let device = &self.device;
-            let encoded: Vec<Result<Encoded>> = std::thread::scope(|scope| {
-                let jobs: Vec<_> = batch.iter().map(|t| scope.spawn(move || t.encode(device))).collect();
-                jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("encoding a map failed")))).collect()
-            });
-            for (t, e) in batch.iter().zip(encoded) {
-                match e? {
-                    Encoded::Nothing => {}
+        // Several maps at once, read back and encoded by a few workers that keep their buffers
+        // from one map to the next, then written in order. A pool of output buffers keeps how
+        // much is held in memory bounded: a worker takes one before it takes a map.
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+        let textures = &self.textures;
+        let device = &self.device;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (pool_send, pool) = std::sync::mpsc::channel::<Vec<u8>>();
+        let pool = std::sync::Mutex::new(pool);
+        let spent = std::sync::Mutex::new(Vec::new());
+        let written = std::thread::scope(|scope| -> Result<()> {
+            // Dropped when the writer stops, which lets the workers go.
+            let pool_send = pool_send;
+            for _ in 0..workers + 2 {
+                let _ = pool_send.send(Vec::new());
+            }
+            let (results_send, results) = std::sync::mpsc::channel::<(usize, Result<Encoded>)>();
+            for _ in 0..workers {
+                let (pool, next, spent, results_send) = (&pool, &next, &spent, results_send.clone());
+                scope.spawn(move || {
+                    let mut data = Vec::new();
+                    loop {
+                        // Gone once the writer stops, early on an error or at the end.
+                        let Ok(out) = pool.lock().map_err(|_| ()).and_then(|p| p.recv().map_err(|_| ())) else { break };
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(t) = textures.get(i) else {
+                            spent.lock().map(|mut s| s.push(out)).ok();
+                            break;
+                        };
+                        if results_send.send((i, t.encode(device, &mut data, out))).is_err() {
+                            break;
+                        }
+                    }
+                    spent.lock().map(|mut s| s.push(data)).ok();
+                });
+            }
+            drop(results_send);
+            let mut waiting = std::collections::BTreeMap::new();
+            for want in 0..textures.len() {
+                let encoded = loop {
+                    if let Some(e) = waiting.remove(&want) {
+                        break e;
+                    }
+                    let (i, e) = results.recv().map_err(|_| anyhow::anyhow!("encoding a map failed"))?;
+                    waiting.insert(i, e);
+                };
+                let t = &textures[want];
+                let buffer = match encoded? {
+                    Encoded::Nothing(bytes) => bytes,
                     Encoded::Stored(bytes) => {
                         zip.start_file(t.file.as_str(), stored)?;
                         zip.write_all(&bytes)?;
+                        bytes
                     }
                     Encoded::Zipped(bytes) => {
                         let mut one = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
                         zip.raw_copy_file(one.by_index_raw(0)?)?;
+                        one.into_inner().into_inner()
                     }
-                }
+                };
+                let _ = pool_send.send(buffer);
                 done.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            Ok(())
+        });
+        // The buffers, a gigabyte or two, handed back to the system one at a time: all at
+        // once holds the UI thread up for 40 ms.
+        let mut spare = spent.into_inner().unwrap_or_default();
+        spare.extend(pool.into_inner().map(|p| p.try_iter().collect::<Vec<_>>()).unwrap_or_default());
+        std::thread::spawn(move || {
+            for buffer in spare {
+                drop(buffer);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        written?;
         zip.finish()?.flush()?;
         Ok(())
     }
