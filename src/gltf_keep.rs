@@ -40,6 +40,38 @@ pub struct ModelSource {
     pub json: Value,
     pub bin: Vec<u8>,
     pub instances: Vec<Instance>,
+    /// Why the file couldn't be kept, for a model that will leave as one static mesh; the rest
+    /// of the source is then empty.
+    pub unusable: Option<String>,
+    /// What a static export would leave behind (its skeleton, animations, node tree), when it
+    /// has any of that.
+    pub lost: Option<String>,
+}
+
+/// What of a glTF's structure a one-mesh export would drop, in words: `None` for a plain prop.
+pub fn loss_of(json: &Value) -> Option<String> {
+    let count = |key: &str| json[key].as_array().map_or(0, Vec::len);
+    let mut parts: Vec<String> = Vec::new();
+    match count("skins") {
+        0 => {}
+        1 => parts.push("its skeleton".into()),
+        n => parts.push(format!("its {n} skeletons")),
+    }
+    match count("animations") {
+        0 => {}
+        1 => parts.push("its animation".into()),
+        n => parts.push(format!("its {n} animations")),
+    }
+    let morphs = json["meshes"].as_array().into_iter().flatten().flat_map(|m| m["primitives"].as_array().into_iter().flatten()).any(|p| p["targets"].as_array().is_some_and(|t| !t.is_empty()));
+    if morphs {
+        parts.push("its shape keys".into());
+    }
+    let with_mesh = json["nodes"].as_array().into_iter().flatten().filter(|n| n.get("mesh").is_some()).count();
+    if count("nodes") > with_mesh.max(1) || with_mesh > 1 {
+        parts.push("its node tree".into());
+    }
+    let last = parts.pop()?;
+    Some(if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) })
 }
 
 /// The extensions that change how vertices are stored, which copying them can't carry along.
@@ -89,21 +121,34 @@ impl ModelSource {
         }
         let mut bin = Vec::new();
         compact(&mut json, &|b| buffers.get(b).copied(), &mut bin)?;
-        Ok(Self { json, bin, instances })
+        let lost = loss_of(&json);
+        Ok(Self { json, bin, instances, unusable: None, lost })
+    }
+
+    /// A file that can't be kept: the project remembers why, so the export can say.
+    pub fn unusable(why: impl Into<String>, lost: Option<String>) -> Self {
+        Self { json: Value::Null, bin: Vec::new(), instances: Vec::new(), unusable: Some(why.into()), lost }
     }
 
     /// A .glb of the source, for keeping in a project.
     pub fn to_glb(&self) -> Vec<u8> {
-        glb_bytes(&self.json, &self.bin)
+        match &self.unusable {
+            Some(why) => glb_bytes(&json!({ "asset": { "version": "2.0" }, "extras": { "umberStatic": why, "umberLost": self.lost } }), &[]),
+            None => glb_bytes(&self.json, &self.bin),
+        }
     }
 
     /// The source a project kept.
     pub fn from_glb(file: &[u8]) -> Result<Self> {
         let (json, bin) = split_glb(file)?;
         let json: Value = serde_json::from_slice(json)?;
+        if let Some(why) = json["extras"]["umberStatic"].as_str() {
+            return Ok(Self::unusable(why, json["extras"]["umberLost"].as_str().map(str::to_owned)));
+        }
         let gltf = gltf::Gltf::from_slice_without_validation(file)?;
         let instances = instances_of(&gltf.document);
-        Ok(Self { json, bin: bin.to_vec(), instances })
+        let lost = loss_of(&json);
+        Ok(Self { json, bin: bin.to_vec(), instances, unusable: None, lost })
     }
 }
 
@@ -317,26 +362,26 @@ fn remap_accessors(json: &mut Value, map: &HashMap<usize, usize>) {
             *v = json!(map[&(i as usize)]);
         }
     };
-    if let Some(meshes) = json["meshes"].as_array_mut() {
+    if let Some(meshes) = json.get_mut("meshes").and_then(Value::as_array_mut) {
         for mesh in meshes {
-            for prim in mesh["primitives"].as_array_mut().into_iter().flatten() {
-                prim["attributes"].as_object_mut().into_iter().flatten().for_each(|(_, v)| fix(v));
+            for prim in mesh.get_mut("primitives").and_then(Value::as_array_mut).into_iter().flatten() {
+                prim.get_mut("attributes").and_then(Value::as_object_mut).into_iter().flatten().for_each(|(_, v)| fix(v));
                 if prim.get("indices").is_some() {
                     fix(&mut prim["indices"]);
                 }
-                for target in prim["targets"].as_array_mut().into_iter().flatten() {
+                for target in prim.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten() {
                     target.as_object_mut().into_iter().flatten().for_each(|(_, v)| fix(v));
                 }
             }
         }
     }
-    for skin in json["skins"].as_array_mut().into_iter().flatten() {
+    for skin in json.get_mut("skins").and_then(Value::as_array_mut).into_iter().flatten() {
         if skin.get("inverseBindMatrices").is_some() {
             fix(&mut skin["inverseBindMatrices"]);
         }
     }
-    for anim in json["animations"].as_array_mut().into_iter().flatten() {
-        for s in anim["samplers"].as_array_mut().into_iter().flatten() {
+    for anim in json.get_mut("animations").and_then(Value::as_array_mut).into_iter().flatten() {
+        for s in anim.get_mut("samplers").and_then(Value::as_array_mut).into_iter().flatten() {
             fix(&mut s["input"]);
             fix(&mut s["output"]);
         }
@@ -466,6 +511,50 @@ fn godot_safe(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '+'))
 }
 
+/// The joints of every skin.
+fn joint_set(json: &Value) -> BTreeSet<usize> {
+    json["skins"].as_array().into_iter().flatten().flat_map(|s| s["joints"].as_array().into_iter().flatten()).filter_map(Value::as_u64).map(|j| j as usize).collect()
+}
+
+/// Gives every node that Godot will make a node of a name it keeps and no other node has, so
+/// the scene can name each by its path. A glTF node may have no name, or the same as another,
+/// or a character Godot swaps (the `.` of Blender's "Cube.001"), and Godot would then pick a
+/// name of its own that the scene can't know. Animations point at nodes by number, so this
+/// changes nothing for them; joints are bones, not nodes, so theirs are left as they are.
+fn name_nodes(json: &mut Value) {
+    let joints = joint_set(json);
+    let mut taken: BTreeSet<String> = BTreeSet::from(["Skeleton3D".to_owned()]);
+    let Some(nodes) = json["nodes"].as_array_mut() else { return };
+    // Names already fine keep theirs, in node order; the rest are worked out around them.
+    for (i, n) in nodes.iter().enumerate() {
+        let name = n["name"].as_str().unwrap_or("");
+        if !joints.contains(&i) && godot_safe(name) {
+            taken.insert(name.to_owned());
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if joints.contains(&i) {
+            continue;
+        }
+        let name = n["name"].as_str().unwrap_or("").to_owned();
+        if godot_safe(&name) && name != "Skeleton3D" && seen.insert(name.clone()) {
+            continue;
+        }
+        let cleaned: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '+') { c } else { '_' }).collect();
+        let base = if cleaned.trim().is_empty() { format!("Node {i}") } else { cleaned };
+        let mut fresh = base.clone();
+        let mut k = 2;
+        while taken.contains(&fresh) || seen.contains(&fresh) {
+            fresh = format!("{base}_{k}");
+            k += 1;
+        }
+        seen.insert(fresh.clone());
+        taken.insert(fresh.clone());
+        n["name"] = json!(fresh);
+    }
+}
+
 /// Where Godot puts each mesh node of `json` (with `surfaces` the materials of each mesh's
 /// primitives): a plain mesh node keeps its place in the tree, a skinned one goes under the
 /// `Skeleton3D` Godot makes at the top of its joints. A node it can't be sure of is left out,
@@ -479,12 +568,7 @@ fn scene_nodes(json: &Value, surfaces: &HashMap<usize, Vec<Option<usize>>>) -> V
         }
     }
     let name = |i: usize| nodes[i]["name"].as_str().unwrap_or("").to_owned();
-    // Every name has to be one Godot keeps, and used once, or its paths can't be told.
-    let mut all: Vec<String> = (0..nodes.len()).map(name).collect();
-    all.sort();
-    if !(0..nodes.len()).all(|i| godot_safe(&name(i))) || all.windows(2).any(|w| w[0] == w[1]) {
-        return Vec::new();
-    }
+    let joints = joint_set(json);
     let skins = json["skins"].as_array().map_or(0, Vec::len);
     let path_to = |mut at: usize| -> Vec<String> {
         let mut path = vec![name(at)];
@@ -501,6 +585,16 @@ fn scene_nodes(json: &Value, surfaces: &HashMap<usize, Vec<Option<usize>>>) -> V
         let Some(materials) = surfaces.get(&(mesh as usize)) else { continue };
         let (parent_path, name) = match n["skin"].as_u64() {
             None => {
+                // Under a bone Godot hangs it off an attachment node of its own making.
+                let mut up = i;
+                let mut hung = joints.contains(&i);
+                while let Some(&p) = parent.get(&up) {
+                    hung |= joints.contains(&p);
+                    up = p;
+                }
+                if hung {
+                    continue;
+                }
                 let mut path = path_to(i);
                 let own = path.pop().expect("a path has a node");
                 (path, own)
@@ -535,18 +629,36 @@ pub struct Patched {
     pub nodes: Vec<SceneNode>,
 }
 
-/// The source with the painted model's UVs and `materials` in it, as a .glb; `None` when the
-/// model no longer matches its source (so the caller writes it the plain way).
-pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut Bin) -> Result<Materials>) -> Result<Option<Patched>> {
+/// What [`patch`] made of a model.
+pub enum Patch {
+    Kept(Patched),
+    /// The model can't be written from its source; why, in words for the person exporting.
+    Static(String),
+}
+
+/// What to tell the person when a model goes out as one static mesh while its file had more to
+/// it: what was left out and why. `None` for a file with nothing to lose.
+pub fn static_note(model: &str, source: &ModelSource, why: &str) -> Option<String> {
+    let lost = source.lost.as_ref()?;
+    Some(format!("{} went out as one static mesh, without {lost}, because {why}.", if model.is_empty() { "The model" } else { model }))
+}
+
+const MOVED: &str ="its vertices no longer sit where the file's do (the shape was edited after it was opened)";
+const ODD: &str = "the file stores its vertices in a way Umber doesn't copy";
+
+/// The source with the painted model's UVs and `materials` in it, as a .glb; [`Patch::Static`]
+/// when the model no longer matches its source (so the caller writes it the plain way).
+pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut Bin) -> Result<Materials>) -> Result<Patch> {
+    if let Some(why) = &source.unusable {
+        return Ok(Patch::Static(why.clone()));
+    }
     let mut doc = Doc { json: source.json.clone(), bin: source.bin.clone() };
     let total: u32 = source.instances.iter().map(|i| i.index_count).sum();
-    if source.instances.is_empty() || total as usize != mesh.indices.len() {
-        return Ok(None);
+    if source.instances.is_empty() {
+        return Ok(Patch::Static("the file it came from has no triangles to match".into()));
     }
-    // A mesh two nodes share would need one unwrap for both; the loader laid each its own.
-    let mut seen = BTreeSet::new();
-    if !source.instances.iter().all(|i| seen.insert(i.mesh)) {
-        return Ok(None);
+    if total as usize != mesh.indices.len() {
+        return Ok(Patch::Static("its triangles no longer match the file it came from (it was joined, rebuilt or swapped for another model)".into()));
     }
     // Which material each triangle is painted with, once.
     let mut tri_material = vec![0usize; mesh.indices.len() / 3];
@@ -556,22 +668,23 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
     let (lo, hi) = mesh.bounds();
     let eps = ((hi - lo).length() * 1e-4).max(1e-6);
 
-    // For each mesh, its primitives' replacements.
-    let mut replaced: HashMap<(usize, usize), Vec<Value>> = HashMap::new();
+    // What each use of a primitive becomes, and a signature of it: two nodes that share a mesh
+    // share its new primitives too when painting gave them the same result.
+    let mut built: Vec<(Vec<Value>, Vec<u32>)> = Vec::new();
     for inst in &source.instances {
         let prim = doc.json["meshes"][inst.mesh]["primitives"][inst.primitive].clone();
-        let Some(attributes) = prim["attributes"].as_object() else { return Ok(None) };
-        let Some(pos) = prim["attributes"]["POSITION"].as_u64().and_then(|a| doc.read(a as usize)) else { return Ok(None) };
-        let Some(positions) = pos.floats().filter(|_| pos.kind == "VEC3") else { return Ok(None) };
+        let Some(attributes) = prim["attributes"].as_object() else { return Ok(Patch::Static(ODD.into())) };
+        let Some(pos) = prim["attributes"]["POSITION"].as_u64().and_then(|a| doc.read(a as usize)) else { return Ok(Patch::Static(ODD.into())) };
+        let Some(positions) = pos.floats().filter(|_| pos.kind == "VEC3") else { return Ok(Patch::Static(ODD.into())) };
         let source_index: Vec<u32> = match prim.get("indices").and_then(Value::as_u64) {
             Some(a) => match doc.read(a as usize).and_then(|r| r.indices()) {
                 Some(i) => i,
-                None => return Ok(None),
+                None => return Ok(Patch::Static(ODD.into())),
             },
             None => (0..pos.count as u32).collect(),
         };
         if source_index.len() != inst.index_count as usize || source_index.iter().any(|&i| i as usize >= pos.count) {
-            return Ok(None);
+            return Ok(Patch::Static(ODD.into()));
         }
         let first = inst.index_start as usize / 3;
         let corner = |j: usize| if inst.flips { [0, 2, 1][j] } else { j };
@@ -594,7 +707,7 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
                 let u = mesh.indices[(first + t) * 3 + corner(j)];
                 let p = Vec3::from_slice(&positions[s as usize * 3..s as usize * 3 + 3]);
                 if (inst.world.transform_point3(p) - Vec3::from(mesh.vertices[u as usize].pos)).length() > eps {
-                    return Ok(None);
+                    return Ok(Patch::Static(MOVED.into()));
                 }
                 let key = (s, u);
                 let n = *new_of.entry(key).or_insert_with(|| {
@@ -608,7 +721,7 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
         let rows: Vec<u32> = pairs.iter().map(|p| p.0).collect();
         let mut new_attributes = serde_json::Map::new();
         for (name, value) in attributes {
-            let Some(acc) = value.as_u64() else { return Ok(None) };
+            let Some(acc) = value.as_u64() else { return Ok(Patch::Static(ODD.into())) };
             match name.as_str() {
                 // The painted UVs, in glTF's top-left convention as Umber holds them.
                 "TEXCOORD_0" => {
@@ -619,7 +732,7 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
                 // Written again below from the new UVs.
                 "TANGENT" => {}
                 _ => {
-                    let Some(raw) = doc.read(acc as usize) else { return Ok(None) };
+                    let Some(raw) = doc.read(acc as usize) else { return Ok(Patch::Static(ODD.into())) };
                     let g = gather(&raw, &rows);
                     let bounds = (name == "POSITION").then(|| g.floats()).flatten().map(|f| {
                         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -664,10 +777,20 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
                 if name == "TANGENT" {
                     continue;
                 }
-                let Some(raw) = value.as_u64().and_then(|a| doc.read(a as usize)) else { return Ok(None) };
+                let Some(raw) = value.as_u64().and_then(|a| doc.read(a as usize)) else { return Ok(Patch::Static(ODD.into())) };
                 t.insert(name.clone(), json!(doc.push(&gather(&raw, &rows), ARRAY_BUFFER, None)));
             }
             new_targets.push(Value::Object(t));
+        }
+        let mut sig: Vec<u32> = vec![inst.flips as u32];
+        for p in &pairs {
+            let uv = mesh.vertices[p.1 as usize].uv;
+            sig.extend([p.0, uv[0].to_bits(), uv[1].to_bits()]);
+        }
+        for (material, indices) in &by_material {
+            sig.push(*material as u32);
+            sig.push(indices.len() as u32);
+            sig.extend(indices);
         }
         let mut out = Vec::new();
         for (material, indices) in by_material {
@@ -685,7 +808,43 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
             }
             out.push(p);
         }
-        replaced.insert((inst.mesh, inst.primitive), out);
+        built.push((out, sig));
+    }
+
+    // Each node that draws a mesh gets the primitives its own instances came to. A mesh that
+    // two nodes share stays one mesh while they came to the same; where they differ (one was
+    // unwrapped apart, or painted a different material), the second node gets a copy of its own.
+    let mut replaced: HashMap<(usize, usize), Vec<Value>> = HashMap::new();
+    let mut variants: HashMap<usize, Vec<(Vec<(usize, &Vec<u32>)>, usize)>> = HashMap::new();
+    let mut done_nodes = BTreeSet::new();
+    for (k, inst) in source.instances.iter().enumerate() {
+        if !done_nodes.insert(inst.node) {
+            continue;
+        }
+        let uses: Vec<usize> = (k..source.instances.len()).filter(|&j| source.instances[j].node == inst.node).collect();
+        let key: Vec<(usize, &Vec<u32>)> = uses.iter().map(|&j| (source.instances[j].primitive, &built[j].1)).collect();
+        let list = variants.entry(inst.mesh).or_default();
+        let target = match list.iter().find(|(k, _)| *k == key) {
+            Some((_, m)) => *m,
+            None => {
+                let m = if list.is_empty() {
+                    inst.mesh
+                } else {
+                    let copy = doc.json["meshes"][inst.mesh].clone();
+                    let meshes = doc.json["meshes"].as_array_mut().expect("meshes");
+                    meshes.push(copy);
+                    meshes.len() - 1
+                };
+                for &j in &uses {
+                    replaced.insert((m, source.instances[j].primitive), built[j].0.clone());
+                }
+                list.push((key, m));
+                m
+            }
+        };
+        if target != inst.mesh {
+            doc.json["nodes"][inst.node]["mesh"] = json!(target);
+        }
     }
 
     // The meshes with their new primitives; any a node didn't draw keep their shape but lose
@@ -706,6 +865,7 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
         surfaces.insert(mi, prims.iter().map(|p| p["material"].as_u64().map(|m| m as usize)).collect());
         mesh_json["primitives"] = Value::Array(prims);
     }
+    name_nodes(&mut doc.json);
     let nodes = scene_nodes(&doc.json, &surfaces);
 
     // What the cut-away accessors held goes, then the materials' pictures come in.
@@ -732,7 +892,7 @@ pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut B
         doc.bin.push(0);
     }
     doc.json["buffers"] = json!([{ "byteLength": doc.bin.len() }]);
-    Ok(Some(Patched { glb: glb_bytes(&doc.json, &doc.bin), nodes }))
+    Ok(Patch::Kept(Patched { glb: glb_bytes(&doc.json, &doc.bin), nodes }))
 }
 
 #[cfg(test)]
@@ -802,14 +962,14 @@ pub(crate) mod tests {
         path
     }
 
-    fn temp(tag: &str) -> std::path::PathBuf {
+    pub(crate) fn temp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("umber-keep-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn flat_maps(mesh: &Mesh) -> Vec<crate::export::SetMaps> {
+    pub(crate) fn flat_maps(mesh: &Mesh) -> Vec<crate::export::SetMaps> {
         let n = 16usize;
         mesh.materials
             .iter()
@@ -998,10 +1158,141 @@ pub(crate) mod tests {
         let dir = temp("plain");
         let mut mesh = load(&write_rigged_quad(&dir)).unwrap();
         mesh.vertices[0].pos[0] += 5.0;
-        let glb = crate::export::write_glb(&dir.join("out"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (glb, note) = crate::export::write_glb_noted(&dir.join("out"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
         let (doc, _, _) = gltf::import(&glb).unwrap();
         assert_eq!(doc.skins().count(), 0, "one static mesh");
+        // And the app says so, with what was left out and why.
+        let note = note.expect("a rigged model that went out static says why");
+        assert!(note.contains("static mesh") && note.contains("skeleton") && note.contains("animation") && note.contains("sit where"), "{note}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plain_prop_that_goes_out_static_has_nothing_to_report() {
+        let dir = temp("prop");
+        let mut mesh = load(&write_instanced(&dir, [Some("Left"), Some("Right")])).unwrap();
+        mesh.vertices[0].pos[0] += 5.0;
+        // Two nodes is a node tree to lose, so it says; one bare mesh wouldn't.
+        let (_, note) = crate::export::write_glb_noted(&dir.join("out"), "pair", &mesh, &flat_maps(&mesh)).unwrap();
+        assert!(note.is_some_and(|n| n.contains("node tree")));
+        let mut one: Value = serde_json::from_slice(&std::fs::read(dir.join("pair.gltf")).unwrap()).unwrap();
+        one["nodes"] = json!([{ "name": "Only", "mesh": 0 }]);
+        one["scenes"] = json!([{ "nodes": [0] }]);
+        std::fs::write(dir.join("one.gltf"), one.to_string()).unwrap();
+        let mut mesh = load(&dir.join("one.gltf")).unwrap();
+        mesh.vertices[0].pos[0] += 5.0;
+        let (_, note) = crate::export::write_glb_noted(&dir.join("out"), "one", &mesh, &flat_maps(&mesh)).unwrap();
+        assert_eq!(note, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two nodes (the names given, `None` for none) drawing one triangle pair mesh, the second moved over.
+    fn write_instanced(dir: &std::path::Path, names: [Option<&str>; 2]) -> std::path::PathBuf {
+        let mut bin: Vec<u8> = Vec::new();
+        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        bin.extend(f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]));
+        bin.extend(f32s(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]));
+        bin.extend([0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()));
+        std::fs::write(dir.join("pair.bin"), &bin).unwrap();
+        let node = |name: Option<&str>, x: f32| {
+            let mut n = json!({ "mesh": 0, "translation": [x, 0.0, 0.0] });
+            if let Some(name) = name {
+                n["name"] = json!(name);
+            }
+            n
+        };
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [node(names[0], 0.0), node(names[1], 3.0)],
+            "meshes": [{ "name": "Tile", "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "indices": 2, "material": 0 }] }],
+            "materials": [{ "name": "Stone" }],
+            "buffers": [{ "uri": "pair.bin", "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": 48, "byteLength": 32 },
+                { "buffer": 0, "byteOffset": 80, "byteLength": 12 },
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR" },
+            ],
+        });
+        let path = dir.join("pair.gltf");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_mesh_two_nodes_share_exports_both_instances() {
+        let dir = temp("inst");
+        let mesh = load(&write_instanced(&dir, [Some("Left"), Some("Right")])).unwrap();
+        assert_eq!(mesh.indices.len(), 12, "the loader laid each instance its own");
+        assert!(mesh.source.is_some());
+        let (path, note) = crate::export::write_glb_noted(&dir.join("out"), "pair", &mesh, &flat_maps(&mesh)).unwrap();
+        assert_eq!(note, None, "nothing was lost");
+        let (doc, buffers, _) = gltf::import(&path).unwrap();
+        let names: Vec<_> = doc.nodes().filter_map(|n| n.name().map(str::to_owned)).collect();
+        assert_eq!(names, ["Left", "Right"], "both nodes are there");
+        assert_eq!(doc.meshes().count(), 1, "sharing the one mesh, as the file did");
+        assert_eq!(doc.nodes().nth(1).unwrap().transform().decomposed().0, [3.0, 0.0, 0.0], "where the second sits");
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        assert_eq!(r.read_positions().unwrap().count(), 4, "in the mesh's own space, once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Painting that gave the two nodes different UVs gives each its own mesh; the same UVs keep one.
+    #[test]
+    fn instances_that_were_unwrapped_apart_get_a_mesh_each() {
+        let dir = temp("inst-apart");
+        let mut mesh = load(&write_instanced(&dir, [Some("Left"), Some("Right")])).unwrap();
+        // The first node's four vertices (the loader lays the last node first) go somewhere else on the sheet.
+        for v in &mut mesh.vertices[4..8] {
+            v.uv[0] = v.uv[0] * 0.5 + 0.5;
+        }
+        let path = crate::export::write_glb(&dir.join("out"), "pair", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, buffers, _) = gltf::import(&path).unwrap();
+        assert_eq!(doc.meshes().count(), 2, "one each");
+        let tops: Vec<f32> = doc.nodes().map(|n| {
+            let mesh = n.mesh().unwrap();
+            let prim = mesh.primitives().next().unwrap();
+            let r = prim.reader(|b| Some(&buffers[b.index()]));
+            r.read_tex_coords(0).unwrap().into_f32().map(|uv| uv[0]).fold(f32::MAX, f32::min)
+        }).collect();
+        assert_eq!(tops, [0.5, 0.0], "each node wears its own unwrap");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Godot gives a nameless node a name of its own that the scene can't know, so Umber names it.
+    #[test]
+    fn a_node_with_no_name_is_found_by_the_scene() {
+        let dir = temp("nameless");
+        let mesh = load(&write_instanced(&dir, [None, Some("Same.Name")])).unwrap();
+        let names: Vec<&str> = mesh.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Same.Name", "Tile"], "the part is named for its mesh when the node has no name (last node first, as the loader lays them)");
+        let plan = crate::export::Plan::new(&dir.join("out"), "pair", &["Stone"]);
+        crate::export::write(&plan, &mesh, &flat_maps(&mesh), &std::sync::atomic::AtomicU32::new(0)).unwrap();
+        let scene = std::fs::read_to_string(dir.join("out").join(&plan.scene)).unwrap();
+        // The glb carries the names the scene uses: a given one, with Godot's unsafe character swapped.
+        let (doc, _, _) = gltf::import(dir.join("out").join(&plan.glb)).unwrap();
+        let names: Vec<_> = doc.nodes().map(|n| n.name().unwrap_or("").to_owned()).collect();
+        assert_eq!(names, ["Node 0", "Same_Name"]);
+        for name in &names {
+            assert!(scene.contains(&format!("[node name=\"{name}\" parent=\".\" index=\"0\"]")), "{name} in {scene}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file Umber couldn't keep still tells its export why, after the project is saved and opened again.
+    #[test]
+    fn a_file_that_could_not_be_kept_remembers_why_in_a_project() {
+        let source = ModelSource::unusable("it is squeezed", Some("its skeleton and its 2 animations".into()));
+        let again = ModelSource::from_glb(&source.to_glb()).unwrap();
+        assert_eq!(again.unusable.as_deref(), Some("it is squeezed"));
+        assert_eq!(static_note("Fox", &again, "it is squeezed").unwrap(), "Fox went out as one static mesh, without its skeleton and its 2 animations, because it is squeezed.");
     }
 
     #[test]
@@ -1050,6 +1341,9 @@ pub(crate) mod tests {
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
         let plan = crate::export::Plan::new(std::path::Path::new(&out), "sample", &names);
         crate::export::write(&plan, &mesh, &maps, &std::sync::atomic::AtomicU32::new(0)).unwrap();
-        eprintln!("wrote {}", out.to_string_lossy());
+        // And the FBX, which points at the maps beside it.
+        let fbx_maps: Vec<crate::fbx::MaterialMaps> = plan.materials.iter().map(|m| crate::fbx::MaterialMaps { colour: Some(m.maps[0].clone()), normal: Some(m.maps[2].clone()) }).collect();
+        let note = crate::fbx::write(&std::path::Path::new(&out).join("sample.fbx"), &mesh, "sample", &fbx_maps).unwrap();
+        eprintln!("wrote {} (fbx note: {note:?})", out.to_string_lossy());
     }
 }

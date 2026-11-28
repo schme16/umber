@@ -909,7 +909,8 @@ struct ExportJob {
 struct MapsJob {
     plan: maps::Plan,
     done: Arc<AtomicU32>,
-    result: mpsc::Receiver<anyhow::Result<maps::Written>>,
+    /// What was written, and what to tell the person about a model that left as one static mesh.
+    result: mpsc::Receiver<anyhow::Result<(maps::Written, Vec<String>)>>,
 }
 
 /// A project save running on a worker thread.
@@ -2917,15 +2918,19 @@ impl UmberApp {
                 .collect();
             let result = maps::write(&job_plan, &raws, &job_done)
                 .and_then(|written| {
+                    let mut notes = Vec::new();
                     if let Some((mesh, stand_for)) = &model {
                         let set_maps: Vec<export::SetMaps> = stand_for.iter().filter_map(|&i| sources.get(i)).map(|(s, size)| export::read_maps(&device, &queue, s, *size, false)).collect();
-                        export::write_glb(&job_plan.dir, &mesh.name, mesh, &set_maps)?;
+                        notes.extend(export::write_glb_noted(&job_plan.dir, &mesh.name, mesh, &set_maps)?.1);
                     }
-                    Ok(written)
+                    Ok((written, notes))
                 })
-                .and_then(|written| match &fbx {
-                    Some((mesh, path, stem, maps)) => fbx::write(path, mesh, stem, maps).map(|()| written),
-                    None => Ok(written),
+                .and_then(|(written, mut notes)| match &fbx {
+                    Some((mesh, path, stem, maps)) => fbx::write(path, mesh, stem, maps).map(|note| {
+                        notes.extend(note);
+                        (written, notes)
+                    }),
+                    None => Ok((written, notes)),
                 });
             let _ = tx.send(result);
         });
@@ -2945,8 +2950,8 @@ impl UmberApp {
         let job = self.maps_job.take().expect("checked above");
         let failed = outcome.is_err();
         let text = match outcome {
-            Ok(written) => format!(
-                "Wrote {} {} maps{}{} to {}.",
+            Ok((written, notes)) => format!(
+                "Wrote {} {} maps{}{} to {}.{}",
                 written.files,
                 self.pack_name(),
                 if written.skipped > 0 { format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() }) } else { String::new() },
@@ -2956,7 +2961,8 @@ impl UmberApp {
                     (false, true) => " and the model as an .fbx",
                     (false, false) => "",
                 },
-                home_relative(&job.plan.dir)
+                home_relative(&job.plan.dir),
+                notes.iter().map(|n| format!(" {n}")).collect::<String>()
             ),
             Err(e) => {
                 log::error!("{e:#}");
@@ -3180,10 +3186,14 @@ impl UmberApp {
                 if written.skipped > 0 {
                     what += &format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() });
                 }
-                let msg = match (&plan.godot, plan.res_dir()) {
+                let mut msg = match (&plan.godot, plan.res_dir()) {
                     (Some(g), Some(res)) => format!("Exported {what} to {res} in {}. Godot picks them up when you switch to it.", g.name),
                     _ => format!("Exported {what} to {}.", home_relative(&plan.dir)),
                 };
+                // A model that couldn't keep its rig says so here, where the person is looking.
+                if let Some(note) = &written.note {
+                    msg += &format!(" {note}");
+                }
                 self.toast = Some((msg.clone(), self.now));
                 self.export_outcome = Some(Ok(msg.clone()));
                 self.last_export = Some((msg, self.now));

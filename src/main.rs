@@ -18,6 +18,7 @@ mod decal_library;
 mod disk_cache;
 mod export;
 mod fbx;
+mod fbx_rig;
 mod fonts;
 mod formats;
 mod generators;

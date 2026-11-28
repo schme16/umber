@@ -587,6 +587,23 @@ pub fn split_udim_tiles(mesh: &mut Mesh) -> usize {
 
 fn load_gltf(path: &Path) -> Result<Mesh> {
     let (doc, buffers, images) = gltf::import(path)?;
+    let (mut out, instances) = gltf_mesh(&doc, &buffers, &images, None);
+    out.source = match gltf_source(path, &buffers, instances) {
+        Ok(source) => Some(Arc::new(source)),
+        Err(e) => {
+            log::warn!("{} will export as one static mesh: {e:#}", path.display());
+            // Said again when it's exported, if there's anything in the file that costs.
+            let lost = std::fs::read(path).ok().and_then(|f| crate::gltf_keep::raw_json(&f).ok()).and_then(|j| crate::gltf_keep::loss_of(&j));
+            lost.map(|lost| Arc::new(crate::gltf_keep::ModelSource::unusable(format!("{e:#}"), Some(lost))))
+        }
+    };
+    Ok(out)
+}
+
+/// The glTF's default scene as one flat triangle list, with the uses of each mesh it was made
+/// from. `fixed` has the materials ready made (an FBX's, whose own readers know them better) in
+/// the order of the document's.
+fn gltf_mesh(doc: &gltf::Document, buffers: &[gltf::buffer::Data], images: &[gltf::image::Data], fixed: Option<&[Material]>) -> (Mesh, Vec<crate::gltf_keep::Instance>) {
     let mut out = Mesh {
         name: String::new(),
         vertices: Vec::new(),
@@ -606,7 +623,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     let mut picture = |i: usize| pictures.entry(i).or_insert_with(|| gltf_image_to_rgba(&images[i]).map(Arc::new)).clone();
 
     // Each node's mesh, primitive by primitive, in the order the export will look for them.
-    let instances = crate::gltf_keep::instances_of(&doc);
+    let instances = crate::gltf_keep::instances_of(doc);
     let mut parent_of: std::collections::HashMap<usize, usize> = Default::default();
     for n in doc.nodes() {
         for c in n.children() {
@@ -659,7 +676,10 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
             let material = prim.material();
             let slot = *material_slots.entry(material.index()).or_insert_with(|| {
                 let n = out.materials.len();
-                out.materials.push(gltf_material(&material, n, &mut picture));
+                out.materials.push(match (fixed, material.index()) {
+                    (Some(fixed), Some(i)) if i < fixed.len() => fixed[i].clone(),
+                    _ => gltf_material(&material, n, &mut picture),
+                });
                 n
             });
             let mut parents = Vec::new();
@@ -684,14 +704,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         }
     }
     out.has_uvs = !any_missing_uvs && !out.vertices.is_empty();
-    out.source = match gltf_source(path, &buffers, instances) {
-        Ok(source) => Some(Arc::new(source)),
-        Err(e) => {
-            log::warn!("{} will export as one static mesh: {e:#}", path.display());
-            None
-        }
-    };
-    Ok(out)
+    (out, instances)
 }
 
 /// The glTF's own structure and data, kept for the export (see [`crate::gltf_keep`]).
@@ -935,20 +948,61 @@ fn obj_material(out: &mut Material, mat: &tobj::Material, pictures: &mut Picture
     }
 }
 
-fn load_fbx(path: &Path) -> Result<Mesh> {
-    let opts = ufbx::LoadOpts {
-        // Y up, metres, geometry baked into the target space: what glTF and Godot use.
+/// How an FBX is read: Y up, metres, geometry baked into the target space (what glTF and Godot
+/// use), and the things glTF has no word for (pivots, geometry transforms, scale-ignoring
+/// parents) folded into plain transforms.
+pub(crate) fn fbx_options(with_animation: bool) -> ufbx::LoadOpts<'static> {
+    ufbx::LoadOpts {
         target_axes: ufbx::CoordinateAxes::right_handed_y_up(),
         target_unit_meters: 1.0,
         space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+        geometry_transform_handling: ufbx::GeometryTransformHandling::ModifyGeometry,
+        inherit_mode_handling: ufbx::InheritModeHandling::Compensate,
+        pivot_handling: ufbx::PivotHandling::AdjustToPivot,
         generate_missing_normals: true,
         // Blender writes its PBR materials as Phong in a fixed way; this reads them back as PBR.
         use_blender_pbr_material: true,
-        ignore_animation: true,
+        ignore_animation: !with_animation,
         load_external_files: false,
         ..Default::default()
-    };
-    let scene = ufbx::load_file(&path.to_string_lossy(), opts).map_err(|e| anyhow::anyhow!("{}", e.description.as_ref() as &str))?;
+    }
+}
+
+/// An FBX with its rig: read as the glTF it describes (see [`crate::fbx_rig`]), so the node
+/// tree, skin weights and animations are kept for the export the way a glTF's are. A file that
+/// can't be described that way is opened as a static mesh.
+fn load_fbx(path: &Path) -> Result<Mesh> {
+    let scene = ufbx::load_file(&path.to_string_lossy(), fbx_options(true)).map_err(|e| anyhow::anyhow!("{}", e.description.as_ref() as &str))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let described = crate::fbx_rig::convert(&scene).and_then(|conv| {
+        let mut pictures = Default::default();
+        let materials: Vec<Material> = conv
+            .materials
+            .iter()
+            .map(|slot| match slot.element_id.and_then(|id| scene.materials.iter().find(|m| m.element.element_id == id)) {
+                Some(m) => fbx_material(m, dir, &mut pictures),
+                None => Material::named(slot.name.clone()),
+            })
+            .collect();
+        let glb = crate::gltf_keep::glb_bytes(&conv.json, &conv.bin);
+        let (doc, buffers, images) = gltf::import_slice(&glb)?;
+        let (mut out, instances) = gltf_mesh(&doc, &buffers, &images, Some(&materials));
+        out.source = Some(Arc::new(crate::gltf_keep::ModelSource::from_import(conv.json, &[&conv.bin[..]], instances)?));
+        Ok(out)
+    });
+    match described {
+        Ok(out) if !out.indices.is_empty() => Ok(out),
+        Ok(_) => load_fbx_flat(path),
+        Err(e) => {
+            log::warn!("{} opens as one static mesh: {e:#}", path.display());
+            load_fbx_flat(path)
+        }
+    }
+}
+
+/// An FBX as one flat triangle list, with no rig.
+fn load_fbx_flat(path: &Path) -> Result<Mesh> {
+    let scene = ufbx::load_file(&path.to_string_lossy(), fbx_options(false)).map_err(|e| anyhow::anyhow!("{}", e.description.as_ref() as &str))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut out = Mesh {
         name: String::new(),
