@@ -28,6 +28,8 @@ pub enum Action {
     Shelf,
     /// Close the HDRI picker.
     Close,
+    /// Close the free materials, back to painting.
+    Leave,
     /// Paint with the shelf material of this name.
     Paint(String),
 }
@@ -285,6 +287,9 @@ impl Browser {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button(ui, crate::icons::X, false, 32.0, "Close, back to painting (Esc)").clicked() {
+                            action = Some(Action::Leave);
+                        }
                         // The same two tabs as on the shelf, this one lit.
                         let mut tab = 1;
                         if widgets::segmented(ui, &mut tab, &[(0, "Shelf"), (1, "Browse")], 28.0) && tab == 0 {

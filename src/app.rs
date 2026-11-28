@@ -13034,8 +13034,27 @@ impl UmberApp {
                 self.mm_browser(ctx, vp);
             } else {
                 self.material_library(ctx, vp);
+                return;
+            }
+            // Esc closes the screen that's up, back to painting, unless it's for a text box, a
+            // menu, or a name being typed. (The shelf does the same in its own code.)
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) && !ctx.any_popup_open() && self.save_name.is_none() && !self.palette.open {
+                self.leave_materials();
             }
         }
+    }
+
+    /// Closes the graph editor, the free materials or the Material Maker library, whichever is up,
+    /// and goes back to painting. A graph wired to a layer lets go of it, as Done does.
+    fn leave_materials(&mut self) {
+        if self.graph_open && self.live_layer {
+            self.live_layer = false;
+            self.placing = false;
+        }
+        self.graph_open = false;
+        self.cc0.materials_open = false;
+        self.mm_open = false;
+        self.workspace = Workspace::Paint;
     }
 
     /// Read a shared material and ask whether to add it to your materials.
@@ -13223,7 +13242,7 @@ impl UmberApp {
             self.mm_fetch = Some(send);
         }
         let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
-        let (mut back, mut more, mut add) = (false, false, None);
+        let (mut back, mut close, mut more, mut add) = (false, false, false, None);
         let list = self.mm_list.clone();
         let query = self.mm_search.trim().to_lowercase();
         egui::Area::new(egui::Id::unique("material maker")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
@@ -13232,6 +13251,7 @@ impl UmberApp {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Material Maker library").font(theme::semibold(15.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = widgets::icon_button(ui, icons::X, false, 32.0, "Close, back to painting (Esc)").clicked();
                         back = widgets::button(ui, "Your shelf", false, 28.0).on_hover_text("Back to the Materials shelf").clicked();
                     });
                 });
@@ -13356,6 +13376,9 @@ impl UmberApp {
         if back {
             self.mm_open = false;
         }
+        if close {
+            self.leave_materials();
+        }
         if let Some(m) = add {
             self.draw_online(&m);
         }
@@ -13416,6 +13439,7 @@ impl UmberApp {
     fn cc0_action(&mut self, action: cc0_browser::Action) {
         match action {
             cc0_browser::Action::Shelf => self.cc0.materials_open = false,
+            cc0_browser::Action::Leave => self.leave_materials(),
             cc0_browser::Action::Close => self.cc0.hdri_open = false,
             cc0_browser::Action::Paint(name) => {
                 if let Some(path) = self.my_materials.iter().find(|m| m.name == name).and_then(|m| m.maps_path()) {
@@ -13635,6 +13659,7 @@ impl UmberApp {
         }
         let area = Rect::from_min_max(vp.min + egui::vec2(92.0, 16.0), egui::pos2(vp.right() - 352.0 - 16.0, vp.bottom() - 80.0));
         let (mut back, mut paint, mut fill, mut add, mut remove) = (false, false, false, None, None);
+        let mut close = false;
         // Wired to the selected layer's graph fill, changes go straight onto it.
         self.live_layer &= matches!(self.placed_source(), Some(Source::Graph(_)));
         let live = self.live_layer;
@@ -13667,6 +13692,7 @@ impl UmberApp {
                         tidy = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = widgets::icon_button(ui, icons::X, false, 32.0, "Close, back to painting (Esc)").clicked();
                         back = widgets::button(ui, "Library", false, 26.0).on_hover_text("Back to the starter materials").clicked();
                     });
                 });
@@ -14055,6 +14081,9 @@ impl UmberApp {
                 self.placing = false;
                 self.workspace = Workspace::Paint;
             }
+        }
+        if close {
+            self.leave_materials();
         }
         if shader {
             self.export_graph_shader();
