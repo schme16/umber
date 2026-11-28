@@ -120,7 +120,7 @@ impl UmberApp {
             ui.label(egui::RichText::new(name).color(pal().text_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let c = commands::get(Cmd::ResetMaterial);
-                if textured && widgets::icon_action(ui, icons::RESET, true, 28.0, c.about).clicked() {
+                if textured && widgets::button(ui, "Reset to defaults", false, 26.0).on_hover_text(c.about).clicked() {
                     self.run(Cmd::ResetMaterial);
                 }
             });
