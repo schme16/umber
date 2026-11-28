@@ -116,6 +116,8 @@ pub struct Lighting {
     /// Radians: turns the key light, or the environment.
     pub yaw: f32,
     pub exposure: f32,
+    /// The target engine's tonemapper, from the export settings.
+    pub tonemap: crate::export::Tonemap,
     /// Light from the loaded environment image instead of the rig.
     pub env: bool,
     /// 0..1: how blurred the environment looks behind the model.
@@ -958,7 +960,7 @@ impl ViewportRenderer {
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
             params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, (self.source_pass || self.clean_pass) as u32 as f32],
-            misc: [l.exposure, p.relief, 0.0, 0.0],
+            misc: [l.exposure, p.relief, l.tonemap.shader_index(), 0.0],
             key_col: four(key_col),
             fill_col: four(fill_col),
             rim_col: four(rim_col),

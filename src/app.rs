@@ -1393,6 +1393,10 @@ pub struct UmberApp {
     export_sizes: std::collections::HashMap<String, u32>,
     maps_dir: Option<PathBuf>,
     maps_preset: maps::Preset,
+    /// Presets of your own (see [`maps::CustomPreset`]), and which one packs the maps now, if any.
+    custom_presets: Vec<maps::CustomPreset>,
+    maps_custom: Option<String>,
+    preset_editor: Option<PresetEditor>,
     maps_format: maps::Format,
     /// File names, with {model}, {material} and {map} filled in.
     maps_template: String,
@@ -1719,6 +1723,9 @@ impl UmberApp {
             export_sizes: Default::default(),
             maps_dir: None,
             maps_preset: maps::Preset::Godot,
+            custom_presets: maps::load_custom(),
+            maps_custom: None,
+            preset_editor: None,
             maps_format: maps::Format::Png,
             maps_template: maps::DEFAULT_TEMPLATE.to_owned(),
             maps_with_model: true,
@@ -2381,7 +2388,9 @@ impl UmberApp {
     fn export_plan(&self, dir: &Path) -> Option<export::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-        Some(export::Plan::new(dir, &mesh.name, &names))
+        let mut plan = export::Plan::new(dir, &mesh.name, &names);
+        plan.tonemap = self.export_opts.tonemap;
+        Some(plan)
     }
 
     /// The size a material's maps are exported at: its own, or the one for everything, and
@@ -2417,7 +2426,7 @@ impl UmberApp {
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-        let mut plan = maps::Plan::new(dir, &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
+        let mut plan = maps::Plan::with_maps(dir, &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format);
         (plan.deep, plan.with_baked) = (self.export_opts.deep, self.export_opts.baked);
         Some(plan)
     }
@@ -2434,7 +2443,7 @@ impl UmberApp {
             return;
         }
         let start = self.maps_dir.clone().or_else(|| self.export_dir.clone()).or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
-        let mut dialog = self.dialog().set_title(format!("Export {} maps to which folder?", self.maps_preset.name()));
+        let mut dialog = self.dialog().set_title(format!("Export {} maps to which folder?", self.pack_name()));
         if let Some(start) = start {
             dialog = dialog.set_directory(start);
         }
@@ -2526,7 +2535,7 @@ impl UmberApp {
                 Ok(written) => format!(
                     "Wrote {} {} maps{}{} to {}.",
                     written.files,
-                    self.maps_preset.name(),
+                    self.pack_name(),
                     if written.skipped > 0 { format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() }) } else { String::new() },
                     match (self.maps_with_model, self.maps_with_fbx) {
                         (true, true) => " and the model as .glb and .fbx",
@@ -2769,8 +2778,157 @@ impl UmberApp {
         }
     }
 
-    /// The two things either export can add: deeper height and normal maps, and the baked maps.
+    /// What the maps pack: the preset of your own picked, or the built-in one.
+    fn pack_maps(&self) -> Vec<maps::MapSpec> {
+        match self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)) {
+            Some(p) => p.maps.clone(),
+            None => self.maps_preset.maps(),
+        }
+    }
+
+    fn pack_name(&self) -> String {
+        match self.maps_custom.as_ref().filter(|n| self.custom_presets.iter().any(|p| &p.name == *n)) {
+            Some(n) => n.clone(),
+            None => self.maps_preset.name().to_owned(),
+        }
+    }
+
+    /// The editor for a preset of your own, in the Export panel: its files, each with the
+    /// channels packed into it.
+    fn preset_editor_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(mut ed) = self.preset_editor.take() else { return };
+        let mut done = false;
+        let mut saved: Option<maps::CustomPreset> = None;
+        let mut deleted = false;
+        widgets::caps_label(ui, if ed.was.is_some() { "Edit preset" } else { "New preset" });
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut ed.preset.name).hint_text("Name, e.g. Indie shader").desired_width(f32::INFINITY));
+        if ed.was.is_none() {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Start from").color(pal().text_3));
+                egui::ComboBox::from_id_salt("preset_start").selected_text("choose…").show_ui(ui, |ui| {
+                    for p in maps::Preset::ALL {
+                        if ui.selectable_label(false, p.name()).clicked() {
+                            ed.preset.maps = p.maps();
+                        }
+                    }
+                    for p in maps::examples() {
+                        if ui.selectable_label(false, &p.name).clicked() {
+                            ed.preset.maps = p.maps;
+                        }
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+        let mut remove = None;
+        for (i, m) in ed.preset.maps.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(120.0).font(theme::mono(12.0)));
+                widgets::chip(ui, "sRGB", &mut m.srgb).on_hover_text("A colour map: kept as sRGB, which is how colour reads in most engines. Leave it off for data (roughness, normals, height)");
+                if widgets::icon_action(ui, icons::TRASH, true, 24.0, "Take this map out").clicked() {
+                    remove = Some(i);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let mut gone = None;
+                let n_channels = m.channels.len();
+                for (k, c) in m.channels.iter_mut().enumerate() {
+                    let label = ["R", "G", "B", "A"].get(k).copied().unwrap_or("");
+                    egui::ComboBox::from_id_salt(("preset_channel", i, k)).selected_text(format!("{label} {}", c.short())).width(62.0).show_ui(ui, |ui| {
+                        for ch in maps::Ch::ALL {
+                            ui.selectable_value(c, ch, ch.label());
+                        }
+                    });
+                    if n_channels > 1 && ui.small_button("×").on_hover_text("Take this channel out").clicked() {
+                        gone = Some(k);
+                    }
+                }
+                if let Some(k) = gone {
+                    m.channels.remove(k);
+                }
+                if m.channels.len() < 4 && ui.small_button("+").on_hover_text("Pack another channel into this file").clicked() {
+                    m.channels.push(maps::Ch::Zero);
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove {
+            ed.preset.maps.remove(i);
+        }
+        if ui.small_button("Add a map").clicked() {
+            ed.preset.maps.push(maps::MapSpec { name: "map".into(), channels: vec![maps::Ch::Rough], srgb: false });
+        }
+        if let Some(e) = &ed.error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(e).color(pal().warn));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, "Save preset", true, 30.0).clicked() {
+                match ed.preset.problem() {
+                    Some(p) => ed.error = Some(p),
+                    None => saved = Some(ed.preset.clone()),
+                }
+            }
+            if widgets::button(ui, "Cancel", false, 30.0).clicked() {
+                done = true;
+            }
+            if let Some(was) = &ed.was
+                && widgets::button(ui, "Delete", false, 30.0).on_hover_text(format!("Delete {was} from your presets")).clicked()
+            {
+                deleted = true;
+            }
+        });
+        if let Some(p) = saved {
+            match maps::save_custom(&p, ed.was.as_deref()) {
+                Ok(()) => {
+                    self.custom_presets = maps::load_custom();
+                    self.maps_custom = Some(p.name.clone());
+                    self.toast = Some((format!("Saved {} to your export presets.", p.name), self.now));
+                    done = true;
+                }
+                Err(e) => ed.error = Some(format!("{e:#}")),
+            }
+        }
+        if deleted && let Some(was) = ed.was.clone() {
+            if let Some(p) = self.custom_presets.iter().find(|p| p.name == was) {
+                maps::delete_custom(p);
+            }
+            self.custom_presets = maps::load_custom();
+            if self.maps_custom.as_deref() == Some(was.as_str()) {
+                self.maps_custom = None;
+            }
+            done = true;
+        }
+        if !done {
+            self.preset_editor = Some(ed);
+        }
+    }
+
+    /// The engine's tonemapper: an export setting (it's saved with the project, and the Godot
+    /// export writes it into an environment), shown here and in Lighting since it changes how
+    /// the model looks in the viewport.
+    fn tonemap_picker(&mut self, ui: &mut egui::Ui, salt: &str) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Tonemapper").color(pal().text_2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt(("tonemap", salt)).selected_text(self.export_opts.tonemap.name()).show_ui(ui, |ui| {
+                    for t in export::Tonemap::ALL {
+                        ui.selectable_value(&mut self.export_opts.tonemap, t, t.name()).on_hover_text(t.about());
+                    }
+                });
+            });
+        })
+        .response
+        .on_hover_text(format!("How bright light is brought into the screen's range. Match your engine's, so what you paint here reads the same there. {}. The Godot export writes it into an environment file to give your WorldEnvironment.", self.export_opts.tonemap.about()));
+    }
+
+    /// The things either export can add: deeper height and normal maps, the baked maps, and the tonemapper.
     fn export_extras(&mut self, ui: &mut egui::Ui) {
+        self.tonemap_picker(ui, "export");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             widgets::chip(ui, "16-bit height and normal", &mut self.export_opts.deep)
                 .on_hover_text("Write the normal and height maps as 16-bit PNGs, so a smooth curve or a shallow slope doesn't band in steps of 1/255. Blender and Unreal keep all 16 bits; Godot reads them at 8, so it gains nothing there. The files are about twice the size. Not for TGA; EXR is float already.");
@@ -2933,13 +3091,49 @@ impl UmberApp {
         ui.add_space(8.0);
         widgets::caps_label(ui, "Packed for");
         ui.add_space(4.0);
-        egui::ComboBox::from_id_salt("maps_preset").selected_text(self.maps_preset.name()).width(ui.available_width()).show_ui(ui, |ui| {
+        let mut edit: Option<Option<String>> = None;
+        egui::ComboBox::from_id_salt("maps_preset").selected_text(self.pack_name()).width(ui.available_width()).show_ui(ui, |ui| {
             for p in maps::Preset::ALL {
-                ui.selectable_value(&mut self.maps_preset, p, p.name()).on_hover_text(p.about());
+                if ui.selectable_label(self.maps_custom.is_none() && self.maps_preset == p, p.name()).on_hover_text(p.about()).clicked() {
+                    self.maps_preset = p;
+                    self.maps_custom = None;
+                }
+            }
+            if !self.custom_presets.is_empty() {
+                ui.separator();
+            }
+            for p in self.custom_presets.clone() {
+                if ui.selectable_label(self.maps_custom.as_deref() == Some(p.name.as_str()), &p.name).on_hover_text(p.about()).clicked() {
+                    self.maps_custom = Some(p.name.clone());
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(false, "New preset…").on_hover_text("Pack the channels your own way and save it, to pick again any time: RMA, ORM with height in alpha, whatever your shader reads").clicked() {
+                edit = Some(None);
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(self.maps_preset.about()).color(pal().text_3));
+        match self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)) {
+            Some(p) => {
+                ui.label(egui::RichText::new(p.about()).color(pal().text_3));
+                if ui.small_button("Edit this preset").clicked() {
+                    edit = Some(Some(p.name.clone()));
+                }
+            }
+            None => {
+                ui.label(egui::RichText::new(self.maps_preset.about()).color(pal().text_3));
+            }
+        }
+        if let Some(which) = edit {
+            self.preset_editor = Some(match which.and_then(|n| self.custom_presets.iter().find(|p| p.name == n).cloned()) {
+                Some(p) => PresetEditor { was: Some(p.name.clone()), preset: p, error: None },
+                None => PresetEditor { was: None, preset: maps::CustomPreset { name: String::new(), maps: self.pack_maps() }, error: None },
+            });
+        }
+        if self.preset_editor.is_some() {
+            ui.add_space(8.0);
+            self.preset_editor_ui(ui);
+        }
         ui.add_space(8.0);
         widgets::caps_label(ui, "Format");
         ui.add_space(4.0);
@@ -2958,7 +3152,7 @@ impl UmberApp {
         self.export_extras(ui);
         if let Some(mesh) = &self.mesh {
             let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-            let plan = maps::Plan::new(Path::new(""), &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
+            let plan = maps::Plan::with_maps(Path::new(""), &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format);
             ui.add_space(4.0);
             for (_, _, f) in plan.files.iter().take(6) {
                 ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(pal().text_2));
@@ -3263,6 +3457,17 @@ impl UmberApp {
             self.maps_dir = s.maps_dir;
         }
         self.maps_preset = s.maps_preset.unwrap_or(self.maps_preset);
+        // A project made with a preset of its own brings it along: one you don't have yet is saved with yours.
+        self.maps_custom = None;
+        if let Some(p) = s.maps_custom.filter(|p| p.problem().is_none()) {
+            if !self.custom_presets.iter().any(|q| q.name == p.name) {
+                match maps::save_custom(&p, None) {
+                    Ok(()) => self.custom_presets = maps::load_custom(),
+                    Err(e) => log::warn!("Couldn't keep the preset {}: {e:#}", p.name),
+                }
+            }
+            self.maps_custom = self.custom_presets.iter().any(|q| q.name == p.name).then_some(p.name);
+        }
         self.maps_format = s.maps_format.unwrap_or(self.maps_format);
         self.export_opts = s.export_options.unwrap_or(self.export_opts);
         if let Some(t) = s.maps_template.filter(|t| !t.trim().is_empty()) {
@@ -3316,6 +3521,7 @@ impl UmberApp {
             },
             maps_dir: self.maps_dir.clone(),
             maps_preset: Some(self.maps_preset),
+            maps_custom: self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)).cloned(),
             maps_format: Some(self.maps_format),
             export_options: Some(self.export_opts),
             maps_template: Some(self.maps_template.clone()),
@@ -7456,6 +7662,7 @@ impl UmberApp {
             preset: self.light_preset,
             yaw: self.light_yaw,
             exposure: self.exposure,
+            tonemap: self.export_opts.tonemap,
             env: self.env_on && self.renderer.has_environment(),
             blur: self.env_blur,
             background: self.env_background,
@@ -8058,7 +8265,7 @@ impl UmberApp {
         let starters = materials::Material::ALL.len();
         let total = starters + library_sources().len();
         let light = self.lighting();
-        let light_key = format!("{:?} {} {} {} {:?}", light.preset, light.yaw, light.exposure, light.env, self.env_path);
+        let light_key = format!("{:?} {} {} {} {:?} {:?}", light.preset, light.yaw, light.exposure, light.env, self.env_path, light.tonemap);
         if light_key != self.shelf_bake_light {
             self.shelf_bake_light = light_key;
             self.shelf_bake = 0;
@@ -8149,7 +8356,7 @@ impl UmberApp {
             (Some(p), true) => crate::disk_cache::file_key(p),
             _ => "rig".into(),
         };
-        Some(format!("ball {what} {} {:?} {} {} {env}", ball_pixels(), light.preset, light.yaw, light.exposure))
+        Some(format!("ball {what} {} {:?} {} {} {:?} {env}", ball_pixels(), light.preset, light.yaw, light.exposure, light.tonemap))
     }
 
     fn texture_thumb(&mut self, source: &Source) -> Option<egui::TextureHandle> {
@@ -13010,6 +13217,7 @@ impl UmberApp {
                         self.light_yaw = deg.to_radians();
                     }
                     labelled_slider(ui, "Exposure", &mut self.exposure, 1.0, 0.25..=3.0, w, |v| format!("{v:.2}"));
+                    self.tonemap_picker(ui, "lighting");
                     panel_divider(ui);
                     widgets::caps_label(ui, "Environment");
                     ui.add_space(4.0);
@@ -15740,6 +15948,14 @@ fn when(seconds: f64) -> String {
         s if s < 172800.0 => "yesterday".to_owned(),
         s => format!("{} days ago", (s / 86400.0) as u32),
     }
+}
+
+/// A preset of your own being made or changed in the Export panel.
+struct PresetEditor {
+    /// Its name when it was opened, to replace that file if it's renamed; `None` for a new one.
+    was: Option<String>,
+    preset: maps::CustomPreset,
+    error: Option<String>,
 }
 
 fn pct(v: f32) -> String {

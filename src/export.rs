@@ -31,6 +31,65 @@ pub struct ExportOptions {
     pub deep: bool,
     /// The maps baked from the mesh (occlusion, curvature, thickness, world normal, colour ID) as well.
     pub baked: bool,
+    /// How the target engine squeezes light into the screen's range. The viewport shows the
+    /// model through it, and the Godot export writes it into an environment.
+    #[serde(default)]
+    pub tonemap: Tonemap,
+}
+
+/// A tonemapper: how light brighter than the screen can show is brought into range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Tonemap {
+    /// The filmic curve Umber has always shown.
+    #[default]
+    Aces,
+    AgX,
+    /// Khronos PBR Neutral: colours stay as painted until the highlights, which are squeezed.
+    Neutral,
+    /// Nothing but a clip at white: what Godot does unless told otherwise.
+    Linear,
+}
+
+impl Tonemap {
+    pub const ALL: [Tonemap; 4] = [Tonemap::Aces, Tonemap::AgX, Tonemap::Neutral, Tonemap::Linear];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tonemap::Aces => "ACES",
+            Tonemap::AgX => "AgX",
+            Tonemap::Neutral => "Neutral",
+            Tonemap::Linear => "Linear",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Tonemap::Aces => "A filmic curve with punchy contrast: Unreal's old look, and Godot's ACES setting",
+            Tonemap::AgX => "A gentler filmic curve that keeps bright colours from turning to white: Blender 4, and Godot's AgX setting",
+            Tonemap::Neutral => "Colours stay as painted until the highlights, which are squeezed in: Khronos PBR Neutral, as Three.js and many web viewers use",
+            Tonemap::Linear => "No curve, bright light just clips: Godot's default, and what stylised games usually want",
+        }
+    }
+
+    /// The number the viewport's shader takes.
+    pub fn shader_index(self) -> f32 {
+        match self {
+            Tonemap::Aces => 0.0,
+            Tonemap::AgX => 1.0,
+            Tonemap::Neutral => 2.0,
+            Tonemap::Linear => 3.0,
+        }
+    }
+
+    /// Godot's `Environment.tonemap_mode`: Linear is 0, ACES 3 and AgX 4. Godot has no Neutral,
+    /// whose colours stay as painted up to the highlights, so it gets the nearest, Linear.
+    pub fn godot_mode(self) -> u32 {
+        match self {
+            Tonemap::Aces => 3,
+            Tonemap::AgX => 4,
+            Tonemap::Neutral | Tonemap::Linear => 0,
+        }
+    }
 }
 
 /// What a write did: files written, and the optional maps nobody painted (not written, with any
@@ -362,6 +421,10 @@ pub struct Plan {
     pub scene: String,
     pub materials: Vec<MaterialFiles>,
     pub godot: Option<GodotProject>,
+    /// A Godot `Environment` set to the export's tonemapper, to give a `WorldEnvironment` so the
+    /// level shows the model through the curve it was painted under.
+    pub environment: String,
+    pub tonemap: Tonemap,
 }
 
 const MAP_SUFFIXES: [&str; 3] = ["albedo", "orm", "normal"];
@@ -411,12 +474,12 @@ impl Plan {
                 }
             })
             .collect();
-        Plan { dir: dir.to_owned(), glb: format!("{stem}.glb"), scene: format!("{stem}.tscn"), materials, godot: godot_project(dir) }
+        Plan { dir: dir.to_owned(), glb: format!("{stem}.glb"), scene: format!("{stem}.tscn"), materials, godot: godot_project(dir), environment: format!("{stem}_environment.tres"), tonemap: Tonemap::default() }
     }
 
     /// The file names every export writes, the scene and model first.
     pub fn files(&self) -> Vec<&str> {
-        let mut out = vec![self.scene.as_str(), self.glb.as_str()];
+        let mut out = vec![self.scene.as_str(), self.glb.as_str(), self.environment.as_str()];
         for m in &self.materials {
             out.push(&m.tres);
             out.extend(m.maps.iter().map(String::as_str));
@@ -558,7 +621,8 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
     let (glb, kept) = glb(plan, mesh, maps, &pngs)?;
     write_file(&plan.dir.join(&plan.glb), &glb)?;
     write_file(&plan.dir.join(&plan.scene), godot_scene(plan, mesh.materials.len(), kept.as_deref()).as_bytes())?;
-    written.files += 2;
+    write_file(&plan.dir.join(&plan.environment), godot_environment(plan.tonemap).as_bytes())?;
+    written.files += 3;
     done.fetch_add(1, Ordering::Relaxed);
     Ok(written)
 }
@@ -616,6 +680,11 @@ fn encode_grey_png(grey: &[u8], size: u32) -> Result<Vec<u8>> {
 
 /// A scene of the model, every surface wearing its material's `.tres` (with its height map,
 /// which glTF can't carry), so dragging it into a level shows it as painted.
+/// An `Environment` resource with the tonemapper set, for a level's `WorldEnvironment`.
+fn godot_environment(tonemap: Tonemap) -> String {
+    format!("[gd_resource type=\"Environment\" format=3]\n\n[resource]\ntonemap_mode = {}\n", tonemap.godot_mode())
+}
+
 fn godot_scene(plan: &Plan, surfaces: usize, kept: Option<&[crate::gltf_keep::SceneNode]>) -> String {
     let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let node = plan.glb.trim_end_matches(".glb");
@@ -1105,7 +1174,7 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate_environment.tres", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png"]);
         assert_eq!(single.materials[0].baked[3], "crate_bake_worldnormal.png");
     }
 
@@ -1196,7 +1265,7 @@ mod tests {
         let w = write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, ["cube.glb", "cube.tres", "cube.tscn", "cube_albedo.png", "cube_normal.png", "cube_orm.png"]);
+        assert_eq!(names, ["cube.glb", "cube.tres", "cube.tscn", "cube_albedo.png", "cube_environment.tres", "cube_normal.png", "cube_orm.png"]);
         assert_eq!((w.skipped, w.removed), (7, 2));
         let tres = std::fs::read_to_string(dir.join("cube.tres")).unwrap();
         for word in ["emission", "heightmap", "clearcoat", "rim", "subsurf", "anisotropy"] {
@@ -1356,6 +1425,29 @@ mod tests {
         let tres = std::fs::read_to_string(dir.join("cube.tres")).unwrap();
         assert!(!tres.contains("refraction") && !tres.contains("transparency"), "{tres}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_settings_from_before_the_tonemapper_open_with_aces() {
+        let old: ExportOptions = serde_json::from_str(r#"{"deep":true,"baked":false}"#).unwrap();
+        assert_eq!((old.deep, old.tonemap), (true, Tonemap::Aces), "the look Umber always had");
+        let saved = serde_json::to_string(&ExportOptions { tonemap: Tonemap::AgX, ..old }).unwrap();
+        assert_eq!(serde_json::from_str::<ExportOptions>(&saved).unwrap().tonemap, Tonemap::AgX);
+    }
+
+    #[test]
+    fn the_godot_export_writes_an_environment_with_the_tonemapper() {
+        let cube = crate::mesh::cube();
+        for (tonemap, mode) in [(Tonemap::Linear, 0), (Tonemap::Aces, 3), (Tonemap::AgX, 4), (Tonemap::Neutral, 0)] {
+            let dir = scratch("environment");
+            let mut plan = Plan::new(&dir, "Cube", &["Default"]);
+            plan.tonemap = tonemap;
+            write(&plan, &cube, &[flat_maps(8, [200, 100, 50], 64, 0)], &AtomicU32::new(0)).unwrap();
+            assert!(plan.files().contains(&"cube_environment.tres"));
+            let env = std::fs::read_to_string(dir.join("cube_environment.tres")).unwrap();
+            assert!(env.contains("type=\"Environment\"") && env.contains(&format!("tonemap_mode = {mode}\n")), "{env}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Write a two-material cube and read it back with Umber's own glTF importer.

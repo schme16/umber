@@ -1,4 +1,4 @@
-// Viewport preview shading: GGX key + fill + rim lights, hemisphere ambient, ACES tonemap.
+// Viewport preview shading: GGX key + fill + rim lights, hemisphere ambient, and the export's tonemapper.
 // Output target is sRGB, so everything here stays linear.
 
 struct Globals {
@@ -8,7 +8,7 @@ struct Globals {
     key_dir: vec4<f32>,
     fill_dir: vec4<f32>,
     params: vec4<f32>, // overlay (0 off, 1 tint, 2 alone, 3 heat, 4 islands, 5 density), mask inverted, view mode, source pass
-    misc: vec4<f32>,   // exposure, relief (model units the height range runs; 0 off)
+    misc: vec4<f32>,   // exposure, relief (model units the height range runs; 0 off), tonemapper (0 ACES, 1 AgX, 2 Neutral, 3 Linear)
     key_col: vec4<f32>,
     fill_col: vec4<f32>,
     rim_col: vec4<f32>,
@@ -182,6 +182,66 @@ fn shade_aniso(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, al
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// AgX, as Godot 4.4 and Blender 4 have it: a log curve between -12.47 and +4.03 stops with a
+// contrast polynomial, then back to display-referred light (the 2.2 power undoes the sRGB-like
+// encoding AgX is written in, since the target here is encoded for us).
+fn agx(color: vec3<f32>) -> vec3<f32> {
+    let m = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
+    let inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var c = m * max(color, vec3<f32>(0.0));
+    c = clamp(log2(max(c, vec3<f32>(1e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    c = (c - min_ev) / (max_ev - min_ev);
+    let x2 = c * c;
+    let x4 = x2 * x2;
+    c = 15.5 * x4 * x2 - 40.14 * x4 * c + 31.96 * x4 - 6.868 * x2 * c + 0.4298 * x2 + 0.1191 * c - 0.00232;
+    c = inv * c;
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// Khronos PBR Neutral: colours stay as painted up to 0.8, then the highlights are squeezed
+// into range and lose a little saturation.
+fn neutral(color_in: vec3<f32>) -> vec3<f32> {
+    let start = 0.8 - 0.04;
+    let x = min(color_in.r, min(color_in.g, color_in.b));
+    var offset = 0.04;
+    if (x < 0.08) {
+        offset = x - 6.25 * x * x;
+    }
+    let color = color_in - vec3<f32>(offset);
+    let peak = max(color.r, max(color.g, color.b));
+    if (peak < start) {
+        return color;
+    }
+    let d = 1.0 - start;
+    let new_peak = 1.0 - d * d / (peak + d - start);
+    let scaled = color * (new_peak / peak);
+    let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
+    return mix(scaled, vec3<f32>(new_peak), g);
+}
+
+/// The export's tonemapper, so what's painted reads as it will in the engine.
+fn tonemap(x: vec3<f32>) -> vec3<f32> {
+    let mode = u32(g.misc.z + 0.5);
+    if (mode == 1u) {
+        return clamp(agx(x), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (mode == 2u) {
+        return clamp(neutral(max(x, vec3<f32>(0.0))), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (mode == 3u) {
+        return clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return aces(x);
 }
 
 fn uv_checker(uv: vec2<f32>) -> vec3<f32> {
@@ -632,7 +692,7 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
             color = color * (vec3<f32>(1.0) - fc) + coat_light * fc;
         }
     }
-    var shown = aces(color * g.misc.x);
+    var shown = tonemap(color * g.misc.x);
     if (far_wall) {
         // Drawn over what's behind it, which shows through by what it lets pass.
         let f0t = pow((glass.x - 1.0) / (glass.x + 1.0), 2.0);
@@ -759,7 +819,7 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     let far = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
     let d = normalize(far.xyz / far.w - near.xyz / near.w);
     let c = env_at(d, g.env.z * g.env.y);
-    return vec4<f32>(aces(c * g.misc.x), 1.0);
+    return vec4<f32>(tonemap(c * g.misc.x), 1.0);
 }
 
 struct GroundOut {

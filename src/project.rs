@@ -342,6 +342,9 @@ pub struct Settings {
     /// Texture maps on their own: where they went, how they're packed and named.
     pub maps_dir: Option<PathBuf>,
     pub maps_preset: Option<crate::maps::Preset>,
+    /// A preset of the user's own that packs the maps, whole, so the project opens with it anywhere.
+    #[serde(default)]
+    pub maps_custom: Option<crate::maps::CustomPreset>,
     pub maps_format: Option<crate::maps::Format>,
     /// 16-bit height and normal maps, and the baked mesh maps too, in both exports.
     #[serde(default)]
