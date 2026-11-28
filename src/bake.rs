@@ -16,6 +16,13 @@ const VIEW_RES: u32 = 768;
 /// How far either side the curvature looks, in view pixels: wider gives broader edges.
 const REACH: f32 = 8.0;
 
+impl Bakes {
+    /// The bytes masks are made from.
+    pub fn inputs(&self) -> crate::smart_mask::Inputs<'_> {
+        crate::smart_mask::Inputs { size: self.size, ao: &self.ao, curvature: &self.curvature, thickness: &self.thickness, normal: &self.normal, up: &self.up }
+    }
+}
+
 /// One texture set's bakes, as grey bytes one per texel (and RGB for the normal), at its set's size.
 pub struct Bakes {
     /// Texels along each side.
@@ -60,7 +67,7 @@ pub struct FromHigh<'a> {
 }
 
 /// Which bake a mask is made from, and how.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum MaskFrom {
     /// Convex edges, for wear.
     Edges,
@@ -97,8 +104,10 @@ impl MaskFrom {
         }
     }
 
-    /// The mask's grey, white showing the layer.
-    pub fn mask(self, b: &Bakes) -> Vec<u8> {
+    /// The mask's grey, white showing the layer, as the one-shot masks made it before they were
+    /// recipes (see smart_mask.rs): kept to check the recipe's plain setting still gives the same.
+    #[cfg(test)]
+    pub fn mask_of(self, b: &crate::smart_mask::Inputs) -> Vec<u8> {
         // Each grey depends only on the byte it comes from: a table of the 256, looked up.
         let ramp = |lo: f32, hi: f32, flip: bool| -> [u8; 256] {
             std::array::from_fn(|v| {

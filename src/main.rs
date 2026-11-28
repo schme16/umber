@@ -43,6 +43,7 @@ mod render_out;
 mod renderer;
 mod selection;
 mod smart;
+mod smart_mask;
 mod ssao;
 mod starters;
 #[cfg(test)]

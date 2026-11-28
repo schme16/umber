@@ -554,6 +554,9 @@ pub struct Layer {
     pub mask_invert: bool,
     /// A mask that follows what's painted under the layer, worked out live as it's blended.
     pub follows: Option<Follows>,
+    /// The mask is made from a bake by this recipe, and worked out again when it changes (see
+    /// [`crate::smart_mask`]); what's painted on the mask stays on top.
+    pub smart: Option<crate::smart_mask::SmartMask>,
     /// Colour adjustments laid over what the layer paints.
     pub adjust: Adjust,
     /// How a texture filled this layer, so it can be moved, sized and turned again. Gone once
@@ -734,6 +737,7 @@ impl Layer {
             mask: None,
             mask_invert: false,
             follows: None,
+            smart: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -775,6 +779,7 @@ impl Layer {
             mask: None,
             mask_invert: false,
             follows: None,
+            smart: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -799,6 +804,7 @@ impl Layer {
             && self.visible == o.visible
             && self.mask_invert == o.mask_invert
             && self.follows == o.follows
+            && self.smart.as_ref().map(|s| s.recipe) == o.smart.as_ref().map(|s| s.recipe)
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone

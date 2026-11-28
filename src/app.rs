@@ -46,6 +46,7 @@ use crate::project;
 use crate::stats::{self, Stats};
 use crate::renderer::{FrameParams, LightPreset, Lighting, Overlay, ViewMode, ViewportRenderer};
 use crate::selection::{self, Combine, Selection, Shape};
+use crate::smart_mask;
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
 use crate::uv_edit;
@@ -1079,6 +1080,10 @@ pub struct UmberApp {
     /// A rectangle or ellipse being dragged out: where the drag started and is now, in points,
     /// and what it will do to the selection.
     marquee: Option<(Pos2, Pos2, Combine)>,
+    /// A smart mask whose recipe changed and is to be worked out again: texture set, layer, and
+    /// when the last one was (so a slider being dragged doesn't redo it every frame).
+    smart_dirty: Option<(usize, usize)>,
+    smart_last: f64,
     /// A lasso being drawn, and the edges a magnetic one follows.
     lasso: Option<Lasso>,
     magnet: Option<Magnet>,
@@ -1566,6 +1571,8 @@ impl UmberApp {
             renaming: None,
             mask_alone: false,
             marquee: None,
+            smart_dirty: None,
+            smart_last: 0.0,
             lasso: None,
             magnet: None,
             fill_drag: None,
@@ -2413,6 +2420,10 @@ impl UmberApp {
         self.keep_pins(keeps);
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand, tail: Vec::new() });
         self.mesh_to_gpu(same_shape, by_hand);
+        // Smart masks read the bakes, so a changed model bakes again and they follow it.
+        if self.sets.iter().any(|s| s.layers.iter().any(|l| l.smart.is_some())) {
+            self.bake_pending = true;
+        }
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
         self.toast = Some((format!("{what}{moved}"), self.now));
     }
@@ -9392,6 +9403,10 @@ impl UmberApp {
                 set.touch();
             }
         }
+        // Smart masks read the bakes, so they're worked out again from the new ones.
+        for i in 0..self.sets.len() {
+            self.refresh_smart_set(i);
+        }
         log::info!("baked mesh maps in {:.2}s", b.started.elapsed().as_secs_f32());
         let missed = self.sets.iter().filter_map(|s| s.bakes.as_ref()?.high.as_ref().map(|h| h.missed)).fold(0.0f32, f32::max);
         let text = match &self.high_poly {
@@ -9680,9 +9695,57 @@ impl UmberApp {
         let Some(bakes) = set.bakes.clone() else { return };
         let size = set.size;
         let Some(layer) = set.layers.get_mut(set.selected) else { return };
-        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &from.mask(&bakes))));
+        // Kept as a recipe, so its sliders can change it later (see smart_mask.rs).
+        let recipe = smart_mask::MaskRecipe::new(from);
+        let made = recipe.evaluate(&bakes.inputs());
+        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
+        layer.smart = Some(smart_mask::SmartMask { recipe, last: Some(Rc::new(made)) });
         layer.mask_invert = false;
         set.touch();
+    }
+
+    /// Work out the smart mask of layer `index` in texture set `set` again from its recipe,
+    /// keeping what's been painted on the mask.
+    fn refresh_smart(&mut self, set: usize, index: usize) {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(s) = self.sets.get_mut(set) else { return };
+        let Some(bakes) = s.bakes.clone() else { return };
+        let size = s.size;
+        let Some(layer) = s.layers.get_mut(index) else { return };
+        let (Some(sm), Some(mask)) = (layer.smart.as_mut(), layer.mask.clone()) else { return };
+        let generated = sm.recipe.evaluate(&bakes.inputs());
+        let (_, current) = texset::read_level(device, queue, &mask.texture, 0, 1);
+        // With nothing known of the last result (a project just opened), what's there is the
+        // recipe's own unless it differs a lot.
+        let made = match &sm.last {
+            Some(last) => smart_mask::with_paint(&generated, last, &current),
+            None => smart_mask::with_paint(&generated, &generated, &current),
+        };
+        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
+        sm.last = Some(Rc::new(generated));
+        s.touch();
+    }
+
+    /// Work out every smart mask of a texture set again (its bakes are new).
+    fn refresh_smart_set(&mut self, set: usize) {
+        let layers: Vec<usize> = self.sets.get(set).map(|s| s.layers.iter().enumerate().filter(|(_, l)| l.smart.is_some()).map(|(i, _)| i).collect()).unwrap_or_default();
+        for i in layers {
+            self.refresh_smart(set, i);
+        }
+    }
+
+    /// Once a frame: redo a smart mask whose sliders moved, at most every tenth of a second
+    /// while a slider is held, and at once when it's let go.
+    fn step_smart_refresh(&mut self) {
+        let Some((set, index)) = self.smart_dirty else { return };
+        let held = self.ctx.input(|i| i.pointer.any_down());
+        if held && self.now - self.smart_last < 0.1 {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        self.smart_dirty = None;
+        self.smart_last = self.now;
+        self.refresh_smart(set, index);
     }
 
     /// The colour ID under `pos` on the model, in the selected material's bakes.
@@ -12590,6 +12653,7 @@ impl UmberApp {
                 if layer.mask.is_some() {
                     if widgets::icon_action(ui, icons::TRASH, true, 28.0, "Remove the mask").clicked() {
                         layer.mask = None;
+                        layer.smart = None;
                     }
                     widgets::chip(ui, "Invert", &mut layer.mask_invert).on_hover_text("Swap what the mask hides and shows");
                     let mut on = self.mask_mode;
@@ -12643,6 +12707,21 @@ impl UmberApp {
             if fo.amount < 0.0 {
                 layer.follows = None;
             }
+        }
+        let mut smart_changed = false;
+        let mut smart_baked = false;
+        if let Some(sm) = &mut layer.smart
+            && layer.mask.is_some()
+        {
+            let (changed, bake_in) = smart_mask_settings(ui, &mut sm.recipe, w);
+            smart_changed = changed;
+            smart_baked = bake_in;
+        }
+        if smart_baked {
+            layer.smart = None;
+        }
+        if smart_changed {
+            self.smart_dirty = Some((self.active_set, i));
         }
         if let Some(on) = mask_mode {
             self.mask_mode = on;
@@ -15651,6 +15730,7 @@ impl eframe::App for UmberApp {
             self.bake_maps();
         }
         self.poll_baking();
+        self.step_smart_refresh();
         self.bake_shelf(false);
         self.step_smart();
         self.take_out_trash();
@@ -15839,6 +15919,55 @@ fn slider_with_value(
 
 /// A mask following the paint under the layer: what it reads, where it shows, and how. Taking
 /// it off sets the amount below 0.
+/// A smart mask's sliders: the ones that matter always, the rest under More. Whether any moved,
+/// and whether it was asked to stop being live (keep the mask as it is, as paint).
+fn smart_mask_settings(ui: &mut egui::Ui, r: &mut smart_mask::MaskRecipe, w: f32) -> (bool, bool) {
+    let d = smart_mask::MaskRecipe::new(r.from);
+    let mut changed = false;
+    let mut bake_in = false;
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Smart mask").color(pal().text_2))
+            .on_hover_text("Made from the model's shape and worked out again as you change these, or when the model is baked again. What you paint on the mask stays on top");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::button(ui, "Keep as paint", false, 26.0).on_hover_text("Stop it being live: the mask stays as it is now, to paint on like any other").clicked() {
+                bake_in = true;
+            }
+            let was = r.from;
+            egui::ComboBox::from_id_salt("smart_from").selected_text(r.from.name()).width(100.0).show_ui(ui, |ui| {
+                for f in bake::MaskFrom::ALL {
+                    ui.selectable_value(&mut r.from, f, f.name()).on_hover_text(f.about());
+                }
+            });
+            changed |= r.from != was;
+        });
+    });
+    let pct = |v: f32| format!("{:+.0}%", v * 100.0);
+    changed |= row_slider(ui, "Amount", &mut r.amount, d.amount, -1.0..=1.0, w, pct).on_hover_text("How much of the layer shows: up for more, down for less").changed();
+    changed |= row_slider(ui, "Contrast", &mut r.contrast, d.contrast, 0.25..=6.0, w, |v| format!("{v:.1}")).on_hover_text("How hard the edge between shown and hidden is").changed();
+    changed |= row_slider(ui, "Spread", &mut r.spread, d.spread, 0.0..=64.0, w, |v| format!("{v:.0} px")).on_hover_text("Grow the mask outwards and soften it").changed();
+    changed |= row_slider(ui, "Breakup", &mut r.breakup, d.breakup, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Noise that roughens the edge, so wear isn't a clean line").changed();
+    let more = ui.collapsing("More", |ui| {
+        if r.breakup > 0.0 {
+            changed |= row_slider(ui, "Grain size", &mut r.breakup_scale, d.breakup_scale, 2.0..=64.0, w, |v| format!("{v:.0}")).on_hover_text("Blobs of the noise across the texture: lower is bigger").changed();
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "New noise", false, 26.0).on_hover_text("Roughen it a different way").clicked() {
+                    r.seed = r.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    changed = true;
+                }
+            });
+        }
+        changed |= row_slider(ui, "Black", &mut r.levels[0], 0.0, 0.0..=0.95, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Levels: everything darker than this is hidden").changed();
+        changed |= row_slider(ui, "White", &mut r.levels[1], 1.0, 0.05..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Levels: everything lighter than this is fully shown").changed();
+        changed |= row_slider(ui, "Midtones", &mut r.levels[2], 1.0, 0.3..=3.0, w, |v| format!("{v:.2}")).on_hover_text("Levels: above 1 lifts the greys").changed();
+        changed |= row_slider(ui, "Blur", &mut r.blur, d.blur, 0.0..=32.0, w, |v| format!("{v:.0} px")).on_hover_text("Soften the finished mask").changed();
+    });
+    let _ = more;
+    ui.add_space(4.0);
+    (changed, bake_in)
+}
+
 fn follows_settings(ui: &mut egui::Ui, fo: &mut texset::Follows, has_mask: bool, w: f32) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
