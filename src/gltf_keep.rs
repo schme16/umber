@@ -636,7 +636,14 @@ pub enum Patch {
     Static(String),
 }
 
-const MOVED: &str = "its vertices no longer sit where the file's do (the shape was edited after it was opened)";
+/// What to tell the person when a model goes out as one static mesh while its file had more to
+/// it: what was left out and why. `None` for a file with nothing to lose.
+pub fn static_note(model: &str, source: &ModelSource, why: &str) -> Option<String> {
+    let lost = source.lost.as_ref()?;
+    Some(format!("{} went out as one static mesh, without {lost}, because {why}.", if model.is_empty() { "The model" } else { model }))
+}
+
+const MOVED: &str ="its vertices no longer sit where the file's do (the shape was edited after it was opened)";
 const ODD: &str = "the file stores its vertices in a way Umber doesn't copy";
 
 /// The source with the painted model's UVs and `materials` in it, as a .glb; [`Patch::Static`]
@@ -955,14 +962,14 @@ pub(crate) mod tests {
         path
     }
 
-    fn temp(tag: &str) -> std::path::PathBuf {
+    pub(crate) fn temp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("umber-keep-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn flat_maps(mesh: &Mesh) -> Vec<crate::export::SetMaps> {
+    pub(crate) fn flat_maps(mesh: &Mesh) -> Vec<crate::export::SetMaps> {
         let n = 16usize;
         mesh.materials
             .iter()
@@ -1325,6 +1332,9 @@ pub(crate) mod tests {
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
         let plan = crate::export::Plan::new(std::path::Path::new(&out), "sample", &names);
         crate::export::write(&plan, &mesh, &maps, &std::sync::atomic::AtomicU32::new(0)).unwrap();
-        eprintln!("wrote {}", out.to_string_lossy());
+        // And the FBX, which points at the maps beside it.
+        let fbx_maps: Vec<crate::fbx::MaterialMaps> = plan.materials.iter().map(|m| crate::fbx::MaterialMaps { colour: Some(m.maps[0].clone()), normal: Some(m.maps[2].clone()) }).collect();
+        let note = crate::fbx::write(&std::path::Path::new(&out).join("sample.fbx"), &mesh, "sample", &fbx_maps).unwrap();
+        eprintln!("wrote {} (fbx note: {note:?})", out.to_string_lossy());
     }
 }

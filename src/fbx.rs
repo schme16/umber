@@ -12,6 +12,8 @@ use anyhow::Result;
 
 use crate::mesh::Mesh;
 
+mod rig;
+
 /// The maps a material points at, as file names beside the FBX.
 #[derive(Clone, Debug, Default)]
 pub struct MaterialMaps {
@@ -28,6 +30,8 @@ enum Prop {
     Raw(Vec<u8>),
     I32s(Vec<i32>),
     F64s(Vec<f64>),
+    I64s(Vec<i64>),
+    F32s(Vec<f32>),
 }
 
 struct Node {
@@ -88,6 +92,8 @@ fn write_prop(out: &mut Vec<u8>, prop: &Prop) {
         }
         Prop::I32s(v) => array(out, b'i', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
         Prop::F64s(v) => array(out, b'd', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
+        Prop::I64s(v) => array(out, b'l', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
+        Prop::F32s(v) => array(out, b'f', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
     }
 }
 
@@ -245,6 +251,25 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
         node("C", vec![s("OO"), Prop::I64(model_id), Prop::I64(0)], vec![]),
         node("C", vec![s("OO"), Prop::I64(geometry_id), Prop::I64(model_id)], vec![]),
     ];
+    let made = material_objects(mesh, maps, &[model_id], &mut id);
+    objects.extend(made.objects);
+    connections.extend(made.connections);
+    let materials = mesh.materials.len() as i32;
+    file_bytes(objects, connections, &[("Model", 1), ("Geometry", 1), ("Material", materials), ("Texture", made.textures), ("Video", made.videos)], &mut id)
+}
+
+/// The materials and the pictures they point at, as objects, and the connections that put each
+/// material on every model in `models` (a model numbers its materials in the order they connect).
+struct MaterialObjects {
+    objects: Vec<Node>,
+    connections: Vec<Node>,
+    textures: i32,
+    videos: i32,
+}
+
+fn material_objects(mesh: &Mesh, maps: &[MaterialMaps], models: &[i64], id: &mut dyn FnMut() -> i64) -> MaterialObjects {
+    let mut objects = Vec::new();
+    let mut connections = Vec::new();
     let (mut textures, mut videos) = (0, 0);
     for (i, material) in mesh.materials.iter().enumerate() {
         let material_id = id();
@@ -268,7 +293,9 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
                 ),
             ],
         ));
-        connections.push(node("C", vec![s("OO"), Prop::I64(material_id), Prop::I64(model_id)], vec![]));
+        for &model_id in models {
+            connections.push(node("C", vec![s("OO"), Prop::I64(material_id), Prop::I64(model_id)], vec![]));
+        }
         let Some(m) = maps.get(i) else { continue };
         for (file, slot) in [(&m.colour, "DiffuseColor"), (&m.normal, "NormalMap")] {
             let Some(file) = file else { continue };
@@ -308,9 +335,15 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
             videos += 1;
         }
     }
+    MaterialObjects { objects, connections, textures, videos }
+}
 
-    let count = |kind: &str, n: i32| node("ObjectType", vec![s(kind)], vec![node("Count", vec![Prop::I32(n)], vec![])]);
-    let materials = mesh.materials.len() as i32;
+/// The whole file around its objects and connections: header, global settings (metres, Y up), the
+/// document, the definitions (a count for each kind of object) and the footer.
+fn file_bytes(objects: Vec<Node>, connections: Vec<Node>, kinds: &[(&'static str, i32)], id: &mut dyn FnMut() -> i64) -> Vec<u8> {
+    let count = |kind: &'static str, n: i32| node("ObjectType", vec![s(kind)], vec![node("Count", vec![Prop::I32(n)], vec![])]);
+    let total: i32 = 1 + kinds.iter().map(|k| k.1).sum::<i32>();
+    let kind_nodes: Vec<Node> = kinds.iter().map(|&(k, n)| count(k, n)).collect();
     let document_id = id();
     let top = vec![
         node(
@@ -382,16 +415,7 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
         node(
             "Definitions",
             vec![],
-            vec![
-                node("Version", vec![Prop::I32(100)], vec![]),
-                node("Count", vec![Prop::I32(4 + materials + textures + videos)], vec![]),
-                count("GlobalSettings", 1),
-                count("Model", 1),
-                count("Geometry", 1),
-                count("Material", materials),
-                count("Texture", textures),
-                count("Video", videos),
-            ],
+            [node("Version", vec![Prop::I32(100)], vec![]), node("Count", vec![Prop::I32(total)], vec![]), count("GlobalSettings", 1)].into_iter().chain(kind_nodes).collect(),
         ),
         node("Objects", vec![], objects),
         node("Connections", vec![], connections),
@@ -417,11 +441,19 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
 }
 
 pub fn write(path: &Path, mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Result<Option<String>> {
-    let bytes = encode(mesh, model_name, maps);
+    // A model that came from a file with a rig leaves with it; any other as the mesh alone.
+    let (bytes, note) = match rig::encode(mesh, model_name, maps) {
+        Ok(Ok(bytes)) => (bytes, None),
+        Ok(Err(note)) => (encode(mesh, model_name, maps), note),
+        Err(e) => {
+            log::warn!("Couldn't write the rig of {} to the FBX: {e:#}", mesh.name);
+            (encode(mesh, model_name, maps), Some(format!("{} went out as a static mesh: Umber couldn't copy its rig ({e:#}).", if mesh.name.is_empty() { "The model" } else { &mesh.name })))
+        }
+    };
     let tmp = path.with_extension("fbx.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
-    Ok(None)
+    Ok(note)
 }
 
 #[cfg(test)]

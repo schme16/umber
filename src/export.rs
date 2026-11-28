@@ -651,6 +651,7 @@ fn put(plan: &Plan, file: &str, png: Option<Result<Vec<u8>>>, written: &mut Writ
 
 /// Just the model: a `.glb` with its maps inside (glTF's metal-roughness material, which
 /// Unreal, Unity's glTF importer and Blender all read), named after the model, in `dir`.
+#[cfg(test)]
 pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) -> Result<PathBuf> {
     write_glb_noted(dir, model_name, mesh, maps).map(|(path, _)| path)
 }
@@ -1021,7 +1022,7 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<G
         };
         log::warn!("Exporting {} as one static mesh: {why}", mesh.name);
         // Worth saying only when the file had something to lose.
-        note = source.lost.as_ref().map(|lost| format!("{} went out as one static mesh, without {lost}, because {why}.", if mesh.name.is_empty() { "The model" } else { &mesh.name }));
+        note = crate::gltf_keep::static_note(&mesh.name, source, &why);
     }
     let mut bin: Vec<u8> = Vec::new();
     let mut views = Vec::new();
