@@ -118,7 +118,14 @@ pub fn relink(sets: &mut [TextureSet], members: &[usize]) {
 /// Settings of `a` laid on `twin`, which keeps its own pixels (and mask pixels).
 fn follow(twin: &Layer, a: &Layer, size: u32, origin: [f32; 2], device: &wgpu::Device, queue: &wgpu::Queue) -> (Layer, bool) {
     let mut n = a.clone();
-    n.px = twin.px.clone();
+    // A fill the layer was painted on (so it lost its settings) is laid as it was first, here too.
+    n.px = if twin.awaits_pixels() && twin.placed.is_some() && a.placed.is_none() {
+        let mut laid = twin.clone();
+        laid.unplace(device, queue);
+        laid.px
+    } else {
+        twin.px.clone()
+    };
     n.mask = match (&a.mask, &twin.mask) {
         (Some(_), Some(m)) => Some(m.clone()),
         (Some(_), None) => Some(Rc::new(Mask::white(device, queue, size))),

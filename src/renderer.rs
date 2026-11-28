@@ -1194,6 +1194,7 @@ impl ViewportRenderer {
                 pass.set_pipeline(&self.flat_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(2, frame_group, &[]);
+                pass.set_bind_group(3, &self.no_behind, &[]);
                 let shown: &[(usize, u32)] = if p.tiles.is_empty() { &[(set, 0)] } else { &p.tiles };
                 for &(tile_set, code) in shown {
                     if let Some(bg) = mesh.materials.get(tile_set) {

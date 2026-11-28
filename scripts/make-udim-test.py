@@ -1,6 +1,6 @@
 # Writes udim-sphere.glb into the directory given: a UV sphere whose texture coordinates run
 # 0..2 round it, so its two halves are UDIM tiles 1001 and 1002 meeting along a line of
-# longitude. One material, "Body". For trying paint across a UDIM tile border: a stroke over
+# longitude (each half an island a margin in from its tile's edges). One material, "Body". For trying paint across a UDIM tile border: a stroke over
 # that line has to carry on into the other tile. Also udim-sphere-rigged.glb: the same sphere
 # skinned to two joints (a spine bone and a bone above it), to see a rig survive the export.
 #   python3 scripts/make-udim-test.py target/models
@@ -10,24 +10,31 @@ out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
 
 LON, LAT = 48, 24
+HALF = LON // 2
+# Each half is its own island, a margin in from its tile's edges as a UDIM layout keeps them
+# (the margin is what the paint is padded into), so a vertex on the line between the halves is
+# made twice, once for each tile.
+MARGIN = 0.01
 positions, normals, uvs, joints, weights, indices = [], [], [], [], [], []
-for i in range(LAT + 1):
-    theta = math.pi * i / LAT
-    for j in range(LON + 1):
-        phi = 2 * math.pi * j / LON
-        n = (math.sin(theta) * math.cos(phi), math.cos(theta), math.sin(theta) * math.sin(phi))
-        positions.append(tuple(0.9 * c for c in n))
-        normals.append(n)
-        # Across the whole sphere u runs 0 to 2: tile 1001 is the first half round, 1002 the second.
-        uvs.append((2.0 * j / LON, i / LAT))
-        up = max(0.0, min(1.0, 0.5 + 0.5 * n[1]))
-        joints.append((0, 1, 0, 0))
-        weights.append((1.0 - up, up, 0.0, 0.0))
-for i in range(LAT):
-    for j in range(LON):
-        a = i * (LON + 1) + j
-        b = a + LON + 1
-        indices += [a, b, a + 1, a + 1, b, b + 1]
+for half in range(2):
+    base = len(positions)
+    for i in range(LAT + 1):
+        theta = math.pi * i / LAT
+        for j in range(HALF + 1):
+            phi = 2 * math.pi * (half * HALF + j) / LON
+            n = (math.sin(theta) * math.cos(phi), math.cos(theta), math.sin(theta) * math.sin(phi))
+            positions.append(tuple(0.9 * c for c in n))
+            normals.append(n)
+            # Tile 1001 is the first half round the sphere and 1002 the second: u runs 0 to 1, then 1 to 2.
+            uvs.append((half + MARGIN + (1 - 2 * MARGIN) * j / HALF, MARGIN + (1 - 2 * MARGIN) * i / LAT))
+            up = max(0.0, min(1.0, 0.5 + 0.5 * n[1]))
+            joints.append((0, 1, 0, 0))
+            weights.append((1.0 - up, up, 0.0, 0.0))
+    for i in range(LAT):
+        for j in range(HALF):
+            a = base + i * (HALF + 1) + j
+            b = a + HALF + 1
+            indices += [a, b, a + 1, a + 1, b, b + 1]
 
 
 def pack(fmt, items):

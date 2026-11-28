@@ -5769,11 +5769,13 @@ impl UmberApp {
             offset.x += (layout.width() - split.layout_width) * 0.5;
         }
         split.layout_width = layout.width();
+        let (cols, rows) = self.tile_extent();
+        let Some(split) = self.split.as_mut() else { return full };
         let fitted = *split.layout.get_or_insert_with(|| {
-            // Fitted into what the side panel leaves showing.
+            // Fitted into what the side panel leaves showing, with every tile of the material.
             let w = (layout.width() - cover).max(layout.width() * 0.5);
-            let across = (w.min(layout.height()) - 80.0).max(100.0);
-            (egui::vec2((w - across) * 0.5, (layout.height() - across) * 0.5), across)
+            let across = ((w - 80.0) / cols).min((layout.height() - 80.0) / rows).max(100.0);
+            (egui::vec2((w - across * cols) * 0.5, (layout.height() - across * rows) * 0.5 + (rows - 1.0) * across), across)
         });
         let active = split.active;
         // Both halves take part in hit-testing every frame, so the first tap in either lands.
@@ -5842,6 +5844,7 @@ impl UmberApp {
         self.stats.cpu("Drawing the other half", drawing.elapsed());
         ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
         self.uv_overlays(&ui.painter_at(rect), rect, None, false);
+        self.tile_labels(&ui.painter_at(rect), rect);
         self.flat = worked_in;
     }
 
@@ -6551,6 +6554,7 @@ impl UmberApp {
             }
         }
         self.uv_overlays(&ui.painter_at(rect), rect, hover.filter(|_| response.hovered()), seam_mode);
+        self.tile_labels(&ui.painter_at(rect), rect);
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
         // that's being copied now.
         if in_paint && self.tool == Tool::Clone
@@ -6658,6 +6662,28 @@ impl UmberApp {
             ui.painter().rect_stroke(rect.shrink(8.0), CornerRadius::same(16), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
         }
         rect
+    }
+
+    /// With the tiles of a UDIM material side by side in the flat view: each tile's number at its
+    /// lower corner and a line where it ends, so you can see where a stroke crosses from one into the next.
+    fn tile_labels(&self, p: &egui::Painter, rect: Rect) {
+        let (Some((offset, across)), true) = (self.flat, self.flat_tiled()) else { return };
+        let tiles_here = self.flat_tiles();
+        if tiles_here.len() < 2 {
+            return;
+        }
+        let line = Stroke::new(1.0, Color32::from_white_alpha(70));
+        for (set, code) in tiles_here {
+            let o = tiles::origin(&self.sets[set]);
+            let min = rect.min + offset + Vec2::new(o[0], o[1]) * across;
+            let tile = Rect::from_min_size(min, Vec2::splat(across));
+            p.rect_stroke(tile, CornerRadius::ZERO, line, egui::StrokeKind::Inside);
+            let label = (1001 + code).to_string();
+            let galley = p.layout_no_wrap(label, theme::mono(12.0), Color32::from_white_alpha(200));
+            let at = tile.left_bottom() + Vec2::new(10.0, -galley.size().y - 10.0);
+            p.rect_filled(Rect::from_min_size(at - Vec2::new(4.0, 2.0), galley.size() + Vec2::new(8.0, 4.0)), CornerRadius::same(3), Color32::from_black_alpha(130));
+            p.galley(at, galley, Color32::WHITE);
+        }
     }
 
     /// Over the model or the layout in the UV workspace: seams in red on the model, with the
@@ -7160,6 +7186,18 @@ impl UmberApp {
         brush::View { view_proj, eye: self.camera.eye(), size, along: self.camera.ortho.then(|| -self.camera.forward()), flat: false }
     }
 
+    /// How many UDIM tiles across and up the active material's tiles reach, to fit in the flat view.
+    fn tile_extent(&self) -> (f32, f32) {
+        let (mut cols, mut rows) = (1.0f32, 1.0f32);
+        if self.workspace == Workspace::Paint {
+            for i in tiles::group(&self.sets, self.active_set) {
+                let o = tiles::origin(&self.sets[i]);
+                (cols, rows) = (cols.max(o[0] + 1.0), rows.max(1.0 - o[1]));
+            }
+        }
+        (cols, rows)
+    }
+
     /// Whether the texture laid flat shows the tiles of a material side by side, as they lie
     /// in UDIM space: while painting. (The UV workspace edits one tile's layout at a time.)
     fn flat_tiled(&self) -> bool {
@@ -7206,13 +7244,7 @@ impl UmberApp {
         self.set_down_decal();
         let rect = self.view_full;
         // The tiles of a joined material side by side, all in view.
-        let (mut cols, mut rows) = (1.0f32, 1.0f32);
-        if self.workspace == Workspace::Paint {
-            for i in tiles::group(&self.sets, self.active_set) {
-                let o = tiles::origin(&self.sets[i]);
-                (cols, rows) = (cols.max(o[0] + 1.0), rows.max(1.0 - o[1]));
-            }
-        }
+        let (cols, rows) = self.tile_extent();
         let across = ((rect.width() - 120.0) / cols).min((rect.height() - 120.0) / rows).max(100.0);
         self.flat = Some((egui::vec2((rect.width() - across * cols) * 0.5, (rect.height() - across * rows) * 0.5 + (rows - 1.0) * across), across));
     }

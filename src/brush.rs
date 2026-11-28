@@ -3114,4 +3114,58 @@ mod tests {
             assert_eq!(missing, 0, "tile {k}: {missing} texels of {} unfilled", N * N);
         }
     }
+
+    /// What a stroke over a tile border costs next to one in a tile (run with --ignored --nocapture):
+    /// each frame paints the other tile too, which is the most it can cost.
+    #[test]
+    #[ignore]
+    fn a_stroke_over_a_border_costs_about_two() {
+        const N: u32 = 2048;
+        let (device, queue) = gpu();
+        let v = |x: f32, y: f32, u: f32| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(-2.0, -1.0, 0.0), v(0.0, -1.0, 1.0), v(0.0, 1.0, 1.0), v(-2.0, 1.0, 0.0), v(0.0, -1.0, 0.0), v(2.0, -1.0, 1.0), v(2.0, 1.0, 1.0), v(0.0, 1.0, 0.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let view = View { view_proj: Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 0.1, 10.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [1600, 800], along: None, flat: false };
+        let draw = |range: std::ops::Range<u32>| MeshDraw { vertices: &vb, indices: &ib, ranges: vec![range], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
+        let frames = 120;
+        let dabs = |k: usize| -> Vec<Dab> { (0..6).map(|d| Dab { center: [300.0 + (k * 6 + d) as f32 * 3.0, 400.0], axis: [1.0, 0.0], radius: 40.0, squash: 1.0, strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] }).collect() };
+        let (a, b) = (texset::PaintPixels::new(&device, N), texset::PaintPixels::new(&device, N));
+        let mut engine = BrushEngine::new(&device, &queue);
+        let mut slot = StrokeSlot::new(&device);
+        let wait = || device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let mut run = |both: bool| {
+            engine.begin(&device, &queue, Target::Layer(&a));
+            if both {
+                engine.swap_slot(&mut slot);
+                engine.begin(&device, &queue, Target::Layer(&b));
+                engine.swap_slot(&mut slot);
+            }
+            wait();
+            let start = std::time::Instant::now();
+            for k in 0..frames {
+                engine.paint(&device, &queue, &draw(0..6), &view, &paint(), &dabs(k));
+                if both {
+                    engine.swap_slot(&mut slot);
+                    engine.paint(&device, &queue, &draw(6..12), &view, &paint(), &dabs(k));
+                    engine.swap_slot(&mut slot);
+                }
+            }
+            wait();
+            let took = start.elapsed();
+            engine.end(&device, &queue);
+            if both {
+                engine.swap_slot(&mut slot);
+                engine.end(&device, &queue);
+                engine.swap_slot(&mut slot);
+            }
+            took
+        };
+        run(false);
+        let (one, two) = (run(false), run(true));
+        eprintln!("{frames} frames at {N} texels: one tile {one:.1?}, over a border {two:.1?} ({:.2}x)", two.as_secs_f32() / one.as_secs_f32());
+        assert!(two.as_secs_f32() < one.as_secs_f32() * 2.6, "a stroke over a border cost {two:?} against {one:?}");
+    }
 }

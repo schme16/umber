@@ -707,3 +707,50 @@ fn a_tiles_fill_carries_on_from_the_tile_before() {
     let made = lazy.pixels().expect("laid");
     Gap::of_bytes(&colour(made), &colour(&want), 4).within("the next tile, laid from settings", 1.0, 0.07);
 }
+
+/// A fill that is only settings in one tile is only settings in the others (no video memory for any),
+/// each laid as its own tile's piece of the same pattern; alpha lock and the rest follow too.
+#[test]
+fn a_fill_in_one_tile_is_a_fill_in_all_and_still_no_pixels() {
+    let (device, queue) = gpu();
+    let comp = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let make = |name: &str| {
+        let mut s = comp.new_set(&device, &queue, &crate::mesh::Material::named(name), N);
+        s.committed = s.layers.clone();
+        s
+    };
+    let mut sets = vec![make("Body 1001"), make("Body 1002")];
+    sets.iter_mut().for_each(|s| s.joined = true);
+    crate::tiles::relink(&mut sets, &[0, 1]);
+    let placed = placement(&texture, &quad, Look { tile: 0.4, ..PLAIN });
+    let mut fill = Layer::fill_lazy("Bricks", comp.lazy_fill(N), placed);
+    fill.alpha_lock = true;
+    fill.opacity = 0.5;
+    sets[0].layers.push(fill);
+    sets[0].selected = 1;
+    crate::tiles::mirror(&mut sets, 0, &device, &queue);
+    let twin = &sets[1].layers[1];
+    assert!(twin.awaits_pixels() && twin.raster().is_none(), "the fill is still settings, in the second tile too");
+    assert!(twin.alpha_lock && twin.opacity == 0.5);
+    let (a, b) = (sets[0].layers[1].placed.as_ref().unwrap(), twin.placed.as_ref().unwrap());
+    assert_eq!((a.origin, b.origin), ([0.0, 0.0], [1.0, 0.0]), "each laid where its own tile is");
+    assert_eq!(a.scale, b.scale);
+    // Laid, the second tile is the first's pattern read a tile further on.
+    let on = twin.pixels().expect("laid");
+    let mut want = placement(&texture, &quad, Look { tile: 0.4, offset: [-2.5, 0.0], ..PLAIN });
+    want.origin = [0.0; 2];
+    let want = brushed(&device, &queue, &quad, &want);
+    let colour = |p: &PaintPixels| read_level(&device, &queue, &p.color, 0, 4).1;
+    Gap::of_bytes(&colour(on), &colour(&want), 4).within("the second tile's fill", 1.0, 0.07);
+    // Painted on in the first tile, the fill stops being settings there, and in the second it is laid
+    // from the settings it had, so what was under the stroke is still there.
+    sets[0].layers[1].unplace(&device, &queue);
+    assert!(sets[0].layers[1].raster().is_some());
+    crate::tiles::mirror(&mut sets, 0, &device, &queue);
+    let twin = &sets[1].layers[1];
+    assert!(twin.placed.is_none(), "{}", twin.placed.is_some());
+    let on = twin.raster().expect("made when the first tile's was");
+    Gap::of_bytes(&colour(on), &colour(&want), 4).within("the second tile's fill, once painted on", 1.0, 0.07);
+}
