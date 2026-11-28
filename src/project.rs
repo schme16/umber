@@ -37,10 +37,16 @@ use crate::mesh::{Material, Mesh, Submesh, Vertex};
 use crate::texset::{BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, PaintPixels, size, TextureSet};
 
 pub const EXTENSION: &str = "umber";
+/// A set's imported occlusion and normal maps, under `sets/<set>/`.
+const IMPORTED_AO: &str = "imported_ao.png";
+const IMPORTED_NORMAL: &str = "imported_normal.png";
 /// Bumped when a change means older Umbers can't read the file.
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "project.json";
 const MESH: &str = "mesh.bin";
+/// A glTF model's own structure and data (see [`crate::gltf_keep`]), kept so an export can
+/// write its rig and animations back.
+const SOURCE: &str = "source.glb";
 
 // ---------------------------------------------------------------- manifest
 
@@ -64,6 +70,18 @@ struct MeshInfo {
     indices: usize,
     submeshes: Vec<SubmeshInfo>,
     materials: Vec<MaterialInfo>,
+    /// The nodes the model was made of, with their triangles as opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<SubmeshInfoNamed>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SubmeshInfoNamed {
+    name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<String>,
+    index_start: u32,
+    index_count: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +152,12 @@ struct LayerInfo {
     /// A folder that blends as one, with its own blend mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blends_alone: bool,
+    /// Paint lands only where the layer already has some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alpha_lock: bool,
+    /// A decal or lettering kept on the layer to change later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decal: Option<crate::decal::Object>,
     /// A filter layer's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filter: Option<crate::texset::Filter>,
@@ -323,6 +347,11 @@ pub struct Settings {
     /// The material graph being built.
     pub graph: Option<crate::graph::Graph>,
     pub exposure: Option<f32>,
+    /// Parts and materials hidden from the view (see [`crate::parts`]); the export has them all.
+    #[serde(default)]
+    pub hidden_parts: Vec<usize>,
+    #[serde(default)]
+    pub hidden_materials: Vec<usize>,
     /// The file the model was first opened from.
     pub model_path: Option<PathBuf>,
     pub export_dir: Option<PathBuf>,
@@ -333,6 +362,9 @@ pub struct Settings {
     /// Texture maps on their own: where they went, how they're packed and named.
     pub maps_dir: Option<PathBuf>,
     pub maps_preset: Option<crate::maps::Preset>,
+    /// A preset of the user's own that packs the maps, whole, so the project opens with it anywhere.
+    #[serde(default)]
+    pub maps_custom: Option<crate::maps::CustomPreset>,
     pub maps_format: Option<crate::maps::Format>,
     /// 16-bit height and normal maps, and the baked mesh maps too, in both exports.
     #[serde(default)]
@@ -586,7 +618,11 @@ pub struct Snapshot {
     device: wgpu::Device,
     manifest: Manifest,
     mesh: Vec<u8>,
+    source: Option<Arc<crate::gltf_keep::ModelSource>>,
     textures: Vec<Readback>,
+    /// The normal and occlusion maps models came with, by set: written as PNGs, which is slow
+    /// enough to leave to the worker.
+    imported: Vec<(usize, Arc<crate::texset::ImportedBytes>)>,
 }
 
 impl Snapshot {
@@ -629,11 +665,13 @@ impl Snapshot {
                     .iter()
                     .map(|m| MaterialInfo { name: m.name.clone(), base_color: m.base_color, roughness: m.roughness, metallic: m.metallic })
                     .collect(),
+                parts: mesh.parts.iter().map(|p| SubmeshInfoNamed { name: p.name.clone(), parents: p.parents.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
             },
             sets: set_infos,
             settings,
         };
-        Snapshot { device: device.clone(), manifest, mesh: bytes, textures }
+        let imported = sets.iter().enumerate().filter_map(|(s, set)| set.imported.as_ref().map(|i| (s, Arc::new(i.snapshot())))).collect();
+        Snapshot { device: device.clone(), manifest, mesh: bytes, source: mesh.source.clone(), textures, imported }
     }
 
     /// Steps [`Snapshot::write`] counts through: one per texture, plus the mesh and the rename.
@@ -669,7 +707,21 @@ impl Snapshot {
         serde_json::to_writer_pretty(&mut zip, &self.manifest)?;
         zip.start_file(MESH, deflated)?;
         zip.write_all(&self.mesh)?;
+        if let Some(source) = &self.source {
+            zip.start_file(SOURCE, deflated)?;
+            zip.write_all(&source.to_glb())?;
+        }
         done.fetch_add(1, Ordering::Relaxed);
+        for (s, maps) in &self.imported {
+            if let Some(ao) = &maps.ao {
+                zip.start_file(format!("sets/{s}/{IMPORTED_AO}"), stored)?;
+                png(&mut zip, ao, maps.size, image::ExtendedColorType::L8)?;
+            }
+            if let Some(normal) = &maps.normal {
+                zip.start_file(format!("sets/{s}/{IMPORTED_NORMAL}"), stored)?;
+                png(&mut zip, normal, maps.size, image::ExtendedColorType::Rgba8)?;
+            }
+        }
 
         // Several maps at once, read back and encoded by a few workers that keep their buffers
         // from one map to the next, then written in order. A pool of output buffers keeps how
@@ -794,6 +846,8 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         collapsed: layer.collapsed,
         in_folder: layer.in_folder,
         blends_alone: layer.blends_alone,
+        alpha_lock: layer.alpha_lock,
+        decal: layer.decal.clone().filter(|d| d.keeps()),
         filter: layer.filter_settings().copied(),
         live: layer.raster().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
         lazy: saves_lazily(layer),
@@ -829,6 +883,8 @@ struct LoadedSet {
     selected: usize,
     glass: crate::texset::Glass,
     layers: Vec<LoadedLayer>,
+    /// Imported occlusion (a byte a texel) and normal map (RGBA8).
+    imported: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
 struct LoadedLayer {
@@ -886,6 +942,9 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .iter()
             .map(|mi| Material { base_color: mi.base_color, roughness: mi.roughness, metallic: mi.metallic, ..Material::named(mi.name.clone()) })
             .collect(),
+        parts: m.parts.iter().map(|p| crate::mesh::Part { name: p.name.clone(), parents: p.parents.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
+        // A model whose file can't be read again just exports as one static mesh.
+        source: entry_bytes(&mut zip, SOURCE).ok().and_then(|b| crate::gltf_keep::ModelSource::from_glb(&b).ok()).map(Arc::new),
     };
     ensure!(manifest.sets.len() == mesh.materials.len(), "{} has a texture set missing", display_name(path));
 
@@ -940,7 +999,9 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
                 LoadedLayer { info, pixels, mask, live }
             })
             .collect();
-        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers });
+        let ao = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_AO}"), true, set_size).ok().map(|px| px.chunks_exact(4).map(|p| p[0]).collect());
+        let normal = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_NORMAL}"), false, set_size).ok();
+        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers, imported: (ao, normal) });
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(Loaded { mesh, settings: manifest.settings, sets, size: manifest.size })
@@ -1152,6 +1213,9 @@ impl Loaded {
                 let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
                 made.glass = set.glass;
+                if set.imported.0.is_some() || set.imported.1.is_some() {
+                    made.imported = Some(std::rc::Rc::new(crate::texset::Imported::new(device, queue, set.size, set.imported.0, set.imported.1)));
+                }
                 made
             })
             .collect();
@@ -1192,6 +1256,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compos
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;
     layer.blends_alone = info.blends_alone;
+    layer.alpha_lock = info.alpha_lock;
+    layer.decal = info.decal.clone();
     // The live materials' textures are drawn again by the app (see crate::live::LayerIds::
     // redraw); a plain one stands in until then, which adds no detail.
     if let (Some(ids), Some(px)) = (l.live, layer.raster()) {
@@ -1308,6 +1374,32 @@ mod tests {
     use super::*;
     use crate::texset::{f16_to_f32, read_level, tests::gpu};
 
+    /// The normal and occlusion maps a model came with are saved with the set and come back.
+    #[test]
+    fn imported_maps_round_trip() {
+        let (device, queue) = gpu();
+        let compositor = Compositor::new(&device, &queue);
+        let mut mesh = crate::mesh::cube();
+        let n = 512;
+        let pic = |rgba: [u8; 4]| std::sync::Arc::new(crate::mesh::Image { width: 4, height: 4, rgba: rgba.iter().copied().cycle().take(64).collect() });
+        mesh.materials[0].occlusion_texture = Some(crate::mesh::ChannelMap { image: pic([90, 0, 0, 255]), channel: 0 });
+        mesh.materials[0].normal_texture = Some(pic([200, 120, 210, 255]));
+        let set = compositor.new_set(&device, &queue, &mesh.materials[0], n);
+        let before = set.imported.clone().expect("the maps came in");
+        let dir = std::env::temp_dir().join(format!("umber-test-imported-{}", std::process::id()));
+        let path = dir.join("pot.umber");
+        let snapshot = Snapshot::take(&device, &queue, &mesh, std::slice::from_ref(&set), Settings::default(), None);
+        assert_eq!(crate::texset::copy_deferred(&device, &queue, u64::MAX), 0);
+        snapshot.write(&path, &AtomicU32::new(0)).unwrap();
+        let (_, _, sets, _) = read(&path, &AtomicU32::new(0)).unwrap().into_sets(&device, &queue, &compositor);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let after = sets[0].imported.as_ref().expect("and came back");
+        assert_eq!(after.size, n);
+        assert!(after.ao == before.ao, "occlusion changed");
+        assert!(after.normal == before.normal, "normal map changed");
+        assert_eq!(after.ao.as_ref().unwrap()[7], 90);
+    }
+
     /// Paint, a mask, a fill and every setting survive a save and reopen exactly.
     #[test]
     fn round_trip() {
@@ -1335,6 +1427,24 @@ mod tests {
         paint.blend = BlendMode::Overlay;
         paint.opacity = 0.4;
         paint.swatch = Some(Color32::from_rgb(1, 2, 3));
+        // Kept as a decal, with alpha lock on.
+        let object = crate::decal::Object {
+            source: crate::decal::Source::Text { text: "A-113".into(), style: crate::decal::TextStyle::Plain, colour: [9, 8, 7], font: crate::fonts::Font::Default },
+            at: [0.1, 0.2, 0.3],
+            normal: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            size: 0.06,
+            turn: 1.0,
+            opacity: 0.9,
+            channels: [true, true, false, false],
+            depth: 1.0,
+            count: 2,
+            gap: 0.5,
+            from_view: false,
+            wrap: true,
+        };
+        paint.decal = Some(object.clone());
+        paint.alpha_lock = true;
         // Strokes of two materials, live in the view.
         let ids: Vec<u8> = (0..texels).map(|i| (i % 3) as u8).collect();
         {
@@ -1404,6 +1514,8 @@ mod tests {
         assert_eq!(set2.layers[0].kind, set.layers[0].kind);
         let l = &set2.layers[1];
         assert_eq!((l.name.as_str(), l.blend, l.opacity, l.mask_invert, l.swatch), ("Rust", BlendMode::Overlay, 0.4, true, Some(Color32::from_rgb(1, 2, 3))));
+        assert_eq!(l.decal.as_ref(), Some(&object), "the decal kept on the layer came back");
+        assert!(l.alpha_lock, "and its alpha lock");
         let px = l.pixels().unwrap();
         assert!(read_level(&device, &queue, &px.color, 0, 4).1 == colour, "colour changed");
         let mat_back = read_level(&device, &queue, &px.mat, 0, 8).1;

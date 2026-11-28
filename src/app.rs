@@ -1,6 +1,12 @@
 //! Application state and the Graphite shell: top bar, full-bleed viewport, floating panels.
 
 mod bench;
+mod dots;
+mod layers;
+mod smart_decal;
+mod lettering;
+mod presets;
+mod stencil;
 mod photo;
 mod psd_job;
 pub use bench::STARTED;
@@ -21,6 +27,7 @@ use crate::camera::{self, CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
 use crate::palette;
+use crate::parts;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
@@ -35,6 +42,8 @@ use crate::materials;
 use crate::practice::{self, Progress};
 use crate::generators;
 use crate::graph;
+use crate::layer_merge;
+use dots::PaintsTab;
 use crate::library;
 use crate::material_maker;
 use crate::help::{self, Tip};
@@ -311,6 +320,11 @@ struct BrushSettings {
     texture_scale: f32,
     /// Degrees.
     texture_turn: f32,
+    /// The picture laid on from the view is drawn see-through over it (see [`crate::stencil`]):
+    /// its middle as a share of the view, how solid it's drawn, and hidden.
+    stencil_at: [f32; 2],
+    stencil_opacity: f32,
+    stencil_hidden: bool,
     /// Laid in hexagons taken from different places, so a material's repeats don't show.
     texture_break_up: bool,
     stroke_reach: Reach,
@@ -346,6 +360,9 @@ struct BrushSettings {
     /// straight through (which stretches it down the far side).
     #[serde(default)]
     decal_wrap: bool,
+    /// A decal placed goes on a layer of its own, which keeps it to change later (see
+    /// [`decal::Object`]); off, it's set down as paint on the selected layer.
+    decal_own_layer: bool,
     /// In the texture view, a stroke that runs off an island's edge carries on into the island
     /// that edge joins on the model.
     across_seams: bool,
@@ -384,6 +401,18 @@ struct BrushSettings {
     palette: Option<Vec<[u8; 3]>>,
     /// The palette strip under the brush bar is showing.
     palette_shown: bool,
+    /// The back dot's material, if it holds one: it swaps with the front's (see `dots`).
+    back_material: Option<DotMaterial>,
+    /// The two dots' colours, front then back, kept with the brush in the preferences so the next
+    /// session starts with them (a project keeps its own).
+    dots: Option<[[u8; 4]; 2]>,
+}
+
+/// A material a colour dot holds: the texture and the settings it was set to (see `dots`).
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+struct DotMaterial {
+    source: Source,
+    look: MaterialLook,
 }
 
 /// How many materials' settings are kept, the ones used longest ago going first.
@@ -394,7 +423,7 @@ const RECENT_KEPT: usize = 40;
 /// A material's own settings, remembered for it: how its pattern is laid and which of its
 /// channels the brush paints, and how strongly. The brush's size, opacity, flow and hardness
 /// aren't here; they stay with the brush whatever material it paints.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct MaterialLook {
     scale: f32,
@@ -462,6 +491,12 @@ fn remembered_looks(tips: &help::Tips) -> Vec<(String, MaterialLook)> {
     tips.material_looks().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
+/// The two dots' colours the last session left, front then back.
+fn remembered_dots(tips: &help::Tips) -> Option<[Color32; 2]> {
+    let b = remembered_brush(tips);
+    b.dots.map(|d| d.map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])))
+}
+
 /// The brush the last session left, else the default one. A project opened later brings its own.
 fn remembered_brush(tips: &help::Tips) -> BrushSettings {
     let (brush, curve) = tips.brush();
@@ -507,6 +542,9 @@ impl Default for BrushSettings {
             use_texture: false,
             texture: None,
             projection: Projection::Surface,
+            stencil_at: [0.5, 0.5],
+            stencil_opacity: 0.5,
+            stencil_hidden: false,
             texture_scale: 1.0,
             texture_turn: 0.0,
             texture_break_up: true,
@@ -527,6 +565,7 @@ impl Default for BrushSettings {
             decal_gap: 1.0,
             decal_from_view: false,
             decal_wrap: false,
+            decal_own_layer: true,
             across_seams: true,
             mirror: None,
             mirror_axes: 0,
@@ -544,6 +583,8 @@ impl Default for BrushSettings {
             gradient_radial: false,
             gradient_fade: false,
             palette: None,
+            back_material: None,
+            dots: None,
             palette_shown: true,
         }
     }
@@ -714,6 +755,10 @@ struct DecalState {
     /// A drag on it in progress: what was grabbed, where the press was, how it sat then, and
     /// whether it's still a tap inside it (one that lets go without moving stamps another).
     grip: Option<(decal::Grip, Pos2, decal::Placed, bool)>,
+    /// It's on a layer of its own that keeps it to change (see `smart_decal`).
+    smart: bool,
+    /// Being edited: what it was, and the paint the layer held, to put back on Remove.
+    edit: Option<(decal::Object, Rc<texset::PaintPixels>)>,
 }
 
 /// An unwrap or repack running on a worker thread.
@@ -1106,6 +1151,8 @@ pub struct UmberApp {
     quick: Option<(usize, Rc<Mask>, Combine)>,
     /// What Copy or Cut took last.
     clipboard: Option<Clipboard>,
+    /// A layer or folder kept to paste into any material.
+    layer_clip: Option<layers::LayerClip>,
     /// The tool to go back to once a pasted piece is set down.
     pasting: Option<Tool>,
     /// Where the Clone stamp copies from, chosen with Ctrl+click.
@@ -1120,6 +1167,12 @@ pub struct UmberApp {
     primary: Color32,
     secondary: Color32,
     colour_open: bool,
+    /// The Brush paints popup's tab, and whether the popup was up last frame (it starts on the
+    /// tab that suits what the brush paints with).
+    paints_tab: PaintsTab,
+    colour_was_open: bool,
+    /// The small picture of the back dot's material.
+    back_thumb: Option<(Source, egui::TextureHandle)>,
     /// Where the brush bar was drawn last frame, for the colour strip to sit under.
     brush_bar_rect: Rect,
     /// How far across the tool rail reaches, in points from the window's left: it's two tools wide on a short screen, and the bars sit beside it.
@@ -1153,6 +1206,16 @@ pub struct UmberApp {
     grain_thumbs: Vec<(Grain, egui::TextureHandle)>,
     /// The brush tip popover is open.
     tip_open: bool,
+    /// The brush presets are showing, and the name being typed for the next one.
+    presets_open: bool,
+    /// The View projection's stencil: its picture, a drag of it in progress, whether a drag of
+    /// the view moves it, and when N went down (and whether it was dragged since).
+    stencil_tex: Option<(Source, egui::TextureHandle)>,
+    stencil_drag: Option<stencil::StencilDrag>,
+    stencil_adjust: bool,
+    stencil_key: Option<(f64, bool)>,
+    preset_name: String,
+    presets: crate::brush_preset::Library,
     /// The decal being placed, if one is.
     decal: Option<DecalState>,
     /// The decal picture on the GPU: its thumbnail, its width over height, and whether it has
@@ -1213,6 +1276,13 @@ pub struct UmberApp {
     /// The middle of the model the turntable swings round, found the first time it turns.
     turntable_centre: Option<Vec3>,
     light_open: bool,
+    /// Which parts and materials are hidden from the view (see [`parts`]), the triangles that
+    /// show as a result (`None`: all), and the Parts list.
+    visibility: parts::Visibility,
+    shown: Option<Arc<Vec<bool>>>,
+    parts_open: bool,
+    /// The next tap on the model hides, or isolates, the part it lands on.
+    part_pick: Option<PartPick>,
     /// Thumbnails of the active material's bakes, and which bake they show.
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
     /// A project that had bakes was opened: bake again once its mesh is drawn.
@@ -1326,6 +1396,14 @@ pub struct UmberApp {
     /// Lettering typed in the decal popover, and how it's drawn.
     decal_text: String,
     decal_text_style: decal::TextStyle,
+    /// The font lettering is set in, whether its list is open, what's typed to search it, and
+    /// the installed families (read when the list first opens).
+    decal_font: crate::fonts::Font,
+    /// Set while a copied piece is being placed: it goes on the selected layer, not its own.
+    decal_classic: bool,
+    font_open: bool,
+    font_filter: String,
+    font_families: Option<Vec<String>>,
     /// The pattern generator or the graph edits the selected layer's fill, live, rather than
     /// making a new one; when it was last laid again.
     live_layer: bool,
@@ -1475,6 +1553,10 @@ pub struct UmberApp {
     export_sizes: std::collections::HashMap<String, u32>,
     maps_dir: Option<PathBuf>,
     maps_preset: maps::Preset,
+    /// Presets of your own (see [`maps::CustomPreset`]), and which one packs the maps now, if any.
+    custom_presets: Vec<maps::CustomPreset>,
+    maps_custom: Option<String>,
+    preset_editor: Option<PresetEditor>,
     maps_format: maps::Format,
     /// File names, with {model}, {material} and {map} filled in.
     maps_template: String,
@@ -1551,6 +1633,8 @@ struct HighGpu {
 
 impl UmberApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        // The installed fonts take a moment to read; start now so lettering doesn't wait.
+        crate::fonts::warm();
         let tips = help::Tips::load();
         theme::install(&cc.egui_ctx, tips.light_theme());
         let rs = cc.wgpu_render_state.clone().expect("Umber needs the wgpu renderer");
@@ -1611,6 +1695,7 @@ impl UmberApp {
             fill_drag: None,
             quick: None,
             clipboard: None,
+            layer_clip: None,
             pasting: None,
             clone_from: None,
             view: (Rect::NOTHING, 1.0),
@@ -1623,9 +1708,12 @@ impl UmberApp {
             pending_look: None,
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
-            primary: Color32::from_rgb(0x3b, 0x2a, 0x1a),
-            secondary: Color32::from_rgb(0xe8, 0xcf, 0xa4),
+            primary: remembered_dots(&tips).map_or(Color32::from_rgb(0x3b, 0x2a, 0x1a), |d| d[0]),
+            secondary: remembered_dots(&tips).map_or(Color32::from_rgb(0xe8, 0xcf, 0xa4), |d| d[1]),
             colour_open: false,
+            paints_tab: PaintsTab::Colour,
+            colour_was_open: false,
+            back_thumb: None,
             brush_bar_rect: Rect::NOTHING,
             rail_right: 78.0,
             compositor,
@@ -1643,6 +1731,13 @@ impl UmberApp {
             tip_thumbs: Vec::new(),
             grain_thumbs: Vec::new(),
             tip_open: false,
+            presets_open: false,
+            stencil_tex: None,
+            stencil_drag: None,
+            stencil_adjust: false,
+            stencil_key: None,
+            preset_name: String::new(),
+            presets: crate::brush_preset::Library::load(),
             decal: None,
             decal_picture: None,
             decal_thumbs: Vec::new(),
@@ -1678,6 +1773,10 @@ impl UmberApp {
             turntable: false,
             turntable_centre: None,
             light_open: false,
+            visibility: parts::Visibility::default(),
+            shown: None,
+            parts_open: false,
+            part_pick: None,
             bake_thumbs: None,
             bake_pending: false,
             baking: None,
@@ -1742,6 +1841,11 @@ impl UmberApp {
             id_preview: None,
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
+            decal_font: crate::fonts::Font::Default,
+            decal_classic: false,
+            font_open: false,
+            font_filter: String::new(),
+            font_families: None,
             live_layer: false,
             live_relaid: 0.0,
             weathering: None,
@@ -1814,6 +1918,9 @@ impl UmberApp {
             export_sizes: Default::default(),
             maps_dir: None,
             maps_preset: maps::Preset::Godot,
+            custom_presets: maps::load_custom(),
+            maps_custom: None,
+            preset_editor: None,
             maps_format: maps::Format::Png,
             maps_template: maps::DEFAULT_TEMPLATE.to_owned(),
             maps_with_model: true,
@@ -1936,7 +2043,9 @@ impl UmberApp {
                 nl
             })
             .collect();
-        self.compositor.set_with(device, set.name.clone(), layers, set.selected, n)
+        let mut resized = self.compositor.set_with(device, set.name.clone(), layers, set.selected, n);
+        resized.imported = set.imported.as_ref().map(|i| Rc::new(i.resampled(device, queue, n)));
+        resized
     }
 
     /// Change the texture size of the whole work: every material's layers and masks are
@@ -2067,6 +2176,7 @@ impl UmberApp {
         self.no_uv_offer_dismissed = false;
         self.high_poly = None;
         self.high_loading = None;
+        self.visibility.show_all();
         self.stroke_end = None;
         self.mesh = Some(Arc::new(mesh));
         self.check_uv_trouble();
@@ -2110,6 +2220,10 @@ impl UmberApp {
         let Some(mesh) = &self.mesh else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.renderer.set_mesh(&self.rs, mesh, &self.sets);
+        self.visibility.trim(mesh);
+        let (shown, drawn) = visibility_views(&self.visibility, mesh);
+        self.shown = shown;
+        self.renderer.set_drawn(drawn);
         // Which island each vertex is on, so filters keep to the island they're on.
         let island_ids = egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
             device,
@@ -2461,6 +2575,7 @@ impl UmberApp {
             set.touch();
             set.selection = None;
             set.bakes = None;
+            set.imported = None;
         }
         let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
         let keeps = old.keeps_vertices(self.mesh.as_ref().expect("just set"));
@@ -2480,7 +2595,9 @@ impl UmberApp {
     fn export_plan(&self, dir: &Path) -> Option<export::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-        Some(export::Plan::new(dir, &mesh.name, &names))
+        let mut plan = export::Plan::new(dir, &mesh.name, &names);
+        plan.tonemap = self.export_opts.tonemap;
+        Some(plan)
     }
 
     /// The size a material's maps are exported at: its own, or the one for everything, and
@@ -2516,7 +2633,7 @@ impl UmberApp {
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-        let mut plan = maps::Plan::new(dir, &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
+        let mut plan = maps::Plan::with_maps(dir, &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format);
         (plan.deep, plan.with_baked) = (self.export_opts.deep, self.export_opts.baked);
         Some(plan)
     }
@@ -2533,7 +2650,7 @@ impl UmberApp {
             return;
         }
         let start = self.maps_dir.clone().or_else(|| self.export_dir.clone()).or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
-        let mut dialog = self.dialog().set_title(format!("Export {} maps to which folder?", self.maps_preset.name()));
+        let mut dialog = self.dialog().set_title(format!("Export {} maps to which folder?", self.pack_name()));
         if let Some(start) = start {
             dialog = dialog.set_directory(start);
         }
@@ -2625,7 +2742,7 @@ impl UmberApp {
                 Ok(written) => format!(
                     "Wrote {} {} maps{}{} to {}.",
                     written.files,
-                    self.maps_preset.name(),
+                    self.pack_name(),
                     if written.skipped > 0 { format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() }) } else { String::new() },
                     match (self.maps_with_model, self.maps_with_fbx) {
                         (true, true) => " and the model as .glb and .fbx",
@@ -2870,8 +2987,355 @@ impl UmberApp {
         }
     }
 
-    /// The two things either export can add: deeper height and normal maps, and the baked maps.
+    /// What the maps pack: the preset of your own picked, or the built-in one.
+    fn pack_maps(&self) -> Vec<maps::MapSpec> {
+        match self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)) {
+            Some(p) => p.maps.clone(),
+            None => self.maps_preset.maps(),
+        }
+    }
+
+    fn pack_name(&self) -> String {
+        match self.maps_custom.as_ref().filter(|n| self.custom_presets.iter().any(|p| &p.name == *n)) {
+            Some(n) => n.clone(),
+            None => self.maps_preset.name().to_owned(),
+        }
+    }
+
+    /// The editor for a preset of your own, in the Export panel: its files, each with the
+    /// channels packed into it.
+    fn preset_editor_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(mut ed) = self.preset_editor.take() else { return };
+        let mut done = false;
+        let mut saved: Option<maps::CustomPreset> = None;
+        let mut deleted = false;
+        widgets::caps_label(ui, if ed.was.is_some() { "Edit preset" } else { "New preset" });
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut ed.preset.name).hint_text("Name, e.g. Indie shader").desired_width(f32::INFINITY));
+        if ed.was.is_none() {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Start from").color(pal().text_3));
+                egui::ComboBox::from_id_salt("preset_start").selected_text("choose…").show_ui(ui, |ui| {
+                    for p in maps::Preset::ALL {
+                        if ui.selectable_label(false, p.name()).clicked() {
+                            ed.preset.maps = p.maps();
+                        }
+                    }
+                    for p in maps::examples() {
+                        if ui.selectable_label(false, &p.name).clicked() {
+                            ed.preset.maps = p.maps;
+                        }
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+        let mut remove = None;
+        for (i, m) in ed.preset.maps.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(120.0).font(theme::mono(12.0)));
+                widgets::chip(ui, "sRGB", &mut m.srgb).on_hover_text("A colour map: kept as sRGB, which is how colour reads in most engines. Leave it off for data (roughness, normals, height)");
+                if widgets::icon_action(ui, icons::TRASH, true, 24.0, "Take this map out").clicked() {
+                    remove = Some(i);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (k, c) in m.channels.iter_mut().enumerate() {
+                    let label = ["R", "G", "B", "A"].get(k).copied().unwrap_or("");
+                    egui::ComboBox::from_id_salt(("preset_channel", i, k)).selected_text(format!("{label} {}", c.short())).width(62.0).show_ui(ui, |ui| {
+                        for ch in maps::Ch::ALL {
+                            ui.selectable_value(c, ch, ch.label());
+                        }
+                    });
+                }
+                if m.channels.len() > 1 && ui.small_button("-").on_hover_text("Take the last channel out").clicked() {
+                    m.channels.pop();
+                }
+                if m.channels.len() < 4 && ui.small_button("+").on_hover_text("Pack another channel into this file").clicked() {
+                    m.channels.push(maps::Ch::Zero);
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove {
+            ed.preset.maps.remove(i);
+        }
+        if ui.small_button("Add a map").clicked() {
+            ed.preset.maps.push(maps::MapSpec { name: "map".into(), channels: vec![maps::Ch::Rough], srgb: false });
+        }
+        if let Some(e) = &ed.error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(e).color(pal().warn));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, "Save preset", true, 30.0).clicked() {
+                match ed.preset.problem() {
+                    Some(p) => ed.error = Some(p),
+                    None => saved = Some(ed.preset.clone()),
+                }
+            }
+            if widgets::button(ui, "Cancel", false, 30.0).clicked() {
+                done = true;
+            }
+            if let Some(was) = &ed.was
+                && widgets::button(ui, "Delete", false, 30.0).on_hover_text(format!("Delete {was} from your presets")).clicked()
+            {
+                deleted = true;
+            }
+        });
+        if let Some(p) = saved {
+            match maps::save_custom(&p, ed.was.as_deref()) {
+                Ok(()) => {
+                    self.custom_presets = maps::load_custom();
+                    self.maps_custom = Some(p.name.clone());
+                    self.toast = Some((format!("Saved {} to your export presets.", p.name), self.now));
+                    done = true;
+                }
+                Err(e) => ed.error = Some(format!("{e:#}")),
+            }
+        }
+        if deleted && let Some(was) = ed.was.clone() {
+            if let Some(p) = self.custom_presets.iter().find(|p| p.name == was) {
+                maps::delete_custom(p);
+            }
+            self.custom_presets = maps::load_custom();
+            if self.maps_custom.as_deref() == Some(was.as_str()) {
+                self.maps_custom = None;
+            }
+            done = true;
+        }
+        if !done {
+            self.preset_editor = Some(ed);
+        }
+    }
+
+    // ---------------------------------------------------------------- parts
+
+    /// The triangles that show, for the ray casts that skip what's hidden.
+    fn shown_slice(&self) -> Option<&[bool]> {
+        self.shown.as_ref().map(|v| v.as_slice())
+    }
+
+    /// Hide or show parts of the view as [`Self::visibility`] says: what's drawn, and what a
+    /// stroke or a pick can reach. The export and the bakes never read this.
+    fn apply_visibility(&mut self) {
+        let Some(mesh) = &self.mesh else { return };
+        self.visibility.trim(mesh);
+        let (shown, drawn) = visibility_views(&self.visibility, mesh);
+        self.shown = shown;
+        self.renderer.set_drawn(drawn);
+    }
+
+    /// Whether the next click picks a part, as a tap armed by the command or the key held down:
+    /// `Some(true)` to isolate it, `Some(false)` to hide it.
+    fn part_pick_wanted(&mut self, ui: &egui::Ui) -> Option<bool> {
+        if let Some(p) = self.part_pick.take() {
+            return Some(p.isolate);
+        }
+        ui.input(|i| i.key_down(egui::Key::J).then_some(i.modifiers.shift))
+    }
+
+    /// Hide, or show only, the part under `pos` (its material when the model has no parts).
+    fn hide_at(&mut self, pos: Pos2, rect: Rect, isolate: bool) {
+        let Some(mesh) = self.mesh.clone() else { return };
+        let Some(hit) = self.pick(pos, rect) else {
+            self.toast = Some(("There's no part there to pick.".into(), self.now));
+            return;
+        };
+        let msg;
+        if parts::usable(&mesh) {
+            let at = hit.triangle as u32 * 3;
+            let part = mesh.parts.partition_point(|p| p.index_start + p.index_count <= at).min(mesh.parts.len() - 1);
+            let Some(group) = parts::groups(&mesh).into_iter().find(|g| g.parts.contains(&part)) else { return };
+            if isolate {
+                if self.visibility.is_isolated_parts(&mesh, &group.parts) {
+                    self.visibility.show_all();
+                    msg = "Every part is showing.".to_owned();
+                } else {
+                    self.visibility.isolate_parts(&mesh, &group.parts);
+                    msg = format!("Only {} is showing. Tap it with Show only again to bring the rest back.", group.name);
+                }
+            } else {
+                self.visibility.toggle_parts(&group.parts);
+                msg = format!("Hid {}. {} brings everything back.", group.name, commands::tip(Cmd::ShowAllParts));
+            }
+        } else {
+            let m = mesh.material_of(hit.triangle);
+            let name = mesh.materials.get(m).map_or("it", |m| m.name.as_str()).to_owned();
+            if isolate {
+                if self.visibility.is_isolated_material(&mesh, m) {
+                    self.visibility.show_all();
+                    msg = "Every material is showing.".to_owned();
+                } else {
+                    self.visibility.isolate_material(&mesh, m);
+                    msg = format!("Only {name} is showing.");
+                }
+            } else {
+                self.visibility.toggle_material(m);
+                msg = format!("Hid {name}. {} brings everything back.", commands::tip(Cmd::ShowAllParts));
+            }
+        }
+        self.apply_visibility();
+        self.toast = Some((msg, self.now));
+    }
+
+    /// The list of the model's parts and materials, opened from the view bar: an eye to hide
+    /// each and a Solo to show only it.
+    fn parts_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let Some(mesh) = self.mesh.clone() else {
+            self.parts_open = false;
+            return;
+        };
+        let groups = parts::groups(&mesh);
+        let mut changed = false;
+        let popover = egui::Area::new(egui::Id::unique("parts_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(button.center_top() - egui::vec2(0.0, 18.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    let w = 300.0;
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "Parts");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.parts_open = false;
+                            }
+                            let clear = self.visibility.is_clear();
+                            if ui.add_enabled_ui(!clear, |ui| widgets::button(ui, "Show all", false, 28.0)).inner.on_hover_text(commands::get(Cmd::ShowAllParts).about).clicked() {
+                                self.visibility.show_all();
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.label(egui::RichText::new("Hiding is only the view: strokes skip hidden parts, and the export still has them all.").color(pal().text_3));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let (mut hide, mut solo) = (self.part_pick.is_some_and(|p| !p.isolate), self.part_pick.is_some_and(|p| p.isolate));
+                        if widgets::chip(ui, "Tap to hide", &mut hide).on_hover_text(commands::tip(Cmd::HidePart) + ": " + commands::get(Cmd::HidePart).about).clicked() {
+                            self.part_pick = hide.then_some(PartPick { isolate: false });
+                        }
+                        if widgets::chip(ui, "Tap to show only", &mut solo).on_hover_text(commands::tip(Cmd::IsolatePart) + ": " + commands::get(Cmd::IsolatePart).about).clicked() {
+                            self.part_pick = solo.then_some(PartPick { isolate: true });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.5).clamp(160.0, 420.0)).auto_shrink([false, true]).show(ui, |ui| {
+                        if mesh.materials.len() > 1 {
+                            widgets::caps_label(ui, "Materials");
+                            ui.add_space(2.0);
+                            for (m, material) in mesh.materials.iter().enumerate() {
+                                let hidden = self.visibility.materials.contains(&m);
+                                let solo = self.visibility.is_isolated_material(&mesh, m);
+                                match parts_row(ui, 0, &material.name, hidden, solo) {
+                                    Some(PartClick::Eye) => {
+                                        self.visibility.toggle_material(m);
+                                        changed = true;
+                                    }
+                                    Some(PartClick::Solo) => {
+                                        if solo {
+                                            self.visibility.show_all();
+                                        } else {
+                                            self.visibility.isolate_material(&mesh, m);
+                                        }
+                                        changed = true;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+                        widgets::caps_label(ui, "Parts");
+                        ui.add_space(2.0);
+                        if groups.is_empty() {
+                            let why = if mesh.materials.len() > 1 { "This model's file doesn't name separate parts; the materials above are what you can hide." } else { "This model is one piece: nothing to hide separately." };
+                            ui.label(egui::RichText::new(why).color(pal().text_3));
+                        }
+                        let mut shown_parents: Vec<String> = Vec::new();
+                        for g in &groups {
+                            let common = shown_parents.iter().zip(&g.parents).take_while(|(a, b)| a == b).count();
+                            shown_parents.truncate(common);
+                            for k in common..g.parents.len() {
+                                // A node with others under it: one row for the lot.
+                                let prefix = &g.parents[..=k];
+                                let all: Vec<usize> = groups.iter().filter(|h| h.parents.starts_with(prefix)).flat_map(|h| h.parts.clone()).collect();
+                                let hidden = self.visibility.all_hidden(&all);
+                                let solo = self.visibility.is_isolated_parts(&mesh, &all);
+                                match parts_row(ui, k, &g.parents[k], hidden, solo) {
+                                    Some(PartClick::Eye) => {
+                                        self.visibility.toggle_parts(&all);
+                                        changed = true;
+                                    }
+                                    Some(PartClick::Solo) => {
+                                        if solo {
+                                            self.visibility.show_all();
+                                        } else {
+                                            self.visibility.isolate_parts(&mesh, &all);
+                                        }
+                                        changed = true;
+                                    }
+                                    None => {}
+                                }
+                                shown_parents.push(g.parents[k].clone());
+                            }
+                            let hidden = self.visibility.all_hidden(&g.parts);
+                            let solo = self.visibility.is_isolated_parts(&mesh, &g.parts);
+                            match parts_row(ui, g.parents.len(), &g.name, hidden, solo) {
+                                Some(PartClick::Eye) => {
+                                    self.visibility.toggle_parts(&g.parts);
+                                    changed = true;
+                                }
+                                Some(PartClick::Solo) => {
+                                    if solo {
+                                        self.visibility.show_all();
+                                    } else {
+                                        self.visibility.isolate_parts(&mesh, &g.parts);
+                                    }
+                                    changed = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    });
+                });
+            });
+        if changed {
+            self.apply_visibility();
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) && self.part_pick.is_none() {
+            // Tapping the model to pick a part keeps the list open beside it.
+            if !ctx.input(|i| i.key_down(egui::Key::J)) {
+                self.parts_open = false;
+            }
+        }
+    }
+
+    /// The engine's tonemapper: an export setting (it's saved with the project, and the Godot
+    /// export writes it into an environment), shown here and in Lighting since it changes how
+    /// the model looks in the viewport.
+    fn tonemap_picker(&mut self, ui: &mut egui::Ui, salt: &str) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Tonemapper").color(pal().text_2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt(("tonemap", salt)).selected_text(self.export_opts.tonemap.name()).show_ui(ui, |ui| {
+                    for t in export::Tonemap::ALL {
+                        ui.selectable_value(&mut self.export_opts.tonemap, t, t.name()).on_hover_text(t.about());
+                    }
+                });
+            });
+        })
+        .response
+        .on_hover_text(format!("How bright light is brought into the screen's range. Match your engine's, so what you paint here reads the same there. {}. The Godot export writes it into an environment file to give your WorldEnvironment.", self.export_opts.tonemap.about()));
+    }
+
+    /// The things either export can add: deeper height and normal maps, the baked maps, and the tonemapper.
     fn export_extras(&mut self, ui: &mut egui::Ui) {
+        self.tonemap_picker(ui, "export");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             widgets::chip(ui, "16-bit height and normal", &mut self.export_opts.deep)
                 .on_hover_text("Write the normal and height maps as 16-bit PNGs, so a smooth curve or a shallow slope doesn't band in steps of 1/255. Blender and Unreal keep all 16 bits; Godot reads them at 8, so it gains nothing there. The files are about twice the size. Not for TGA; EXR is float already.");
@@ -3034,13 +3498,54 @@ impl UmberApp {
         ui.add_space(8.0);
         widgets::caps_label(ui, "Packed for");
         ui.add_space(4.0);
-        egui::ComboBox::from_id_salt("maps_preset").selected_text(self.maps_preset.name()).width(ui.available_width()).show_ui(ui, |ui| {
+        let mut edit: Option<Option<String>> = None;
+        egui::ComboBox::from_id_salt("maps_preset").selected_text(self.pack_name()).width(ui.available_width()).show_ui(ui, |ui| {
             for p in maps::Preset::ALL {
-                ui.selectable_value(&mut self.maps_preset, p, p.name()).on_hover_text(p.about());
+                if ui.selectable_label(self.maps_custom.is_none() && self.maps_preset == p, p.name()).on_hover_text(p.about()).clicked() {
+                    self.maps_preset = p;
+                    self.maps_custom = None;
+                }
+            }
+            if !self.custom_presets.is_empty() {
+                ui.separator();
+            }
+            for p in self.custom_presets.clone() {
+                if ui.selectable_label(self.maps_custom.as_deref() == Some(p.name.as_str()), &p.name).on_hover_text(p.about()).clicked() {
+                    self.maps_custom = Some(p.name.clone());
+                }
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(self.maps_preset.about()).color(pal().text_3));
+        let current = self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)).map(|p| (p.name.clone(), p.about()));
+        match &current {
+            Some((_, about)) => {
+                ui.label(egui::RichText::new(about).color(pal().text_3));
+            }
+            None => {
+                ui.label(egui::RichText::new(self.maps_preset.about()).color(pal().text_3));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, "New preset…", false, 28.0).on_hover_text("Pack the channels your own way and save it, to pick again any time: RMA, ORM with height in alpha, whatever your shader reads").clicked() {
+                edit = Some(None);
+            }
+            if let Some((name, _)) = &current
+                && widgets::button(ui, "Edit this preset", false, 28.0).clicked()
+            {
+                edit = Some(Some(name.clone()));
+            }
+        });
+        if let Some(which) = edit {
+            self.preset_editor = Some(match which.and_then(|n| self.custom_presets.iter().find(|p| p.name == n).cloned()) {
+                Some(p) => PresetEditor { was: Some(p.name.clone()), preset: p, error: None },
+                None => PresetEditor { was: None, preset: maps::CustomPreset { name: String::new(), maps: maps::examples().remove(0).maps }, error: None },
+            });
+        }
+        if self.preset_editor.is_some() {
+            ui.add_space(8.0);
+            self.preset_editor_ui(ui);
+        }
         ui.add_space(8.0);
         widgets::caps_label(ui, "Format");
         ui.add_space(4.0);
@@ -3059,7 +3564,7 @@ impl UmberApp {
         self.export_extras(ui);
         if let Some(mesh) = &self.mesh {
             let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-            let plan = maps::Plan::new(Path::new(""), &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
+            let plan = maps::Plan::with_maps(Path::new(""), &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format);
             ui.add_space(4.0);
             for (_, _, f) in plan.files.iter().take(6) {
                 ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(pal().text_2));
@@ -3355,6 +3860,8 @@ impl UmberApp {
             self.load_environment(&path, s.env_on.unwrap_or(true));
         }
         self.exposure = s.exposure.unwrap_or(self.exposure);
+        self.visibility = parts::Visibility { parts: s.hidden_parts.iter().copied().collect(), materials: s.hidden_materials.iter().copied().collect() };
+        self.apply_visibility();
         self.model_path = s.model_path;
         if s.export_dir.is_some() {
             self.export_dir = s.export_dir;
@@ -3367,6 +3874,17 @@ impl UmberApp {
             self.maps_dir = s.maps_dir;
         }
         self.maps_preset = s.maps_preset.unwrap_or(self.maps_preset);
+        // A project made with a preset of its own brings it along: one you don't have yet is saved with yours.
+        self.maps_custom = None;
+        if let Some(p) = s.maps_custom.filter(|p| p.problem().is_none()) {
+            if !self.custom_presets.iter().any(|q| q.name == p.name) {
+                match maps::save_custom(&p, None) {
+                    Ok(()) => self.custom_presets = maps::load_custom(),
+                    Err(e) => log::warn!("Couldn't keep the preset {}: {e:#}", p.name),
+                }
+            }
+            self.maps_custom = self.custom_presets.iter().any(|q| q.name == p.name).then_some(p.name);
+        }
         self.maps_format = s.maps_format.unwrap_or(self.maps_format);
         self.export_opts = s.export_options.unwrap_or(self.export_opts);
         if let Some(t) = s.maps_template.filter(|t| !t.trim().is_empty()) {
@@ -3410,6 +3928,8 @@ impl UmberApp {
             },
             graph: Some(self.graph.clone()),
             exposure: Some(self.exposure),
+            hidden_parts: self.visibility.parts.iter().copied().collect(),
+            hidden_materials: self.visibility.materials.iter().copied().collect(),
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
             export_size: Some(self.export_size),
@@ -3420,6 +3940,7 @@ impl UmberApp {
             },
             maps_dir: self.maps_dir.clone(),
             maps_preset: Some(self.maps_preset),
+            maps_custom: self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)).cloned(),
             maps_format: Some(self.maps_format),
             export_options: Some(self.export_opts),
             maps_template: Some(self.maps_template.clone()),
@@ -3639,6 +4160,7 @@ impl UmberApp {
     /// [`AUTOSAVE_EVERY`] seconds, never mid-stroke.
     /// Keeps the brush settings for the next session, once they've stopped changing for a moment.
     fn remember_brush(&mut self, ctx: &egui::Context) {
+        self.brush.dots = Some([self.primary.to_array(), self.secondary.to_array()]);
         let Ok(value) = serde_json::to_value(&self.brush) else { return };
         let current = (value, self.brush.curve);
         match &self.brush_change {
@@ -3827,6 +4349,11 @@ impl UmberApp {
         for path in &shared {
             self.offer_material(path);
         }
+        // A font file dropped on the window becomes the font for lettering.
+        let (font_files, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| crate::fonts::is_font_file(p));
+        if let Some(path) = font_files.first() {
+            self.use_font_file(path.clone());
+        }
         let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| is_image(p));
         if let Some(path) = others.first() {
             self.open_path(path);
@@ -3842,6 +4369,7 @@ impl UmberApp {
             while i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {}
             i.key_down(egui::Key::Space)
         });
+        self.stencil_key(ctx);
         // Undo runs when Ctrl+Z is let go, not pressed, and not at all if the view was dragged
         // while it was held: that drag was a pan. Holding it never repeats.
         let undo_keys = commands::keys(Cmd::Undo);
@@ -3881,7 +4409,7 @@ impl UmberApp {
                     m.shift = k.shift;
                     pressed.push((k.key, m));
                 }
-            } else if *down {
+            } else if *down && !(*repeat && *key == egui::Key::N) {
                 pressed.push((*key, *modifiers));
             }
         }
@@ -3949,12 +4477,25 @@ impl UmberApp {
             Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() => Some("No decal is being placed. Click the model with the Decal tool to place one".into()),
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
+            Cmd::PartsPanel | Cmd::HidePart | Cmd::IsolatePart | Cmd::ShowAllParts if model.is_none() => no_model(),
+            Cmd::ShowAllParts if self.visibility.is_clear() => Some("Every part is showing already".into()),
             Cmd::NewPaintLayer | Cmd::NewFillLayer | Cmd::NewFilter(_) if set.is_none() => no_model(),
             Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
             Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
                 Some("Select a layer first".into())
             }
             Cmd::AddMask if layer.is_some_and(|l| l.mask.is_some()) => Some("This layer has a mask already".into()),
+            Cmd::MergeDown | Cmd::FlattenFolder | Cmd::AlphaLock | Cmd::CopyLayer | Cmd::PasteLayer if set.is_none() => no_model(),
+            Cmd::MergeDown | Cmd::FlattenFolder | Cmd::AlphaLock | Cmd::CopyLayer if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::MergeDown if set.is_some_and(|s| s.selected == 0) => Some("There's no layer under it to merge into".into()),
+            Cmd::MergeDown => set.and_then(|s| s.selected.checked_sub(1).and_then(|l| s.layers.get(l)).zip(s.layers.get(s.selected))).and_then(|(lo, up)| layer_merge::blocker(lo, up)).map(str::to_owned),
+            Cmd::FlattenFolder => set.and_then(|s| layer_merge::flatten_blocker(&s.layers, s.selected)).map(str::to_owned),
+            Cmd::AlphaLock if !layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint)) => Some("Alpha lock is for paint layers: a fill covers everything already".into()),
+            Cmd::StencilAdjust | Cmd::StencilShow if self.stencil_unavailable().is_some() => self.stencil_unavailable(),
+            Cmd::EditDecal | Cmd::FlattenDecal if set.is_none() => no_model(),
+            Cmd::EditDecal | Cmd::FlattenDecal if !layer.is_some_and(|l| l.decal.is_some()) => Some("The selected layer isn't a decal layer: place one with the Decal tool, with Own layer on".into()),
+            Cmd::EditDecal if self.flat.is_some() => Some("Works on the model: stand it back up first (Texture view off)".into()),
+            Cmd::PasteLayer if self.layer_clip.is_none() => Some("Nothing copied yet. Copy layer keeps the selected one".into()),
             Cmd::SelectAll | Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if set.is_none() => no_model(),
             Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if !self.sets.iter().any(|s| s.selection.is_some()) => {
                 Some("Nothing is selected. The Select tool picks part of the model".into())
@@ -4108,6 +4649,10 @@ impl UmberApp {
                 | Cmd::PaintAniso
                 | Cmd::DecalPicture
                 | Cmd::Frame
+                | Cmd::PartsPanel
+                | Cmd::HidePart
+                | Cmd::IsolatePart
+                | Cmd::ShowAllParts
                 | Cmd::CameraSettings
                 | Cmd::TurnAbout(_)
                 | Cmd::Turning(_)
@@ -4313,6 +4858,24 @@ impl UmberApp {
             Cmd::LightingPanel => {
                 self.light_open = !self.light_open;
                 self.camera_open = false;
+                self.parts_open = false;
+            }
+            Cmd::PartsPanel => {
+                self.parts_open = !self.parts_open;
+                self.light_open = false;
+                self.camera_open = false;
+                self.views_open = false;
+            }
+            Cmd::HidePart | Cmd::IsolatePart => {
+                let isolate = cmd == Cmd::IsolatePart;
+                self.part_pick = Some(PartPick { isolate });
+                let what = if isolate { "show only" } else { "hide" };
+                self.toast = Some((format!("Tap the model to {what} the part you tap. Esc changes your mind."), self.now));
+            }
+            Cmd::ShowAllParts => {
+                self.visibility.show_all();
+                self.apply_visibility();
+                self.toast = Some(("Every part is showing.".into(), self.now));
             }
             Cmd::Light(p) => {
                 self.light_preset = p;
@@ -4364,7 +4927,7 @@ impl UmberApp {
             // A seventh smaller or bigger, and at least a whole pixel, so small brushes step 1, 2, 3.
             Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).round().min(self.brush.size.round() - 1.0).max(1.0),
             Cmd::BrushBigger => self.brush.size = (self.brush.size * 1.15).round().max(self.brush.size.round() + 1.0).min(1000.0),
-            Cmd::SwapColours => std::mem::swap(&mut self.primary, &mut self.secondary),
+            Cmd::SwapColours => self.swap_dots(),
             Cmd::ColourPanel => {
                 self.workspace = Workspace::Paint;
                 self.colour_open = true;
@@ -4384,6 +4947,28 @@ impl UmberApp {
                 self.tip_open = true;
             }
             Cmd::OpenBrushTip => self.open_brush_tip(),
+            Cmd::MaterialTab => {
+                self.workspace = Workspace::Paint;
+                if !self.tool.strokes() {
+                    self.tool = Tool::Brush;
+                }
+                self.paints_tab = PaintsTab::Material;
+                self.colour_was_open = true;
+                self.colour_open = true;
+            }
+            Cmd::BrushPresets => {
+                self.workspace = Workspace::Paint;
+                if !self.tool.strokes() {
+                    self.tool = Tool::Brush;
+                }
+                self.presets_open = true;
+            }
+            Cmd::ImportBrushes => self.import_brushes(),
+            Cmd::StencilAdjust => {
+                self.stencil_adjust = !self.stencil_adjust;
+                self.stencil_key = Some((self.now, false));
+            }
+            Cmd::StencilShow => self.brush.stencil_hidden = !self.brush.stencil_hidden,
             Cmd::DecalPicture => {
                 self.workspace = Workspace::Paint;
                 self.tool = Tool::Decal;
@@ -4425,6 +5010,13 @@ impl UmberApp {
             Cmd::MaskMode if self.mask_mode => self.mask_mode = false,
             Cmd::MaskMode => self.layer_action(LayerAction::AddMask),
             Cmd::DuplicateLayer => self.layer_action(LayerAction::Duplicate),
+            Cmd::MergeDown => self.merge_down(),
+            Cmd::EditDecal => self.edit_decal(),
+            Cmd::FlattenDecal => self.flatten_decal(),
+            Cmd::FlattenFolder => self.flatten_folder(),
+            Cmd::AlphaLock => self.toggle_alpha_lock(),
+            Cmd::CopyLayer => self.copy_layer(),
+            Cmd::PasteLayer => self.paste_layer(),
             Cmd::RenameLayer => {
                 if let Some(set) = self.sets.get(self.active_set) {
                     if let Some(l) = set.selected_layer() {
@@ -5445,7 +6037,9 @@ impl UmberApp {
         }
         if response.hovered() && self.flat.is_none() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
+            if self.stencil_scroll(scroll) {
+                // The wheel scaled the stencil instead.
+            } else if scroll != 0.0 {
                 let towards = if self.cam_prefs.zoom_to_cursor { hover.map(|p| self.zoom_anchor(p, rect)) } else { None };
                 self.camera.zoom(scroll / 50.0, towards);
             }
@@ -5467,6 +6061,9 @@ impl UmberApp {
                 i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
             (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.press_origin(), moves)
         });
+        if self.part_pick.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.part_pick = None;
+        }
         if self.stroke.is_some() && (!primary_down || !in_paint) {
             // With Steady and Catch up, the brush finishes the stroke to where the pen lifted.
             if in_paint && self.brush.steady > 0.005 && self.brush.catch_up {
@@ -5487,13 +6084,24 @@ impl UmberApp {
         let cam = self.brush_view(rect, size);
         let has_uvs = self.mesh.as_ref().is_some_and(|m| m.has_uvs);
         let painting = std::time::Instant::now();
-        if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
+        // The View projection's stencil, taken by its handles or while N is held, is moved and
+        // not painted with.
+        self.stencil_drag_frame(ui.input(|i| i.pointer.latest_pos()), primary_down);
+        let stencil_press = in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && origin.is_some_and(|o| {
+            let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+            self.stencil_press(o, shift, ctrl)
+        });
+        if stencil_press || self.stencil_drag.is_some() {
+            ui.ctx().request_repaint();
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
-        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open && self.radial.is_none() {
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.presets_open && !self.decal_open && self.radial.is_none() {
             if let Some(origin) = origin {
+                let part_tap = self.part_pick_wanted(ui);
                 let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
+                    _ if part_tap.is_some() => self.hide_at(origin, rect, part_tap == Some(true)),
                     _ if self.picking_id => {
                         self.picking_id = false;
                         self.mask_from_id_at(origin, rect);
@@ -5888,11 +6496,17 @@ impl UmberApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
+        if in_paint {
+            self.stencil_overlay(ui, rect);
+        }
+        let stencil_cursor = hover.filter(|_| in_paint && !hand && response.hovered()).and_then(|p| self.stencil_hover(p));
         // Brush cursor: outer ring is the full size, inner ring shows the hardness falloff.
         let quick = self.tool == Tool::Select && self.brush.select_shape == Shape::Quick;
         let painting = self.workspace == Workspace::Paint && self.mesh.is_some() && (self.tool.shows_brush_cursor() || quick);
         if hand && response.hovered() {
             ui.ctx().set_cursor_icon(if nav_drag { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        } else if let Some(icon) = stencil_cursor.filter(|_| !nav_drag) {
+            ui.ctx().set_cursor_icon(icon);
         } else if painting && !nav_drag {
             if let Some(pos) = response.hover_pos() {
                 self.brush_cursor(ui.painter(), pos);
@@ -6193,7 +6807,7 @@ impl UmberApp {
         let centre = self.mesh.as_ref().map_or(self.camera.target, |m| m.bounding_sphere().0);
         let grabbed = at.and_then(|p| {
             let (origin, dir) = self.ray(p, rect);
-            self.mesh.as_ref()?.raycast(origin, dir).map(|h| origin + dir * h.t)
+            self.mesh.as_ref()?.raycast_shown(origin, dir, self.shown_slice()).map(|h| origin + dir * h.t)
         });
         self.nav.pivot = match self.cam_prefs.pivot {
             Pivot::Cursor => grabbed.unwrap_or(centre),
@@ -6215,7 +6829,7 @@ impl UmberApp {
             }
         }
         let (origin, dir) = self.ray(at, rect);
-        let hit = self.mesh.as_ref().and_then(|m| m.raycast(origin, dir)).map(|h| origin + dir * h.t);
+        let hit = self.mesh.as_ref().and_then(|m| m.raycast_shown(origin, dir, self.shown_slice())).map(|h| origin + dir * h.t);
         let eye = self.camera.eye();
         let w = hit.unwrap_or_else(|| {
             // The point on this ray as deep as the middle of the view.
@@ -6303,15 +6917,19 @@ impl UmberApp {
             return self.uv_hit(glam::Vec2::new(uv.x, uv.y));
         }
         let (origin, dir) = self.ray(pos, rect);
-        self.mesh.as_ref()?.raycast(origin, dir)
+        self.mesh.as_ref()?.raycast_shown(origin, dir, self.shown_slice())
     }
 
     /// The triangle of the active material whose UVs cover `uv`, as if it had been clicked.
     fn uv_hit(&self, uv: glam::Vec2) -> Option<mesh::Hit> {
         let mesh = self.mesh.as_ref()?;
         let draw = self.renderer.mesh_draw(self.active_set)?;
+        let shown = self.shown_slice();
         for r in &draw.ranges {
             for tri in (r.start / 3)..(r.end / 3) {
+                if shown.is_some_and(|s| !s[tri as usize]) {
+                    continue;
+                }
                 let idx = &mesh.indices[tri as usize * 3..tri as usize * 3 + 3];
                 let [a, b, c] = [0, 1, 2].map(|k| glam::Vec2::from(mesh.vertices[idx[k] as usize].uv));
                 let (v0, v1, v2) = (b - a, c - a, uv - a);
@@ -7787,6 +8405,7 @@ impl UmberApp {
             preset: self.light_preset,
             yaw: self.light_yaw,
             exposure: self.exposure,
+            tonemap: self.export_opts.tonemap,
             env: self.env_on && self.renderer.has_environment(),
             blur: self.env_blur,
             background: self.env_background,
@@ -7914,7 +8533,8 @@ impl UmberApp {
             projection: b.projection,
             tile: b.projection.tile(size, self.ctx.pixels_per_point()) * b.texture_scale,
             rotation: b.texture_turn.to_radians(),
-            offset: [0.0; 2],
+            // From the view, the picture is placed by its middle (see crate::stencil).
+            offset: if b.projection == Projection::View { self.stencil().offset() } else { [0.0; 2] },
             break_up: b.texture_break_up,
         })
     }
@@ -7990,7 +8610,7 @@ impl UmberApp {
             Source::Graph(g) => Ok(if std::env::var_os("UMBER_GRAPH_CPU").is_some() { None } else { self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, g, 2048) }.unwrap_or_else(|| g.render(512))),
             Source::Model(i) => {
                 let img = self.mesh.as_ref().and_then(|m| m.materials.get(*i)).and_then(|m| m.base_color_texture.clone());
-                img.map(brush_texture::Pixels::from_image).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
+                img.map(|i| brush_texture::Pixels::from_image((*i).clone())).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
             }
             Source::File(path) => brush_texture::load_file(path),
         }
@@ -8126,6 +8746,7 @@ impl UmberApp {
                 if let Source::File(path) = &source {
                     self.tips.remember_texture(path, true);
                 }
+                self.stencil_tex = Some(self.make_stencil_texture(&source, &px.small));
                 self.brush_texture = Some((source.clone(), thumb, self.mesh_generation));
                 self.look_key = self.look_key_for(&source);
                 self.brush.texture = Some(source);
@@ -8390,7 +9011,7 @@ impl UmberApp {
         let starters = materials::Material::ALL.len();
         let total = starters + library_sources().len();
         let light = self.lighting();
-        let light_key = format!("{:?} {} {} {} {:?}", light.preset, light.yaw, light.exposure, light.env, self.env_path);
+        let light_key = format!("{:?} {} {} {} {:?} {:?}", light.preset, light.yaw, light.exposure, light.env, self.env_path, light.tonemap);
         if light_key != self.shelf_bake_light {
             self.shelf_bake_light = light_key;
             self.shelf_bake = 0;
@@ -8481,7 +9102,7 @@ impl UmberApp {
             (Some(p), true) => crate::disk_cache::file_key(p),
             _ => "rig".into(),
         };
-        Some(format!("ball {what} {} {:?} {} {} {env}", ball_pixels(), light.preset, light.yaw, light.exposure))
+        Some(format!("ball {what} {} {:?} {} {} {:?} {env}", ball_pixels(), light.preset, light.yaw, light.exposure, light.tonemap))
     }
 
     fn texture_thumb(&mut self, source: &Source) -> Option<egui::TextureHandle> {
@@ -8550,6 +9171,10 @@ impl UmberApp {
             && let Some(layer) = set.layers.get_mut(set.selected)
         {
             layer.unplace(device, queue);
+            // A decal kept on it becomes plain paint, so the two never disagree about what's there.
+            if layer.decal.take().is_some() {
+                self.toast = Some((format!("{} is plain paint now, since you painted on it. Undo brings the decal back.", layer.name), now));
+            }
         }
         match self.tool {
             // A fill layer or a folder has no paint of its own: say so and offer a paint layer,
@@ -8610,6 +9235,7 @@ impl UmberApp {
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return false };
         let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let locked = layer.alpha_lock && !mask;
         let target = match (mask, &layer.mask, layer.pixels()) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
@@ -8622,6 +9248,7 @@ impl UmberApp {
         self.brush_engine.set_selection(selection);
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
         self.brush_engine.set_live(live);
+        self.brush_engine.set_locked(locked);
         // Under way from the first stroke, for the frames after.
         let _ = self.tile_boxes(set);
         let pressure = self.pressure();
@@ -8732,7 +9359,7 @@ impl UmberApp {
             _pad: [0.0; 2],
         };
         let boxes = self.tile_boxes(set);
-        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.reach = boxes.as_deref();
             self.brush_engine.restart(&self.rs.device, &self.rs.queue);
             self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &[dab]);
@@ -8900,7 +9527,7 @@ impl UmberApp {
         let boxes = self.tile_boxes(set);
         let Some(st) = self.stroke.as_ref() else { return };
         let only = st.only.as_ref().map(|(b, n)| (b, *n));
-        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.only = only;
             draw.stand_ins = st.across.as_ref().map(|(b, n, _)| (&**b, *n));
             draw.stand_in_reach = st.across.as_ref().map(|(.., r)| &**r);
@@ -9060,12 +9687,13 @@ impl UmberApp {
             );
             island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
-            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
+            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, occluders: draw.occluders.clone(), long_z: draw.long_z }
         } else {
             draw
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let locked = layer.alpha_lock && !mask;
         let target = match (mask, &layer.mask, layer.pixels()) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
@@ -9074,6 +9702,7 @@ impl UmberApp {
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(device, queue, target);
         self.brush_engine.set_live(live);
+        self.brush_engine.set_locked(locked);
         self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
             let label = self.step_label("Fill", set, self.mask_mode);
@@ -10568,11 +11197,13 @@ impl UmberApp {
         b.decal_channels = channels;
         self.sync_decal_picture();
         let (rect, _) = self.view;
+        self.decal_classic = true;
         self.place_decal(at, rect, false);
         if self.decal.is_none() {
             // Where it came from has turned out of view: put it in the middle instead.
             self.place_decal(rect.center(), rect, false);
         }
+        self.decal_classic = false;
         self.pasting = self.decal.is_some().then_some(back);
         let set_down = commands::key_label(Cmd::SetDownDecal).unwrap_or_default();
         self.toast = Some((format!("Drag it where you want it, a corner to size it, the knob to turn it. {set_down} sets it down, Esc takes it away."), self.now));
@@ -10597,7 +11228,7 @@ impl UmberApp {
     fn surface_at(&self, pos: Pos2, rect: Rect) -> Option<(Vec3, Vec3, mesh::Hit)> {
         let (origin, dir) = self.ray(pos, rect);
         let mesh = self.mesh.as_ref()?;
-        let hit = mesh.raycast(origin, dir)?;
+        let hit = mesh.raycast_shown(origin, dir, self.shown_slice())?;
         let n = mesh.normal_at(&hit);
         Some((origin + dir * hit.t, if n.dot(dir) > 0.0 { -n } else { n }, hit))
     }
@@ -10749,7 +11380,7 @@ impl UmberApp {
         // A kept decal's colour carries its own see-through parts: no need to read the rest.
         let colour = match source {
             decal::Source::File(p) if self.decal_packs.iter().any(|k| k.decals.iter().any(|e| e.path == *p)) => crate::texture_set::read(p, None).ok()?,
-            _ => decal::pixels(source).ok()?.colour,
+            _ => decal::preview_pixels(source).ok()?.colour,
         };
         let t = self.ctx.load_texture("decal thumb", decal::thumbnail(&colour, 96), egui::TextureOptions::LINEAR);
         self.decal_thumbs.push((source.clone(), t.clone()));
@@ -10835,23 +11466,31 @@ impl UmberApp {
         let Some((point, normal, _)) = self.surface_at(pos, rect) else { return };
         self.sync_decal_picture();
         self.history.record_stack_changes(&mut self.sets);
+        // Its own layer, which keeps it to change later; not for a piece pasted, which goes on the
+        // layer it's pasted into, nor when painting a mask.
+        let own = self.brush.decal_own_layer && !self.decal_classic && !self.mask_mode;
+        if own {
+            self.add_decal_layer();
+        }
         let Some((mask, _)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let Some(target) = Painted::of(layer, mask) else { return };
+        let locked = layer.alpha_lock && !mask;
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this decal until you show it.", layer.name), self.now));
         }
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
+        self.brush_engine.set_locked(locked);
         let b = &self.brush;
         let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
         let size_k = 1.0 - b.decal_size_varies.clamp(0.0, 0.9) * j.next();
         let turn_j = b.decal_turn_varies.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
         let normal = self.decal_facing(pos, rect, normal);
         let at = decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, 1.0, 0.0, 1.0);
-        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None };
+        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None, smart: own, edit: None };
         if follow {
             st.grip = Some((decal::Grip::Move, pos, self.decal_placed(&st), false));
         }
@@ -10935,7 +11574,7 @@ impl UmberApp {
         // Wrapping round edges: each copy paints only through its faces unfolded into its plane.
         let near = if self.brush.decal_wrap { self.model_neighbours() } else { None };
         let boxes = self.tile_boxes(set);
-        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.reach = boxes.as_deref();
             let (device, queue) = (&self.rs.device, &self.rs.queue);
             self.brush_engine.restart(device, queue);
@@ -10943,7 +11582,7 @@ impl UmberApp {
                 let view = copy.view(self.model_size() * 2.0);
                 let wrapped = near.as_ref().zip(self.mesh.as_ref()).and_then(|(near, mesh)| {
                     let reach = copy.size.max(1e-4);
-                    let hit = mesh.raycast(copy.at + copy.normal * reach, -copy.normal).filter(|h| h.t < reach * 2.0)?;
+                    let hit = mesh.raycast_shown(copy.at + copy.normal * reach, -copy.normal, self.shown_slice()).filter(|h| h.t < reach * 2.0)?;
                     let corners = copy.wrapped(mesh, near, hit.triangle, DECAL_WRAP_ANGLE);
                     let buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
                         device,
@@ -10953,7 +11592,7 @@ impl UmberApp {
                 });
                 match &wrapped {
                     Some((buffer, n, reach)) => {
-                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), long_z: draw.long_z };
+                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), occluders: draw.occluders.clone(), long_z: draw.long_z };
                         self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
                     }
                     None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),
@@ -10986,7 +11625,7 @@ impl UmberApp {
             .into_iter()
             .filter_map(|offset| {
                 let from = placed.at + offset + placed.normal * reach;
-                let hit = mesh.raycast(from, -placed.normal)?;
+                let hit = mesh.raycast_shown(from, -placed.normal, self.shown_slice())?;
                 if hit.t > reach * 2.0 {
                     return None;
                 }
@@ -11001,9 +11640,19 @@ impl UmberApp {
     /// the tool that was in use before.
     fn set_down_decal(&mut self) {
         let Some(st) = self.decal.take() else { return };
-        if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
-            let label = self.step_label("Decal", st.set, self.mask_mode);
-            self.history.push_as(label, Change::Pixels { set: st.set, tiles });
+        let laid = self.brush_engine.end(&self.rs.device, &self.rs.queue);
+        let painted = laid.is_some();
+        let from = self.history.undo_len();
+        let label = self.step_label("Decal", st.set, self.mask_mode);
+        if let Some(tiles) = laid {
+            self.history.push_as(label.clone(), Change::Pixels { set: st.set, tiles });
+        }
+        // On a layer of its own it's kept to change, if it painted anything (or was being
+        // edited, and so is still that decal). The paint and the keeping are one undo step.
+        if st.smart && (painted || st.edit.is_some()) {
+            self.keep_decal_object(&st);
+            self.history.record_stack_changes(&mut self.sets);
+            self.history.merge_since(from, label);
         }
         if let Some(tool) = self.pasting.take() {
             self.tool = tool;
@@ -11017,7 +11666,10 @@ impl UmberApp {
             self.tool = tool;
         }
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
-        if let Some(set) = self.sets.get_mut(st.set) {
+        let set = st.set;
+        // The layer made for it goes too; one being edited gets its decal back.
+        self.drop_decal_layer(st);
+        if let Some(set) = self.sets.get_mut(set) {
             set.touch();
         }
     }
@@ -11149,6 +11801,12 @@ impl UmberApp {
                     let p = ui.painter();
                     let back = puck.max - Vec2::splat(15.0);
                     p.circle(back, 11.0, self.secondary, Stroke::new(2.0, pal().panel));
+                    if let Some(thumb) = self.back_dot_thumb() {
+                        let r = Rect::from_center_size(back, Vec2::splat(22.0));
+                        egui::Image::new((thumb.id(), r.size())).corner_radius(11).paint_at(ui, r);
+                        ui.painter().circle_stroke(back, 12.5, Stroke::new(1.0, pal().swatch_ring));
+                    }
+                    let p = ui.painter();
                     let front = puck.min + Vec2::splat(17.0);
                     p.circle(front, 13.0, self.primary, Stroke::new(2.0, pal().panel));
                     if let (true, Some((_, thumb, _))) = (self.brush.use_texture, &self.brush_texture) {
@@ -11184,112 +11842,26 @@ impl UmberApp {
                             }
                         });
                     });
-                    let mut textured = self.brush.use_texture;
-                    if widgets::segmented_fill(ui, &mut textured, &[(false, "Colour"), (true, "Texture")], 30.0) {
-                        self.brush.use_texture = textured;
+                    // Three tabs for the front dot: its colour, its texture, and the material's
+                    // quick adjustments (see `dots`). Colour and Texture are what the brush paints
+                    // with; Material is where either is adjusted.
+                    if !self.colour_was_open {
+                        self.paints_tab = if self.brush.use_texture { PaintsTab::Texture } else { PaintsTab::Colour };
+                    }
+                    self.colour_was_open = true;
+                    let before = self.paints_tab;
+                    widgets::segmented_fill(ui, &mut self.paints_tab, &[(PaintsTab::Colour, "Colour"), (PaintsTab::Texture, "Texture"), (PaintsTab::Material, "Material")], 30.0);
+                    if self.paints_tab != before && self.paints_tab != PaintsTab::Material {
+                        self.brush.use_texture = self.paints_tab == PaintsTab::Texture;
                         self.sync_brush_texture();
                     }
                     ui.add_space(8.0);
-                    if self.brush.use_texture {
-                        self.texture_picker(ui, w);
-                    } else {
-                        widgets::colour_picker(ui, &mut self.primary, w);
-                    }
-                    ui.add_space(6.0);
-                    let height_tip = if self.brush.use_texture {
-                        "How deep the texture's bumps go; 0.50 is flat. Turn on Height in the brush bar to paint it"
-                    } else {
-                        "Turn on Height in the brush bar to paint it"
-                    };
-
-                    let decal = self.tool == Tool::Decal;
-                    let maps = if decal {
-                        self.brush_engine.decal_maps()
-                    } else if self.texture_paint().is_some() {
-                        self.brush_engine.texture_maps()
-                    } else {
-                        [false; 2]
-                    };
-                    let height_tip = if decal { "How deep the decal's bumps go; 0.50 is flat. Turn on Height in the brush bar to paint them" } else { height_tip };
-                    let b = &mut self.brush;
-                    let on = if decal { b.decal_channels } else { [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height] };
-                    let bd = BrushSettings::default();
-                    for (on, map, label, value, default, tip) in [
-                        (on[1], maps[0], "Roughness", &mut b.rough, bd.rough, "Turn on Rough in the brush bar to paint it"),
-                        (on[2], maps[1], "Metalness", &mut b.metal, bd.metal, "Turn on Metal in the brush bar to paint it"),
-                        (on[3], decal, "Height", &mut b.height, bd.height, height_tip),
-                    ] {
-                        if map {
-                            // The texture's own map paints this; the slider has nothing to say.
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(label).color(pal().text_2));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let text = match (on, decal) {
-                                        (true, true) => "From the decal",
-                                        (true, false) => "From the texture",
-                                        // Short, so it fits beside the label on a narrow panel.
-                                        (false, _) => "Off",
-                                    };
-                                    let r = ui.label(egui::RichText::new(text).color(pal().text_3));
-                                    if !on {
-                                        r.on_hover_text(tip);
-                                    }
-                                });
-                            });
-                            continue;
+                    match self.paints_tab {
+                        PaintsTab::Colour => {
+                            widgets::colour_picker(ui, &mut self.primary, w);
                         }
-                        ui.add_enabled_ui(on, |ui| {
-                            let r = labelled_slider(ui, label, value, default, 0.0..=1.0, w, |v| format!("{v:.2}"));
-                            r.on_disabled_hover_text(tip);
-                        });
-                    }
-                    // Glow: light of the paint's own colour, for lamps, screens, lava and runes.
-                    // Alpha: how solid the surface stays, for cutting out leaves, fences, holes.
-                    if !decal {
-                        let b = &mut self.brush;
-                        let bd = BrushSettings::default();
-                        ui.add_enabled_ui(b.paint_glow, |ui| {
-                            labelled_slider(ui, "Glow", &mut b.glow, bd.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("How brightly the paint gives off light of its own colour")
-                                .on_disabled_hover_text("Turn on Glow under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_alpha, |ui| {
-                            labelled_slider(ui, "Alpha", &mut b.alpha, bd.alpha, 0.0..=1.0, w, |v| match v {
-                                v if v < 0.5 => format!("{v:.2} cut away"),
-                                v => format!("{v:.2} solid"),
-                            })
-                            .on_hover_text("How solid the paint leaves the surface: below a half it's cut away, for leaves, fences, grilles and holes")
-                            .on_disabled_hover_text("Turn on Alpha under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_coat, |ui| {
-                            labelled_slider(ui, "Coat", &mut b.coat, bd.coat, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("How much glossy varnish lies over the surface: car paint, lacquered wood, wet plastic")
-                                .on_disabled_hover_text("Turn on Coat under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_sheen, |ui| {
-                            labelled_slider(ui, "Sheen", &mut b.sheen, bd.sheen, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("The soft light along the edges of cloth and velvet")
-                                .on_disabled_hover_text("Turn on Sheen under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_subsurface, |ui| {
-                            labelled_slider(ui, "Subsurface", &mut b.subsurface, bd.subsurface, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("Light passing into the surface and out softened and warmed: skin, wax, leaves, marble")
-                                .on_disabled_hover_text("Turn on Subsurface under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_aniso, |ui| {
-                            labelled_slider(ui, "Anisotropy", &mut b.aniso, bd.aniso, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("Highlights stretched across a grain that runs the way you stroke: brushed metal, hair, satin. Needs some roughness to show.")
-                                .on_disabled_hover_text("Turn on Anisotropy under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_transmission, |ui| {
-                            labelled_slider(ui, "Transmission", &mut b.transmission, bd.transmission, 0.0..=1.0, w, |v| match v {
-                                v if v < 0.05 => "0.00 opaque".to_owned(),
-                                v if v > 0.95 => format!("{v:.2} clear"),
-                                v => format!("{v:.2}"),
-                            })
-                            .on_hover_text("How much light gets through: glass, water, ice and frosted plastic. The colour you paint is the tint, and Rough makes it frosted or murky.")
-                            .on_disabled_hover_text("Turn on Transmission under Effects in the brush bar to paint it");
-                        });
+                        PaintsTab::Texture => self.texture_picker(ui, w),
+                        PaintsTab::Material => self.material_tab(ui, w),
                     }
                 });
             });
@@ -11299,6 +11871,8 @@ impl UmberApp {
             if press.is_some_and(|p| !popover.response.rect.contains(p) && !resp.response.rect.contains(p)) {
                 self.colour_open = false;
             }
+        } else {
+            self.colour_was_open = false;
         }
     }
 
@@ -11430,14 +12004,13 @@ impl UmberApp {
         widgets::segmented_fill(ui, &mut self.brush.projection, &options, 28.0);
         ui.add(egui::Label::new(egui::RichText::new(self.brush.projection.about()).color(pal().text_3).size(12.0)).wrap());
         ui.add_space(6.0);
-        // Scale moves in doublings, so small and large are equally easy to reach.
-        let mut doublings = self.brush.texture_scale.max(1e-3).log2();
-        labelled_slider(ui, "Scale", &mut doublings, 0.0, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
-        self.brush.texture_scale = doublings.exp2();
-        labelled_slider(ui, "Turn", &mut self.brush.texture_turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°"));
+        if self.brush.projection == Projection::View {
+            self.stencil_controls(ui, w);
+        }
         ui.add_space(4.0);
-        widgets::chip(ui, "Break up repeats", &mut self.brush.texture_break_up)
-            .on_hover_text("Lays it in patches taken from different places, so it doesn't show as a grid of the same square. Picking a material sets it: on for stone, rust and the like, off for bricks, tiles, weaves and cobbles, which it would cut through");
+        // How big and which way it lies, and how much of each channel it paints, are the
+        // Material tab's.
+        hint(ui, "Scale, turn and the rest are in the Material tab");
     }
 
     /// Your colours: a strip of swatches under the brush bar that stays put while you paint.
@@ -11544,6 +12117,7 @@ impl UmberApp {
                     match self.tool {
                         t if t.strokes() => {
                             self.tip_button(ui);
+                            self.presets_button(ui);
                             widgets::caps_label(ui, "Size");
                             widgets::size_slider(ui, &mut self.brush.size, 1.0, 500.0, 110.0);
                             slider_with_value(ui, "Opacity", &mut self.brush.opacity, BrushSettings::default().opacity, 0.0..=1.0, 80.0, pct, "");
@@ -11768,16 +12342,17 @@ impl UmberApp {
                 ui.add_space(2.0);
                 let mut place_text = false;
                 ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.decal_text).hint_text("A-113, DANGER, 07…").desired_width(w - 70.0).min_size(egui::vec2(0.0, 28.0)));
-                    place_text |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let r = ui.add(egui::TextEdit::multiline(&mut self.decal_text).hint_text("A-113, DANGER, 07, 🔥…").desired_rows(1).desired_width(w - 70.0).min_size(egui::vec2(0.0, 28.0)));
+                    place_text |= r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
                     place_text |= ui.add_enabled_ui(!self.decal_text.trim().is_empty(), |ui| widgets::button(ui, "Use", true, 28.0)).inner.on_hover_text("Place this lettering, in the brush colour").clicked();
                 });
                 let before = self.decal_text_style;
                 widgets::segmented_fill(ui, &mut self.decal_text_style, &decal::TextStyle::ALL.map(|s| (s, s.name())), 28.0);
                 let restyled = before != self.decal_text_style && matches!(self.brush.decal, decal::Source::Text { .. });
-                if (place_text || restyled) && !self.decal_text.trim().is_empty() {
+                let refont = self.font_row(ui, w) && matches!(self.brush.decal, decal::Source::Text { .. });
+                if (place_text || restyled || refont) && !self.decal_text.trim().is_empty() {
                     let c = self.primary;
-                    self.choose_decal(decal::Source::Text { text: self.decal_text.trim().to_owned(), style: self.decal_text_style, colour: [c.r(), c.g(), c.b()] });
+                    self.choose_decal(decal::Source::Text { text: self.decal_text.trim().to_owned(), style: self.decal_text_style, colour: [c.r(), c.g(), c.b()], font: self.decal_font.clone() });
                 }
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(self.brush.decal.name()).color(pal().text_2));
@@ -11809,6 +12384,7 @@ impl UmberApp {
                     "Lies flat on the surface where you click, whichever way you're looking"
                 });
                 ui.add_space(2.0);
+                widgets::chip(ui, "Own layer", &mut b.decal_own_layer).on_hover_text("Each decal goes on a layer of its own, which keeps it to move, turn, size, retype or change later (Edit decal) until you flatten it. Off sets it down as paint on the selected layer");
                 widgets::chip(ui, "Wrap round edges", &mut b.decal_wrap)
                     .on_hover_text("Bend it over edges where the faces meet smoothly, like a sticker on a rounded corner, instead of stretching it down the far side. It stops at sharp edges");
                 ui.add_space(4.0);
@@ -12818,10 +13394,18 @@ impl UmberApp {
 
     /// The stack, top layer first.
     fn layer_list(&mut self, ui: &mut egui::Ui, height: f32) {
-        let Some(set) = self.sets.get_mut(self.active_set) else {
+        if self.sets.get(self.active_set).is_none() {
             ui.label(egui::RichText::new("Open a model to add layers.").color(pal().text_3));
             return;
-        };
+        }
+        // What the right-click menu offers, with why not: it works on the layer clicked, which
+        // the click selects.
+        let menu: Vec<(Cmd, Option<String>)> = [Cmd::EditDecal, Cmd::FlattenDecal, Cmd::MergeDown, Cmd::FlattenFolder, Cmd::AlphaLock, Cmd::DuplicateLayer, Cmd::CopyLayer, Cmd::PasteLayer, Cmd::RenameLayer, Cmd::DeleteLayer]
+            .into_iter()
+            .map(|c| (c, self.unavailable(c)))
+            .collect();
+        let mut run_cmd = None;
+        let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let mut select = None;
         let mask_mode = self.mask_mode;
         let active = self.active_set;
@@ -12829,6 +13413,11 @@ impl UmberApp {
         if renaming.as_ref().is_some_and(|(s, l, _)| *s != active || *l >= set.layers.len()) {
             *renaming = None;
         }
+        let drag_id = egui::Id::unique("layer_drag");
+        // The layer being dragged, in this material.
+        let mut dragging: Option<usize> = ui.ctx().data(|d| d.get_temp::<(usize, usize)>(drag_id)).filter(|(s, l)| *s == active && *l < set.layers.len()).map(|(_, l)| l);
+        let mut drop_at: Option<usize> = None;
+        let mut rows: Vec<(usize, Rect)> = Vec::new();
         egui::ScrollArea::vertical().id_salt("layer_list").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for i in (0..set.layers.len()).rev() {
@@ -12849,7 +13438,9 @@ impl UmberApp {
                     set.layers[i].kind_label()
                 };
                 let edit = renaming.as_mut().filter(|(_, l, _)| *l == i).map(|(_, _, name)| name);
-                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub, edit) {
+                let out = layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub, edit, dragging == Some(i));
+                rows.push((i, out.rect));
+                match out.click {
                     RowClick::Row => select = Some((i, false)),
                     RowClick::Mask => select = Some((i, true)),
                     RowClick::Rename => {
@@ -12867,8 +13458,81 @@ impl UmberApp {
                     RowClick::KeepName => *renaming = None,
                     RowClick::None => {}
                 }
+                if out.resp.secondary_clicked() && i != set.selected {
+                    select = Some((i, false));
+                }
+                let is_folder = set.layers[i].is_folder();
+                out.resp.context_menu(|ui| {
+                    for (cmd, why) in &menu {
+                        // Merge belongs to layers and flatten to folders: the other is no use here.
+                        if (*cmd == Cmd::FlattenFolder) != is_folder && matches!(cmd, Cmd::FlattenFolder | Cmd::MergeDown | Cmd::AlphaLock) {
+                            continue;
+                        }
+                        if matches!(cmd, Cmd::EditDecal | Cmd::FlattenDecal) && set.layers[i].decal.is_none() {
+                            continue;
+                        }
+                        let on = why.is_none();
+                        let label = if *cmd == Cmd::AlphaLock && set.layers[i].alpha_lock { "Alpha lock: on".to_owned() } else { commands::get(*cmd).name.to_owned() };
+                        let b = ui.add_enabled(on, egui::Button::new(label));
+                        if let Some(why) = why {
+                            b.on_disabled_hover_text(why);
+                        } else if b.clicked() {
+                            run_cmd = Some(*cmd);
+                            ui.close();
+                        }
+                    }
+                });
+                match out.drag {
+                    RowDrag::Started => {
+                        dragging = Some(i);
+                        select = Some((i, false));
+                        ui.ctx().data_mut(|d| d.insert_temp(drag_id, (active, i)));
+                    }
+                    RowDrag::Dropped => drop_at = Some(i),
+                    RowDrag::None => {}
+                }
+            }
+            if let (Some(from), Some(pointer)) = (dragging, ui.ctx().pointer_latest_pos()) {
+                let clip = ui.clip_rect();
+                // The list follows the pointer to its edges.
+                let near = 28.0;
+                if pointer.y < clip.top() + near {
+                    ui.scroll_with_delta(egui::vec2(0.0, 14.0));
+                    ui.ctx().request_repaint();
+                } else if pointer.y > clip.bottom() - near {
+                    ui.scroll_with_delta(egui::vec2(0.0, -14.0));
+                    ui.ctx().request_repaint();
+                }
+                if let Some((gap, line_y, rect)) = layer_gap(&set.layers, &rows, pointer.y) {
+                    let x = rect.x_range();
+                    let colour = pal().accent;
+                    ui.painter().hline(x, line_y, Stroke::new(3.0, colour));
+                    ui.painter().circle_filled(egui::pos2(x.min + 3.0, line_y), 4.0, colour);
+                    if drop_at.is_some() {
+                        let gap = Some(gap);
+                        let moved = gap.and_then(|g| texset::move_to_gap(&mut set.layers, from, g));
+                        if let Some(to) = moved {
+                            set.selected = to;
+                        }
+                    }
+                }
+                // What's being carried, by the pointer.
+                let ghost = ui.ctx().layer_painter(egui::LayerId::new(Order::Tooltip, egui::Id::unique("layer_drag_ghost")));
+                let name = set.layers.get(from).map_or("", |l| l.name.as_str());
+                let galley = ghost.layout_no_wrap(name.to_owned(), theme::medium(13.0), pal().text);
+                let r = Rect::from_min_size(pointer + egui::vec2(14.0, 8.0), galley.size() + egui::vec2(20.0, 12.0));
+                ghost.rect(r, CornerRadius::same(8), pal().raised, Stroke::new(1.0, pal().accent), egui::StrokeKind::Inside);
+                ghost.galley(r.min + egui::vec2(10.0, 6.0), galley, pal().text);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    dragging = None;
+                    drop_at = None;
+                }
             }
         });
+        if drop_at.is_some() || dragging.is_none() {
+            ui.ctx().data_mut(|d| d.remove::<(usize, usize)>(drag_id));
+        }
         if let Some((i, mask)) = select {
             let toggle = mask && i == set.selected;
             set.selected = i;
@@ -12877,6 +13541,9 @@ impl UmberApp {
             if self.mask_mode && !self.tool.paints_masks() {
                 self.tool = Tool::Brush;
             }
+        }
+        if let Some(cmd) = run_cmd {
+            self.run(cmd);
         }
     }
 
@@ -12921,6 +13588,41 @@ impl UmberApp {
                 }
             });
         });
+        // Putting layers together, and keeping paint inside its shape.
+        let is_paint = layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint));
+        let is_folder = layer.is_some_and(|l| l.is_folder());
+        let locked = layer.is_some_and(|l| l.alpha_lock);
+        let is_decal = layer.is_some_and(|l| l.decal.is_some());
+        if is_paint || is_folder || layer.is_some_and(|l| matches!(l.kind, LayerKind::Fill(_))) {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if is_decal {
+                    // A decal or lettering on its own layer: still in hand until flattened.
+                    for (label, cmd) in [("Edit decal", Cmd::EditDecal), ("Flatten", Cmd::FlattenDecal)] {
+                        let why = self.unavailable(cmd);
+                        let resp = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, label, cmd == Cmd::EditDecal, 28.0)).inner;
+                        if why.is_some() {
+                            resp.on_disabled_hover_text(self.tip(cmd));
+                        } else if resp.on_hover_text(commands::tip(cmd)).clicked() {
+                            action = Some(cmd);
+                        }
+                    }
+                } else if is_paint {
+                    let mut on = locked;
+                    if widgets::chip(ui, "Alpha lock", &mut on).on_hover_text(self.tip(Cmd::AlphaLock)).clicked() {
+                        action = Some(Cmd::AlphaLock);
+                    }
+                }
+                let (label, cmd) = if is_folder { ("Flatten folder", Cmd::FlattenFolder) } else { ("Merge down", Cmd::MergeDown) };
+                let why = self.unavailable(cmd);
+                let resp = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, label, false, 28.0)).inner;
+                if why.is_some() {
+                    resp.on_disabled_hover_text(self.tip(cmd));
+                } else if resp.on_hover_text(commands::tip(cmd)).clicked() {
+                    action = Some(cmd);
+                }
+            });
+        }
         match action {
             Some(cmd) => {
                 self.run(cmd);
@@ -14002,6 +14704,7 @@ impl UmberApp {
         let mut camera_button = None;
         let mut light_button = None;
         let mut views_button = None;
+        let mut parts_button = None;
         egui::Area::new(egui::Id::unique("view_bar"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -14030,6 +14733,7 @@ impl UmberApp {
                             self.views_open = !self.views_open;
                             self.camera_open = false;
                             self.light_open = false;
+                            self.parts_open = false;
                         }
                         views_button = Some(b.rect);
                         widgets::vdivider(ui, 18.0);
@@ -14049,6 +14753,7 @@ impl UmberApp {
                             self.camera_open = !self.camera_open;
                             self.light_open = false;
                             self.views_open = false;
+                            self.parts_open = false;
                         }
                         camera_button = Some(b.rect);
                         let l = widgets::icon_button(ui, icons::SUN, self.light_open, 36.0, &self.tip(Cmd::LightingPanel));
@@ -14056,8 +14761,15 @@ impl UmberApp {
                             self.light_open = !self.light_open;
                             self.camera_open = false;
                             self.views_open = false;
+                            self.parts_open = false;
                         }
                         light_button = Some(l.rect);
+                        let hiding = !self.visibility.is_clear();
+                        let b = widgets::icon_button(ui, icons::BOX, self.parts_open || hiding, 36.0, &self.tip(Cmd::PartsPanel));
+                        if b.clicked() {
+                            self.run(Cmd::PartsPanel);
+                        }
+                        parts_button = Some(b.rect);
                     });
                 });
             });
@@ -14069,6 +14781,9 @@ impl UmberApp {
         }
         if let (true, Some(button)) = (self.light_open, light_button) {
             self.light_popover(ctx, button);
+        }
+        if let (true, Some(button)) = (self.parts_open, parts_button) {
+            self.parts_popover(ctx, button);
         }
     }
 
@@ -14110,6 +14825,7 @@ impl UmberApp {
                         self.light_yaw = deg.to_radians();
                     }
                     labelled_slider(ui, "Exposure", &mut self.exposure, 1.0, 0.25..=3.0, w, |v| format!("{v:.2}"));
+                    self.tonemap_picker(ui, "lighting");
                     panel_divider(ui);
                     widgets::caps_label(ui, "Environment");
                     ui.add_space(4.0);
@@ -17074,6 +17790,59 @@ fn when(seconds: f64) -> String {
     }
 }
 
+/// What the next tap on the model does to the part it lands on.
+#[derive(Clone, Copy)]
+struct PartPick {
+    isolate: bool,
+}
+
+/// What a click on a row of the Parts list was on.
+enum PartClick {
+    Eye,
+    Solo,
+}
+
+/// One row of the Parts list: the eye, the name (dimmed while hidden), a Solo. Tall enough for a pen.
+fn parts_row(ui: &mut egui::Ui, indent: usize, name: &str, hidden: bool, solo: bool) -> Option<PartClick> {
+    let mut click = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        ui.add_space(indent as f32 * 14.0);
+        let (icon, tip) = if hidden { (icons::EYE_OFF, "Show it") } else { (icons::EYE, "Hide it") };
+        if widgets::icon_action(ui, icon, true, 28.0, tip).clicked() {
+            click = Some(PartClick::Eye);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut on = solo;
+            if widgets::chip(ui, "Solo", &mut on).on_hover_text("Show only this; again to bring the rest back").clicked() {
+                click = Some(PartClick::Solo);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let colour = if hidden { pal().text_3 } else { pal().text };
+                ui.add(egui::Label::new(egui::RichText::new(name).color(colour)).truncate());
+            });
+        });
+    });
+    click
+}
+
+/// The triangles that show with these hidden (`None` when nothing is), and the index ranges
+/// the viewport draws.
+fn visibility_views(v: &parts::Visibility, mesh: &Mesh) -> (Option<Arc<Vec<bool>>>, Option<Vec<(std::ops::Range<u32>, usize)>>) {
+    if v.is_clear() {
+        return (None, None);
+    }
+    (Some(Arc::new(v.shown(mesh))), Some(v.drawn(mesh)))
+}
+
+/// A preset of your own being made or changed in the Export panel.
+struct PresetEditor {
+    /// Its name when it was opened, to replace that file if it's renamed; `None` for a new one.
+    was: Option<String>,
+    preset: maps::CustomPreset,
+    error: Option<String>,
+}
+
 fn pct(v: f32) -> String {
     // Small shares keep a decimal, so 0.4 % doesn't read as none.
     if v > 0.0 && v < 0.0995 { format!("{:.1}%", v * 100.0) } else { format!("{:.0}%", v * 100.0) }
@@ -17152,6 +17921,41 @@ fn menu_item(ui: &mut egui::Ui, title: &str, detail: &str) -> egui::Response {
 }
 
 /// One row in the layer stack. Returns true when the row was clicked.
+/// What a layer's row did with the pointer, beside being clicked.
+enum RowDrag {
+    None,
+    /// Picked up.
+    Started,
+    /// Let go (wherever the pointer is; the list says where that means).
+    Dropped,
+}
+
+struct RowOut {
+    click: RowClick,
+    resp: egui::Response,
+    rect: Rect,
+    drag: RowDrag,
+}
+
+/// Which gap between layers the pointer is at, for dropping a dragged layer: the gap's number
+/// (see [`texset::move_to_gap`]), where to draw its line, and the row beside it. `rows` run top
+/// to bottom, as drawn.
+fn layer_gap(layers: &[Layer], rows: &[(usize, Rect)], y: f32) -> Option<(usize, f32, Rect)> {
+    let (last, rect) = *rows.last()?;
+    for &(i, r) in rows {
+        if y < r.center().y {
+            return Some((i + 1, r.top() - 1.0, r));
+        }
+        if y <= r.bottom() + 1.0 {
+            // Under a closed folder is under all of its layers.
+            let gap = if layers[i].is_folder() && layers[i].collapsed { texset::folder_members(layers, i).start } else { i };
+            return Some((gap, r.bottom() + 1.0, r));
+        }
+    }
+    let gap = if layers[last].is_folder() && layers[last].collapsed { texset::folder_members(layers, last).start } else { last };
+    Some((gap, rect.bottom() + 1.0, rect))
+}
+
 /// What was clicked on a layer's row.
 #[derive(PartialEq)]
 enum RowClick {
@@ -17170,8 +17974,9 @@ enum RowClick {
 /// One layer in the list. `masking` is set while its mask is being painted.
 /// `edit` is the name being typed, while this layer is being renamed.
 #[allow(clippy::too_many_arguments)]
-fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str, edit: Option<&mut String>) -> RowClick {
-    let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
+fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str, edit: Option<&mut String>, lifted: bool) -> RowOut {
+    let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click_and_drag());
+    let full = rect;
     if indent {
         // A folder's layers sit in from its heading, with a line down to show what's inside.
         let line_x = rect.left() + 9.0;
@@ -17179,7 +17984,10 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         rect.min.x += 18.0;
     }
     let p = ui.painter_at(rect.expand(1.0));
-    if selected {
+    if lifted {
+        // Being carried: the row stays where it was, dimmed.
+        p.rect_filled(rect, CornerRadius::same(10), pal().hover);
+    } else if selected {
         p.rect(rect, CornerRadius::same(10), pal().raised, Stroke::new(1.0, pal().selected_line), egui::StrokeKind::Inside);
     } else if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(10), pal().hover);
@@ -17211,6 +18019,15 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
         p.rect_filled(badge, CornerRadius::same(4), pal().panel);
         p.text(badge.center(), Align2::CENTER_CENTER, icons::FILL, theme::icon_font(10.0), pal().icon);
+    }
+    if let Some(d) = &layer.decal {
+        let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
+        p.rect_filled(badge, CornerRadius::same(4), pal().panel);
+        p.text(badge.center(), Align2::CENTER_CENTER, if d.is_text() { icons::TYPE } else { icons::DECAL }, theme::icon_font(10.0), pal().icon);
+    } else if layer.alpha_lock {
+        let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
+        p.rect_filled(badge, CornerRadius::same(4), pal().panel);
+        p.text(badge.center(), Align2::CENTER_CENTER, icons::LOCK, theme::icon_font(10.0), pal().accent);
     }
     let x = thumb.right() + 10.0;
     let name_color = if layer.visible { pal().text } else { pal().text_3 };
@@ -17279,7 +18096,7 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         theme::mono(12.0),
         pal().text_2,
     );
-    if let Some(e) = edited {
+    let click = if let Some(e) = edited {
         e
     } else if mask_clicked {
         RowClick::Mask
@@ -17289,7 +18106,17 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         RowClick::Row
     } else {
         RowClick::None
-    }
+    };
+    let drag = if toggled || mask_clicked {
+        RowDrag::None
+    } else if resp.drag_started_by(egui::PointerButton::Primary) {
+        RowDrag::Started
+    } else if resp.drag_stopped() {
+        RowDrag::Dropped
+    } else {
+        RowDrag::None
+    };
+    RowOut { click, resp, rect: full, drag }
 }
 
 /// Checkerboard for a layer with nothing painted yet.
@@ -17385,6 +18212,81 @@ fn bundled_environments() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A brush painting with `pattern`, set to `scale` and `turn`.
+    fn painting_with(pattern: brush_texture::Pattern, scale: f32, turn: f32) -> BrushSettings {
+        BrushSettings { use_texture: true, texture: Some(Source::Pattern(pattern)), texture_scale: scale, texture_turn: turn, paint_glow: true, glow: 0.4, ..BrushSettings::default() }
+    }
+
+    /// Swapping the dots takes each dot's material with it, and swapping back puts them right.
+    #[test]
+    fn swapping_the_dots_carries_each_material_with_its_dot() {
+        use brush_texture::Pattern;
+        let mut brush = painting_with(Pattern::Bricks, 2.0, 30.0);
+        let (red, cream) = (Color32::from_rgb(200, 30, 30), Color32::from_rgb(230, 220, 190));
+        brush.back_material = DotMaterial::of(&painting_with(Pattern::Planks, 0.5, -40.0));
+        assert!(brush.back_material.is_some());
+
+        // The dots as swap_dots treats them.
+        let front = (red, DotMaterial::of(&brush));
+        let back = (cream, brush.back_material.clone());
+        let ((p, front_now), (s, back_now)) = dots::swapped(front.clone(), back.clone());
+        assert_eq!((p, s), (cream, red));
+        assert_eq!((front_now.as_ref(), back_now.as_ref()), (back.1.as_ref(), front.1.as_ref()));
+        // What came to the front paints as it was set: its scale and turn, glow and all.
+        front_now.as_ref().unwrap().put_on(&mut brush);
+        assert_eq!((brush.texture_scale, brush.texture_turn), (0.5, -40.0));
+        assert_eq!(brush.texture, Some(Source::Pattern(Pattern::Planks)));
+        assert!(brush.use_texture);
+        // And again puts both back.
+        let ((p, again), (s, behind)) = dots::swapped((p, front_now), (s, back_now));
+        assert_eq!((p, s), (red, cream));
+        assert_eq!(again, front.1);
+        assert_eq!(behind, back.1);
+        // A dot with no material is plain colour: nothing to put on, and the brush stops texturing.
+        let plain = BrushSettings::default();
+        assert_eq!(DotMaterial::of(&plain), None);
+        let mut off = painting_with(Pattern::Bricks, 1.0, 0.0);
+        off.use_texture = false;
+        assert_eq!(DotMaterial::of(&off), None, "a texture chosen but not painting with isn't held by the dot");
+    }
+
+    /// The dots (colours and the back material) go to the project and the preferences with the
+    /// rest of the brush, and come back as they were; a brush saved before dots read as none.
+    #[test]
+    fn the_dots_are_saved_with_the_brush() {
+        use brush_texture::Pattern;
+        let mut brush = painting_with(Pattern::Bricks, 1.5, 12.0);
+        brush.back_material = DotMaterial::of(&painting_with(Pattern::Planks, 0.25, 90.0));
+        brush.dots = Some([[1, 2, 3, 255], [200, 190, 180, 255]]);
+        let value = serde_json::to_value(&brush).unwrap();
+        let back: BrushSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(back.dots, brush.dots);
+        assert_eq!(back.back_material, brush.back_material);
+        let held = back.back_material.as_ref().unwrap();
+        assert_eq!((held.look.scale, held.look.turn), (0.25, 90.0));
+        let old: BrushSettings = serde_json::from_value(serde_json::json!({ "size": 12.0 })).unwrap();
+        assert!(old.back_material.is_none() && old.dots.is_none());
+    }
+
+    /// Every setting a brush preset keeps is one the brush really has under that name, and a
+    /// preset laid back over the brush reads as the same brush.
+    #[test]
+    fn brush_presets_keep_settings_the_brush_has() {
+        let brush = BrushSettings::default();
+        let now = serde_json::to_value(&brush).unwrap();
+        for key in crate::brush_preset::KEPT {
+            assert!(now.get(*key).is_some(), "the brush has no setting called {key}");
+        }
+        let mut other = BrushSettings { size: 3.0, flow: 0.2, tip: brush_tip::Tip::Stamp(brush_tip::Stamp::Leaf), ..BrushSettings::default() };
+        other.dynamics.spacing = 0.77;
+        let preset = crate::brush_preset::Preset::capture("t", &serde_json::to_value(&other).unwrap());
+        let mut v = serde_json::to_value(&brush).unwrap();
+        preset.apply(&mut v);
+        let back: BrushSettings = serde_json::from_value(v).unwrap();
+        assert_eq!((back.size, back.flow, back.dynamics.spacing), (3.0, 0.2, 0.77));
+        assert_eq!(back.tip, brush_tip::Tip::Stamp(brush_tip::Stamp::Leaf));
+    }
 
     /// Your colours go into the project and the preferences with the rest of the brush, come
     /// back as they were, and a brush written before palettes reads as having none, so opening

@@ -11,7 +11,7 @@ egui = "0.37"
 env_logger = "0.11.11"
 glam = { version = "0.30", features = ["bytemuck"] }
 half = "2.7.1"
-gltf = "1.4"
+gltf = { version = "1.4", features = ["KHR_materials_emissive_strength"] }
 # MikkTSpace tangents, the basis Godot, Unreal, Unity and Blender bake and shade with. Safe Rust, no dependencies.
 bevy_mikktspace = "1.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "exr", "hdr", "webp", "gif"] }
@@ -33,6 +33,8 @@ rustfft = "6"
 ab_glyph = "0.2"
 # Waits on wgpu's shader check, so a material graph that fails to compile falls back to the CPU.
 pollster = "1.0.3"
+cosmic-text = "0.19"
+wuff = "0.2"
 
 # Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -47,3 +49,6 @@ opt-level = 2
 # MIT like the original; vendor/xatlas-rs-v2/UMBER-CHANGES.md says what changed.
 [patch.crates-io]
 xatlas-rs-v2 = { path = "vendor/xatlas-rs-v2" }
+
+[dev-dependencies]
+ttf2woff2 = "0.14"

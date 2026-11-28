@@ -251,6 +251,7 @@ const GESTURES: &[(&str, &str)] = &[
     ("Lay a gradient", "Drag with Gradient, on the model or the flat texture: front colour at the start, back colour at the end; lift the pen and it's one step to undo"),
     ("Use a kept colour", "Tap a swatch in Your colours under the brush bar; Shift+tap makes it the back colour, right-click drops it"),
     ("Straight line", "Shift+click with the brush, eraser, smudge or clone: carries on from where the last stroke ended"),
+    ("Hide a part", "Press J, then tap the part (or hold J and tap): it's hidden, so you can paint what's behind or inside it. Shift+J shows only the part you tap; Ctrl+J brings everything back. With only a pen, open Parts in the view bar: an eye hides, Solo shows only that one, and Tap to hide picks from the model. Hiding is only the view; the export has every part"),
 ];
 
 /// Every command that has a key, by group (or every command, to give one a key). Returns a

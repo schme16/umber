@@ -849,12 +849,18 @@ fn layer_out(i: UvOut) -> LayerOut {
     }
     textureStore(stroke, at, vec4<f32>(stroked, 0.0, 0.0, 0.0));
     mark_tile(texel);
-    let m = through_grain(stroked, g) * selected(texel);
+    let m0 = through_grain(stroked, g) * selected(texel);
 
     let bc = textureLoad(base_color, at, 0);
     let bm = textureLoad(base_mat, at, 0);
     let bv = textureLoad(base_cov, at, 0);
     laid_id = textureLoad(base_ids, at, 0).r;
+    // Alpha lock (live.y): paint lands only where the layer already has some, and how solid it
+    // is stays as it was. The rest of the effects follow whether anything is there at all.
+    let locked = s.live.y == 1u;
+    let erasing = u32(s.viewport.w) == MODE_ERASE || u32(s.viewport.w) == MODE_CLEAR;
+    let held = select(1.0, step(1e-4, max(max(bc.a, bv.x), max(bv.y, max(bv.z, bv.w)))), locked);
+    let m = m0 * held * select(1.0, 0.0, locked && erasing);
     var o: LayerOut;
     // Glow: its amount in the material's fourth channel, its coverage in the coverage's.
     // Alpha: its value and coverage in the extra texture's red and green.
@@ -883,7 +889,10 @@ fn layer_out(i: UvOut) -> LayerOut {
     // with alpha lands everywhere, its holes painted as the layer's alpha.
     let cutting = has_fx(8u) && alpha_on > 0.5;
     let land = select(k.colour.a, 1.0, cutting);
-    let a = clamp(m * land * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
+    var a = clamp(m * land * s.channels, vec4<f32>(0.0), vec4<f32>(1.0));
+    if (locked) {
+        a = a * vec4<f32>(step(1e-4, bc.a), step(1e-4, bv.x), step(1e-4, bv.y), step(1e-4, bv.z));
+    }
     if (a.x > 0.0 && a.x >= bc.a * (1.0 - a.x)) {
         laid_id = s.live.x;
     }
@@ -893,11 +902,19 @@ fn layer_out(i: UvOut) -> LayerOut {
     let metal = select(s.material.y, k.metal, textured && s.shape.w > 0.5);
     let material = vec3<f32>(rough, metal, ink_height(k));
     // Lay the paint over what was there: coverage adds, values mix by coverage.
-    let ca = a.x + bc.a * (1.0 - a.x);
-    let rgb = (k.colour.rgb * a.x + bc.rgb * bc.a * (1.0 - a.x)) / max(ca, 1e-5);
+    var ca = a.x + bc.a * (1.0 - a.x);
+    var rgb = (k.colour.rgb * a.x + bc.rgb * bc.a * (1.0 - a.x)) / max(ca, 1e-5);
+    if (locked) {
+        ca = bc.a;
+        rgb = mix(bc.rgb, k.colour.rgb, a.x);
+    }
     o.color = vec4<f32>(select(bc.rgb, rgb, ca > 0.0), ca);
-    let cv = a.yzw + bv.xyz * (vec3<f32>(1.0) - a.yzw);
-    let mv = (material * a.yzw + bm.xyz * bv.xyz * (vec3<f32>(1.0) - a.yzw)) / max(cv, vec3<f32>(1e-5));
+    var cv = a.yzw + bv.xyz * (vec3<f32>(1.0) - a.yzw);
+    var mv = (material * a.yzw + bm.xyz * bv.xyz * (vec3<f32>(1.0) - a.yzw)) / max(cv, vec3<f32>(1e-5));
+    if (locked) {
+        cv = bv.xyz;
+        mv = mix(bm.xyz, material, a.yzw);
+    }
     let ga = clamp(m * land * glow_on, 0.0, 1.0);
     let gc = ga + bv.w * (1.0 - ga);
     // A texture's own glow scales the slider's.

@@ -44,6 +44,8 @@ fn build(positions: Vec<[f32; 3]>, uvs: Option<Vec<[f32; 2]>>, triangles: Vec<[u
         indices,
         has_uvs,
         materials: vec![Material::named("Material")],
+        parts: Vec::new(),
+        source: None,
     }
 }
 

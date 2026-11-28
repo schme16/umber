@@ -48,7 +48,12 @@ impl Preset {
         }
     }
 
-    pub fn maps(self) -> &'static [MapSpec] {
+    /// What it writes: each file's name, and the channels packed into it.
+    pub fn maps(self) -> Vec<MapSpec> {
+        self.fixed().iter().map(MapSpec::from).collect()
+    }
+
+    fn fixed(self) -> &'static [Fixed] {
         use Ch::*;
         // Alpha rides in the colour map's alpha, the way engines read cutouts.
         const COLOUR: &[Ch] = &[R, G, B, Alpha];
@@ -56,57 +61,57 @@ impl Preset {
         const GLOW: &[Ch] = &[GlowR, GlowG, GlowB];
         match self {
             Preset::Godot => &[
-                MapSpec { name: "albedo", channels: COLOUR, srgb: true },
-                MapSpec { name: "orm", channels: &[Ao, Rough, Metal], srgb: false },
-                MapSpec { name: "normal", channels: NORMAL, srgb: false },
-                MapSpec { name: "height", channels: &[Height], srgb: false },
-                MapSpec { name: "emission", channels: GLOW, srgb: true },
-                MapSpec { name: "clearcoat", channels: &[Coat], srgb: false },
-                MapSpec { name: "sheen", channels: &[Sheen], srgb: false },
-                MapSpec { name: "subsurface", channels: &[Subsurface], srgb: false },
-                MapSpec { name: "transmission", channels: &[Transmission], srgb: false },
+                Fixed { name: "albedo", channels: COLOUR, srgb: true },
+                Fixed { name: "orm", channels: &[Ao, Rough, Metal], srgb: false },
+                Fixed { name: "normal", channels: NORMAL, srgb: false },
+                Fixed { name: "height", channels: &[Height], srgb: false },
+                Fixed { name: "emission", channels: GLOW, srgb: true },
+                Fixed { name: "clearcoat", channels: &[Coat], srgb: false },
+                Fixed { name: "sheen", channels: &[Sheen], srgb: false },
+                Fixed { name: "subsurface", channels: &[Subsurface], srgb: false },
+                Fixed { name: "transmission", channels: &[Transmission], srgb: false },
                 // Godot's anisotropy flowmap: the direction in red and green, how much in alpha.
-                MapSpec { name: "anisotropy", channels: &[FlowX, FlowY, Zero, Aniso], srgb: false },
+                Fixed { name: "anisotropy", channels: &[FlowX, FlowY, Zero, Aniso], srgb: false },
             ],
             Preset::UnityUrp => &[
-                MapSpec { name: "BaseMap", channels: COLOUR, srgb: true },
-                MapSpec { name: "MetallicSmoothness", channels: &[Metal, Metal, Metal, Smooth], srgb: false },
-                MapSpec { name: "Normal", channels: NORMAL, srgb: false },
-                MapSpec { name: "Occlusion", channels: &[Ao], srgb: false },
-                MapSpec { name: "Height", channels: &[Height], srgb: false },
-                MapSpec { name: "Emission", channels: GLOW, srgb: true },
+                Fixed { name: "BaseMap", channels: COLOUR, srgb: true },
+                Fixed { name: "MetallicSmoothness", channels: &[Metal, Metal, Metal, Smooth], srgb: false },
+                Fixed { name: "Normal", channels: NORMAL, srgb: false },
+                Fixed { name: "Occlusion", channels: &[Ao], srgb: false },
+                Fixed { name: "Height", channels: &[Height], srgb: false },
+                Fixed { name: "Emission", channels: GLOW, srgb: true },
             ],
             Preset::UnityHdrp => &[
-                MapSpec { name: "BaseMap", channels: COLOUR, srgb: true },
-                MapSpec { name: "MaskMap", channels: &[Metal, Ao, Zero, Smooth], srgb: false },
-                MapSpec { name: "Normal", channels: NORMAL, srgb: false },
-                MapSpec { name: "Height", channels: &[Height], srgb: false },
-                MapSpec { name: "Emissive", channels: GLOW, srgb: true },
+                Fixed { name: "BaseMap", channels: COLOUR, srgb: true },
+                Fixed { name: "MaskMap", channels: &[Metal, Ao, Zero, Smooth], srgb: false },
+                Fixed { name: "Normal", channels: NORMAL, srgb: false },
+                Fixed { name: "Height", channels: &[Height], srgb: false },
+                Fixed { name: "Emissive", channels: GLOW, srgb: true },
             ],
             Preset::Unreal => &[
-                MapSpec { name: "BaseColor", channels: COLOUR, srgb: true },
-                MapSpec { name: "ORM", channels: &[Ao, Rough, Metal], srgb: false },
-                MapSpec { name: "Normal", channels: &[Nx, NyFlipped, Nz], srgb: false },
-                MapSpec { name: "Height", channels: &[Height], srgb: false },
-                MapSpec { name: "Emissive", channels: GLOW, srgb: true },
-                MapSpec { name: "ClearCoat", channels: &[Coat], srgb: false },
-                MapSpec { name: "Transmission", channels: &[Transmission], srgb: false },
+                Fixed { name: "BaseColor", channels: COLOUR, srgb: true },
+                Fixed { name: "ORM", channels: &[Ao, Rough, Metal], srgb: false },
+                Fixed { name: "Normal", channels: &[Nx, NyFlipped, Nz], srgb: false },
+                Fixed { name: "Height", channels: &[Height], srgb: false },
+                Fixed { name: "Emissive", channels: GLOW, srgb: true },
+                Fixed { name: "ClearCoat", channels: &[Coat], srgb: false },
+                Fixed { name: "Transmission", channels: &[Transmission], srgb: false },
             ],
             Preset::Separate => &[
-                MapSpec { name: "BaseColor", channels: &[R, G, B], srgb: true },
-                MapSpec { name: "Opacity", channels: &[Alpha], srgb: false },
-                MapSpec { name: "Roughness", channels: &[Rough], srgb: false },
-                MapSpec { name: "Metallic", channels: &[Metal], srgb: false },
-                MapSpec { name: "AO", channels: &[Ao], srgb: false },
-                MapSpec { name: "Height", channels: &[Height], srgb: false },
-                MapSpec { name: "Normal", channels: NORMAL, srgb: false },
-                MapSpec { name: "Emission", channels: GLOW, srgb: true },
-                MapSpec { name: "ClearCoat", channels: &[Coat], srgb: false },
-                MapSpec { name: "Sheen", channels: &[Sheen], srgb: false },
-                MapSpec { name: "Subsurface", channels: &[Subsurface], srgb: false },
-                MapSpec { name: "Transmission", channels: &[Transmission], srgb: false },
+                Fixed { name: "BaseColor", channels: &[R, G, B], srgb: true },
+                Fixed { name: "Opacity", channels: &[Alpha], srgb: false },
+                Fixed { name: "Roughness", channels: &[Rough], srgb: false },
+                Fixed { name: "Metallic", channels: &[Metal], srgb: false },
+                Fixed { name: "AO", channels: &[Ao], srgb: false },
+                Fixed { name: "Height", channels: &[Height], srgb: false },
+                Fixed { name: "Normal", channels: NORMAL, srgb: false },
+                Fixed { name: "Emission", channels: GLOW, srgb: true },
+                Fixed { name: "ClearCoat", channels: &[Coat], srgb: false },
+                Fixed { name: "Sheen", channels: &[Sheen], srgb: false },
+                Fixed { name: "Subsurface", channels: &[Subsurface], srgb: false },
+                Fixed { name: "Transmission", channels: &[Transmission], srgb: false },
                 // glTF's layout: the direction in red and green, how much in blue.
-                MapSpec { name: "Anisotropy", channels: &[FlowX, FlowY, Aniso], srgb: false },
+                Fixed { name: "Anisotropy", channels: &[FlowX, FlowY, Aniso], srgb: false },
             ],
         }
     }
@@ -142,7 +147,7 @@ impl Format {
 }
 
 /// Where a file's channel comes from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Ch {
     R,
     G,
@@ -159,6 +164,8 @@ pub enum Ch {
     NyFlipped,
     Nz,
     Zero,
+    /// Always full: an alpha that is never see-through.
+    One,
     /// How solid: 1, or less where alpha was painted.
     Alpha,
     /// How much clear coat.
@@ -180,6 +187,43 @@ pub enum Ch {
 }
 
 impl Ch {
+    /// Every channel a custom preset can pack, in the order the editor lists them.
+    pub const ALL: [Ch; 25] = [
+        Ch::R, Ch::G, Ch::B, Ch::Alpha, Ch::Rough, Ch::Smooth, Ch::Metal, Ch::Ao, Ch::Height, Ch::Nx, Ch::Ny, Ch::NyFlipped, Ch::Nz,
+        Ch::GlowR, Ch::GlowG, Ch::GlowB, Ch::Coat, Ch::Sheen, Ch::Subsurface, Ch::Transmission, Ch::Aniso, Ch::FlowX, Ch::FlowY, Ch::Zero, Ch::One,
+    ];
+
+    /// What the editor calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Ch::R => "Colour red",
+            Ch::G => "Colour green",
+            Ch::B => "Colour blue",
+            Ch::Alpha => "Opacity",
+            Ch::Rough => "Roughness",
+            Ch::Smooth => "Smoothness (1 - roughness)",
+            Ch::Metal => "Metalness",
+            Ch::Ao => "Occlusion",
+            Ch::Height => "Height",
+            Ch::Nx => "Normal X",
+            Ch::Ny => "Normal Y (OpenGL)",
+            Ch::NyFlipped => "Normal Y (DirectX)",
+            Ch::Nz => "Normal Z",
+            Ch::GlowR => "Glow red",
+            Ch::GlowG => "Glow green",
+            Ch::GlowB => "Glow blue",
+            Ch::Coat => "Clear coat",
+            Ch::Sheen => "Sheen",
+            Ch::Subsurface => "Subsurface",
+            Ch::Transmission => "Transmission",
+            Ch::Aniso => "Anisotropy",
+            Ch::FlowX => "Anisotropy direction X",
+            Ch::FlowY => "Anisotropy direction Y",
+            Ch::Zero => "Empty (0)",
+            Ch::One => "Full (1)",
+        }
+    }
+
     /// What this channel reads where nothing was painted into it, for the channels of maps that
     /// are only written when something was; `None` for the ones that always have something.
     fn unpainted(self) -> Option<f32> {
@@ -194,7 +238,7 @@ impl Ch {
     /// Whether it says nothing of its own (a flowmap's direction means something only where the
     /// anisotropy is).
     fn neutral(self) -> bool {
-        matches!(self, Ch::Zero | Ch::FlowX | Ch::FlowY)
+        matches!(self, Ch::Zero | Ch::One | Ch::FlowX | Ch::FlowY)
     }
 
     /// Whether 16 bits help it: it is a slope or a height.
@@ -203,13 +247,28 @@ impl Ch {
     }
 }
 
+/// One file of a built-in preset, in the table that makes them.
+struct Fixed {
+    name: &'static str,
+    channels: &'static [Ch],
+    srgb: bool,
+}
+
 /// One file of a preset: its name in the template's `{map}`, and its channels in order.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MapSpec {
-    pub name: &'static str,
-    pub channels: &'static [Ch],
+    pub name: String,
+    /// One, three or four.
+    pub channels: Vec<Ch>,
     /// Colour: kept sRGB in PNG and TGA, made linear in EXR.
+    #[serde(default)]
     pub srgb: bool,
+}
+
+impl From<&Fixed> for MapSpec {
+    fn from(f: &Fixed) -> Self {
+        MapSpec { name: f.name.to_owned(), channels: f.channels.to_vec(), srgb: f.srgb }
+    }
 }
 
 pub const DEFAULT_TEMPLATE: &str = "{model}_{material}_{map}";
@@ -311,6 +370,7 @@ impl Raw {
             Ch::NyFlipped => 1.0 - self.normal_at(i, 1),
             Ch::Nz => self.normal_at(i, 2),
             Ch::Zero => 0.0,
+            Ch::One => 1.0,
             Ch::Alpha => byte(&self.extra, 0),
             Ch::Coat => byte(&self.extra, 1),
             Ch::Transmission => byte(&self.extra, 2),
@@ -365,7 +425,13 @@ pub struct Written {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub fn new(dir: &Path, template: &str, model: &str, materials: &[&str], preset: Preset, format: Format) -> Plan {
+        Self::with_maps(dir, template, model, materials, &preset.maps(), format)
+    }
+
+    /// A plan for any list of maps: a built-in preset's, or a custom one's.
+    pub fn with_maps(dir: &Path, template: &str, model: &str, materials: &[&str], maps: &[MapSpec], format: Format) -> Plan {
         let model = Path::new(model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut files = Vec::new();
         let mut baked = Vec::new();
@@ -380,11 +446,11 @@ impl Plan {
             };
             let one_name = materials.iter().map(|m| crate::mesh::udim_of(m).map_or(m.to_string(), |n| m.trim_end_matches(&format!(" {n}")).to_owned())).collect::<std::collections::HashSet<_>>().len() == 1;
             let material = if materials.len() == 1 || (udim.is_some() && one_name) { "" } else { base.as_str() };
-            for spec in preset.maps() {
+            for spec in maps {
                 let template = template.replace("{udim}", &udim.map_or(String::new(), |n| n.to_string()));
-                let mut name = file_name(&template, &model, material, spec.name);
+                let mut name = file_name(&template, &model, material, &spec.name);
                 if name.is_empty() {
-                    name = spec.name.to_owned();
+                    name = spec.name.clone();
                 }
                 let mut unique = name.clone();
                 let mut n = 2;
@@ -392,7 +458,7 @@ impl Plan {
                     unique = format!("{name}_{n}");
                     n += 1;
                 }
-                files.push((i, *spec, format!("{unique}.{}", format.ext())));
+                files.push((i, spec.clone(), format!("{unique}.{}", format.ext())));
             }
             for (k, map) in BAKED_NAMES.iter().enumerate() {
                 let template = template.replace("{udim}", &udim.map_or(String::new(), |n| n.to_string()));
@@ -449,7 +515,7 @@ pub fn write(plan: &Plan, raws: &[Raw], done: &AtomicU32) -> Result<Written> {
             continue;
         }
         let n = (raw.size * raw.size) as usize;
-        let chans = spec.channels;
+        let chans = &spec.channels[..];
         let w = raw.size;
         let result = match plan.format {
             Format::Exr => {
@@ -521,6 +587,153 @@ pub fn write(plan: &Plan, raws: &[Raw], done: &AtomicU32) -> Result<Written> {
     Ok(written)
 }
 
+// ---------------------------------------------------------------- your own presets
+
+/// A preset of your own: the files named and packed as you like. Kept as JSON, one file each,
+/// in the `export-presets` folder of Umber's settings, so it can be shared or edited by hand.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CustomPreset {
+    pub name: String,
+    pub maps: Vec<MapSpec>,
+}
+
+impl CustomPreset {
+    /// Why it can't be saved, if it can't.
+    pub fn problem(&self) -> Option<String> {
+        if self.name.trim().is_empty() {
+            return Some("Give it a name.".into());
+        }
+        if Preset::ALL.iter().any(|p| p.name().eq_ignore_ascii_case(self.name.trim())) {
+            return Some("That's the name of a built-in preset; pick another.".into());
+        }
+        if self.maps.is_empty() {
+            return Some("Add at least one map.".into());
+        }
+        for m in &self.maps {
+            if file_name("{map}", "", "", &m.name).is_empty() {
+                return Some("Every map needs a name for its file.".into());
+            }
+            if !matches!(m.channels.len(), 1 | 3 | 4) {
+                return Some(format!("{} packs {} channels; a file holds one, three or four.", m.name, m.channels.len()));
+            }
+        }
+        None
+    }
+
+    /// What it packs, in a sentence.
+    pub fn about(&self) -> String {
+        let files: Vec<String> = self.maps.iter().map(|m| format!("{} ({})", m.name, m.channels.iter().map(|c| c.short()).collect::<Vec<_>>().join(""))).collect();
+        files.join(", ")
+    }
+
+    fn file_stem(&self) -> String {
+        let stem = file_name("{map}", "", "", self.name.trim());
+        if stem.is_empty() { "preset".into() } else { stem }
+    }
+}
+
+impl Ch {
+    /// One or two letters for it, to read a packing at a glance: RGBA, ORM.
+    pub fn short(self) -> &'static str {
+        match self {
+            Ch::R => "R",
+            Ch::G => "G",
+            Ch::B => "B",
+            Ch::Alpha => "A",
+            Ch::Rough => "Ro",
+            Ch::Smooth => "Sm",
+            Ch::Metal => "M",
+            Ch::Ao => "O",
+            Ch::Height => "H",
+            Ch::Nx => "Nx",
+            Ch::Ny | Ch::NyFlipped => "Ny",
+            Ch::Nz => "Nz",
+            Ch::GlowR | Ch::GlowG | Ch::GlowB => "E",
+            Ch::Coat => "C",
+            Ch::Sheen => "Sh",
+            Ch::Subsurface => "Ss",
+            Ch::Transmission => "T",
+            Ch::Aniso => "An",
+            Ch::FlowX | Ch::FlowY => "Fl",
+            Ch::Zero => "0",
+            Ch::One => "1",
+        }
+    }
+}
+
+/// Starting points for a preset of your own, besides the built-in ones.
+pub fn examples() -> Vec<CustomPreset> {
+    let colour = MapSpec { name: "albedo".into(), channels: vec![Ch::R, Ch::G, Ch::B, Ch::Alpha], srgb: true };
+    let normal = MapSpec { name: "normal".into(), channels: vec![Ch::Nx, Ch::Ny, Ch::Nz], srgb: false };
+    vec![
+        CustomPreset {
+            name: "RMA".into(),
+            maps: vec![colour.clone(), MapSpec { name: "rma".into(), channels: vec![Ch::Rough, Ch::Metal, Ch::Ao], srgb: false }, normal.clone()],
+        },
+        CustomPreset {
+            name: "ORM with height".into(),
+            maps: vec![colour, MapSpec { name: "orm".into(), channels: vec![Ch::Ao, Ch::Rough, Ch::Metal, Ch::Height], srgb: false }, normal],
+        },
+    ]
+}
+
+/// Where the presets are kept.
+pub fn presets_dir() -> Option<PathBuf> {
+    crate::help::config_dir().map(|d| d.join("export-presets"))
+}
+
+/// Every preset saved, by name. A file that isn't one is left alone and skipped.
+pub fn load_custom() -> Vec<CustomPreset> {
+    presets_dir().map(|d| load_from(&d)).unwrap_or_default()
+}
+
+fn load_from(dir: &Path) -> Vec<CustomPreset> {
+    let mut out: Vec<CustomPreset> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")))
+        .filter_map(|p| match std::fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|t| Ok(serde_json::from_str::<CustomPreset>(&t)?)) {
+            Ok(preset) if preset.problem().is_none() => Some(preset),
+            Ok(preset) => {
+                log::warn!("Skipping the export preset {}: {}", p.display(), preset.problem().unwrap_or_default());
+                None
+            }
+            Err(e) => {
+                log::warn!("Skipping the export preset {}: {e:#}", p.display());
+                None
+            }
+        })
+        .collect();
+    out.sort_by_key(|p| p.name.to_lowercase());
+    out
+}
+
+/// Save a preset, replacing the one it was called before (`was`), if it was renamed.
+pub fn save_custom(preset: &CustomPreset, was: Option<&str>) -> Result<()> {
+    let dir = presets_dir().context("there's nowhere to keep presets")?;
+    save_custom_in(&dir, preset, was)
+}
+
+fn save_custom_in(dir: &Path, preset: &CustomPreset, was: Option<&str>) -> Result<()> {
+    if let Some(problem) = preset.problem() {
+        anyhow::bail!(problem);
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("Couldn't make {}", dir.display()))?;
+    if let Some(old) = was.filter(|w| *w != preset.name) {
+        let _ = std::fs::remove_file(dir.join(format!("{}.json", CustomPreset { name: old.into(), maps: Vec::new() }.file_stem())));
+    }
+    let path = dir.join(format!("{}.json", preset.file_stem()));
+    std::fs::write(&path, serde_json::to_string_pretty(preset)?).with_context(|| format!("Couldn't write {}", path.display()))
+}
+
+pub fn delete_custom(preset: &CustomPreset) {
+    if let Some(dir) = presets_dir() {
+        let _ = std::fs::remove_file(dir.join(format!("{}.json", preset.file_stem())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,7 +785,7 @@ mod tests {
         let see_through = Raw { extra: vec![255, 0, 128, 255], ..Raw { size: 1, color: vec![0; 4], mat: vec![0; 8], normal: vec![0; 4], extra: vec![], effects: vec![0; 4], aniso: vec![0; 4], normal16: None, baked: None } };
         assert!((see_through.get(Ch::Transmission, 0) - 128.0 / 255.0).abs() < 1e-3);
         assert!(Preset::Godot.maps().iter().any(|m| m.channels == [Ch::Transmission]), "Godot gets a transmission map");
-        let hdrp = Preset::UnityHdrp.maps()[1];
+        let hdrp = Preset::UnityHdrp.maps()[1].clone();
         assert_eq!(hdrp.channels, &[Ch::Metal, Ch::Ao, Ch::Zero, Ch::Smooth]);
     }
 
@@ -600,6 +813,73 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn your_own_preset_names_and_packs_its_files() {
+        let dir = scratch("custom-plan");
+        let rma = &examples()[0];
+        assert_eq!(rma.problem(), None);
+        let plan = Plan::with_maps(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], &rma.maps, Format::Png);
+        let names: Vec<&str> = plan.files.iter().map(|f| f.2.as_str()).collect();
+        assert_eq!(names, ["crate_albedo.png", "crate_rma.png", "crate_normal.png"]);
+        let mut raw = plain_raw(4);
+        raw.mat = [half_bytes(0.25), half_bytes(0.75), half_bytes(0.5), half_bytes(0.5)].concat().repeat(16);
+        write(&plan, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
+        let px = image::open(dir.join("crate_rma.png")).unwrap().to_rgb8().get_pixel(1, 1).0;
+        assert_eq!(px, [64, 191, 128], "roughness, metalness, occlusion in red, green, blue");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn height_can_ride_in_the_alpha_of_a_packed_map() {
+        let dir = scratch("custom-alpha");
+        let preset = &examples()[1];
+        let plan = Plan::with_maps(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], &preset.maps, Format::Png);
+        let mut raw = plain_raw(4);
+        // Height 0.75 in every texel (a flat 0.5 would be no height).
+        raw.mat = [half_bytes(0.25), half_bytes(0.75), half_bytes(0.75), half_bytes(0.5)].concat().repeat(16);
+        write(&plan, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
+        let img = image::open(dir.join("crate_orm.png")).unwrap();
+        assert_eq!(img.color(), image::ColorType::Rgba8);
+        assert_eq!(img.to_rgba8().get_pixel(0, 0).0, [128, 64, 191, 191]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn presets_are_saved_as_json_and_found_again() {
+        let dir = scratch("custom-store");
+        let mut mine = examples()[0].clone();
+        mine.name = "Indie shader".into();
+        save_custom_in(&dir, &mine, None).unwrap();
+        save_custom_in(&dir, &examples()[1], None).unwrap();
+        std::fs::write(dir.join("broken.json"), "not json").unwrap();
+        let found = load_from(&dir);
+        assert_eq!(found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Indie shader", "ORM with height"]);
+        assert_eq!(found[0], mine);
+        let text = std::fs::read_to_string(dir.join("Indie_shader.json")).unwrap();
+        assert!(text.contains("\"Rough\""), "readable by hand: {text}");
+        // Renamed: the old file goes.
+        let mut renamed = mine.clone();
+        renamed.name = "Studio shader".into();
+        save_custom_in(&dir, &renamed, Some("Indie shader")).unwrap();
+        assert!(!dir.join("Indie_shader.json").exists());
+        assert_eq!(load_from(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_preset_that_cant_be_used_says_why() {
+        let mut p = examples()[0].clone();
+        p.name = "godot".into();
+        assert!(p.problem().unwrap().contains("built-in"));
+        p.name = "Mine".into();
+        p.maps[1].channels = vec![Ch::Rough, Ch::Metal];
+        assert!(p.problem().unwrap().contains("one, three or four"));
+        p.maps.clear();
+        assert!(p.problem().unwrap().contains("at least one map"));
+        p.name = "  ".into();
+        assert!(p.problem().unwrap().contains("name"));
     }
 
     /// A raw one-colour set, `size` across, with nothing painted but what the caller changes.

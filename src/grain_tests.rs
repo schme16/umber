@@ -73,7 +73,7 @@ struct Laid {
 impl Laid {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, texture: &GpuTexture, long_z: bool) -> Self {
         let (vb, ib) = top_and_front(device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..12], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..12], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z };
         let eye = Vec3::new(0.0, 0.0, 3.0);
         let view = View { view_proj: Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [256, 256], along: None, flat: false };
         let paint = Paint {

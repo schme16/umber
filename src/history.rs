@@ -201,6 +201,16 @@ impl History {
         }
     }
 
+    /// Like [`Self::record_stack_changes`], under a name of its own for the step.
+    pub fn record_stack_named(&mut self, sets: &mut [TextureSet], label: String) {
+        for (i, set) in sets.iter_mut().enumerate() {
+            if !same_stack(&set.layers, &set.committed) {
+                let before = std::mem::replace(&mut set.committed, set.layers.clone());
+                self.push_as(label.clone(), Change::Stack { set: i, layers: before, selected: set.selected });
+            }
+        }
+    }
+
     /// Returns the texture set the step touched, so the caller can show it.
     pub fn undo(&mut self, sets: &mut Vec<TextureSet>, mesh: &mut Mesh, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Applied> {
         let (id, change, label) = self.undo.pop()?;
@@ -309,6 +319,12 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("Opacity of {n}")
     } else if b.blend != a.blend || b.blends_alone != a.blends_alone {
         format!("Blend of {n}")
+    } else if b.decal.is_some() != a.decal.is_some() {
+        format!("{} {n}", if a.decal.is_some() { "Made a decal of" } else { "Flattened" })
+    } else if b.decal != a.decal {
+        format!("Edited the decal {n}")
+    } else if b.alpha_lock != a.alpha_lock {
+        format!("{} alpha lock on {n}", if a.alpha_lock { "Turned on" } else { "Turned off" })
     } else if b.mask.is_some() != a.mask.is_some() {
         format!("{} mask on {n}", if a.mask.is_some() { "Added a" } else { "Took the" })
     } else if b.smart.as_ref().map(|s| s.recipe) != a.smart.as_ref().map(|s| s.recipe) {

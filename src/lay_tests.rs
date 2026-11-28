@@ -67,7 +67,7 @@ impl Quad {
     }
 
     fn draw(&self) -> MeshDraw<'_> {
-        MeshDraw { vertices: &self.vertices, indices: &self.indices, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false }
+        MeshDraw { vertices: &self.vertices, indices: &self.indices, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false }
     }
 }
 
@@ -593,4 +593,62 @@ fn write_pictures_of_a_fill_both_ways() {
         }).collect();
         image::save_buffer(dir.join(format!("{name}-difference.png")), &loud, size, size, image::ColorType::Rgba8).expect("written");
     }
+}
+
+#[test]
+fn merge_down_onto_a_lazy_fill_makes_its_pixels_first_and_looks_the_same() {
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let mut lower = Layer::fill_lazy("lazy", comp.lazy_fill(N), placement(&texture, &quad, Look { turn: 20.0, opacity: 0.8, ..PLAIN }));
+    lower.opacity = 0.9;
+    // A half solid green over the top half.
+    let upper = Layer::paint(&device, "upper", N);
+    let colour: Vec<u8> = (0..N * N).flat_map(|i| if i / N < N / 2 { [30, 200, 60, 128] } else { [0; 4] }).collect();
+    let cov: Vec<u8> = colour.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
+    upper.pixels().unwrap().write_map(&queue, 0, &colour);
+    upper.pixels().unwrap().write_map(&queue, 2, &cov);
+    let mut apart = set_with(&device, &queue, &comp, &quad, lower.clone());
+    apart.layers.push(upper.clone());
+    comp.update(&device, &queue, &mut apart);
+    assert!(lower.raster().is_none());
+    let merged = crate::layer_merge::merge_down(&device, &queue, N, &lower, &upper);
+    assert!(lower.raster().is_some(), "merging reads the fill's pixels, so they are made first");
+    assert!(merged.raster().is_some() && !merged.awaits_pixels());
+    let mut together = set_with(&device, &queue, &comp, &quad, merged);
+    comp.update(&device, &queue, &mut together);
+    let (a, b) = (maps(&device, &queue, &apart), maps(&device, &queue, &together));
+    Gap::of_bytes(&a.colour, &b.colour, 4).within("merged down onto a lazy fill, colour", 3.0, 0.6);
+    Gap::of_bytes(&a.mat, &b.mat, 8).within("merged down onto a lazy fill, material", 1.0, 1.0);
+}
+
+#[test]
+fn alpha_lock_paints_on_a_lazy_fill_once_it_has_pixels() {
+    let (device, queue) = gpu();
+    let comp = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let mut layer = Layer::fill_lazy("lazy", comp.lazy_fill(N), placement(&texture, &quad, Look { opacity: 0.5, ..PLAIN }));
+    layer.alpha_lock = true;
+    assert!(layer.raster().is_none());
+    // What a stroke does on starting: forget the placement, which needs the pixels, and paint.
+    layer.unplace(&device, &queue);
+    assert!(layer.raster().is_some(), "the stroke has pixels to paint");
+    let pixels = layer.pixels().expect("paint").clone();
+    let mid = N / 2;
+    let before = crate::texset::read_texel(&device, &queue, &pixels.color, mid, mid, 4);
+    assert_eq!(before[3], 127, "half solid, as the fill laid it");
+    let red = Paint { mode: Mode::Paint, colour: [1.0, 0.0, 0.0], channels: [true, false, false, false], hardness: 1.0, texture: None, fill_opacity: 1.0, ..placement(&texture, &quad, PLAIN).paint };
+    let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 40.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+    let mut brush = BrushEngine::new(&device, &queue);
+    brush.begin(&device, &queue, Target::Layer(&pixels));
+    brush.set_locked(true);
+    brush.paint(&device, &queue, &quad.draw(), &quad.view, &red, &[dab]);
+    brush.end(&device, &queue).expect("painted");
+    let inside = crate::texset::read_texel(&device, &queue, &pixels.color, mid, mid, 4);
+    assert_eq!((inside[0], inside[1], inside[2]), (255, 0, 0), "recoloured: {inside:?}");
+    assert_eq!(inside[3], before[3], "and how solid it was is left alone");
+    let far = crate::texset::read_texel(&device, &queue, &pixels.color, 10, 10, 4);
+    assert!(far[0] < 250, "outside the stroke it is the fill still: {far:?}");
 }
