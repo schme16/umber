@@ -63,7 +63,7 @@ for attempt in 1 2; do
     [ -n "$WIN" ] || { echo "Umber window never appeared; see $OUT/umber.log" >&2; exit 1; }
     xdotool windowmove "$WIN" 0 0
     xdotool windowsize "$WIN" "${SIZE%x*}" "${SIZE#*x}"
-    for _ in $(seq 1 40); do black || break; sleep 0.25; done
+    for _ in $(seq 1 ${FIRST_FRAME_WAIT:-40}); do black || break; sleep 0.25; done
     black || break
     kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null || true; APP=""
     [ "$attempt" = 2 ] && { echo "Umber's window stayed black on $DISPLAY (frames not reaching Xvfb); see $OUT/umber.log" >&2; exit 1; }

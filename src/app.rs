@@ -17,7 +17,7 @@ use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, Pos2, Re
 use crate::brush::{self, BrushEngine, Dab};
 use crate::brush_texture::{self, Projection, Source};
 use crate::brush_tip::{self, Grain};
-use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
+use crate::camera::{self, CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
 use crate::palette;
@@ -312,6 +312,10 @@ struct BrushSettings {
     mirror_axes: u8,
     /// ...through this point, or the model's middle when unset.
     mirror_centre: Option<[f32; 3]>,
+    /// Paint copies of each stroke turned round this axis (through the same point), and how
+    /// many in all, the stroke itself counted.
+    radial_axis: Option<Axis>,
+    radial_count: u32,
     /// How the Select tool picks, and what a new pick does to the selection there.
     select_shape: selection::Shape,
     select_combine: selection::Combine,
@@ -479,6 +483,8 @@ impl Default for BrushSettings {
             mirror: None,
             mirror_axes: 0,
             mirror_centre: None,
+            radial_axis: None,
+            radial_count: 6,
             select_shape: selection::Shape::Rectangle,
             select_combine: selection::Combine::New,
             feather: 0.0,
@@ -1232,6 +1238,14 @@ pub struct UmberApp {
     picking_mirror_centre: bool,
     /// Height shown as depth in the view (parallax), not only through the normal map.
     parallax: bool,
+    /// The model's triangle edges drawn over it, and how strongly.
+    wireframe: bool,
+    wire_opacity: f32,
+    /// The view's name shown in the corner of the viewport, and when it was set.
+    view_flash: Option<(String, f64)>,
+    /// The baked map shown on the model: which view, which bake each set had, and the masks.
+    bake_view: Option<(ViewMode, Vec<usize>, Vec<Rc<Mask>>)>,
+    views_open: bool,
     /// The practice model being worked through, and which of its steps is showing.
     practice: Option<Progress>,
     /// Creases and where things touch shaded from the view (ambient occlusion and contact
@@ -1642,6 +1656,11 @@ impl UmberApp {
             picking_mirror_centre: false,
             picking_id: false,
             parallax: true,
+            wireframe: false,
+            wire_opacity: 0.5,
+            view_flash: None,
+            bake_view: None,
+            views_open: false,
             practice: None,
             occlusion: true,
             id_preview: None,
@@ -2547,7 +2566,8 @@ impl UmberApp {
     /// What the 3D view shows from the camera turned `angle` radians about the model's
     /// middle, at `aspect`, with the lights as they stand, or turned with it.
     fn render_params(&mut self, aspect: f32, back: Back, turn: Turn, angle: f32) -> FrameParams {
-        let mut cam = OrbitCamera { target: self.camera.target, distance: self.camera.distance, rot: self.camera.rot, fov_y: self.camera.fov_y };
+        let mut cam = self.camera.clone();
+        cam.cancel_snap();
         let mut light = self.lighting();
         if angle != 0.0 {
             let pivot = self.mesh.as_ref().map_or(cam.target, |m| {
@@ -2573,6 +2593,7 @@ impl UmberApp {
             overlay: Overlay::Off,
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
             occlusion: self.occlusion,
+            wireframe: 0.0,
         }
     }
 
@@ -2640,7 +2661,7 @@ impl UmberApp {
                 Back::Colour => Some(s.colour),
                 Back::Environment => Some(pal().viewport),
             };
-            self.renderer.sync(&self.rs.device, &self.sets, None);
+            self.renderer.sync(&self.rs.device, &self.sets, &[]);
             let pixels = self.renderer.render_offscreen(&self.rs, job.size, &params, background);
             job.send(pixels);
         }
@@ -3223,8 +3244,7 @@ impl UmberApp {
             self.secondary = colour(c);
         }
         self.active_set = s.active_set.min(self.sets.len().saturating_sub(1));
-        let modes = [ViewMode::Lit, ViewMode::Colour, ViewMode::UvCheck, ViewMode::Normals, ViewMode::Stretch];
-        if let Some(mode) = modes.into_iter().find(|m| format!("{m:?}") == s.view_mode) {
+        if let Some(mode) = ViewMode::ALL.into_iter().find(|m| format!("{m:?}") == s.view_mode) {
             self.view_mode = mode;
         }
         self.light_yaw = s.light_yaw.unwrap_or(self.light_yaw);
@@ -3936,6 +3956,11 @@ impl UmberApp {
             Cmd::MirrorCentre => self.picking_mirror_centre,
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
+            Cmd::Wireframe => self.wireframe,
+            Cmd::Radial(a) => self.brush.radial_axis == Some(a),
+            Cmd::RadialCount(n) => self.brush.radial_axis.is_some() && self.brush.radial_count == n as u32,
+            Cmd::Ortho => self.camera.ortho,
+            Cmd::Snap(s) => self.camera.snapped() == Some(s),
             Cmd::Workspace(w) => self.workspace == w,
             Cmd::PaintColour if self.tool == Tool::Decal => b.decal_channels[0],
             Cmd::PaintRough if self.tool == Tool::Decal => b.decal_channels[1],
@@ -3998,6 +4023,10 @@ impl UmberApp {
                 | Cmd::ZoomToCursor
                 | Cmd::SpinOnFlick
                 | Cmd::View(_)
+                | Cmd::CycleView(_)
+                | Cmd::Wireframe
+                | Cmd::Snap(_)
+                | Cmd::Ortho
                 | Cmd::Stats
                 | Cmd::YourColours
                 | Cmd::SaveColour
@@ -4176,7 +4205,7 @@ impl UmberApp {
             Cmd::MirrorCentre => {
                 self.picking_mirror_centre = !self.picking_mirror_centre;
                 if self.picking_mirror_centre {
-                    if self.mirror_mask() == 0 {
+                    if self.mirror_mask() == 0 && self.brush.radial_axis.is_none() {
                         self.toggle_mirror(Axis::X);
                     }
                     self.toast = Some(("Tap the model where the mirrors should cross.".into(), self.now));
@@ -4361,6 +4390,42 @@ impl UmberApp {
                 if self.workspace == Workspace::Uv {
                     self.workspace = Workspace::Paint;
                 }
+                self.flash_view();
+            }
+            Cmd::CycleView(back) => {
+                self.run(Cmd::View(self.view_mode.step(back)));
+            }
+            Cmd::Ortho => {
+                self.camera.ortho = !self.camera.ortho;
+                self.nav.zoom_at = None;
+                self.view_flash = Some((if self.camera.ortho { "Orthographic" } else { "Perspective" }.into(), self.now));
+            }
+            Cmd::Snap(snap) => {
+                // Straight along an axis is for drawing straight, so it goes orthographic; the
+                // turntable and any spin would only turn it away again.
+                self.camera.ortho = true;
+                self.turntable = false;
+                self.nav.spin = Vec2::ZERO;
+                self.nav.zoom_at = None;
+                self.camera.snap_to(snap, self.now);
+                self.view_flash = Some((format!("{}, orthographic", snap.name()), self.now));
+            }
+            Cmd::Radial(axis) => {
+                self.brush.radial_axis = if self.brush.radial_axis == Some(axis) { None } else { Some(axis) };
+                if let Some(a) = self.brush.radial_axis {
+                    self.toast = Some((format!("{} copies of each stroke round {}. Pick how many with Radial copies.", self.brush.radial_count, ["X", "Y", "Z"][a.index()]), self.now));
+                }
+            }
+            Cmd::RadialCount(n) => {
+                self.brush.radial_count = n as u32;
+                if self.brush.radial_axis.is_none() {
+                    // The one most things are round: up.
+                    self.brush.radial_axis = Some(Axis::Y);
+                }
+            }
+            Cmd::Wireframe => {
+                self.wireframe = !self.wireframe;
+                self.view_flash = Some((if self.wireframe { "Wireframe on" } else { "Wireframe off" }.into(), self.now));
             }
             Cmd::Workspace(w) => self.workspace = w,
             Cmd::Unwrap(method) => {
@@ -4986,6 +5051,7 @@ impl UmberApp {
             flat: self.flat_params(rect),
             overlay: match (self.mask_mode, self.mask_alone) {
                 _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
+                (false, _) if self.shows_bake() => Overlay::Alone,
                 (false, _) if density => Overlay::Density,
                 (false, _) if islands => Overlay::Islands,
                 (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
@@ -4995,7 +5061,73 @@ impl UmberApp {
             },
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
             occlusion: self.occlusion,
+            wireframe: if self.wireframe { self.wire_opacity } else { 0.0 },
         }
+    }
+
+    /// The view's name low in the viewport: a moment, then it fades, so you can always
+    /// tell which view you stepped to without a label taking room.
+    fn draw_view_flash(&mut self, ui: &egui::Ui, rect: Rect) {
+        let Some((text, at)) = &self.view_flash else { return };
+        let age = (self.now - at) as f32;
+        const HOLD: f32 = 1.4;
+        const FADE: f32 = 0.5;
+        if age > HOLD + FADE {
+            self.view_flash = None;
+            return;
+        }
+        let alpha = (1.0 - (age - HOLD) / FADE).clamp(0.0, 1.0);
+        ui.ctx().request_repaint();
+        let painter = ui.painter_at(rect);
+        let galley = painter.layout_no_wrap(text.clone(), theme::semibold(15.0), pal().text.gamma_multiply(alpha));
+        let pad = egui::vec2(12.0, 7.0);
+        // Centred in the room between the tool rail and the panels, above the view bar's toasts.
+        let size = galley.size() + pad * 2.0;
+        let r = Rect::from_min_size(egui::pos2((rect.left() + 92.0 + rect.right() - 352.0) * 0.5 - size.x * 0.5, rect.bottom() - 150.0 - size.y), size);
+        painter.rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha((170.0 * alpha) as u8));
+        painter.galley(r.min + pad, galley, Color32::WHITE);
+    }
+
+    /// Whether a map baked from the model is shown on it, in grey.
+    fn shows_bake(&self) -> bool {
+        self.view_mode.is_bake() && self.workspace != Workspace::Uv && !self.mask_mode && !self.picking_id
+    }
+
+    /// The baked map the view is on, for each texture set: the bake's own, or a flat dark grey
+    /// where a set hasn't been baked. Made again only when the view or a bake changes.
+    fn bake_view_masks(&mut self) -> Vec<(usize, Rc<Mask>, bool)> {
+        let mode = self.view_mode;
+        let key: Vec<usize> = self.sets.iter().map(|s| s.bakes.as_ref().map_or(0, |b| Rc::as_ptr(b) as usize)).collect();
+        if !self.bake_view.as_ref().is_some_and(|(m, k, _)| *m == mode && *k == key) {
+            let (device, queue) = (&self.rs.device, &self.rs.queue);
+            let masks = self
+                .sets
+                .iter()
+                .map(|set| match &set.bakes {
+                    Some(b) => {
+                        let grey = match mode {
+                            ViewMode::Curvature => &b.curvature,
+                            ViewMode::Thickness => &b.thickness,
+                            _ => &b.ao,
+                        };
+                        Rc::new(Mask::upload_grey(device, queue, b.size, grey))
+                    }
+                    None => Rc::new(Mask::upload_grey(device, queue, 2, &[40; 4])),
+                })
+                .collect();
+            self.bake_view = Some((mode, key, masks));
+        }
+        let masks = self.bake_view.as_ref().map(|(.., m)| m.as_slice()).unwrap_or_default();
+        masks.iter().enumerate().map(|(i, m)| (i, m.clone(), false)).collect()
+    }
+
+    /// Name the view low in the viewport for a moment, and say if a bake is missing.
+    fn flash_view(&mut self) {
+        let mut name = self.view_mode.name().to_owned();
+        if self.view_mode.is_bake() && self.sets.iter().all(|s| s.bakes.is_none()) {
+            name.push_str(": not baked yet (Bake, in the material panel)");
+        }
+        self.view_flash = Some((name, self.now));
     }
 
     /// Whether islands are coloured by their density: asked for, in the UV workspace, with no
@@ -5129,6 +5261,14 @@ impl UmberApp {
         let pan = shift || undo_held || (space && (alt || other_button));
         let (now, dt, hover, pressed_any) =
             ui.input(|i| (i.time, i.stable_dt.min(0.05), i.pointer.hover_pos(), i.pointer.any_pressed()));
+        // A snapped view swings round; taking hold of the view stops it where it is.
+        if self.camera.snapping() {
+            if nav_drag {
+                self.camera.cancel_snap();
+            } else if self.camera.tick(now) {
+                ui.ctx().request_repaint();
+            }
+        }
         if pressed_any && response.hovered() {
             // Touching the view again catches a spinning model.
             self.nav.spin = Vec2::ZERO;
@@ -5484,6 +5624,7 @@ impl UmberApp {
         let density = self.density_overlay();
         let params = self.frame_params(rect);
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
+        let baked = if self.shows_bake() { self.bake_view_masks() } else { Vec::new() };
         let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
             Some((self.active_set, m, false))
         } else if self.mask_mode {
@@ -5495,7 +5636,9 @@ impl UmberApp {
         } else {
             stretch.as_ref().map(|m| (self.active_set, m, false))
         };
-        self.renderer.sync(&self.rs.device, &self.sets, shown);
+        // A baked map is shown on every set; anything else on the active one.
+        let overlays: Vec<(usize, &Rc<Mask>, bool)> = if baked.is_empty() { shown.into_iter().collect() } else { baked.iter().map(|(i, m, inv)| (*i, m, *inv)).collect() };
+        self.renderer.sync(&self.rs.device, &self.sets, &overlays);
         let drawing = std::time::Instant::now();
         let tex = self.renderer.render(&self.rs, size, &params);
         if self.bench.is_some() {
@@ -5504,6 +5647,7 @@ impl UmberApp {
         self.stats.cpu("Drawing the model", drawing.elapsed());
         self.stats.draws = self.renderer.draw_counts();
         ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+        self.draw_view_flash(ui, rect);
 
         if let Some((a, b, combine)) = self.marquee {
             let r = Rect::from_two_pos(a, b);
@@ -5540,7 +5684,7 @@ impl UmberApp {
         // line along each mirrored axis.
         if in_paint
             && self.brush.mirror_centre.is_some()
-            && self.mirror_mask() != 0
+            && (self.mirror_mask() != 0 || self.brush.radial_axis.is_some())
             && let Some(at) = (self.to_screen(rect))(self.mirror_centre())
         {
             let p = ui.painter_at(rect);
@@ -5548,7 +5692,7 @@ impl UmberApp {
             let size = self.model_size() * 0.08;
             for (c, w) in [(Color32::from_black_alpha(170), 3.5), (pal().accent, 1.5)] {
                 for axis in [Axis::X, Axis::Y, Axis::Z] {
-                    if self.mirror_mask() & axis.bit() != 0 {
+                    if self.mirror_mask() & axis.bit() != 0 || self.brush.radial_axis == Some(axis) {
                         let mut d = Vec3::ZERO;
                         d[axis.index()] = size;
                         if let (Some(a), Some(b)) = (to_screen(self.mirror_centre() - d), to_screen(self.mirror_centre() + d)) {
@@ -5559,6 +5703,18 @@ impl UmberApp {
                 let r = 6.0;
                 let pts = vec![at + egui::vec2(0.0, -r), at + egui::vec2(r, 0.0), at + egui::vec2(0.0, r), at + egui::vec2(-r, 0.0)];
                 p.add(egui::Shape::closed_line(pts, Stroke::new(w, c)));
+            }
+        }
+        // The axis the copies turn round: a faint line through the middle, so it's plain what
+        // the symmetry is about.
+        if in_paint && let Some(axis) = self.brush.radial_axis {
+            let to_screen = self.to_screen(rect);
+            let mut d = Vec3::ZERO;
+            d[axis.index()] = self.model_size() * 0.6;
+            if let (Some(a), Some(b)) = (to_screen(self.mirror_centre() - d), to_screen(self.mirror_centre() + d)) {
+                let p = ui.painter_at(rect);
+                p.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(60)));
+                p.line_segment([a, b], Stroke::new(1.0, pal().accent.gamma_multiply(0.55)));
             }
         }
         if in_paint && self.tool == Tool::Select && self.brush.select_shape != Shape::Quick && response.hovered() && !hand {
@@ -5803,11 +5959,10 @@ impl UmberApp {
             && let Some(bvh) = self.model_bvh()
             && let Some(mesh) = self.mesh.as_ref()
         {
-            let eye = self.camera.eye();
+            let camera = &self.camera;
             let seen = |w: Vec3| {
-                let d = w - eye;
-                let dist = d.length();
-                dist > 0.0 && bvh.nearest(eye, d / dist, dist - (dist * 1e-3).max(1e-5)).is_none()
+                let (from, dir, dist) = camera.sight(w);
+                dist > 0.0 && bvh.nearest(from, dir, dist - (dist * 1e-3).max(1e-5)).is_none()
             };
             let pos = |v: u32| Vec3::from(mesh.vertices[v as usize].pos);
             let hover = Color32::from_rgba_unmultiplied(255, 220, 120, 220);
@@ -5895,7 +6050,11 @@ impl UmberApp {
         let (origin, dir) = self.ray(at, rect);
         let hit = self.mesh.as_ref().and_then(|m| m.raycast(origin, dir)).map(|h| origin + dir * h.t);
         let eye = self.camera.eye();
-        let w = hit.unwrap_or_else(|| eye + dir * (self.camera.distance / dir.dot(self.camera.forward()).max(1e-3)));
+        let w = hit.unwrap_or_else(|| {
+            // The point on this ray as deep as the middle of the view.
+            let first = self.camera.distance - (origin - eye).dot(self.camera.forward());
+            origin + dir * (first / dir.dot(self.camera.forward()).max(1e-3))
+        });
         self.nav.zoom_at = Some((at, w));
         w
     }
@@ -6063,8 +6222,15 @@ impl UmberApp {
             smear: false,
             blur: None,
             gradient: None,
-            mirror: (self.mirror_mask() != 0).then(|| (self.mirror_mask() as u32, self.mirror_centre().to_array())),
+            mirror: self.symmetry(),
         }
+    }
+
+    /// The mirrors and the turn round an axis, as the brush wants them: `None` for neither.
+    fn symmetry(&self) -> Option<(u32, [f32; 3])> {
+        let radial = self.brush.radial_axis.map(|a| (a.index(), self.brush.radial_count));
+        let mask = brush::symmetry_mask(self.mirror_mask() as u32, radial);
+        (mask != 0).then(|| (mask, self.mirror_centre().to_array()))
     }
 
     /// How the brush sees the work: through the camera, or the texture laid flat.
@@ -6081,7 +6247,8 @@ impl UmberApp {
             return brush::View { view_proj, eye: Vec3::ZERO, size, along: None, flat: true };
         }
         let view_proj = self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view();
-        brush::View { view_proj, eye: self.camera.eye(), size, along: None, flat: false }
+        // Without perspective every pixel looks the same way, as a decal does.
+        brush::View { view_proj, eye: self.camera.eye(), size, along: self.camera.ortho.then(|| -self.camera.forward()), flat: false }
     }
 
     /// The texture laid flat for `rect`, as the renderer wants it: clip-space corner and size.
@@ -6784,7 +6951,7 @@ impl UmberApp {
         let (Some(topo), Some(near), Some(mesh)) = (self.uv_topology(), self.model_neighbours(), self.mesh.as_ref()) else { return };
         let corner = |k: usize| Vec3::from(mesh.vertices[mesh.indices[hit.triangle * 3 + k] as usize].pos);
         let centre = corner(0) * hit.bary[0] + corner(1) * hit.bary[1] + corner(2) * hit.bary[2];
-        let per_px = 2.0 * (centre - self.camera.eye()).length() * (self.camera.fov_y * 0.5).tan() / rect.height().max(1.0);
+        let per_px = self.camera.world_per_point((centre - self.camera.eye()).length(), rect.height());
         let reach = self.uv_brush_size * 0.5 * per_px;
         // About 40 degrees: a box's edge stops it, a smooth curve doesn't.
         for t in near.region(mesh, hit.triangle, centre, reach, 0.766, &active) {
@@ -7537,6 +7704,7 @@ impl UmberApp {
             overlay: Overlay::Off,
             relief: 0.0,
             occlusion: false,
+            wireframe: 0.0,
         };
         for set in &mut self.sets {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
@@ -9543,6 +9711,7 @@ impl UmberApp {
             overlay: Overlay::Off,
             relief: 0.0,
             occlusion: false,
+            wireframe: 0.0,
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -10014,7 +10183,7 @@ impl UmberApp {
                     decal::Grip::Turn => {
                         let delta = (pos - centre).angle() - (from - centre).angle();
                         // Screen angles run clockwise; seen from behind, the turn runs the other way.
-                        let facing = was.normal.dot(self.camera.eye() - was.at) >= 0.0;
+                        let facing = was.normal.dot(self.camera.towards_eye(was.at)) >= 0.0;
                         let turn = was.turn + if facing { -delta } else { delta };
                         let turn_j = self.decal.as_ref().map_or(0.0, |s| s.turn_j);
                         let mut deg = (turn - turn_j).to_degrees();
@@ -11265,6 +11434,26 @@ impl UmberApp {
             }
             if self.brush.mirror_centre.is_some() && widgets::button(ui, "Middle", false, 28.0).on_hover_text(commands::get(Cmd::MirrorMiddle).about).clicked() {
                 self.run(Cmd::MirrorMiddle);
+            }
+        }
+        // Radial: copies of the stroke turned round an axis, with the mirrors if they're on.
+        let mut radial = self.brush.radial_axis.is_some();
+        let tip = "Paint copies of each stroke turned round an axis, like the spokes of a wheel, a gear or a barrel's hoops";
+        if widgets::chip(ui, "Radial", &mut radial).on_hover_text(tip).clicked() {
+            self.run(Cmd::Radial(self.brush.radial_axis.unwrap_or(Axis::Y)));
+        }
+        if let Some(on) = self.brush.radial_axis {
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                let mut lit = on == axis;
+                if widgets::chip(ui, ["X", "Y", "Z"][axis.index()], &mut lit).on_hover_text(commands::get(Cmd::Radial(axis)).about).clicked() {
+                    self.brush.radial_axis = Some(axis);
+                }
+            }
+            for n in [3u8, 4, 6, 8, 12] {
+                let mut lit = self.brush.radial_count == n as u32;
+                if widgets::chip(ui, &format!("{n}x"), &mut lit).on_hover_text(commands::get(Cmd::RadialCount(n)).about).clicked() {
+                    self.run(Cmd::RadialCount(n));
+                }
             }
         }
     }
@@ -12904,11 +13093,100 @@ impl UmberApp {
             });
     }
 
+    /// A small gizmo low on the left of the view: the three axes as the camera sees them. Tap
+    /// the end of one to look straight along it (X right and left, Y top and bottom, Z front
+    /// and back); the bright end is the view you're in. The label under it says orthographic or
+    /// perspective, and flips it.
+    fn view_gizmo(&mut self, ctx: &egui::Context, vp: Rect) {
+        if self.mesh.is_none() || self.flat.is_some() || self.split.is_some() || self.workspace != Workspace::Paint {
+            return;
+        }
+        const R: f32 = 32.0;
+        let size = egui::vec2(104.0, 132.0);
+        let mut snap = None;
+        let mut ortho = false;
+        egui::Area::new(egui::Id::unique("view_gizmo"))
+            .order(Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(vp.left() + 100.0, vp.bottom() - 16.0))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let centre = rect.center_top() + egui::vec2(0.0, 56.0);
+                let painter = ui.painter_at(rect);
+                painter.circle_filled(centre, R + 18.0, Color32::from_black_alpha(46));
+                let inv = self.camera.rot.inverse();
+                let now_at = self.camera.snapped();
+                let hover = ui.input(|i| i.pointer.hover_pos());
+                // Each end of each axis where the camera sees it: right and up on screen, nearer the viewer in z.
+                let mut ends: Vec<(camera::Snap, Vec3, Pos2)> = camera::Snap::ALL
+                    .into_iter()
+                    .map(|sn| {
+                        let d = inv * sn.towards_camera();
+                        (sn, d, centre + egui::vec2(d.x, -d.y) * R)
+                    })
+                    .collect();
+                ends.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
+                let letter = |sn: camera::Snap| match sn {
+                    camera::Snap::Right | camera::Snap::Left => "X",
+                    camera::Snap::Top | camera::Snap::Bottom => "Y",
+                    _ => "Z",
+                };
+                let colour = |sn: camera::Snap| match sn {
+                    camera::Snap::Right | camera::Snap::Left => Color32::from_rgb(214, 104, 96),
+                    camera::Snap::Top | camera::Snap::Bottom => Color32::from_rgb(132, 190, 110),
+                    _ => Color32::from_rgb(104, 150, 220),
+                };
+                let nearest = hover.and_then(|h| ends.iter().filter(|e| e.2.distance(h) < 14.0).min_by(|a, b| a.2.distance(h).total_cmp(&b.2.distance(h))).map(|e| e.0));
+                for (sn, d, at) in &ends {
+                    let positive = matches!(sn, camera::Snap::Front | camera::Snap::Right | camera::Snap::Top);
+                    let c = colour(*sn);
+                    // Farther ends sit back, dimmer.
+                    let depth = 0.6 + 0.4 * (d.z * 0.5 + 0.5);
+                    if positive {
+                        painter.line_segment([centre, *at], Stroke::new(2.0, c.gamma_multiply(depth * 0.8)));
+                    }
+                    let lit = nearest == Some(*sn) || now_at == Some(*sn);
+                    let r = if positive { 9.5 } else { 6.5 };
+                    if positive {
+                        painter.circle_filled(*at, r, if lit { pal().accent } else { c.gamma_multiply(depth * 0.85) });
+                        painter.text(*at, Align2::CENTER_CENTER, letter(*sn), theme::semibold(11.0), if lit { pal().ground } else { Color32::from_black_alpha(200) });
+                    } else {
+                        painter.circle_filled(*at, r, if lit { pal().accent } else { c.gamma_multiply(depth * 0.35) });
+                        painter.circle_stroke(*at, r, Stroke::new(1.0, c.gamma_multiply(depth * 0.7)));
+                    }
+                }
+                if let Some(sn) = nearest {
+                    let at = ends.iter().find(|e| e.0 == sn).map_or(centre, |e| e.2);
+                    painter.text(at + egui::vec2(0.0, -17.0), Align2::CENTER_CENTER, sn.name(), theme::medium(11.0), pal().text);
+                }
+                // Tapping an end snaps there. Its own area, so a tap never paints the model under it.
+                let hit = ui.interact(rect, egui::Id::unique("view_gizmo_hit"), Sense::click());
+                if hit.clicked() {
+                    snap = hit.interact_pointer_pos().and_then(|h| ends.iter().filter(|e| e.2.distance(h) < 14.0).min_by(|a, b| a.2.distance(h).total_cmp(&b.2.distance(h))).map(|e| e.0));
+                }
+                let label = if self.camera.ortho { "Ortho" } else { "Persp" };
+                let lr = Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 12.0), egui::vec2(54.0, 20.0));
+                let l = ui.interact(lr, egui::Id::unique("view_gizmo_proj"), Sense::click()).on_hover_text(format!("{}: click to switch", commands::tip(Cmd::Ortho)));
+                let on = self.camera.ortho;
+                painter.rect(lr, CornerRadius::same(6), if l.hovered() { pal().raised } else { Color32::from_black_alpha(70) }, Stroke::new(1.0, if on { pal().accent_soft_line } else { pal().track }), egui::StrokeKind::Inside);
+                painter.text(lr.center(), Align2::CENTER_CENTER, label, theme::medium(11.0), if on { pal().accent_soft_text } else { pal().text_2 });
+                ortho = l.clicked();
+            });
+        if let Some(sn) = snap {
+            self.run(Cmd::Snap(sn));
+        }
+        if ortho {
+            self.run(Cmd::Ortho);
+        }
+    }
+
     fn view_bar(&mut self, ctx: &egui::Context, vp: Rect) {
+        self.view_gizmo(ctx, vp);
         // Centre in the space left free between the tool rail and the layers panel.
         let free_center_x = (vp.left() + 92.0 + vp.right() - 352.0) * 0.5;
         let mut camera_button = None;
         let mut light_button = None;
+        let mut views_button = None;
         egui::Area::new(egui::Id::unique("view_bar"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -12922,18 +13200,23 @@ impl UmberApp {
                         };
                         ui.label(egui::RichText::new(status).font(theme::mono(12.0)).color(pal().text_3));
                         ui.add_space(6.0);
-                        widgets::segmented(
-                            ui,
-                            &mut self.view_mode,
-                            &[
-                                (ViewMode::Lit, "Lit"),
-                                (ViewMode::Colour, "Colour"),
-                                (ViewMode::UvCheck, "UV check"),
-                                (ViewMode::Normals, "Normals"),
-                                (ViewMode::Stretch, "Stretch"),
-                            ],
-                            36.0,
-                        );
+                        let before = self.view_mode;
+                        widgets::segmented(ui, &mut self.view_mode, &[(ViewMode::Lit, "Lit"), (ViewMode::Colour, "Colour")], 36.0);
+                        if self.view_mode != before {
+                            self.flash_view();
+                        }
+                        // Every other view: one map on its own, a bake, the checks, the wireframe.
+                        let other = !matches!(self.view_mode, ViewMode::Lit | ViewMode::Colour);
+                        let mut on = other || self.views_open || self.wireframe;
+                        let label = if other { self.view_mode.name() } else { "Views" };
+                        let tip = format!("{}: roughness, metal, height and the other maps on their own, the checks and the wireframe", commands::tip(Cmd::CycleView(false)));
+                        let b = widgets::chip(ui, label, &mut on).on_hover_text(tip);
+                        if b.clicked() {
+                            self.views_open = !self.views_open;
+                            self.camera_open = false;
+                            self.light_open = false;
+                        }
+                        views_button = Some(b.rect);
                         widgets::vdivider(ui, 18.0);
                         let mut flat = self.flat.is_some() && self.split.is_none();
                         let flat_tip = format!("{}: {}", commands::tip(Cmd::FlatView), commands::get(Cmd::FlatView).about);
@@ -12950,17 +13233,22 @@ impl UmberApp {
                         if b.clicked() {
                             self.camera_open = !self.camera_open;
                             self.light_open = false;
+                            self.views_open = false;
                         }
                         camera_button = Some(b.rect);
                         let l = widgets::icon_button(ui, icons::SUN, self.light_open, 36.0, &self.tip(Cmd::LightingPanel));
                         if l.clicked() {
                             self.light_open = !self.light_open;
                             self.camera_open = false;
+                            self.views_open = false;
                         }
                         light_button = Some(l.rect);
                     });
                 });
             });
+        if let (true, Some(button)) = (self.views_open, views_button) {
+            self.views_popover(ctx, button);
+        }
         if let (true, Some(button)) = (self.camera_open, camera_button) {
             self.camera_popover(ctx, button);
         }
@@ -13114,8 +13402,72 @@ impl UmberApp {
     }
 
     /// How the camera moves, opened from the view bar.
+    /// Every way of seeing the model, opened from the view bar: the maps on their own, what was
+    /// baked, the checks, and the wireframe over any of them.
+    fn views_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let mut pick = None;
+        let popover = egui::Area::new(egui::Id::unique("views_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(button.center_top() - egui::vec2(0.0, 18.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(300.0);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "Views");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.views_open = false;
+                            }
+                        });
+                    });
+                    let groups: [(&str, &[ViewMode]); 4] = [
+                        ("Shading", &[ViewMode::Lit, ViewMode::Colour, ViewMode::Normals]),
+                        ("Maps, one at a time", &[ViewMode::Roughness, ViewMode::Metal, ViewMode::Height, ViewMode::Occlusion, ViewMode::Glow, ViewMode::Alpha]),
+                        ("Baked from the model", &[ViewMode::Curvature, ViewMode::Thickness, ViewMode::BakedOcclusion]),
+                        ("Checks", &[ViewMode::UvCheck, ViewMode::Stretch]),
+                    ];
+                    for (name, modes) in groups {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(name).color(pal().text_2).size(12.0));
+                        ui.horizontal_wrapped(|ui| {
+                            for &m in modes {
+                                let mut on = self.view_mode == m;
+                                let tip = format!("{}: {}", commands::tip(Cmd::View(m)), commands::get(Cmd::View(m)).about);
+                                if widgets::chip(ui, m.name(), &mut on).on_hover_text(tip).clicked() {
+                                    pick = Some(m);
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let tip = format!("{}: {}", commands::tip(Cmd::Wireframe), commands::get(Cmd::Wireframe).about);
+                        if widgets::chip(ui, "Wireframe", &mut self.wireframe).on_hover_text(tip).clicked() {
+                            self.view_flash = None;
+                        }
+                        ui.add_enabled_ui(self.wireframe, |ui| {
+                            widgets::track_slider(ui, &mut self.wire_opacity, 0.1..=1.0, 140.0).on_hover_text("How strongly the edges show");
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let how = format!("{} steps through the views, {} shows the wireframe.", commands::key_label(Cmd::CycleView(false)).unwrap_or_default(), commands::key_label(Cmd::Wireframe).unwrap_or_default());
+                    ui.label(egui::RichText::new(how).color(pal().text_3).size(11.5));
+                });
+            });
+        if let Some(m) = pick {
+            self.run(Cmd::View(m));
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.views_open = false;
+        }
+    }
+
     fn camera_popover(&mut self, ctx: &egui::Context, button: Rect) {
         let mut prefs = self.cam_prefs;
+        let mut snap = None;
+        let mut toggle_ortho = false;
         let popover = egui::Area::new(egui::Id::unique("camera_popover"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -13142,6 +13494,22 @@ impl UmberApp {
                     ui.label(egui::RichText::new("Turning").color(pal().text_2).size(12.0));
                     widgets::segmented_fill(ui, &mut prefs.turning, &[(Turning::Turntable, "Up stays up"), (Turning::Free, "Free")], 30.0);
                     ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Look straight along").color(pal().text_2).size(12.0));
+                    ui.horizontal_wrapped(|ui| {
+                        for sn in camera::Snap::ALL {
+                            let mut on = self.camera.snapped() == Some(sn);
+                            let tip = format!("{}: {}", commands::tip(Cmd::Snap(sn)), commands::get(Cmd::Snap(sn)).about);
+                            if widgets::chip(ui, sn.name(), &mut on).on_hover_text(tip).clicked() {
+                                snap = Some(sn);
+                            }
+                        }
+                        let mut ortho = self.camera.ortho;
+                        let tip = format!("{}: {}", commands::tip(Cmd::Ortho), commands::get(Cmd::Ortho).about);
+                        if widgets::chip(ui, "Orthographic", &mut ortho).on_hover_text(tip).clicked() {
+                            toggle_ortho = true;
+                        }
+                    });
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         widgets::chip(ui, "Zoom to cursor", &mut prefs.zoom_to_cursor)
                             .on_hover_text("Scrolling zooms towards what's under the cursor");
@@ -13155,6 +13523,12 @@ impl UmberApp {
             });
         if prefs != self.cam_prefs {
             self.set_cam_prefs(prefs);
+        }
+        if let Some(sn) = snap {
+            self.run(Cmd::Snap(sn));
+        }
+        if toggle_ortho {
+            self.run(Cmd::Ortho);
         }
         let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
         if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {

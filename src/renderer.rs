@@ -22,6 +22,72 @@ pub enum ViewMode {
     Normals = 3,
     /// Lit, with the UVs' stretch over it as a heat map.
     Stretch = 4,
+    /// One channel of the material on its own, as grey (glow as its colour).
+    Roughness = 5,
+    Metal = 6,
+    Height = 7,
+    Occlusion = 8,
+    Glow = 9,
+    Alpha = 10,
+    /// What was baked from the model, as grey: the app binds the bake as the overlay.
+    Curvature = 11,
+    Thickness = 12,
+    BakedOcclusion = 13,
+}
+
+impl ViewMode {
+    /// Every view, in the order the cycle key steps through them.
+    pub const ALL: [ViewMode; 14] = [
+        ViewMode::Lit,
+        ViewMode::Colour,
+        ViewMode::Roughness,
+        ViewMode::Metal,
+        ViewMode::Height,
+        ViewMode::Occlusion,
+        ViewMode::Glow,
+        ViewMode::Alpha,
+        ViewMode::Normals,
+        ViewMode::Curvature,
+        ViewMode::Thickness,
+        ViewMode::BakedOcclusion,
+        ViewMode::UvCheck,
+        ViewMode::Stretch,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ViewMode::Lit => "Lit",
+            ViewMode::Colour => "Colour",
+            ViewMode::UvCheck => "UV check",
+            ViewMode::Normals => "Normals",
+            ViewMode::Stretch => "Stretch",
+            ViewMode::Roughness => "Roughness",
+            ViewMode::Metal => "Metal",
+            ViewMode::Height => "Height",
+            ViewMode::Occlusion => "Occlusion",
+            ViewMode::Glow => "Glow",
+            ViewMode::Alpha => "Alpha",
+            ViewMode::Curvature => "Curvature",
+            ViewMode::Thickness => "Thickness",
+            ViewMode::BakedOcclusion => "Baked occlusion",
+        }
+    }
+
+    /// The view after this one in the cycle, or the one before.
+    pub fn step(self, back: bool) -> ViewMode {
+        let at = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(at + Self::ALL.len() + if back { Self::ALL.len() - 1 } else { 1 }) % Self::ALL.len()]
+    }
+
+    /// A view that shows one map of what was baked, which the app binds as the overlay.
+    pub fn is_bake(self) -> bool {
+        matches!(self, ViewMode::Curvature | ViewMode::Thickness | ViewMode::BakedOcclusion)
+    }
+
+    /// What the shader draws: a bake is the colour view with the bake laid over it.
+    fn shader_mode(self) -> u32 {
+        if self.is_bake() { ViewMode::Colour as u32 } else { self as u32 }
+    }
 }
 
 #[repr(C)]
@@ -144,6 +210,8 @@ pub struct FrameParams {
     /// Shade creases and where things touch from the view (ambient occlusion and contact
     /// shadows), as well as from any baked occlusion.
     pub occlusion: bool,
+    /// How strongly the model's triangle edges show over it, 0 for none.
+    pub wireframe: f32,
 }
 
 /// How a layer's mask shows on the model while it's being painted.
@@ -172,6 +240,8 @@ struct GpuMesh {
     materials: Vec<wgpu::BindGroup>,
     /// Each set's glass (bend, depth) for the shader, written as it changes.
     glass: Vec<wgpu::Buffer>,
+    /// The vertices and indices as storage, for drawing the triangles' edges.
+    wire: wgpu::BindGroup,
 }
 
 struct Targets {
@@ -232,6 +302,11 @@ pub struct ViewportRenderer {
     lut: wgpu::TextureView,
     /// Draws each pixel's UV and texture set, for reading back.
     uv_pipeline: wgpu::RenderPipeline,
+    /// The model's triangle edges over it, on the model and on the texture laid flat, and
+    /// the layout of the mesh buffers they read.
+    wire_pipeline: wgpu::RenderPipeline,
+    wire_flat_pipeline: wgpu::RenderPipeline,
+    wire_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     material_layout: wgpu::BindGroupLayout,
@@ -609,6 +684,41 @@ impl ViewportRenderer {
             cache: None,
         });
 
+        let wire_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wireframe"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wire.wgsl").into()) });
+        let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let wire_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("wireframe layout"), entries: &[storage_entry(0), storage_entry(1)] });
+        let wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wireframe pipeline layout"), bind_group_layouts: &[Some(&globals_layout), Some(&wire_layout)], ..Default::default() });
+        let wire_pipeline = |label: &str, entry: &str, bias: wgpu::DepthBiasState| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&wire_pipeline_layout),
+            vertex: wgpu::VertexState { module: &wire_module, entry_point: Some(entry), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &wire_module,
+                entry_point: Some("fs_wire"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            // Over the model's own depth, nudged towards the eye so the edges aren't cut by it.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias,
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
+        let wire_model = wire_pipeline("wireframe", "vs_wire", wgpu::DepthBiasState { constant: -4, slope_scale: -2.0, clamp: 0.0 });
+        let wire_flat = wire_pipeline("wireframe flat", "vs_wire_flat", Default::default());
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -655,7 +765,7 @@ impl ViewportRenderer {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
         };
-        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, wire_pipeline: wire_model, wire_flat_pipeline: wire_flat, wire_layout, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -863,18 +973,18 @@ impl ViewportRenderer {
         Some(maps.baked(size, outputs, extra))
     }
 
-    /// Bind `overlay` (a mask to show over texture set `set`, and whether it's inverted) and
+    /// Bind `overlays` (a mask to show over each texture set named, and whether it's inverted) and
     /// each set's selection. Cheap to call every frame: a set's bind group is only rebuilt when
     /// what it shows changed.
-    pub fn sync(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlay: Option<(usize, &Rc<Mask>, bool)>) {
-        self.overlay_inverted = overlay.is_some_and(|(.., i)| i);
+    pub fn sync(&mut self, device: &wgpu::Device, sets: &[TextureSet], overlays: &[(usize, &Rc<Mask>, bool)]) {
+        self.overlay_inverted = overlays.first().is_some_and(|(.., i)| *i);
         let Some(count) = self.mesh.as_ref().map(|m| m.materials.len()) else { return };
         // What each set's glass is, for the shader, and whether anything is see-through.
         self.glass_now = sets.iter().take(count).map(|s| [s.glass.ior, s.glass.depth, self.long_z as u32 as f32, 0.0]).collect();
         self.see = sets.iter().take(count).any(|s| s.transmissive);
         self.bound.resize(count, (0, 0, 0, 0));
         for (i, set) in sets.iter().enumerate().take(count) {
-            let mask = overlay.filter(|(s, ..)| *s == i).map(|(_, m, _)| m);
+            let mask = overlays.iter().find(|(s, ..)| *s == i).map(|(_, m, _)| *m);
             let selection = set.selection.as_ref().map(|s| &s.mask);
             let key = (mask.map_or(0, |m| Rc::as_ptr(m) as usize), selection.map_or(0, |m| Rc::as_ptr(m) as usize), set.outputs_id(), set.live.as_ref().map_or(0, |l| l.id));
             if self.bound[i] == key {
@@ -895,12 +1005,20 @@ impl ViewportRenderer {
         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh vertices"),
             contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         });
         let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh indices"),
             contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+        });
+        let wire = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wireframe"),
+            layout: &self.wire_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: vertex.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
+            ],
         });
         let glass: Vec<wgpu::Buffer> = sets
             .iter()
@@ -918,7 +1036,7 @@ impl ViewportRenderer {
             .iter()
             .map(|s| (s.index_start..s.index_start + s.index_count, s.material.min(sets.len().saturating_sub(1))))
             .collect();
-        self.mesh = Some(GpuMesh { vertex, index, submeshes, materials, glass });
+        self.mesh = Some(GpuMesh { vertex, index, submeshes, materials, glass, wire });
         let (lo, hi) = mesh.bounds();
         self.mesh_sphere = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
         self.long_z = hi.z - lo.z > hi.x - lo.x;
@@ -954,10 +1072,11 @@ impl ViewportRenderer {
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
-            cam_pos: p.eye.extend(1.0).to_array(),
+            // w is 0 for an orthographic view, where every pixel looks the same way.
+            cam_pos: p.eye.extend(if p.proj.w_axis.w > 0.5 { 0.0 } else { 1.0 }).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
-            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode as u32 as f32, (self.source_pass || self.clean_pass) as u32 as f32],
+            params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode.shader_mode() as f32, (self.source_pass || self.clean_pass) as u32 as f32],
             misc: [l.exposure, p.relief, 0.0, 0.0],
             key_col: four(key_col),
             fill_col: four(fill_col),
@@ -969,7 +1088,7 @@ impl ViewportRenderer {
             shadow: [l.floor.0.x, l.floor.0.y, l.floor.0.z, l.floor.1],
             flat: p.flat.map_or([0.0; 4], |(_, f)| f),
             sh: self.env_sh,
-            ibl: [(crate::ibl::LEVELS - 1) as f32, self.mesh_sphere.1, 0.0, 0.0],
+            ibl: [(crate::ibl::LEVELS - 1) as f32, self.mesh_sphere.1, if self.source_pass || self.clean_pass { 0.0 } else { p.wireframe }, 0.0],
         };
         rs.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
     }
@@ -1069,6 +1188,17 @@ impl ViewportRenderer {
                     if let Some(bg) = mesh.materials.get(*material) {
                         pass.set_bind_group(1, bg, &[]);
                         pass.draw_indexed(range.clone(), 0, 0..1);
+                    }
+                }
+            }
+            // The triangles' edges, over the model or the texture laid flat.
+            if let (Some(mesh), true) = (&self.mesh, p.wireframe > 0.0 && !self.source_pass && !self.clean_pass) {
+                pass.set_pipeline(if p.flat.is_some() { &self.wire_flat_pipeline } else { &self.wire_pipeline });
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &mesh.wire, &[]);
+                for (range, material) in &mesh.submeshes {
+                    if p.flat.is_none_or(|(set, _)| set == *material) {
+                        pass.draw(range.clone(), 0..1);
                     }
                 }
             }
@@ -1320,6 +1450,7 @@ impl ViewportRenderer {
             overlay: Overlay::Off,
             relief: 2.0 * 3f32.sqrt() * 0.04,
             occlusion: false,
+            wireframe: 0.0,
         };
         self.write_globals(rs, &p);
 
@@ -1428,6 +1559,7 @@ impl ViewportRenderer {
             // What's painted where it lies on the texture, so clone and smudge line up.
             relief: 0.0,
             occlusion: false,
+            wireframe: 0.0,
         };
         std::mem::swap(&mut self.targets, &mut self.source_targets);
         self.source_pass = true;
