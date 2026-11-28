@@ -8,7 +8,7 @@
   floating rounded panels, one accent. Colours are the "Umber and brass" palette (chosen
   2026-11-20, see docs/THEME.md); the viewport stays neutral grey. Panels collapse to edge strips on small
   pen displays; a radial tool menu sits on the pen's side button.
-- **Platforms:** Linux first. Windows and macOS later.
+- **Platforms:** Linux first. Windows and macOS later (a Windows build exists; see Still to do).
 - **Licence:** MIT, private for now. Only permissive dependencies (MIT, Apache, BSD,
   zlib, ISC, OFL fonts). No GPL code, no Autodesk FBX SDK.
 - **Must-have export:** Godot 4. Unity and Unreal are nice to have.
@@ -28,7 +28,7 @@
 | Pen input | Own XInput2 backend (x11rb) | winit and octotablet give no pressure on X11 |
 | Import | gltf, tobj, ufbx | Permissive, cover glTF/GLB, OBJ, FBX |
 | Unwrap | xatlas (MIT) for auto-unwrap and packing; own LSCM for seam-based unwrap | xatlas is proven; LSCM gives seam control |
-| Export | glTF/GLB writer + Godot `.tres` StandardMaterial3D | Godot imports glTF natively |
+| Export | glTF/GLB writer + Godot `.tres` ORMMaterial3D, `.tscn` and `.gdshader`; own binary FBX writer | Godot imports glTF natively |
 
 ## Code map
 
@@ -50,6 +50,16 @@
   own straight-down view for painting, and its handles on screen
 - `src/remodel.rs`: Update model: matching a new version of the model to the old, texel by texel
 - `src/history.rs`: undo and redo (whole-stack snapshots for layer edits, tiles for pixels)
+- `src/selection.rs`: selections as grey maps in the set's UV layout; every lasso, object select and fill reach
+- `src/highpoly.rs`, `src/bake.rs`: baking from a high-poly model (by part name, with a cage) and the mesh maps
+- `src/gltf_keep.rs`: a glTF's own file kept and patched on export, so rigs, animations and node trees survive
+- `src/tiles.rs`, `src/udim.rs`: UDIM tiles, sharing one layer stack and spreading islands over more tiles
+- `src/live.rs`: live materials, drawn sharp at any zoom (15 to a texture set)
+- `src/smart.rs`, `src/smart_mask.rs`: smart materials and masks that keep their sliders
+- `src/path_tool.rs`, `src/app/text.rs`, `src/app/stencil.rs`: the Path tool, text layers and the stencil
+- `src/parts.rs`: show, hide and solo a model's parts
+- `src/bridge.rs`, `src/cli.rs`, `tools/blender`: Send to Umber, the file watcher, `--send` and `--export`
+- `src/graph.rs`, `src/graph/gdshader.rs`: the material graph and its `.gdshader` export
 - `scripts/capture.sh`: screenshots and videos on a hidden Xvfb display (see docs/TESTING.md)
 
 ## Milestone 1: the paint loop end to end
@@ -65,7 +75,7 @@ with the pen, see it lit, export to Godot.
    hands control back. Pressure curve (softness, lightest touch) in the brush bar; the brush
    cursor shows pressure size and tilt.
 3. **Texture sets and layer stack on the GPU.** Done 2026-11-20: one 2048 px texture set per
-   material, seeded from the file (a "Base material" fill layer, the base colour texture as a
+   material (512 to 8192 px now, per material or for the whole work), seeded from the file (a "Base material" fill layer, the base colour texture as a
    paint layer). Paint layers keep colour, material values and per-channel coverage, so a
    stroke can paint colour and roughness and leave metal alone; fill layers set constant
    values per channel. Nine blend modes, opacity, visibility, reorder, duplicate, delete.
@@ -100,11 +110,11 @@ with the pen, see it lit, export to Godot.
    (with flat caps) and **Sphere**. They pack through xatlas too, so each lands in the square
    without overlaps, and the paint moves with them the same way.
 6. **Export.** Done 2026-11-20. **Export to Godot** (Ctrl+E) asks for a folder once, then
-   exports in one click: a `.glb` with albedo, ORM and normal maps embedded (no tangents, so
-   Godot generates MikkTSpace ones), and per material the same maps as PNGs plus an
+   exports in one click: a `.glb` with albedo, ORM and normal maps embedded (tangents came later: MikkTSpace, written
+   since 2026-11-28), and per material the same maps as PNGs plus an
    `ORMMaterial3D` `.tres`. Inside a Godot project the `.tres` uses `res://` paths, and the GLB
    names its images so Godot's importer lands on the PNGs already there instead of extracting
-   second copies. Maps at 2048, 1024 or 512 px (smaller ones come from the maps' mips); PNGs
+   second copies. Maps at 2048, 1024 or 512 px then (4K and 8K came later: see Done since 2026-11-22; smaller ones come from the maps' mips); PNGs
    encode in parallel on a worker thread and each file is renamed into place, so Godot never
    imports half a file. The Export workspace shows the folder (as `res://` when in a project),
    the size and every file it writes. FBX import via ufbx: binary and ASCII, converted to Y-up
@@ -355,14 +365,74 @@ with the pen, see it lit, export to Godot.
   baked bake again by themselves. One undo step puts the old model and its sets back. The
   matching runs on a worker: 130,000 triangles at 4K in 0.8 s, 2K in 0.3 s.
 
-## Later milestones
+## Done: the first milestones' leftovers
 
-- UV workspace: seams, LSCM unwrap from seams, packing, straighten, pin, stretch heatmap.
-- Smart layers: curvature/AO/edge generators, fill layers from materials, clone stamp, smudge,
+These sat under "Later milestones" and are finished. The board has each one's log.
+
+- **UV workspace.** Seams (by edge, loop, hard edge or tracing), LSCM unwrap from seams, packing, straighten, pin,
+  stretch and texel density views, and picking islands, points, edges or faces to move, relax, stitch, split and
+  stack, with the paint following.
+- **Smart layers.** Curvature, occlusion and edge generators, fill layers from materials, clone stamp, smudge and
   symmetry.
-- Material graph: node-based PBR on GPU compute; bake to maps, or export a live
-  `.gdshader` for Godot.
-- Pattern and texture generators (bricks, planks, tiles, noise, rust, grime).
-- Tablet layout: radial menu, collapsible edge panels, UI scale presets for 8–16" displays.
-- Unity and Unreal export presets (channel packing, normal map Y flip).
-- Windows (Windows Ink / Wintab) and macOS.
+- **Material graph.** Node-based PBR on the GPU, baked to maps or exported as a live `.gdshader`.
+- **Pattern and texture generators.** Bricks, planks, tiles, noise, rust and grime.
+- **Tablet layout.** The radial tool wheel, collapsible edge panels, and interface sizes for 8 to 16 inch displays.
+- **Unity and Unreal export presets.** Channel packing and the normal map's Y flip.
+
+## Done since 2026-11-22
+
+Grouped the way you'd meet them. `git log --first-parent` has the detail.
+
+- **Views and camera.** Solo views of every channel and the bakes, a wireframe over the model (**Z**), an
+  orthographic view with axis snaps and a corner gizmo, and radial symmetry.
+- **Selections.** Rectangle, ellipse, wand, quick select, freehand, polygonal and magnetic lasso, object select
+  (mesh piece, UV island, flat face, colour ID), and fill by island, face, triangle, quad or part.
+- **Smart masks and materials.** Masks keep their sliders and follow the bakes or the paint under them. Folders
+  save as your own smart materials, and masks as smart masks, shared as `.umbersmart` files.
+- **Layers.** Fills that nothing has painted on take no video memory (10 fills at 4K went from 2.5 GiB to none),
+  Alpha lock, Merge down, Flatten, drag to reorder, and copy a layer to another material. 15 live materials a
+  texture set, not 4.
+- **Brushes, decals and text.** Brush presets and Photoshop `.abr` import, a see-through stencil, text as a tool of
+  its own with any font and emoji that stays live after you smudge or paint over it, decals on their own layers,
+  and a Path tool for stitches, welds and panel lines.
+- **Materials.** Colour dots that hold a whole material, a Material tab with a live ball, each material's own
+  settings remembered, a Recent row, a ball-size slider, 38 starters and 137 library materials as graphs, free CC0
+  browsing, photo materials tiled by seam cuts, and Image, Transform 2D and Gradient map graph nodes.
+- **Import and baking.** A model's own maps come in, MikkTSpace tangents, and high-poly baking by part name with a
+  cage and anti-aliasing.
+- **Export.** glTF rigs, animations and node trees kept; a Parts panel to hide and solo parts; a `.gdshader` export
+  with normals and parallax; blank maps skipped; 16-bit height and normals; baked maps; your own channel-packing
+  presets; a tonemapper setting; Godot `.tscn` scenes; Photoshop layers in and out.
+- **Tiles.** UDIM tiles share one layer stack, strokes and fills carry over tile borders, the flat view lays tiles
+  side by side, and Export maps writes true UDIM UVs and numbered maps.
+- **Workflow.** A **Model changed: Update?** banner, the **Send to Umber** add-on in `tools/blender`, `umber --send`
+  and `umber --export`, and pictures and turntable videos of the view.
+
+## Still to do
+
+On the board now:
+
+- **Windows and macOS (task 13).** A Windows `.exe` builds (`scripts/windows.sh`) and opens under Wine on Vulkan.
+  Windows Ink pen pressure needs a real Windows PC. macOS needs a Mac, and has no build.
+- **Wayland pen (task 27).** The tablet protocol code is in (octotablet); it needs a Wayland session with a pen to
+  check.
+- **Performance (task 76).** Most of the review is done. Left: numbers from an integrated GPU on a clean run,
+  opening a project (about a second), and saving a big one (about 2.5 s, on its own thread).
+- **Missed tiles (task 107, parked).** A stroke now and then misses a tile it reaches on one integrated GPU. The
+  CPU and the GPU differ on the first frame of a stroke, and the cause isn't found.
+- **UDIM follow-up (task 155).** Selections and masks across a material's tiles, the UV workspace across tiles,
+  joining tiles whose layers differ, decal editing across tiles, and a help topic.
+
+Open notes from finished tasks:
+
+- **FBX rigs.** A rig survives export only from glTF. A mesh used by two nodes, or a model replaced with **Update
+  model…**, exports as one plain mesh, and nothing on screen says so.
+- **Godot and UDIMs.** Godot has no UDIM support, so **Export to Godot** writes a material per tile.
+- **16-bit maps.** Godot reads 16-bit PNGs as 8-bit.
+- **Headless export.** `umber --export` needs a display, so on a server it runs under `xvfb-run`.
+- **Grain.** Grain carries over an edge, but an end face isn't real end grain.
+- **Video memory.** Surface and View projection fills, effect-channel fills, see-through and cut-out textures and
+  selection fills still hold their pixels.
+- **Hidden parts.** A selection made before you hide a part can still hold the hidden triangles.
+- **Update model.** It says how much of the model the paint followed onto, but doesn't mark the unmatched areas.
+- **Unwrap.** Health runs on the UI thread, which is fine to about 100,000 triangles and may hitch on a million.
