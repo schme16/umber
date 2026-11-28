@@ -50,6 +50,9 @@ pub enum Cmd {
     OpenBrushTip,
     /// Saved brushes, to pick, keep and bring in from Photoshop.
     BrushPresets,
+    /// Move, scale and turn the stencil of the View projection by dragging the view.
+    StencilAdjust,
+    StencilShow,
     ImportBrushes,
     DecalPicture,
     /// Bend decals over smooth edges like a sticker, or project them straight.
@@ -416,6 +419,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::SetDownDecal, "Set down the decal", G::Brush, &[key(Key::Enter)], "apply place stamp commit done finish confirm accept", "Paint the decal you're placing onto the layer, as it looks now. Clicking somewhere else, or another tool, does this too"),
     c(Cmd::RemoveDecal, "Remove the decal", G::Brush, &[key(Key::Escape)], "cancel discard drop delete throw away", "Take away the decal you're placing, leaving the layer as it was"),
     c(Cmd::OpenBrushTip, "Open tip image…", G::Brush, &[], "load png jpg jpeg stamp shape alpha brush custom image", "Use any image as the brush tip: the mark paints, its background doesn't"),
+    c(Cmd::StencilAdjust, "Move the stencil", G::Brush, &[key(Key::N)], "stencil project projection view picture image photo logo decal position place move scale resize turn rotate overlay see through hold drag", "While a picture is laid on from the View: drag the view to place it (Shift scales, Ctrl turns, the wheel scales) instead of painting. Hold it while you drag, or tap it to stay in this mode and tap again to paint"),
+    c(Cmd::StencilShow, "Show the stencil", G::Brush, &[], "stencil overlay see through translucent picture view projection hide show opacity", "Draw the picture see-through over the view while it's laid on from the View, so you see where it will land"),
     c(Cmd::BrushPresets, "Brush presets…", G::Brush, &[], "saved brushes favourite favorite keep save store preset presets library collection tool", "Pick a saved brush, or keep the one you've set up (tip, size, spacing, flow, hardness, grain and what it paints) to use again"),
     c(Cmd::ImportBrushes, "Import Photoshop brushes…", G::Brush, &[], "abr photoshop brush brushes import load tips pack download", "Bring in the tips of a Photoshop brush file (.abr) as presets, with the spacing and angle each was saved with"),
     c(Cmd::ReachAll, "Paint everything under the brush", G::Brush, &[], "reach all faces sides wrap around round over corners edges geometry", "Strokes reach every surface the brush covers, round corners too"),
@@ -944,7 +949,8 @@ mod tests {
         ("pick a color", Cmd::ColourPanel),
         ("paint with a picture", Cmd::BrushTexture),
         ("brick pattern", Cmd::BrushTexture),
-        ("stencil", Cmd::BrushTexture),
+        ("stencil", Cmd::StencilAdjust),
+        ("paint with a photo", Cmd::BrushTexture),
         ("load an image to paint", Cmd::OpenBrushTexture),
         ("textured brush", Cmd::BrushTip),
         ("chalk brush", Cmd::BrushTip),
@@ -956,6 +962,8 @@ mod tests {
         ("paper grain", Cmd::BrushTip),
         ("custom brush", Cmd::OpenBrushTip),
         ("save my brush", Cmd::BrushPresets),
+        ("move the stencil", Cmd::StencilAdjust),
+        ("place a photo on the model", Cmd::StencilAdjust),
         ("brush presets", Cmd::BrushPresets),
         ("photoshop brushes", Cmd::ImportBrushes),
         ("import abr", Cmd::ImportBrushes),

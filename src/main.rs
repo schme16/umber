@@ -47,6 +47,7 @@ mod selection;
 mod smart;
 mod ssao;
 mod starters;
+mod stencil;
 #[cfg(test)]
 mod starter_build;
 mod stats;

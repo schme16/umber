@@ -3,6 +3,7 @@
 mod bench;
 mod layers;
 mod presets;
+mod stencil;
 mod photo;
 mod psd_job;
 pub use bench::STARTED;
@@ -270,6 +271,11 @@ struct BrushSettings {
     texture_scale: f32,
     /// Degrees.
     texture_turn: f32,
+    /// The picture laid on from the view is drawn see-through over it (see [`crate::stencil`]):
+    /// its middle as a share of the view, how solid it's drawn, and hidden.
+    stencil_at: [f32; 2],
+    stencil_opacity: f32,
+    stencil_hidden: bool,
     /// Laid in hexagons taken from different places, so a material's repeats don't show.
     texture_break_up: bool,
     stroke_reach: Reach,
@@ -462,6 +468,9 @@ impl Default for BrushSettings {
             use_texture: false,
             texture: None,
             projection: Projection::Surface,
+            stencil_at: [0.5, 0.5],
+            stencil_opacity: 0.5,
+            stencil_hidden: false,
             texture_scale: 1.0,
             texture_turn: 0.0,
             texture_break_up: true,
@@ -1098,6 +1107,12 @@ pub struct UmberApp {
     tip_open: bool,
     /// The brush presets are showing, and the name being typed for the next one.
     presets_open: bool,
+    /// The View projection's stencil: its picture, a drag of it in progress, whether a drag of
+    /// the view moves it, and when N went down (and whether it was dragged since).
+    stencil_tex: Option<(Source, egui::TextureHandle)>,
+    stencil_drag: Option<stencil::StencilDrag>,
+    stencil_adjust: bool,
+    stencil_key: Option<(f64, bool)>,
     preset_name: String,
     presets: crate::brush_preset::Library,
     /// The decal being placed, if one is.
@@ -1581,6 +1596,10 @@ impl UmberApp {
             grain_thumbs: Vec::new(),
             tip_open: false,
             presets_open: false,
+            stencil_tex: None,
+            stencil_drag: None,
+            stencil_adjust: false,
+            stencil_key: None,
             preset_name: String::new(),
             presets: crate::brush_preset::Library::load(),
             decal: None,
@@ -3768,6 +3787,7 @@ impl UmberApp {
             while i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {}
             i.key_down(egui::Key::Space)
         });
+        self.stencil_key(ctx);
         // Undo runs when Ctrl+Z is let go, not pressed, and not at all if the view was dragged
         // while it was held: that drag was a pan. Holding it never repeats.
         let undo_keys = commands::keys(Cmd::Undo);
@@ -3807,7 +3827,7 @@ impl UmberApp {
                     m.shift = k.shift;
                     pressed.push((k.key, m));
                 }
-            } else if *down {
+            } else if *down && !(*repeat && *key == egui::Key::N) {
                 pressed.push((*key, *modifiers));
             }
         }
@@ -3887,6 +3907,7 @@ impl UmberApp {
             Cmd::MergeDown => set.and_then(|s| s.selected.checked_sub(1).and_then(|l| s.layers.get(l)).zip(s.layers.get(s.selected))).and_then(|(lo, up)| layer_merge::blocker(lo, up)).map(str::to_owned),
             Cmd::FlattenFolder => set.and_then(|s| layer_merge::flatten_blocker(&s.layers, s.selected)).map(str::to_owned),
             Cmd::AlphaLock if !layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint)) => Some("Alpha lock is for paint layers: a fill covers everything already".into()),
+            Cmd::StencilAdjust | Cmd::StencilShow if self.stencil_unavailable().is_some() => self.stencil_unavailable(),
             Cmd::PasteLayer if self.layer_clip.is_none() => Some("Nothing copied yet. Copy layer keeps the selected one".into()),
             Cmd::SelectAll | Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if set.is_none() => no_model(),
             Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if !self.sets.iter().any(|s| s.selection.is_some()) => {
@@ -4311,6 +4332,11 @@ impl UmberApp {
                 self.presets_open = true;
             }
             Cmd::ImportBrushes => self.import_brushes(),
+            Cmd::StencilAdjust => {
+                self.stencil_adjust = !self.stencil_adjust;
+                self.stencil_key = Some((self.now, false));
+            }
+            Cmd::StencilShow => self.brush.stencil_hidden = !self.brush.stencil_hidden,
             Cmd::DecalPicture => {
                 self.workspace = Workspace::Paint;
                 self.tool = Tool::Decal;
@@ -5372,7 +5398,9 @@ impl UmberApp {
         }
         if response.hovered() && self.flat.is_none() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
+            if self.stencil_scroll(scroll) {
+                // The wheel scaled the stencil instead.
+            } else if scroll != 0.0 {
                 let towards = if self.cam_prefs.zoom_to_cursor { hover.map(|p| self.zoom_anchor(p, rect)) } else { None };
                 self.camera.zoom(scroll / 50.0, towards);
             }
@@ -5414,7 +5442,16 @@ impl UmberApp {
         let cam = self.brush_view(rect, size);
         let has_uvs = self.mesh.as_ref().is_some_and(|m| m.has_uvs);
         let painting = std::time::Instant::now();
-        if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
+        // The View projection's stencil, taken by its handles or while N is held, is moved and
+        // not painted with.
+        self.stencil_drag_frame(ui.input(|i| i.pointer.latest_pos()), primary_down);
+        let stencil_press = in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && origin.is_some_and(|o| {
+            let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+            self.stencil_press(o, shift, ctrl)
+        });
+        if stencil_press || self.stencil_drag.is_some() {
+            ui.ctx().request_repaint();
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
         } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.presets_open && !self.decal_open && self.radial.is_none() {
@@ -5754,11 +5791,17 @@ impl UmberApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
+        if in_paint {
+            self.stencil_overlay(ui, rect);
+        }
+        let stencil_cursor = hover.filter(|_| in_paint && !hand && response.hovered()).and_then(|p| self.stencil_hover(p));
         // Brush cursor: outer ring is the full size, inner ring shows the hardness falloff.
         let quick = self.tool == Tool::Select && self.brush.select_shape == Shape::Quick;
         let painting = self.workspace == Workspace::Paint && self.mesh.is_some() && (self.tool.shows_brush_cursor() || quick);
         if hand && response.hovered() {
             ui.ctx().set_cursor_icon(if nav_drag { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        } else if let Some(icon) = stencil_cursor.filter(|_| !nav_drag) {
+            ui.ctx().set_cursor_icon(icon);
         } else if painting && !nav_drag {
             if let Some(pos) = response.hover_pos() {
                 self.brush_cursor(ui.painter(), pos);
@@ -7780,7 +7823,8 @@ impl UmberApp {
             projection: b.projection,
             tile: b.projection.tile(size, self.ctx.pixels_per_point()) * b.texture_scale,
             rotation: b.texture_turn.to_radians(),
-            offset: [0.0; 2],
+            // From the view, the picture is placed by its middle (see crate::stencil).
+            offset: if b.projection == Projection::View { self.stencil().offset() } else { [0.0; 2] },
             break_up: b.texture_break_up,
         })
     }
@@ -7992,6 +8036,7 @@ impl UmberApp {
                 if let Source::File(path) = &source {
                     self.tips.remember_texture(path, true);
                 }
+                self.stencil_tex = Some(self.make_stencil_texture(&source, &px.small));
                 self.brush_texture = Some((source.clone(), thumb, self.mesh_generation));
                 self.look_key = self.look_key_for(&source);
                 self.brush.texture = Some(source);
@@ -10755,6 +10800,9 @@ impl UmberApp {
         labelled_slider(ui, "Scale", &mut doublings, 0.0, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
         self.brush.texture_scale = doublings.exp2();
         labelled_slider(ui, "Turn", &mut self.brush.texture_turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°"));
+        if self.brush.projection == Projection::View {
+            self.stencil_controls(ui, w);
+        }
         ui.add_space(4.0);
         widgets::chip(ui, "Break up repeats", &mut self.brush.texture_break_up)
             .on_hover_text("Lays it in patches taken from different places, so it doesn't show as a grid of the same square. Picking a material sets it: on for stone, rust and the like, off for bricks, tiles, weaves and cobbles, which it would cut through");
