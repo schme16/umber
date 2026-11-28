@@ -11,7 +11,7 @@ struct LayerParams {
     fill_mat: vec4<f32>,   // roughness, metalness, height, unused
     channels: vec4<f32>,   // fill layers: colour, rough, metal, height switched on (0 or 1)
     mode: u32,             // BlendMode
-    kind: u32,             // 0 clear, 1 paint, 2 fill
+    kind: u32,             // 0 clear, 1 paint, 2 fill, 3 a fill laid from its settings
     opacity: f32,
     mask_invert: u32,
     adjust: vec4<f32>,     // hue (turns), saturation, brightness, contrast
@@ -42,6 +42,12 @@ struct LayerParams {
     _pad5: u32,
     _pad6: u32,
     follow: vec4<f32>,         // width (texels), amount, softness, unused
+    // A fill laid from its settings (kind 3, see lay.wgsl), whose texture is bound as the layer's
+    // colour and material: repeats per unit, the turn's cosine and sine, 1 to break up repeats;
+    // then the shift across and up, and whether the texture's roughness and metalness stand in
+    // for the sliders (fill_mat). Its channels are `channels`, its coverage `fill_color.w`.
+    lay_tex: vec4<f32>,
+    lay_shift: vec4<f32>,
 };
 
 fn layer_extras() -> bool {
@@ -117,6 +123,8 @@ fn adjusted(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(35) var warp_mask: texture_2d<f32>;
 @group(0) @binding(36) var warp_folder_mask: texture_2d<f32>;
 @group(0) @binding(37) var islands: texture_2d<u32>;
+// How a fill laid from its settings looks its texture up (the brush's).
+@group(0) @binding(46) var lay_sampler: sampler;
 
 fn island(q: vec2<i32>, dims: vec2<i32>) -> u32 {
     if (any(vec2<i32>(textureDimensions(islands)) != dims)) {
@@ -397,6 +405,12 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
         cov = vec4<f32>(lc.a, lv.xyz);
         sg = lm.w;
         gcov = lv.w;
+    } else if (p.kind == 3u) {
+        // The fill the brush would have written into a layer, worked out here instead.
+        let t = lay_texel(c, vec2<i32>(dims), layer_color, layer_mat, lay_sampler, p.lay_tex, p.lay_shift, p.fill_mat, p.channels, p.fill_color.w);
+        sc = t.colour.rgb;
+        sm = t.mat.xyz;
+        cov = vec4<f32>(t.colour.a, t.cov.xyz);
     } else {
         sc = p.fill_color.rgb;
         sm = p.fill_mat.xyz;

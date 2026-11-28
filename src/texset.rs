@@ -549,7 +549,10 @@ pub struct Layer {
     pub visible: bool,
     /// Thumbnail colour for paint layers; `None` shows an empty (checker) thumbnail.
     pub swatch: Option<Color32>,
-    pub pixels: Option<Rc<PaintPixels>>,
+    /// The paint layer's pixels, or the settings that lay them while nothing has needed them
+    /// (see [`LayerPixels`]); read through [`Layer::pixels`], [`Layer::raster`] and
+    /// [`Layer::is_paint`].
+    pub px: LayerPixels,
     pub mask: Option<Rc<Mask>>,
     pub mask_invert: bool,
     /// A mask that follows what's painted under the layer, worked out live as it's blended.
@@ -719,6 +722,190 @@ impl Adjust {
     }
 }
 
+/// What a paint layer's pixels are: textures of its own, or, for a fill nothing has painted on
+/// since, only the settings that lay it (`Layer::placed`), which the compositor works out each
+/// frame and which take no video memory. The first time anything needs the pixels
+/// ([`Layer::pixels`]: a stroke, a filter, copy, merge, export, saving the pixels) they are
+/// made, once, and stay.
+///
+/// Copies of a layer (the undo history's, the stack as last committed) share the one slot, as
+/// they share the textures of a layer that has them: pixels made for the layer are made for its
+/// copies, which is what undo needs, since a stroke that is undone puts the layer back to what
+/// the copies hold. A fill laid again with other settings is given a slot of its own.
+///
+/// Reach for the pixels through [`Layer::pixels`] (makes them), [`Layer::raster`] (only what's
+/// already there, for sites that are right to pass over a fill nobody has needed the pixels of)
+/// and [`Layer::is_paint`] (whether the layer is a paint layer at all), never the fields.
+#[derive(Clone, Default)]
+pub struct LayerPixels {
+    slot: Option<Rc<PixelSlot>>,
+}
+
+struct PixelSlot {
+    made: std::cell::OnceCell<Rc<PaintPixels>>,
+    lazy: Option<LazyFill>,
+}
+
+impl LayerPixels {
+    /// A layer with these pixels.
+    pub fn made(pixels: Rc<PaintPixels>) -> Self {
+        Self { slot: Some(Rc::new(PixelSlot { made: std::cell::OnceCell::from(pixels), lazy: None })) }
+    }
+
+    /// A fill that is laid from its settings until something needs its pixels.
+    pub fn lazy(fill: LazyFill) -> Self {
+        Self { slot: Some(Rc::new(PixelSlot { made: Default::default(), lazy: Some(fill) })) }
+    }
+
+    fn made_pixels(&self) -> Option<&Rc<PaintPixels>> {
+        self.slot.as_ref()?.made.get()
+    }
+
+    /// The same pixels, or the same fill with the same slot.
+    fn same(&self, o: &Self) -> bool {
+        match (&self.slot, &o.slot) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || matches!((a.made.get(), b.made.get()), (Some(x), Some(y)) if Rc::ptr_eq(x, y)),
+            _ => false,
+        }
+    }
+}
+
+/// What it takes to make a lazy fill's pixels when they're needed: the GPU's own, so no site
+/// that needs them has to carry any, and the size of the set it lies in.
+#[derive(Clone)]
+pub struct LazyFill {
+    gpu: Rc<LayGpu>,
+    size: u32,
+}
+
+impl LazyFill {
+    /// The same fill for a set of another size.
+    pub fn resized(&self, size: u32) -> Self {
+        Self { gpu: self.gpu.clone(), size }
+    }
+
+    /// The fill's own pixels, laid as the compositor lays it.
+    fn lay(&self, placed: Option<&Placement>) -> PaintPixels {
+        let pixels = PaintPixels::new(&self.gpu.device, self.size);
+        if let Some(p) = placed
+            && let Some(consts) = p.lay_consts()
+        {
+            self.gpu.lay_into(&pixels, &p.texture, &consts);
+        }
+        pixels
+    }
+}
+
+/// The pipeline that writes a lazy fill into a layer, and the brush's way of looking a texture up.
+pub struct LayGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    sampler: wgpu::Sampler,
+}
+
+/// A fill's settings as the shaders read them (see `lay.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LayConsts {
+    /// Repeats per UV unit, the cosine and sine of its turn, 1 to break up repeats.
+    tex: [f32; 4],
+    /// The shift across and up, then whether the texture's roughness and metalness stand in for the sliders.
+    shift: [f32; 4],
+    /// The roughness, metalness and height sliders.
+    mat: [f32; 4],
+    channels: [f32; 4],
+    /// The coverage it lays.
+    opacity: [f32; 4],
+}
+
+impl LayGpu {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, sampler: wgpu::Sampler) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lay fill"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/lay.wgsl"), include_str!("shaders/lay_fill.wgsl")).into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lay fill"),
+            layout: None,
+            module: &module,
+            entry_point: Some("lay_fill"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { device: device.clone(), queue: queue.clone(), pipeline, sampler }
+    }
+
+    /// Write the fill into `pixels` (empty, at the size of the set).
+    fn lay_into(&self, pixels: &PaintPixels, texture: &crate::brush_texture::GpuTexture, consts: &LayConsts) {
+        use wgpu::util::DeviceExt as _;
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("lay fill"), contents: bytemuck::bytes_of(consts), usage: wgpu::BufferUsages::UNIFORM });
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lay fill"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&texture.colour) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&texture.height) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&pixels.color_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&pixels.mat_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pixels.cov_view) },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lay fill") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("lay fill"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            let n = pixels.size().div_ceil(8);
+            pass.dispatch_workgroups(n, n, 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+}
+
+impl Placement {
+    /// The texture as it lies now: how it was first laid, at the size, turn and shift it has
+    /// been given since.
+    pub fn laid(&self) -> Option<crate::brush::TexturePaint> {
+        self.paint.texture.map(|t| crate::brush::TexturePaint { tile: self.base_tile * self.scale, rotation: self.turn.to_radians(), offset: self.offset, ..t })
+    }
+
+    /// Whether a fill laid like this can be left as settings and laid by the compositor: a
+    /// texture tiled across the UVs, solid all over, laying only colour, roughness, metalness and
+    /// height, with nothing else on the brush that would change a texel.
+    pub fn lays_from_settings(&self) -> bool {
+        let (p, t) = (&self.paint, &self.texture);
+        matches!(p.texture, Some(x) if x.projection == crate::brush_texture::Projection::Uv)
+            && p.mode == crate::brush::Mode::Fill
+            && [p.glow, p.alpha, p.coat, p.sheen, p.subsurface, p.aniso, p.transmission].iter().all(Option::is_none)
+            && p.grain.is_none()
+            && !p.decal
+            && !p.square
+            && p.source.is_none()
+            && p.blur.is_none()
+            && p.gradient.is_none()
+            && t.opaque
+            && !t.trans
+            && t.fx == [false; 4]
+    }
+
+    /// The settings as the shaders read them, for a fill that [`Placement::lays_from_settings`].
+    pub fn lay_consts(&self) -> Option<LayConsts> {
+        let t = self.laid()?;
+        let p = &self.paint;
+        Some(LayConsts {
+            tex: [1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin(), t.break_up as u32 as f32],
+            shift: [t.offset[0], t.offset[1], self.texture.maps[0] as u32 as f32, self.texture.maps[1] as u32 as f32],
+            mat: [p.material[0], p.material[1], p.material[2], 0.0],
+            channels: p.channels.map(|c| c as u32 as f32),
+            opacity: [p.fill_opacity, 0.0, 0.0, 0.0],
+        })
+    }
+}
+
 impl Layer {
     pub fn paint(device: &wgpu::Device, name: impl Into<String>, size: u32) -> Self {
         Self::paint_from(name, PaintPixels::new(device, size))
@@ -733,7 +920,7 @@ impl Layer {
             opacity: 1.0,
             visible: true,
             swatch: None,
-            pixels: Some(Rc::new(pixels)),
+            px: LayerPixels::made(Rc::new(pixels)),
             mask: None,
             mask_invert: false,
             follows: None,
@@ -753,6 +940,74 @@ impl Layer {
 
     pub fn is_folder(&self) -> bool {
         self.kind == LayerKind::Folder
+    }
+
+    /// The layer's pixels, made first if it's a fill laid from its settings. Every site that
+    /// reads or paints pixels takes them from here.
+    pub fn pixels(&self) -> Option<&Rc<PaintPixels>> {
+        let slot = self.px.slot.as_ref()?;
+        if let Some(p) = slot.made.get() {
+            return Some(p);
+        }
+        let lazy = slot.lazy.as_ref()?;
+        Some(slot.made.get_or_init(|| Rc::new(lazy.lay(self.placed.as_ref()))))
+    }
+
+    /// The pixels only if they're already there: not for a fill nothing has needed the pixels of
+    /// yet, which has none. For sites that count or look at what exists (memory, a table of live
+    /// materials) and would only be made to wait by making them.
+    pub fn raster(&self) -> Option<&Rc<PaintPixels>> {
+        self.px.made_pixels()
+    }
+
+    /// Whether it's a paint layer: it has pixels, or is a fill that will once they're needed.
+    pub fn is_paint(&self) -> bool {
+        self.px.slot.is_some()
+    }
+
+    /// Whether it's a fill that has no pixels yet, whether or not its settings can be laid
+    /// without them.
+    pub fn awaits_pixels(&self) -> bool {
+        self.px.slot.as_ref().is_some_and(|s| s.made.get().is_none() && s.lazy.is_some())
+    }
+
+    /// The placement a lazy fill is laid from, while it is one.
+    pub fn lazy_placement(&self) -> Option<&Placement> {
+        let slot = self.px.slot.as_ref()?;
+        if slot.made.get().is_none() && slot.lazy.is_some() { self.placed.as_ref().filter(|p| p.lays_from_settings()) } else { None }
+    }
+
+    /// A fill laid from its settings with the settings still to come (a project being opened
+    /// draws its texture, then gives the layer its `placed`).
+    pub fn paint_lazy(name: impl Into<String>, lazy: LazyFill) -> Self {
+        let blank = Self::fill(name, Fill { colour: Color32::WHITE, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL });
+        Self { kind: LayerKind::Paint, px: LayerPixels::lazy(lazy), ..blank }
+    }
+
+    /// A fill laid from its settings, for a set of another size: laid again there, not resampled.
+    pub fn lazy_resized(&self, size: u32) -> Option<LayerPixels> {
+        let slot = self.px.slot.as_ref()?;
+        slot.lazy.as_ref().filter(|_| slot.made.get().is_none()).map(|l| LayerPixels::lazy(l.resized(size)))
+    }
+
+    /// The fill's settings (`placed`) have changed and nothing has needed its pixels: it is a
+    /// different fill now, so the undo history's copies of the layer keep the old one.
+    pub fn laid_again(&mut self) {
+        if let Some(lazy) = self.px.slot.as_ref().filter(|s| s.made.get().is_none()).and_then(|s| s.lazy.clone()) {
+            self.px = LayerPixels::lazy(lazy);
+        }
+    }
+
+    /// Give it these pixels (or none), in place of whatever it had.
+    pub fn set_pixels(&mut self, pixels: Option<Rc<PaintPixels>>) {
+        self.px = pixels.map(LayerPixels::made).unwrap_or_default();
+    }
+
+    /// A paint layer that is a fill laid from `placed`'s settings, with no pixels until
+    /// something needs them.
+    pub fn fill_lazy(name: impl Into<String>, lazy: LazyFill, placed: Placement) -> Self {
+        let blank = Self::fill(name, Fill { colour: Color32::WHITE, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL });
+        Self { kind: LayerKind::Paint, px: LayerPixels::lazy(lazy), placed: Some(placed), ..blank }
     }
 
     /// A filter layer, named after what it does.
@@ -775,7 +1030,7 @@ impl Layer {
             opacity: 1.0,
             visible: true,
             swatch: None,
-            pixels: None,
+            px: LayerPixels::default(),
             mask: None,
             mask_invert: false,
             follows: None,
@@ -797,6 +1052,7 @@ impl Layer {
                 _ => false,
             }
         }
+        let same_pixels = self.px.same(&o.px);
         self.name == o.name
             && self.kind == o.kind
             && self.blend == o.blend
@@ -808,7 +1064,7 @@ impl Layer {
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone
-            && same_rc(&self.pixels, &o.pixels)
+            && same_pixels
             && same_rc(&self.mask, &o.mask)
     }
 
@@ -835,7 +1091,7 @@ impl Layer {
     /// Forget how a texture filled the layer, now it's painted on. A material it laid stays
     /// live in the view wherever it still shows, as if a stroke had laid it.
     pub fn unplace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if let (Some(st), Some(px)) = (crate::live::stroked_of(self), &self.pixels) {
+        if let (Some(st), Some(px)) = (crate::live::stroked_of(self), self.pixels()) {
             let ids = px.ensure_live(device);
             let id = ids.id_of(st);
             write_full(queue, &ids.texture, &vec![id as u8; (px.size() * px.size()) as usize], 1);
@@ -847,7 +1103,8 @@ impl Layer {
     pub fn duplicate(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let mut copy = self.clone();
         copy.name = format!("{} copy", self.name);
-        if let Some(src) = &self.pixels {
+        // A fill laid from its settings is copied as settings: the copy has no pixels either.
+        if let Some(src) = self.raster() {
             let dst = src.like(device, src.size());
             let mut enc = device.create_command_encoder(&Default::default());
             for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
@@ -859,7 +1116,10 @@ impl Layer {
                 *to.table.borrow_mut() = from.table.borrow().clone();
             }
             queue.submit([enc.finish()]);
-            copy.pixels = Some(Rc::new(dst));
+            copy.set_pixels(Some(Rc::new(dst)));
+        } else {
+            // Its own fill to lay, not the original's pixels when they're made.
+            copy.laid_again();
         }
         copy
     }
@@ -1383,6 +1643,9 @@ struct LayerParams {
     _pad4: [u32; 3],
     /// Width (texels), amount, softness, unused.
     follow: [f32; 4],
+    /// A fill laid from its settings (kind 3): see [`LayConsts`], and `lay_tex` and `lay_shift` in composite.wgsl.
+    lay_tex: [f32; 4],
+    lay_shift: [f32; 4],
 }
 
 /// A filter step's settings (see `shaders/filter.wgsl`).
@@ -1434,6 +1697,8 @@ enum Pass<'a> {
 }
 
 pub struct Compositor {
+    /// Writes a fill laid from its settings into pixels, and hands the same to its layers.
+    lay: Rc<LayGpu>,
     blend: wgpu::ComputePipeline,
     /// Which live material shows at each texel (see [`crate::live`]).
     live_step: wgpu::ComputePipeline,
@@ -1505,7 +1770,7 @@ impl Compositor {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/warp.wgsl"), include_str!("shaders/composite.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/warp.wgsl"), include_str!("shaders/lay.wgsl"), include_str!("shaders/composite.wgsl")).into()),
         });
         let pipeline = |module: &wgpu::ShaderModule, entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1659,7 +1924,19 @@ impl Compositor {
         });
 
         let params_capacity = 16;
+        // The brush's own way of looking a texture up, so a fill laid from its settings looks the same.
+        let lay_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("fill texture"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
         Self {
+            lay: Rc::new(LayGpu::new(device, queue, lay_sampler)),
             params: Self::params_buffer(device, params_capacity),
             params_capacity,
             blend,
@@ -1710,6 +1987,12 @@ impl Compositor {
         }
     }
 
+    /// What a fill laid from its settings needs to make its pixels once something does, for a
+    /// set `size` texels across.
+    pub fn lazy_fill(&self, size: u32) -> LazyFill {
+        LazyFill { gpu: self.lay.clone(), size }
+    }
+
     fn params_buffer(device: &wgpu::Device, layers: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer params"),
@@ -1734,7 +2017,7 @@ impl Compositor {
         if let Some(image) = &material.base_color_texture {
             let mut layer = Layer::paint(device, "Imported texture", size);
             let (rgba, swatch) = prepare_import(image, material.base_color, size);
-            let pixels = layer.pixels.as_ref().expect("paint layer has pixels");
+            let pixels = layer.pixels().expect("paint layer has pixels");
             write_full(queue, &pixels.color, &rgba, 4);
             layer.swatch = Some(swatch);
             layers.push(layer);
@@ -2014,12 +2297,13 @@ impl Compositor {
             .iter()
             .map(|layer| {
                 let mut out = layer.clone();
-                if let Some(src) = &layer.pixels {
+                // A fill laid from its settings gets its pixels first: the paint moves with the surface, not with the UVs.
+                if let Some(src) = layer.pixels() {
                     let dst = src.like(device, size);
                     for ((s, _), (d, _)) in src.textures().into_iter().zip(dst.textures()) {
                         copy(s, d);
                     }
-                    out.pixels = Some(Rc::new(dst));
+                    out.set_pixels(Some(Rc::new(dst)));
                 }
                 if let Some(src) = &layer.mask {
                     let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);
@@ -2198,6 +2482,21 @@ impl Compositor {
             _ => unreachable!("warps are layers"),
         };
 
+        // A fill laid from its settings is laid by the blend itself, except under a warp, which
+        // reads paint from where it pushes: that reads pixels, so it has them made.
+        let lazy: Vec<Option<&Placement>> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, st)| match st {
+                Step::Layer(l, ..) if warp_over[i].is_none() => l.lazy_placement(),
+                Step::Layer(l, ..) => {
+                    l.pixels();
+                    None
+                }
+                _ => None,
+            })
+            .collect();
+
         // Which layer the top step blends, when it goes straight onto the stack (on its own or
         // through a pass-through folder, whose opacity and mask are part of the stack).
         let top_layer = match steps.last() {
@@ -2206,8 +2505,8 @@ impl Compositor {
         };
         // Whether any layer shown has alpha, effects or anisotropy: if not, the stack doesn't
         // keep them, and the set's maps for them are 1x1 stand-ins.
-        let stack_extras = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.pixels.as_ref().is_some_and(|p| p.extras().is_some())));
-        set.transmissive = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.pixels.as_ref().and_then(|p| p.extras()).is_some_and(|x| x.trans_used.get())));
+        let stack_extras = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.raster().is_some_and(|p| p.extras().is_some())));
+        set.transmissive = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.raster().and_then(|p| p.extras()).is_some_and(|x| x.trans_used.get())));
         if set.outputs.extras != stack_extras {
             set.outputs = self.outputs(device, set.size, stack_extras);
             set.outputs_id = next_outputs_id();
@@ -2292,7 +2591,7 @@ impl Compositor {
         // (nothing read or written) while no layer has any.
         let stack_bit = if stack_extras { 2 } else { 0 } | if set.transmissive { 4 } else { 0 };
         let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool, warp: Option<usize>| {
-            let has = layer.pixels.as_ref().is_some_and(|p| p.extras().is_some());
+            let has = layer.raster().is_some_and(|p| p.extras().is_some());
             let mut p = LayerParams {
                 extras: stack_bit | has as u32,
                 mode: layer.blend as u32,
@@ -2317,6 +2616,16 @@ impl Compositor {
                 p.warp_seed = f.seed;
                 p.warp_mask_invert = wl.mask_invert as u32;
                 p.warp_folder_mask_invert = wf.is_some_and(|x| x.mask_invert) as u32;
+            }
+            if warp.is_none()
+                && let Some(c) = layer.lazy_placement().and_then(Placement::lay_consts)
+            {
+                p.kind = 3;
+                p.fill_color = [0.0, 0.0, 0.0, c.opacity[0]];
+                p.fill_mat = c.mat;
+                p.channels = c.channels;
+                p.lay_tex = c.tex;
+                p.lay_shift = c.shift;
             }
             if let LayerKind::Fill(f) = &layer.kind {
                 p.kind = 2;
@@ -2457,10 +2766,12 @@ impl Compositor {
             let (colour, mat, cov, extra, effects, aniso, trans, mask, folder_mask) = match st {
                 Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.white, &self.white),
                 Step::Layer(l, f, _) => {
-                    let px = l.pixels.as_deref();
+                    let px = l.raster().map(|p| &**p);
+                    // A fill laid from its settings brings its texture where the layer's colour and material go.
+                    let laid = lazy[i].map(|p| &p.texture);
                     (
-                        px.map(|p| &p.color_view).unwrap_or(&self.empty_color),
-                        px.map(|p| &p.mat_view).unwrap_or(&self.empty_mat),
+                        laid.map(|t| &t.colour).or(px.map(|p| &p.color_view)).unwrap_or(&self.empty_color),
+                        laid.map(|t| &t.height).or(px.map(|p| &p.mat_view)).unwrap_or(&self.empty_mat),
                         px.map(|p| &p.cov_view).unwrap_or(&self.empty_color),
                         px.and_then(|p| p.extras()).map(|x| &x.extra_view).unwrap_or(&self.empty_color),
                         px.and_then(|p| p.extras()).map(|x| &x.effects_view).unwrap_or(&self.empty_color),
@@ -2584,6 +2895,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 36, resource: view(warp_folder_mask) },
                     wgpu::BindGroupEntry { binding: 37, resource: view(islands) },
                     wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 46, resource: wgpu::BindingResource::Sampler(&self.lay.sampler) },
                 ],
             })), args));
         }
@@ -2654,7 +2966,7 @@ impl Compositor {
                     ids[i].0 = slot_for(&mut list, src).unwrap_or(0);
                 } else if l.visible
                     && l.placed.is_none()
-                    && let Some(own) = l.pixels.as_ref().and_then(|p| p.live())
+                    && let Some(own) = l.raster().and_then(|p| p.live())
                 {
                     // Marked as having its own even when none of them gets a slot, so its
                     // texels of them don't show another layer's material.
@@ -2685,9 +2997,11 @@ impl Compositor {
                     if l.filter_settings().is_some() {
                         continue;
                     }
+                    // A flat fill covers all of a texel or none; so does a fill laid from its
+                    // settings, by what its 8-bit coverage would hold.
                     let fill = match &l.kind {
                         LayerKind::Fill(fl) => Some(fl.channels.colour as u32 as f32),
-                        _ => None,
+                        _ => l.lazy_placement().and_then(Placement::lay_consts).map(|c| (c.opacity[0].clamp(0.0, 1.0) * 255.0).round() / 255.0 * c.channels[0]),
                     };
                     let (id, locals) = live_ids[i];
                     let own = id == u32::MAX;
@@ -2708,10 +3022,10 @@ impl Compositor {
                         _pad: [0; 2],
                     });
                     views.push((
-                        l.pixels.as_deref().map(|p| &p.color_view).unwrap_or(&self.empty_color),
+                        l.raster().map(|p| &p.color_view).unwrap_or(&self.empty_color),
                         l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
                         f.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white),
-                        l.pixels.as_deref().and_then(|p| p.live()).filter(|_| own).map_or(&self.no_ids, |x| &x.view),
+                        l.raster().and_then(|p| p.live()).filter(|_| own).map_or(&self.no_ids, |x| &x.view),
                     ));
                 }
                 if params.len() as u64 > self.live_capacity {
@@ -3484,7 +3798,7 @@ pub(crate) mod tests {
         // Red on the left half, nothing on the right.
         let layer = Layer::paint(&device, "p", size());
         let half: Vec<u8> = (0..size() * size()).flat_map(|i| if i % size() < size() / 2 { [255, 0, 0, 255] } else { [0; 4] }).collect();
-        write_full(&queue, &layer.pixels.as_ref().unwrap().color, &half, 4);
+        write_full(&queue, &layer.pixels().unwrap().color, &half, 4);
         // A quad that used to sit on the left half and now sits on the right half.
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let pairs: Vec<[f32; 4]> = corners.iter().map(|c| [0.5 + c[0] * 0.5, c[1], c[0] * 0.5, c[1]]).collect();
@@ -3503,11 +3817,11 @@ pub(crate) mod tests {
         set.layers = vec![fill.clone(), layer.clone()];
         let moved = comp.transfer(&device, &queue, &set, &uvs, &indices, &[0..6]);
         assert!(moved[0].same(&fill), "fill layers carry over as they are");
-        let color = &moved[1].pixels.as_ref().unwrap().color;
+        let color = &moved[1].pixels().unwrap().color;
         assert_eq!(read_texel(&device, &queue, color, size() * 3 / 4, size() / 2, 4), vec![255, 0, 0, 255]);
         assert_eq!(read_texel(&device, &queue, color, size() / 4, size() / 2, 4), vec![0; 4]);
         // The old layer still holds the old layout, for undo.
-        let old = &layer.pixels.as_ref().unwrap().color;
+        let old = &layer.pixels().unwrap().color;
         assert_eq!(read_texel(&device, &queue, old, size() / 4, size() / 2, 4), vec![255, 0, 0, 255]);
     }
 
@@ -3519,7 +3833,7 @@ pub(crate) mod tests {
         // Red on the left half, nothing on the right.
         let layer = Layer::paint(&device, "p", n);
         let half: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0; 4] }).collect();
-        write_full(&queue, &layer.pixels.as_ref().unwrap().color, &half, 4);
+        write_full(&queue, &layer.pixels().unwrap().color, &half, 4);
         let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
         set.layers = vec![layer.clone()];
         // The right half's texels fetch from the left half; the left half fetches nothing.
@@ -3531,10 +3845,10 @@ pub(crate) mod tests {
             .collect();
         let lookup = crate::remodel::Lookup { source: 0, size: n, texels, covered: 0, found: 0 };
         let moved = comp.transfer_by_lookup(&device, &queue, &set, &lookup);
-        let color = &moved[0].pixels.as_ref().unwrap().color;
+        let color = &moved[0].pixels().unwrap().color;
         assert_eq!(read_texel(&device, &queue, color, n * 3 / 4, n / 2, 4), vec![255, 0, 0, 255]);
         assert_eq!(read_texel(&device, &queue, color, n / 4, n / 2, 4), vec![0; 4], "nothing to fetch stays clear");
-        let old = &layer.pixels.as_ref().unwrap().color;
+        let old = &layer.pixels().unwrap().color;
         assert_eq!(read_texel(&device, &queue, old, n / 4, n / 2, 4), vec![255, 0, 0, 255], "the old layer is untouched, for undo");
     }
 
@@ -3544,7 +3858,7 @@ pub(crate) mod tests {
         let mut set = comp.new_set(device, queue, &mesh::Material::named("t"), n);
         let paint = Layer::paint(device, "red", n);
         let half: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0; 4] }).collect();
-        write_full(queue, &paint.pixels.as_ref().unwrap().color, &half, 4);
+        write_full(queue, &paint.pixels().unwrap().color, &half, 4);
         set.layers = vec![Layer::fill("black", fill(Color32::BLACK)), paint];
         set
     }
@@ -3714,7 +4028,7 @@ pub(crate) mod tests {
         // over white.
         let mut paint = Layer::paint(&device, "stripes", n);
         let px: Vec<u8> = (0..n * n).flat_map(|i| if (i / n) % 64 < 32 { [0, 0, 255, 255] } else { [0, 255, 0, 255] }).collect();
-        write_full(&queue, &paint.pixels.as_ref().unwrap().color, &px, 4);
+        write_full(&queue, &paint.pixels().unwrap().color, &px, 4);
         let half: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 { 255 } else { 0 }).collect();
         paint.mask = Some(Rc::new(Mask::upload_grey(&device, &queue, n, &half)));
         let mut warp = Filter::new(FilterKind::Warp);
@@ -3815,7 +4129,7 @@ pub(crate) mod tests {
         // Blue on the body's three strips, white on everything else.
         let paint = Layer::paint(&device, "blue body", n);
         let px: Vec<u8> = (0..n * n).flat_map(|i| if (i % n) < n * 430 / 1000 { [0, 0, 255, 255] } else { [255, 255, 255, 255] }).collect();
-        write_full(&queue, &paint.pixels.as_ref().unwrap().color, &px, 4);
+        write_full(&queue, &paint.pixels().unwrap().color, &px, 4);
         let mut warp = Filter::new(FilterKind::Warp);
         (warp.amount, warp.scale) = (84.0, 13.0);
         set.layers = vec![paint, Layer::filter(warp)];
@@ -3974,7 +4288,7 @@ pub(crate) mod tests {
         assert_eq!(read_texel(&device, &queue, small.output_textures()[0], 511, 511, 4), vec![10, 20, 30, 0]);
         assert_eq!(read_texel(&device, &queue, big.output_textures()[0], 1023, 1023, 4), vec![200, 100, 50, 0]);
         let layer = Layer::paint(&device, "p", small.size);
-        assert_eq!(layer.pixels.as_ref().unwrap().size(), 512);
+        assert_eq!(layer.pixels().unwrap().size(), 512);
     }
 
     #[test]
@@ -3983,7 +4297,7 @@ pub(crate) mod tests {
         let mut comp = Compositor::new(&device, &queue);
         let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), size());
         let paint = Layer::paint(&device, "p", size());
-        let px = paint.pixels.clone().unwrap();
+        let px = paint.pixels().unwrap().clone();
         // Colour fully covered red; material covered only for roughness (value 1.0).
         let red: Vec<u8> = [255u8, 0, 0, 255].repeat((size() * size()) as usize);
         write_full(&queue, &px.color, &red, 4);
@@ -4018,14 +4332,14 @@ pub(crate) mod tests {
         };
         // Rust across all of the bottom layer.
         let bottom = Layer::paint(&device, "bottom", size());
-        let px = bottom.pixels.clone().unwrap();
+        let px = bottom.pixels().unwrap().clone();
         write_full(&queue, &px.color, &[255u8, 255, 255, 255].repeat(n), 4);
         let ids = px.ensure_live(&device);
         assert_eq!(ids.id_of(laid(&rust)), 1);
         write_full(&queue, &ids.texture, &vec![1u8; n], 1);
         // Over it, moss on the right, rust again on the left, and nothing on the top rows.
         let top = Layer::paint(&device, "top", size());
-        let px = top.pixels.clone().unwrap();
+        let px = top.pixels().unwrap().clone();
         let s = size() as usize;
         // Rows s/4 to 3s/8 half shown, so moss and rust each show about half on the right.
         let colour: Vec<u8> = (0..n).flat_map(|i| [255, 255, 255, if i / s < s / 4 { 0 } else if i / s < s * 3 / 8 { 128 } else { 255 }]).collect();
@@ -4066,7 +4380,7 @@ pub(crate) mod tests {
         assert_eq!(set.maps().read_extras(&device, &queue, 0)[0][..4], [255, 0, 0, 255], "solid, no coat");
 
         let see_through = Layer::paint(&device, "glass", size());
-        let px = see_through.pixels.clone().unwrap();
+        let px = see_through.pixels().unwrap().clone();
         let x = px.ensure_extras(&device);
         // Alpha 0.5, fully covered; halfway up the anisotropy, covered.
         write_full(&queue, &x.extra, &[128u8, 255, 0, 0].repeat((size() * size()) as usize), 4);
@@ -4101,7 +4415,7 @@ pub(crate) mod tests {
         for i in 0..n {
             let mut layer = Layer::paint(&device, format!("glass {i}"), size());
             layer.opacity = 0.3;
-            let x = layer.pixels.as_ref().unwrap().ensure_extras(&device);
+            let x = layer.pixels().unwrap().ensure_extras(&device);
             let texels = (size() * size()) as usize;
             // See-through (alpha 0), fully covered; sheen 0.8 covered; anisotropy 0.6 covered.
             write_full(&queue, &x.extra, &[0u8, 255, 0, 0].repeat(texels), 4);
@@ -4132,7 +4446,7 @@ pub(crate) mod tests {
             let mut layer = Layer::paint(&device, name, size());
             layer.opacity = opacity;
             layer.in_folder = in_folder;
-            let x = layer.pixels.as_ref().unwrap().ensure_extras(&device);
+            let x = layer.pixels().unwrap().ensure_extras(&device);
             // Alpha solid and covered, no coat; transmission as asked, covered.
             write_full(&queue, &x.extra, &[255u8, 0, 0, 0].repeat(texels), 4);
             write_full(&queue, &x.trans, &[value, 255, 0, 0].repeat(texels), 4);
@@ -4173,7 +4487,7 @@ pub(crate) mod tests {
         middle.blend = BlendMode::Multiply;
         middle.opacity = 0.7;
         let paint = Layer::paint(&device, "p", size());
-        let px = paint.pixels.clone().unwrap();
+        let px = paint.pixels().unwrap().clone();
         set.layers = vec![Layer::fill("base", fill(Color32::from_rgb(200, 100, 50))), middle, paint];
         assert!(comp.update(&device, &queue, &mut set));
         let color = set.output_textures()[0].clone();
@@ -4204,7 +4518,7 @@ pub(crate) mod tests {
         let n = 1024;
         let mut set = comp.new_set(&device, &queue, &mesh::Material::named("Test"), n);
         let paint = Layer::paint(&device, "p", n);
-        let px = paint.pixels.clone().unwrap();
+        let px = paint.pixels().unwrap().clone();
         let mut above = Layer::fill("above", fill(Color32::from_rgb(40, 160, 90)));
         above.blend = BlendMode::Multiply;
         above.opacity = 0.6;
@@ -4307,7 +4621,7 @@ pub(crate) mod tests {
                 top.blend = BlendMode::Multiply;
                 top.opacity = 0.6;
             }
-            let px = layers[painted].pixels.clone().unwrap();
+            let px = layers[painted].pixels().unwrap().clone();
             // Paint already there just past the tiles round the stroke, in tile (3, 2).
             let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE * 4), rows_per_image: Some(TILE) };
             queue.write_texture(tile_copy(&px.color, [3, 2]), &[30u8, 200, 30, 255].repeat((TILE * TILE) as usize), layout, tile_extent());
@@ -4492,7 +4806,7 @@ pub(crate) mod tests {
         let (device, _queue) = gpu();
         for size in [2048u32, 4096] {
             let l = Layer::paint(&device, "fill", size);
-            let mb = l.pixels.as_ref().expect("pixels").bytes() as f64 / (1 << 20) as f64;
+            let mb = l.pixels().expect("pixels").bytes() as f64 / (1 << 20) as f64;
             eprintln!("{size}: one material fill layer holds {mb:.0} MiB (colour, material, coverage)");
         }
     }
@@ -4524,7 +4838,7 @@ pub(crate) mod tests {
         for k in 0..count {
             let mut l = Layer::paint(&device, "band", n);
             let data: Vec<u8> = (0..(n * n) as usize).flat_map(|i| if i / n as usize / band == k { [200, 100, 50, 255] } else { [0; 4] }).collect();
-            write_full(&queue, &l.pixels.as_ref().unwrap().color, &data, 4);
+            write_full(&queue, &l.pixels().unwrap().color, &data, 4);
             l.placed = Some(placed_for_test(&device, &queue, k));
             layers.push(l);
         }

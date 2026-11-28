@@ -1028,6 +1028,7 @@ pub struct BrushEngine {
     texture_maps: [bool; 2],
     /// Whether the brush texture's and the decal's surface alpha is their transmission.
     texture_trans: bool,
+    texture_opaque: bool,
     decal_trans: bool,
     /// The brush texture's and the decal's glow, sheen and subsurface, and which of them they
     /// have (see [`crate::brush_texture::Pixels::maps_of_effects`]).
@@ -1304,6 +1305,7 @@ impl BrushEngine {
             texture: (plain.colour, plain.height),
             texture_maps: [false; 2],
             texture_trans: false,
+            texture_opaque: true,
             decal_trans: false,
             stamp: white_view.clone(),
             grain: white_view.clone(),
@@ -1343,6 +1345,7 @@ impl BrushEngine {
             trans: self.texture_trans,
             effects: self.texture_fx.0.clone(),
             fx: self.texture_fx.1,
+            opaque: self.texture_opaque,
         }
     }
 
@@ -1350,6 +1353,7 @@ impl BrushEngine {
         self.texture = (texture.colour.clone(), texture.height.clone());
         self.texture_maps = texture.maps;
         self.texture_trans = texture.trans;
+        self.texture_opaque = texture.opaque;
         self.texture_fx = (texture.effects.clone(), texture.fx);
     }
 
@@ -2324,7 +2328,7 @@ mod tests {
         let mut comp = texset::Compositor::new(&device, &queue);
         let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("Test"), size());
         let layer = texset::Layer::paint(&device, "p", size());
-        let pixels = layer.pixels.clone().unwrap();
+        let pixels = layer.pixels().unwrap().clone();
         set.layers = vec![layer];
         comp.update(&device, &queue, &mut set);
         let mut brush = BrushEngine::new(&device, &queue);
@@ -2723,7 +2727,7 @@ mod tests {
             }
         }
         queue.write_texture(
-            layer.pixels.as_ref().unwrap().color.as_image_copy(),
+            layer.pixels().unwrap().color.as_image_copy(),
             &rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size() * 4), rows_per_image: Some(size()) },
             wgpu::Extent3d { width: size(), height: size(), depth_or_array_layers: 1 },

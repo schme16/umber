@@ -155,7 +155,7 @@ pub fn items(layers: &[texset::Layer]) -> (Vec<Item>, Vec<String>) {
             }
             LayerKind::Filter(f) => filters.push(f.kind.name()),
             LayerKind::Paint => {
-                if let Some(p) = &l.pixels {
+                if let Some(p) = l.pixels() {
                     out.push(item(Body::Paint { color: p.color.clone(), mat: p.mat.clone(), cov: p.cov.clone() }));
                 }
             }
@@ -761,13 +761,13 @@ mod tests {
             // The mask came back as it went.
             let got_mask = read_all(&device, &queue, &made[1].mask.as_ref().expect("mask").texture, 1);
             assert_eq!(got_mask, mask);
-            let p = made[1].pixels.as_ref().expect("paint");
+            let p = made[1].pixels().expect("paint");
             let at = |x: u32, y: u32| ((y * n + x) as usize, read_texel(&device, &queue, &p.color, x, y, 4));
             if map == Map::Colour {
                 assert_eq!(at(20, 10).1, [80, 40, 90, 255]);
                 assert_eq!(at(2, 2).1[3], 0, "outside the paint stays clear");
                 // The fill came back as a layer of its own colour.
-                let f = made[0].pixels.as_ref().expect("fill as paint");
+                let f = made[0].pixels().expect("fill as paint");
                 assert_eq!(read_texel(&device, &queue, &f.color, 5, 5, 4), [10, 200, 30, 255]);
             } else {
                 let mat = read_texel(&device, &queue, &p.mat, 5, 5, 8);

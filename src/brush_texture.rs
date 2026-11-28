@@ -284,6 +284,8 @@ pub struct GpuTexture {
     pub effects: wgpu::TextureView,
     /// See [`Pixels::maps_of_effects`].
     pub fx: [bool; 4],
+    /// Every texel of the colour is solid, so a fill with it lays the same amount everywhere.
+    pub opaque: bool,
 }
 
 impl GpuTexture {
@@ -295,6 +297,7 @@ impl GpuTexture {
             trans: px.has_transmission(),
             effects: upload(device, queue, "brush texture effects", px.effects.as_ref().unwrap_or(&Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] })),
             fx: px.maps_of_effects(),
+            opaque: px.colour.rgba.chunks_exact(4).all(|p| p[3] == 255),
         }
     }
 }

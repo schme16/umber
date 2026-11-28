@@ -27,6 +27,8 @@ mod maps;
 mod catalogue;
 mod library;
 mod live;
+#[cfg(test)]
+mod lay_tests;
 mod material_maker;
 mod materials;
 mod icons;

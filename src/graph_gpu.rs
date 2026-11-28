@@ -928,6 +928,8 @@ impl GraphGpu {
             trans: found.contains(&"transmission"),
             effects,
             fx: [has("glow"), has("sheen"), has("subsurface"), found.contains(&"cut-out")],
+            // A graph's colour is solid unless it says it cuts holes.
+            opaque: !found.contains(&"cut-out"),
         };
         Some((gpu, colour))
     }

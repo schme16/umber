@@ -415,7 +415,7 @@ impl Bench {
                     app.tool = Tool::Brush;
                     if *under
                         && let Some(set) = app.sets.get_mut(app.active_set)
-                        && let Some(i) = set.layers.iter().position(|l| l.pixels.is_some())
+                        && let Some(i) = set.layers.iter().position(|l| l.is_paint())
                     {
                         set.selected = i;
                     }
@@ -582,7 +582,7 @@ impl Bench {
             }
             Step::PaintLayers(n) => {
                 let n = *n;
-                let paint_layers = |app: &UmberApp| app.sets.get(app.active_set).map_or(0, |s| s.layers.iter().filter(|l| l.pixels.is_some()).count());
+                let paint_layers = |app: &UmberApp| app.sets.get(app.active_set).map_or(0, |s| s.layers.iter().filter(|l| l.is_paint()).count());
                 if paint_layers(app) < n && self.frames < 100 {
                     app.run(Cmd::NewPaintLayer);
                     return true;
