@@ -148,7 +148,7 @@ pub fn button_full(ui: &mut Ui, label: &str, primary: bool, height: f32) -> Resp
     button_sized(ui, label, primary, width, height)
 }
 
-fn button_sized(ui: &mut Ui, label: &str, primary: bool, width: f32, height: f32) -> Response {
+pub fn button_sized(ui: &mut Ui, label: &str, primary: bool, width: f32, height: f32) -> Response {
     let font = theme::semibold(13.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let painter = ui.painter_at(rect.expand(1.0));

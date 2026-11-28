@@ -2,6 +2,7 @@
 
 mod bench;
 mod layers;
+mod lettering;
 mod presets;
 mod stencil;
 mod photo;
@@ -1282,6 +1283,12 @@ pub struct UmberApp {
     /// Lettering typed in the decal popover, and how it's drawn.
     decal_text: String,
     decal_text_style: decal::TextStyle,
+    /// The font lettering is set in, whether its list is open, what's typed to search it, and
+    /// the installed families (read when the list first opens).
+    decal_font: crate::fonts::Font,
+    font_open: bool,
+    font_filter: String,
+    font_families: Option<Vec<String>>,
     /// The pattern generator or the graph edits the selected layer's fill, live, rather than
     /// making a new one; when it was last laid again.
     live_layer: bool,
@@ -1507,6 +1514,8 @@ struct HighGpu {
 
 impl UmberApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        // The installed fonts take a moment to read; start now so lettering doesn't wait.
+        crate::fonts::warm();
         let tips = help::Tips::load();
         theme::install(&cc.egui_ctx, tips.light_theme());
         let rs = cc.wgpu_render_state.clone().expect("Umber needs the wgpu renderer");
@@ -1698,6 +1707,10 @@ impl UmberApp {
             id_preview: None,
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
+            decal_font: crate::fonts::Font::Default,
+            font_open: false,
+            font_filter: String::new(),
+            font_families: None,
             live_layer: false,
             live_relaid: 0.0,
             weathering: None,
@@ -3771,6 +3784,11 @@ impl UmberApp {
         let (shared, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| library::is_material_file(p) || material_maker::is_ptex(p));
         for path in &shared {
             self.offer_material(path);
+        }
+        // A font file dropped on the window becomes the font for lettering.
+        let (font_files, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| crate::fonts::is_font_file(p));
+        if let Some(path) = font_files.first() {
+            self.use_font_file(path.clone());
         }
         let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| is_image(p));
         if let Some(path) = others.first() {
@@ -10112,7 +10130,7 @@ impl UmberApp {
         // A kept decal's colour carries its own see-through parts: no need to read the rest.
         let colour = match source {
             decal::Source::File(p) if self.decal_packs.iter().any(|k| k.decals.iter().any(|e| e.path == *p)) => crate::texture_set::read(p, None).ok()?,
-            _ => decal::pixels(source).ok()?.colour,
+            _ => decal::preview_pixels(source).ok()?.colour,
         };
         let t = self.ctx.load_texture("decal thumb", decal::thumbnail(&colour, 96), egui::TextureOptions::LINEAR);
         self.decal_thumbs.push((source.clone(), t.clone()));
@@ -11111,16 +11129,17 @@ impl UmberApp {
                 ui.add_space(2.0);
                 let mut place_text = false;
                 ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.decal_text).hint_text("A-113, DANGER, 07…").desired_width(w - 70.0).min_size(egui::vec2(0.0, 28.0)));
-                    place_text |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let r = ui.add(egui::TextEdit::multiline(&mut self.decal_text).hint_text("A-113, DANGER, 07, 🔥…").desired_rows(1).desired_width(w - 70.0).min_size(egui::vec2(0.0, 28.0)));
+                    place_text |= r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
                     place_text |= ui.add_enabled_ui(!self.decal_text.trim().is_empty(), |ui| widgets::button(ui, "Use", true, 28.0)).inner.on_hover_text("Place this lettering, in the brush colour").clicked();
                 });
                 let before = self.decal_text_style;
                 widgets::segmented_fill(ui, &mut self.decal_text_style, &decal::TextStyle::ALL.map(|s| (s, s.name())), 28.0);
                 let restyled = before != self.decal_text_style && matches!(self.brush.decal, decal::Source::Text { .. });
-                if (place_text || restyled) && !self.decal_text.trim().is_empty() {
+                let refont = self.font_row(ui, w) && matches!(self.brush.decal, decal::Source::Text { .. });
+                if (place_text || restyled || refont) && !self.decal_text.trim().is_empty() {
                     let c = self.primary;
-                    self.choose_decal(decal::Source::Text { text: self.decal_text.trim().to_owned(), style: self.decal_text_style, colour: [c.r(), c.g(), c.b()] });
+                    self.choose_decal(decal::Source::Text { text: self.decal_text.trim().to_owned(), style: self.decal_text_style, colour: [c.r(), c.g(), c.b()], font: self.decal_font.clone() });
                 }
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(self.brush.decal.name()).color(pal().text_2));
