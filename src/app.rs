@@ -2160,6 +2160,7 @@ impl UmberApp {
     /// lies in it) is made again.
     fn layout_changed(&mut self) {
         self.uv_topology = None;
+        self.island_of = None;
         self.island_outline = None;
         self.uv_active = None;
         self.uv_weights = None;
@@ -7451,7 +7452,7 @@ impl UmberApp {
         {
             return Some(i.clone());
         }
-        let i = Rc::new(self.mesh.as_ref()?.uv_islands());
+        let i = Rc::new(self.mesh.as_ref()?.uv_islands_apart(&self.vertex_origins()));
         self.island_of = Some((self.mesh_generation, i.clone()));
         Some(i)
     }

@@ -529,3 +529,18 @@ fn the_uv_layout_of_joined_tiles_is_edited_together() {
     topo.write(&mut uvs, &moved.into_iter().collect::<Vec<_>>());
     assert!((uvs[6].x - 2.0).abs() < 1e-6 && (uvs[0].x + 1.0).abs() < 1e-6);
 }
+
+/// Two tiles' islands that touch at a corner with the same place and UV (the pole of a sphere) are
+/// still two islands in the side by side layout, so picking one doesn't pick the other.
+#[test]
+fn islands_in_different_tiles_stay_apart_at_a_shared_pole() {
+    use glam::Vec2;
+    let v = |pos: [f32; 3], uv: [f32; 2]| Vertex { pos, normal: [0.0, 0.0, 1.0], uv, tangent: [1.0, 0.0, 0.0, 1.0] };
+    let pole = v([0.0, 1.0, 0.0], [0.5, 0.0]);
+    let mesh = Mesh::test_mesh(vec![pole, v([1.0, 0.0, 0.0], [0.9, 0.5]), v([0.5, 0.0, 0.0], [0.6, 0.5]), pole, v([-1.0, 0.0, 0.0], [0.1, 0.5]), v([-0.5, 0.0, 0.0], [0.4, 0.5])], vec![0, 1, 2, 3, 4, 5]);
+    let one = mesh.uv_islands();
+    assert_eq!(one[0], one[1], "joined at the pole, as one tile's layout sees them");
+    let tiles: Vec<Vec2> = (0..6).map(|i| if i < 3 { Vec2::ZERO } else { Vec2::X }).collect();
+    let apart = mesh.uv_islands_apart(&tiles);
+    assert_ne!(apart[0], apart[1], "side by side in two tiles they are two");
+}

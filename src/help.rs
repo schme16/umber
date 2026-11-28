@@ -476,7 +476,7 @@ pub fn topic_window(ctx: &egui::Context, title: &str, blocks: &[Block], open: &m
                 });
             });
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().min_scrolled_height((ctx.content_rect().height() - 170.0).clamp(200.0, 560.0)).max_height((ctx.content_rect().height() - 170.0).clamp(200.0, 620.0)).auto_shrink([false, true]).show(ui, |ui| {
                 for block in blocks {
                     let text = match block {
                         Block::Para(t) => (*t).to_owned(),

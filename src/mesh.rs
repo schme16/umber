@@ -232,13 +232,22 @@ impl Mesh {
     /// An island number for every triangle: triangles joined by corners with the same position
     /// and UV belong to one UV island.
     pub fn uv_islands(&self) -> Vec<u32> {
+        self.uv_islands_apart(&[])
+    }
+
+    /// [`Self::uv_islands`] for a layout whose UDIM tiles lie side by side: `tiles` gives where each
+    /// vertex's tile starts (empty for none), and corners in different tiles are never one corner,
+    /// however alike (the pole of a sphere has the same place and UV in two tiles' squares).
+    pub fn uv_islands_apart(&self, tiles: &[glam::Vec2]) -> Vec<u32> {
         use std::collections::HashMap;
-        let mut welded: HashMap<[u32; 5], u32> = HashMap::new();
+        let mut welded: HashMap<[u32; 7], u32> = HashMap::new();
         let corner: Vec<u32> = self
             .vertices
             .iter()
-            .map(|v| {
-                let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.uv[0].to_bits(), v.uv[1].to_bits()];
+            .enumerate()
+            .map(|(i, v)| {
+                let o = tiles.get(i).copied().unwrap_or(glam::Vec2::ZERO);
+                let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.uv[0].to_bits(), v.uv[1].to_bits(), o.x.to_bits(), o.y.to_bits()];
                 let next = welded.len() as u32;
                 *welded.entry(key).or_insert(next)
             })
