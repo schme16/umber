@@ -165,6 +165,10 @@ struct LayerInfo {
     /// [`crate::live::LayerIds`]): live.png says which shows at each texel, 1 the first here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     live: Vec<StrokedInfo>,
+    /// A fill nothing has painted on, kept as `placed` alone: it has no pixels in the file, and
+    /// opens as a fill laid from its settings again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    lazy: bool,
 }
 
 /// A material a stroke laid (see [`crate::live::Stroked`]), without its texture (drawn again
@@ -423,19 +427,27 @@ fn band_sizes(size: u32, bpp: u32) -> impl Iterator<Item = u64> {
 }
 
 /// Every texture a save reads, in order, with its bytes a texel, file and encoding.
+/// Whether a layer is saved as its settings alone: a fill nothing has needed the pixels of,
+/// whose texture can be drawn again from what it was filled with (not a file, which may be gone).
+fn saves_lazily(layer: &Layer) -> bool {
+    layer.lazy_placement().is_some_and(|p| !matches!(p.source, crate::brush_texture::Source::File(_)) && PlacedInfo::of(p).is_some())
+}
+
 fn saved_textures(sets: &[TextureSet]) -> Vec<(wgpu::Texture, u32, String, Encoding)> {
     let mut out = Vec::new();
     for (s, set) in sets.iter().enumerate() {
         for (l, layer) in set.layers.iter().enumerate() {
             let dir = format!("sets/{s}/{l}");
-            if let Some(px) = &layer.pixels {
+            if !saves_lazily(layer)
+                && let Some(px) = layer.pixels()
+            {
                 let names = ["colour.png", "material.rgba16f", "coverage.png", "alpha.png", "effects.png", "anisotropy.png", "transmission.png"];
                 for ((tex, bpp), name) in px.textures().into_iter().zip(names) {
                     let encoding = if bpp == 8 { Encoding::Raw } else { Encoding::Rgba8Png };
                     out.push((tex.clone(), bpp, format!("{dir}/{name}"), encoding));
                 }
             }
-            if let Some(live) = layer.pixels.as_ref().and_then(|p| p.live()) {
+            if let Some(live) = layer.raster().and_then(|p| p.live()) {
                 out.push((live.texture.clone(), 1, format!("{dir}/live.png"), Encoding::RedPng));
             }
             if let Some(mask) = &layer.mask {
@@ -837,7 +849,8 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         alpha_lock: layer.alpha_lock,
         decal: layer.decal.clone().filter(|d| d.keeps()),
         filter: layer.filter_settings().copied(),
-        live: layer.pixels.as_ref().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
+        live: layer.raster().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
+        lazy: saves_lazily(layer),
     }
 }
 
@@ -1006,7 +1019,7 @@ fn read_layer<R: Read + std::io::Seek>(
 ) -> Result<(Option<[Vec<u8>; 7]>, Option<Vec<u8>>, Option<Vec<u8>>)> {
     let dir = format!("sets/{s}/{l}");
     let texels = (size * size) as usize;
-    let pixels = if info.fill.is_none() && !info.folder && info.filter.is_none() {
+    let pixels = if info.fill.is_none() && !info.folder && info.filter.is_none() && !info.lazy {
         let colour = png_entry(zip, &format!("{dir}/colour.png"), false, size)?;
         let material = entry_bytes(zip, &format!("{dir}/material.rgba16f"))?;
         let coverage = png_entry(zip, &format!("{dir}/coverage.png"), false, size)?;
@@ -1197,7 +1210,7 @@ impl Loaded {
                         placed.push((si, li, p.clone()));
                     }
                 }
-                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
+                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
                 made.glass = set.glass;
                 if set.imported.0.is_some() || set.imported.1.is_some() {
@@ -1210,7 +1223,7 @@ impl Loaded {
     }
 }
 
-fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32) -> Layer {
+fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32) -> Layer {
     let info = l.info;
     let mut layer = match (info.fill, made) {
         _ if info.folder => Layer::folder(info.name),
@@ -1226,6 +1239,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
             },
         ),
         (None, Some(pixels)) => Layer::paint_from(info.name, pixels),
+        // Laid from its settings again once the app has drawn its texture (it sets `placed`).
+        (None, None) if info.lazy => Layer::paint_lazy(info.name, compositor.lazy_fill(size)),
         (None, None) => Layer::paint(device, info.name, size),
     };
     layer.blend = BlendMode::ALL.into_iter().find(|b| format!("{b:?}") == info.blend).unwrap_or(BlendMode::Normal);
@@ -1245,7 +1260,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.decal = info.decal.clone();
     // The live materials' textures are drawn again by the app (see crate::live::LayerIds::
     // redraw); a plain one stands in until then, which adds no detail.
-    if let (Some(ids), Some(px)) = (l.live, &layer.pixels) {
+    if let (Some(ids), Some(px)) = (l.live, layer.raster()) {
         let plain = crate::brush_texture::GpuTexture::upload(device, queue, &crate::brush_texture::Pixels::from_image(crate::mesh::Image { width: 1, height: 1, rgba: vec![255; 4] }));
         let live = px.ensure_live(device);
         live.upload(queue, &ids);
@@ -1406,7 +1421,7 @@ mod tests {
         let alpha: Vec<u8> = (0..texels * 4).map(|i| (i * 11 % 253) as u8).collect();
         let mask: Vec<u8> = (0..texels).flat_map(|i| [(i % 256) as u8, 255, 255, 255]).collect();
         let mut paint = Layer::paint(&device, "Rust", n);
-        paint.pixels = Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &alpha, &alpha, &alpha, &alpha])));
+        paint.set_pixels(Some(std::rc::Rc::new(PaintPixels::upload(&device, &queue, n, [&colour, &material, &coverage, &alpha, &alpha, &alpha, &alpha]))));
         paint.mask = Some(std::rc::Rc::new(Mask::upload(&device, &queue, n, &mask)));
         paint.mask_invert = true;
         paint.blend = BlendMode::Overlay;
@@ -1433,7 +1448,7 @@ mod tests {
         // Strokes of two materials, live in the view.
         let ids: Vec<u8> = (0..texels).map(|i| (i % 3) as u8).collect();
         {
-            let live = paint.pixels.as_ref().unwrap().ensure_live(&device);
+            let live = paint.pixels().unwrap().ensure_live(&device);
             let plain = crate::brush_texture::GpuTexture::upload(&device, &queue, &crate::brush_texture::Pixels::from_image(crate::mesh::Image { width: 1, height: 1, rgba: vec![9; 4] }));
             for (k, source) in [crate::brush_texture::Source::Model(0), crate::brush_texture::Source::Model(1)].into_iter().enumerate() {
                 let paint = crate::brush::TexturePaint { projection: crate::brush_texture::Projection::Surface, tile: 0.5 + k as f32, rotation: 0.3, offset: [0.1, 0.2], break_up: true };
@@ -1490,9 +1505,9 @@ mod tests {
         assert_eq!(set2.layers.len(), 4);
         let w = &set2.layers[3];
         assert_eq!((w.name.as_str(), w.opacity, w.filter_settings()), ("Wobble", 0.75, Some(&warp)), "the filter and its settings came back");
-        assert!(w.pixels.is_none());
+        assert!(!w.is_paint());
         let f = &set2.layers[2];
-        assert!(f.is_folder() && f.collapsed && f.opacity == 0.5 && f.pixels.is_none(), "folder came back");
+        assert!(f.is_folder() && f.collapsed && f.opacity == 0.5 && !f.is_paint(), "folder came back");
         assert!(f.blends_alone && f.blend == BlendMode::Multiply, "the folder's own blend came back");
         assert!(set2.layers[1].in_folder && !set2.layers[0].in_folder);
         assert!(!set2.layers[0].visible);
@@ -1501,7 +1516,7 @@ mod tests {
         assert_eq!((l.name.as_str(), l.blend, l.opacity, l.mask_invert, l.swatch), ("Rust", BlendMode::Overlay, 0.4, true, Some(Color32::from_rgb(1, 2, 3))));
         assert_eq!(l.decal.as_ref(), Some(&object), "the decal kept on the layer came back");
         assert!(l.alpha_lock, "and its alpha lock");
-        let px = l.pixels.as_ref().unwrap();
+        let px = l.pixels().unwrap();
         assert!(read_level(&device, &queue, &px.color, 0, 4).1 == colour, "colour changed");
         let mat_back = read_level(&device, &queue, &px.mat, 0, 8).1;
         assert!(mat_back == material, "material changed");

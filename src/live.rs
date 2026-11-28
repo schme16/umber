@@ -91,13 +91,14 @@ pub struct LiveUniform {
 
 /// A material laid this way, as the view looks it up: `None` when it can't be live (fixed to
 /// the view, which moves).
-pub fn gpu_of(t: &crate::brush::TexturePaint, maps: [bool; 2], height: f32) -> Option<SourceGpu> {
+pub fn gpu_of(t: &crate::brush::TexturePaint, maps: [bool; 2], grain: crate::brush_texture::Grain, height: f32) -> Option<SourceGpu> {
     let mode = match t.projection {
         crate::brush_texture::Projection::Surface => 1.0,
         crate::brush_texture::Projection::Uv => 2.0,
         crate::brush_texture::Projection::View => return None,
     };
-    let maps = maps[0] as u32 as f32 + 2.0 * maps[1] as u32 as f32;
+    // Which maps it brings (1 roughness, 2 metalness), then its grain (4 along U, 8 along V).
+    let maps = maps[0] as u32 as f32 + 2.0 * maps[1] as u32 as f32 + 4.0 * grain.code() as f32;
     Some(SourceGpu {
         tex: [mode, 1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin()],
         shift: [t.offset[0], t.offset[1], t.break_up as u32 as f32, maps],
@@ -112,7 +113,7 @@ pub fn source_of(layer: &Layer) -> Option<(SourceGpu, crate::brush_texture::GpuT
     if p.paint.decal || !layer.visible {
         return None;
     }
-    Some((gpu_of(t, p.texture.maps, p.paint.material[2])?, p.texture.clone()))
+    Some((gpu_of(t, p.texture.maps, p.texture.grain, p.paint.material[2])?, p.texture.clone()))
 }
 
 /// A layer's placed material as one its strokes could have laid, for a fill painted on: it
@@ -123,7 +124,7 @@ pub fn stroked_of(layer: &Layer) -> Option<Stroked> {
     if p.paint.decal || !p.paint.channels[0] {
         return None;
     }
-    gpu_of(&paint, p.texture.maps, p.paint.material[2])?;
+    gpu_of(&paint, p.texture.maps, p.texture.grain, p.paint.material[2])?;
     Some(Stroked { source: p.source.clone(), texture: p.texture.clone(), paint, height: p.paint.material[2] })
 }
 
@@ -141,7 +142,7 @@ pub struct Stroked {
 
 impl Stroked {
     pub fn gpu(&self) -> Option<SourceGpu> {
-        gpu_of(&self.paint, self.texture.maps, self.height)
+        gpu_of(&self.paint, self.texture.maps, self.texture.grain, self.height)
     }
 
     /// The same material, laid the same way.

@@ -717,12 +717,12 @@ struct Baking {
 
 impl Painted {
     fn of(layer: &Layer, mask: bool) -> Option<Self> {
-        if mask { layer.mask.clone().map(Painted::Mask) } else { layer.pixels.clone().map(Painted::Layer) }
+        if mask { layer.mask.clone().map(Painted::Mask) } else { layer.pixels().cloned().map(Painted::Layer) }
     }
 
     fn is(&self, layer: &Layer, mask: bool) -> bool {
         match (self, mask) {
-            (Painted::Layer(p), false) => layer.pixels.as_ref().is_some_and(|l| Rc::ptr_eq(l, p)),
+            (Painted::Layer(p), false) => layer.raster().is_some_and(|l| Rc::ptr_eq(l, p)),
             (Painted::Mask(m), true) => layer.mask.as_ref().is_some_and(|l| Rc::ptr_eq(l, m)),
             _ => false,
         }
@@ -2018,7 +2018,7 @@ impl UmberApp {
             .iter()
             .map(|l| {
                 let mut nl = l.clone();
-                if let Some(px) = &l.pixels {
+                if let Some(px) = l.raster() {
                     // Made on a worker ahead of time if there are some, else now.
                     let fresh = match made.borrow_mut().pop() {
                         Some(textures) => texset::PaintPixels::from_textures(textures),
@@ -2030,7 +2030,10 @@ impl UmberApp {
                     for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
                         texset::resample(device, queue, from, to);
                     }
-                    nl.pixels = Some(Rc::new(fresh));
+                    nl.set_pixels(Some(Rc::new(fresh)));
+                } else if let Some(lazy) = l.lazy_resized(n) {
+                    // A fill laid from its settings has nothing to resample: it is laid again at the new size.
+                    nl.px = lazy;
                 }
                 if let Some(m) = &l.mask {
                     let fresh = Mask::blank(device, n);
@@ -2062,7 +2065,7 @@ impl UmberApp {
     /// Make the new layers' textures on a worker (about 3 ms a layer at 4K, which would hold
     /// the screen up), then resize `which` sets to `n` once they're in and say `done`.
     fn start_resize(&mut self, which: Vec<usize>, n: u32, done: String) {
-        let layers = which.iter().filter_map(|&i| self.sets.get(i)).flat_map(|s| &s.layers).filter(|l| l.pixels.is_some()).count();
+        let layers = which.iter().filter_map(|&i| self.sets.get(i)).flat_map(|s| &s.layers).filter(|l| l.raster().is_some()).count();
         let (tx, rx) = mpsc::channel();
         let device = self.rs.device.clone();
         std::thread::spawn(move || {
@@ -3763,10 +3766,14 @@ impl UmberApp {
             let Some(gpu) = draw(self, &info.source) else { continue };
             if let Some(layer) = self.sets.get_mut(si).and_then(|s| s.layers.get_mut(li)) {
                 layer.placed = Some(info.placement(gpu));
+                // A fill laid from its settings shows once it has them.
+                if let Some(s) = self.sets.get_mut(si) {
+                    s.touch();
+                }
             }
         }
         for si in 0..self.sets.len() {
-            let tables: Vec<_> = self.sets[si].layers.iter().filter_map(|l| l.pixels.clone()).filter(|p| p.live().is_some()).collect();
+            let tables: Vec<_> = self.sets[si].layers.iter().filter_map(|l| l.raster().cloned()).filter(|p| p.live().is_some()).collect();
             for px in &tables {
                 px.live().unwrap_or_else(|| unreachable!()).redraw(|source| draw(self, source));
             }
@@ -3947,7 +3954,7 @@ impl UmberApp {
         let mut seen = std::collections::HashSet::new();
         let mut layers = 0;
         for layer in self.sets.iter().flat_map(|s| &s.layers) {
-            if let Some(p) = &layer.pixels {
+            if let Some(p) = layer.raster() {
                 if seen.insert(Rc::as_ptr(p) as usize) {
                     layers += p.bytes();
                 }
@@ -4499,7 +4506,7 @@ impl UmberApp {
             Cmd::FlatView | Cmd::SideBySide if model.is_none() => no_model(),
             Cmd::TextureSize(_) | Cmd::MaterialSize(_) if model.is_none() => no_model(),
             Cmd::FlatView | Cmd::SideBySide if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs to lay the texture out. Unwrap makes them".into()),
-            Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.pixels.is_some()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
+            Cmd::Copy | Cmd::Cut if !layer.is_some_and(|l| l.is_paint()) => Some("Copy takes paint from a paint layer; pick one in the layer list".into()),
             Cmd::Paste if self.clipboard.is_none() => Some("Nothing copied yet. Select part of a layer and press Ctrl+C".into()),
             Cmd::NewFolder if set.is_none() => no_model(),
             Cmd::Practice(i) if practice::path(i as usize).is_none() => Some("Its file isn't beside Umber".into()),
@@ -9134,7 +9141,7 @@ impl UmberApp {
         let now = self.now;
         let base = self.paint_values();
         let set = self.sets.get_mut(self.active_set)?;
-        let is_paint = set.selected_layer().is_some_and(|l| l.pixels.is_some());
+        let is_paint = set.selected_layer().is_some_and(|l| l.is_paint());
         let was_folder = set.selected_layer().is_some_and(Layer::is_folder);
         let folder_name = set.selected_layer().map(|l| l.name.clone()).unwrap_or_default();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -9227,9 +9234,9 @@ impl UmberApp {
 
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return false };
-        let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
         let locked = layer.alpha_lock && !mask;
-        let target = match (mask, &layer.mask, &layer.pixels) {
+        let target = match (mask, &layer.mask, layer.pixels()) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
             _ => return false,
@@ -9685,9 +9692,9 @@ impl UmberApp {
             draw
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
-        let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
         let locked = layer.alpha_lock && !mask;
-        let target = match (mask, &layer.mask, &layer.pixels) {
+        let target = match (mask, &layer.mask, layer.pixels()) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
             _ => return,
@@ -11039,7 +11046,7 @@ impl UmberApp {
         let set = self.active_set;
         let light = self.lighting();
         let Some(s) = self.sets.get(set) else { return };
-        let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
+        let Some(pixels) = s.selected_layer().and_then(|l| l.pixels().cloned()) else { return };
         let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
         let aspect = rect.width() / rect.height().max(1.0);
         let params = FrameParams {
@@ -11146,7 +11153,7 @@ impl UmberApp {
         let boxes = self.tile_boxes(set);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(s) = self.sets.get(set) else { return };
-        let Some(pixels) = s.selected_layer().and_then(|l| l.pixels.clone()) else { return };
+        let Some(pixels) = s.selected_layer().and_then(|l| l.pixels().cloned()) else { return };
         let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
         draw.reach = boxes.as_deref();
         let sel = self.sets[set].selected;
@@ -13138,18 +13145,43 @@ impl UmberApp {
         self.brush.use_texture = true;
         self.sync_brush_tip();
         self.history.record_stack_changes(&mut self.sets);
-        self.add_layer(false);
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
         let set = self.active_set;
-        let Some(s) = self.sets.get_mut(set) else { return };
-        let Some(layer) = s.layers.get_mut(s.selected) else { return };
-        layer.name = source.name(&names);
-        let Some(pixels) = layer.pixels.clone() else { return };
-        self.history.record_stack_changes(&mut self.sets);
         let (rect, ppp) = self.view;
         let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
         let cam = self.brush_view(rect, size);
         let paint = brush::Paint { mode: brush::Mode::Fill, ..self.paint_values() };
+        // Laid over everything (not inside a selection), it can be moved, sized and turned again.
+        let placement = self.sets.get(set).filter(|s| s.selection.is_none()).and_then(|_| paint.texture).map(|t| texset::Placement {
+            source: source.clone(),
+            texture: self.brush_engine.texture(),
+            paint,
+            view: cam,
+            base_tile: t.tile / self.brush.texture_scale.max(1e-6),
+            scale: self.brush.texture_scale,
+            turn: self.brush.texture_turn,
+            offset: [0.0; 2],
+        });
+        // A texture tiled across the UVs, with nothing but colour, roughness, metalness and
+        // height, is kept as its settings and laid by the compositor: it takes no video memory
+        // until something needs its pixels.
+        // UMBER_LAZY_OFF makes every fill pixels, to compare.
+        if let Some(placed) = placement.clone().filter(|p| p.lays_from_settings() && std::env::var_os("UMBER_LAZY_OFF").is_none())
+            && self.renderer.mesh_draw(set).is_some()
+            && let Some(s) = self.sets.get(set)
+        {
+            let lazy = self.compositor.lazy_fill(s.size);
+            self.insert_layer(Layer::fill_lazy(source.name(&names), lazy, placed));
+            self.history.record_stack_changes(&mut self.sets);
+            self.sets[set].touch();
+            return;
+        }
+        self.add_layer(false);
+        let Some(s) = self.sets.get_mut(set) else { return };
+        let Some(layer) = s.layers.get_mut(s.selected) else { return };
+        layer.name = source.name(&names);
+        let Some(pixels) = layer.pixels().cloned() else { return };
+        self.history.record_stack_changes(&mut self.sets);
         let boxes = self.tile_boxes(set);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
@@ -13162,21 +13194,7 @@ impl UmberApp {
             self.history.push_as(label, Change::Pixels { set, tiles });
         }
         self.sets[set].touch();
-        // Laid over everything (not inside a selection), it can be moved, sized and turned again.
-        if self.sets[set].selection.is_none()
-            && let Some(t) = paint.texture
-        {
-            let base_tile = t.tile / self.brush.texture_scale.max(1e-6);
-            let placed = texset::Placement {
-                source: source.clone(),
-                texture: self.brush_engine.texture(),
-                paint,
-                view: cam,
-                base_tile,
-                scale: self.brush.texture_scale,
-                turn: self.brush.texture_turn,
-                offset: [0.0; 2],
-            };
+        if let Some(placed) = placement {
             let s = &mut self.sets[set];
             if let Some(layer) = s.layers.get_mut(s.selected) {
                 layer.placed = Some(placed);
@@ -13269,9 +13287,23 @@ impl UmberApp {
     /// the first is given the placement from before, so undo puts that back with the pixels.
     fn relay_placed(&mut self, first: Option<texset::Placement>) {
         let set = self.active_set;
+        // A fill laid from its settings has nothing to lay again: it is a different fill now, which
+        // the undo history finds as a change to the stack, and the compositor lays as it is.
+        if let Some(s) = self.sets.get_mut(set)
+            && let Some(layer) = s.layers.get_mut(s.selected)
+            && layer.awaits_pixels()
+        {
+            if layer.placed.as_ref().is_some_and(|p| p.lays_from_settings()) {
+                layer.laid_again();
+                s.touch();
+                return;
+            }
+            // What it is filled with now can't be laid from settings: it gets pixels of its own to lay it into.
+            layer.set_pixels(Some(Rc::new(texset::PaintPixels::new(&self.rs.device, s.size))));
+        }
         let Some(s) = self.sets.get(set) else { return };
         let Some(layer) = s.selected_layer() else { return };
-        let (Some(placed), Some(pixels)) = (layer.placed.clone(), layer.pixels.clone()) else { return };
+        let (Some(placed), Some(pixels)) = (layer.placed.clone(), layer.pixels().cloned()) else { return };
         let boxes = self.tile_boxes(set);
         let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
         draw.reach = boxes.as_deref();
@@ -16805,7 +16837,7 @@ impl UmberApp {
         if self.unwrap_job.is_some() || ((!mesh.has_uvs || self.uv_trouble.is_some()) && !self.no_uv_offer_dismissed) || self.palette.open || self.shortcuts_open || self.pending.is_some() {
             return;
         }
-        let on_fill = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).is_some_and(|l| l.pixels.is_none());
+        let on_fill = self.sets.get(self.active_set).and_then(|s| s.selected_layer()).is_some_and(|l| !l.is_paint());
         let tip = match self.workspace {
             Workspace::Paint if self.tips.wants(Tip::Start) => Tip::Start,
             Workspace::Paint if self.tool == Tool::Eraser && on_fill => Tip::EraseFill,

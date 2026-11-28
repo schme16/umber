@@ -38,7 +38,7 @@ impl UmberApp {
         if !object.keeps() {
             return;
         }
-        let Some(layer) = self.sets.get_mut(st.set).and_then(|s| s.layers.iter_mut().find(|l| l.pixels.as_ref().is_some_and(|p| Rc::ptr_eq(p, pixels)))) else { return };
+        let Some(layer) = self.sets.get_mut(st.set).and_then(|s| s.layers.iter_mut().find(|l| l.raster().is_some_and(|p| Rc::ptr_eq(p, pixels)))) else { return };
         // Named after what it holds, unless it was named by hand.
         let auto = match &layer.decal {
             Some(old) => old.layer_name() == layer.name,
@@ -58,10 +58,10 @@ impl UmberApp {
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let sel = set.selected;
         let Some(layer) = set.layers.get_mut(sel) else { return };
-        let (Some(object), Some(old)) = (layer.decal.clone(), layer.pixels.clone()) else { return };
+        let (Some(object), Some(old)) = (layer.decal.clone(), layer.pixels().cloned()) else { return };
         // The old picture stays aside, for Remove; the layer is clear for the new one to land on.
         let fresh = Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()));
-        layer.pixels = Some(fresh.clone());
+        layer.set_pixels(Some(fresh.clone()));
         layer.alpha_lock = false;
         layer.placed = None;
         let (set_index, document, generation) = (self.active_set, self.document, self.mesh_generation);
@@ -130,10 +130,10 @@ impl UmberApp {
     pub(super) fn drop_decal_layer(&mut self, st: DecalState) {
         let Some(set) = self.sets.get_mut(st.set) else { return };
         let Painted::Layer(pixels) = &st.target else { return };
-        let Some(at) = set.layers.iter().position(|l| l.pixels.as_ref().is_some_and(|p| Rc::ptr_eq(p, pixels))) else { return };
+        let Some(at) = set.layers.iter().position(|l| l.raster().is_some_and(|p| Rc::ptr_eq(p, pixels))) else { return };
         match st.edit {
             Some((object, old)) => {
-                set.layers[at].pixels = Some(old);
+                set.layers[at].set_pixels(Some(old));
                 set.layers[at].decal = Some(object);
             }
             None if st.smart => {
