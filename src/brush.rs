@@ -842,6 +842,8 @@ struct Uniforms {
     gradient_to: [f32; 4],
     /// The live material the stroke lays (see [`BrushEngine::set_live`]).
     live: [u32; 4],
+    /// The brush texture's grain: 0 none, 1 along U, 2 along V.
+    grain: [f32; 4],
 }
 
 struct Active {
@@ -1029,6 +1031,7 @@ pub struct BrushEngine {
     /// Whether the brush texture's and the decal's surface alpha is their transmission.
     texture_trans: bool,
     texture_opaque: bool,
+    texture_grain: crate::brush_texture::Grain,
     decal_trans: bool,
     /// The brush texture's and the decal's glow, sheen and subsurface, and which of them they
     /// have (see [`crate::brush_texture::Pixels::maps_of_effects`]).
@@ -1306,6 +1309,7 @@ impl BrushEngine {
             texture_maps: [false; 2],
             texture_trans: false,
             texture_opaque: true,
+            texture_grain: Default::default(),
             decal_trans: false,
             stamp: white_view.clone(),
             grain: white_view.clone(),
@@ -1346,6 +1350,7 @@ impl BrushEngine {
             effects: self.texture_fx.0.clone(),
             fx: self.texture_fx.1,
             opaque: self.texture_opaque,
+            grain: self.texture_grain,
         }
     }
 
@@ -1354,6 +1359,7 @@ impl BrushEngine {
         self.texture_maps = texture.maps;
         self.texture_trans = texture.trans;
         self.texture_opaque = texture.opaque;
+        self.texture_grain = texture.grain;
         self.texture_fx = (texture.effects.clone(), texture.fx);
     }
 
@@ -1620,6 +1626,7 @@ impl BrushEngine {
             gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
             gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
             live: [self.live_id, 0, 0, 0],
+            grain: [if paint.texture.is_some() && !paint.decal { self.texture_grain.code() as f32 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         if !whole && !view.flat {

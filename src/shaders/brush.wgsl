@@ -59,6 +59,9 @@ struct Stroke {
     gradient_to: vec4<f32>,
     // The live material the stroke lays: its id in the layer, 0 for plain colour.
     live: vec4<u32>,
+    // Which way the brush texture's grain runs: 0 none, 1 along U, 2 along V (see Grain in
+    // brush_texture.rs).
+    grain: vec4<f32>,
 };
 
 struct Dab {
@@ -302,16 +305,41 @@ fn ink(i: UvOut) -> Ink {
         // Three projections blended by which way the surface faces. Up stays up on walls.
         var w = pow(abs(normalize(i.normal)), vec3<f32>(4.0));
         w = w / max(w.x + w.y + w.z, 1e-5);
-        let a = ink_at(vec2<f32>(p.z, -p.y), vec2<f32>(dpx.z, -dpx.y), vec2<f32>(dpy.z, -dpy.y));
-        // The top's rows run along the model's longer side, so they carry on over the edge from
-        // the long sides rather than turning across them.
+        var a: Ink;
         var b: Ink;
-        if (s.stand_in.z > 0.5) {
-            b = ink_at(vec2<f32>(p.z, -p.x), vec2<f32>(dpx.z, -dpx.x), vec2<f32>(dpy.z, -dpy.x));
+        var c: Ink;
+        if (s.grain.x > 0.5) {
+            // A grained texture keeps its direction across the model's edges. The top and the
+            // faces along the model's long way (front to back when `long_z`, else across) are
+            // laid as ever; the faces at its ends carry the top's coordinates on down over the
+            // edge, so the lines go on round it, as wide as they were.
+            let n = normalize(i.normal);
+            let sx = select(-1.0, 1.0, n.x >= 0.0);
+            let sz = select(-1.0, 1.0, n.z >= 0.0);
+            let long = s.stand_in.z > 0.5;
+            let ax = select(vec2<f32>(p.x - sx * p.y, p.z), vec2<f32>(p.z, -p.y), long);
+            let adx = select(vec2<f32>(dpx.x - sx * dpx.y, dpx.z), vec2<f32>(dpx.z, -dpx.y), long);
+            let ady = select(vec2<f32>(dpy.x - sx * dpy.y, dpy.z), vec2<f32>(dpy.z, -dpy.y), long);
+            let bx = select(vec2<f32>(p.x, p.z), vec2<f32>(p.z, -p.x), long);
+            let bdx = select(vec2<f32>(dpx.x, dpx.z), vec2<f32>(dpx.z, -dpx.x), long);
+            let bdy = select(vec2<f32>(dpy.x, dpy.z), vec2<f32>(dpy.z, -dpy.x), long);
+            let cx = select(vec2<f32>(p.x, -p.y), vec2<f32>(p.z - sz * p.y, -p.x), long);
+            let cdx = select(vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpx.z - sz * dpx.y, -dpx.x), long);
+            let cdy = select(vec2<f32>(dpy.x, -dpy.y), vec2<f32>(dpy.z - sz * dpy.y, -dpy.x), long);
+            a = ink_at(ax, adx, ady);
+            b = ink_at(bx, bdx, bdy);
+            c = ink_at(cx, cdx, cdy);
         } else {
-            b = ink_at(p.xz, dpx.xz, dpy.xz);
+            a = ink_at(vec2<f32>(p.z, -p.y), vec2<f32>(dpx.z, -dpx.y), vec2<f32>(dpy.z, -dpy.y));
+            // The top's rows run along the model's longer side, so they carry on over the edge from
+            // the long sides rather than turning across them.
+            if (s.stand_in.z > 0.5) {
+                b = ink_at(vec2<f32>(p.z, -p.x), vec2<f32>(dpx.z, -dpx.x), vec2<f32>(dpy.z, -dpy.x));
+            } else {
+                b = ink_at(p.xz, dpx.xz, dpy.xz);
+            }
+            c = ink_at(vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
         }
-        let c = ink_at(vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
         k.colour = a.colour * w.x + b.colour * w.y + c.colour * w.z;
         k.height = a.height * w.x + b.height * w.y + c.height * w.z;
         k.rough = a.rough * w.x + b.rough * w.y + c.rough * w.z;

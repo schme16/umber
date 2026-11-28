@@ -930,6 +930,12 @@ impl GraphGpu {
             fx: [has("glow"), has("sheen"), has("subsurface"), found.contains(&"cut-out")],
             // A graph's colour is solid unless it says it cuts holes.
             opaque: !found.contains(&"cut-out"),
+            // Read from a small level of the colour: 128 across is plenty to see which way it streaks.
+            grain: {
+                let level = (size / 128).max(1).trailing_zeros();
+                let (small, rgba) = crate::texset::read_level(device, queue, &colour, level, 4);
+                crate::brush_texture::Grain::of_rgba(&rgba, small, small)
+            },
         };
         Some((gpu, colour))
     }

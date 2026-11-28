@@ -118,23 +118,50 @@ fn live_sample(id: u32, world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dx: 
     var k: LiveInk;
     k.colour = vec4<f32>(0.0);
     k.surface = vec4<f32>(0.0);
+    // Whether the texture has a grain (see brush.wgsl's ink): 1 along U, 2 along V.
+    let grain = (u32(src.shift.w + 0.5) >> 2u) & 3u;
+    let n = normalize(normal);
+    let sx = select(-1.0, 1.0, n.x >= 0.0);
+    let sz = select(-1.0, 1.0, n.z >= 0.0);
+    var ax = vec2<f32>(p.z, -p.y);
+    var adx = vec2<f32>(px.z, -px.y);
+    var ady = vec2<f32>(py.z, -py.y);
+    var bx = p.xz;
+    var bdx = px.xz;
+    var bdy = py.xz;
+    if (long_z) {
+        bx = vec2<f32>(p.z, -p.x);
+        bdx = vec2<f32>(px.z, -px.x);
+        bdy = vec2<f32>(py.z, -py.x);
+    }
+    var cx = vec2<f32>(p.x, -p.y);
+    var cdx = vec2<f32>(px.x, -px.y);
+    var cdy = vec2<f32>(py.x, -py.y);
+    if (grain != 0u) {
+        // The faces at the model's ends take the grain down from the top, so the lines carry
+        // over the edge (as brush.wgsl's ink does).
+        if (long_z) {
+            cx = vec2<f32>(p.z - sz * p.y, -p.x);
+            cdx = vec2<f32>(px.z - sz * px.y, -px.x);
+            cdy = vec2<f32>(py.z - sz * py.y, -py.x);
+        } else {
+            ax = vec2<f32>(p.x - sx * p.y, p.z);
+            adx = vec2<f32>(px.x - sx * px.y, px.z);
+            ady = vec2<f32>(py.x - sx * py.y, py.z);
+        }
+    }
     if (w.x > 0.001) {
-        let a = live_at_point(id, vec2<f32>(p.z, -p.y), vec2<f32>(px.z, -px.y), vec2<f32>(py.z, -py.y));
+        let a = live_at_point(id, ax, adx, ady);
         k.colour += a.colour * w.x;
         k.surface += a.surface * w.x;
     }
     if (w.y > 0.001) {
-        var b: LiveInk;
-        if (long_z) {
-            b = live_at_point(id, vec2<f32>(p.z, -p.x), vec2<f32>(px.z, -px.x), vec2<f32>(py.z, -py.x));
-        } else {
-            b = live_at_point(id, p.xz, px.xz, py.xz);
-        }
+        let b = live_at_point(id, bx, bdx, bdy);
         k.colour += b.colour * w.y;
         k.surface += b.surface * w.y;
     }
     if (w.z > 0.001) {
-        let c = live_at_point(id, vec2<f32>(p.x, -p.y), vec2<f32>(px.x, -px.y), vec2<f32>(py.x, -py.y));
+        let c = live_at_point(id, cx, cdx, cdy);
         k.colour += c.colour * w.z;
         k.surface += c.surface * w.z;
     }
