@@ -2,6 +2,7 @@
 //! space; submeshes remember which source material each index range came from.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use glam::{Mat3, Mat4, Vec2, Vec3};
@@ -30,15 +31,63 @@ pub struct Material {
     pub name: String,
     /// Linear RGBA factor.
     pub base_color: [f32; 4],
-    pub base_color_texture: Option<Image>,
+    pub base_color_texture: Option<Arc<Image>>,
     pub roughness: f32,
     pub metallic: f32,
+    /// Tangent space, +Y up (the OpenGL convention glTF and Godot read).
+    pub normal_texture: Option<Arc<Image>>,
+    /// Which channel of an image says how rough, how metal, how occluded, how high or how
+    /// opaque: a packed ORM or metallic-roughness texture is one image read at several channels.
+    pub roughness_texture: Option<ChannelMap>,
+    pub metallic_texture: Option<ChannelMap>,
+    pub occlusion_texture: Option<ChannelMap>,
+    /// 0.5 is flat.
+    pub height_texture: Option<ChannelMap>,
+    pub opacity_texture: Option<ChannelMap>,
+    /// A cut-out's threshold: opacity below it is see-through, at or above it solid.
+    pub alpha_cutoff: Option<f32>,
+    /// Where it glows, in sRGB.
+    pub emissive_texture: Option<Arc<Image>>,
+    /// Linear RGB, times its strength.
+    pub emissive: [f32; 3],
 }
 
 impl Material {
     pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into(), base_color: [1.0; 4], base_color_texture: None, roughness: 0.55, metallic: 0.0 }
+        Self {
+            name: name.into(),
+            base_color: [1.0; 4],
+            base_color_texture: None,
+            roughness: 0.55,
+            metallic: 0.0,
+            normal_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
+            occlusion_texture: None,
+            height_texture: None,
+            opacity_texture: None,
+            alpha_cutoff: None,
+            emissive_texture: None,
+            emissive: [1.0; 3],
+        }
     }
+
+    /// Whether the file brought any texture, so its texture set gets a layer of them.
+    pub fn has_textures(&self) -> bool {
+        self.base_color_texture.is_some()
+            || self.normal_texture.is_some()
+            || self.emissive_texture.is_some()
+            || [&self.roughness_texture, &self.metallic_texture, &self.occlusion_texture, &self.height_texture, &self.opacity_texture]
+                .into_iter()
+                .any(Option::is_some)
+    }
+}
+
+/// One channel (0 red to 3 alpha) of an image, read as a grey map.
+#[derive(Clone)]
+pub struct ChannelMap {
+    pub image: Arc<Image>,
+    pub channel: usize,
 }
 
 /// Straight RGBA8 pixels in sRGB.
@@ -409,6 +458,9 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         None => doc.nodes().collect(),
     };
     let mut stack: Vec<(gltf::Node, Mat4)> = roots.into_iter().map(|n| (n, Mat4::IDENTITY)).collect();
+    // Each image once, however many maps of however many materials read it.
+    let mut pictures: std::collections::HashMap<usize, Option<Arc<Image>>> = Default::default();
+    let mut picture = |i: usize| pictures.entry(i).or_insert_with(|| gltf_image_to_rgba(&images[i]).map(Arc::new)).clone();
 
     while let Some((node, parent)) = stack.pop() {
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
@@ -455,17 +507,8 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
             }
             let material = prim.material();
             let slot = *material_slots.entry(material.index()).or_insert_with(|| {
-                let pbr = material.pbr_metallic_roughness();
                 let n = out.materials.len();
-                out.materials.push(Material {
-                    name: material.name().map(str::to_owned).unwrap_or_else(|| format!("Material {}", n + 1)),
-                    base_color: pbr.base_color_factor(),
-                    base_color_texture: pbr
-                        .base_color_texture()
-                        .and_then(|info| gltf_image_to_rgba(&images[info.texture().source().index()])),
-                    roughness: pbr.roughness_factor(),
-                    metallic: pbr.metallic_factor(),
-                });
+                out.materials.push(gltf_material(&material, n, &mut picture));
                 n
             });
             out.submeshes.push(Submesh {
@@ -480,16 +523,65 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     Ok(out)
 }
 
+/// A material as the glTF said it: factors, and every texture it names (its packed
+/// metallic-roughness image read as two maps, its occlusion image as a third).
+fn gltf_material(material: &gltf::Material, n: usize, picture: &mut dyn FnMut(usize) -> Option<Arc<Image>>) -> Material {
+    use gltf::material::AlphaMode;
+    let pbr = material.pbr_metallic_roughness();
+    let mut out = Material::named(material.name().map(str::to_owned).unwrap_or_else(|| format!("Material {}", n + 1)));
+    out.base_color = pbr.base_color_factor();
+    out.base_color_texture = pbr.base_color_texture().and_then(|info| picture(info.texture().source().index()));
+    out.roughness = pbr.roughness_factor();
+    out.metallic = pbr.metallic_factor();
+    if let Some(info) = pbr.metallic_roughness_texture() {
+        if let Some(image) = picture(info.texture().source().index()) {
+            // Green is roughness and blue is metalness, whatever else shares the image.
+            out.roughness_texture = Some(ChannelMap { image: image.clone(), channel: 1 });
+            out.metallic_texture = Some(ChannelMap { image, channel: 2 });
+        }
+    }
+    if let Some(info) = material.occlusion_texture() {
+        out.occlusion_texture = picture(info.texture().source().index()).map(|image| ChannelMap { image, channel: 0 });
+    }
+    if let Some(info) = material.normal_texture() {
+        out.normal_texture = picture(info.texture().source().index());
+    }
+    let strength = material.emissive_strength().unwrap_or(1.0);
+    let factor = material.emissive_factor();
+    if factor.iter().any(|&f| f > 0.0) {
+        out.emissive = factor.map(|f| f * strength);
+        if let Some(info) = material.emissive_texture() {
+            out.emissive_texture = picture(info.texture().source().index());
+        }
+    }
+    // Only a material that says it blends or cuts out reads its colour's alpha as opacity.
+    if material.alpha_mode() != AlphaMode::Opaque {
+        if let Some(image) = &out.base_color_texture {
+            out.opacity_texture = Some(ChannelMap { image: image.clone(), channel: 3 });
+        }
+        if material.alpha_mode() == AlphaMode::Mask {
+            out.alpha_cutoff = Some(material.alpha_cutoff().unwrap_or(0.5));
+        }
+    }
+    out
+}
+
 fn gltf_image_to_rgba(data: &gltf::image::Data) -> Option<Image> {
     use gltf::image::Format;
     let px = &data.pixels;
+    // 16-bit images keep their high byte.
+    let high = |bytes: &[u8]| -> Vec<u8> { bytes.chunks_exact(2).map(|c| c[1]).collect() };
     let rgba: Vec<u8> = match data.format {
         Format::R8G8B8A8 => px.clone(),
         Format::R8G8B8 => px.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
         Format::R8G8 => px.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
         Format::R8 => px.iter().flat_map(|&c| [c, c, c, 255]).collect(),
+        Format::R16G16B16A16 => high(px).chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).collect(),
+        Format::R16G16B16 => high(px).chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        Format::R16G16 => high(px).chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        Format::R16 => high(px).iter().flat_map(|&c| [c, c, c, 255]).collect(),
         other => {
-            log::warn!("Base colour texture format {other:?} not supported yet; ignoring it");
+            log::warn!("Texture format {other:?} not supported yet; ignoring it");
             return None;
         }
     };
@@ -500,6 +592,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     let opts = tobj::LoadOptions { triangulate: true, single_index: true, ..Default::default() };
     let (models, materials) = tobj::load_obj(path, &opts)?;
     let materials = materials.unwrap_or_default();
+    let mut pictures = Pictures::new(path.parent().unwrap_or(Path::new(".")));
     let mut out = Mesh {
         name: String::new(),
         vertices: Vec::new(),
@@ -533,21 +626,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
             let mat = m.material_id.and_then(|id| materials.get(id));
             let mut out_mat = Material::named(mat.map(|m| m.name.clone()).unwrap_or_else(|| model.name.clone()));
             if let Some(mat) = mat {
-                if let Some(d) = mat.diffuse {
-                    out_mat.base_color = [d[0], d[1], d[2], 1.0];
-                }
-                if let Some(tex) = &mat.diffuse_texture {
-                    let tex_path = path.parent().unwrap_or(Path::new(".")).join(tex);
-                    match image::open(&tex_path) {
-                        Ok(img) => {
-                            let img = img.to_rgba8();
-                            out_mat.base_color = [1.0; 4];
-                            out_mat.base_color_texture =
-                                Some(Image { width: img.width(), height: img.height(), rgba: img.into_raw() });
-                        }
-                        Err(e) => log::warn!("Couldn't load texture {}: {e}", tex_path.display()),
-                    }
-                }
+                obj_material(&mut out_mat, mat, &mut pictures);
             }
             out.materials.push(out_mat);
             out.materials.len() - 1
@@ -560,6 +639,119 @@ fn load_obj(path: &Path) -> Result<Mesh> {
         out.indices.extend(m.indices.iter().map(|i| i + base));
     }
     Ok(out)
+}
+
+/// Texture files read once each, however many materials name them.
+struct Pictures<'a> {
+    dir: &'a Path,
+    read: std::collections::HashMap<std::path::PathBuf, Option<Arc<Image>>>,
+}
+
+impl<'a> Pictures<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self { dir, read: Default::default() }
+    }
+
+    /// The image a material file's texture line names, which may start with options ("-bm 1
+    /// file.png") and use either kind of slash.
+    fn get(&mut self, line: &str) -> Option<Arc<Image>> {
+        let mut words = line.split_whitespace().peekable();
+        let mut name: Vec<&str> = Vec::new();
+        while let Some(w) = words.next() {
+            if name.is_empty() && w.starts_with('-') {
+                // Every option takes numbers; skip them.
+                while words.peek().is_some_and(|n| n.parse::<f32>().is_ok()) {
+                    words.next();
+                }
+                continue;
+            }
+            name.push(w);
+        }
+        let name = name.join(" ").replace('\\', "/");
+        if name.is_empty() {
+            return None;
+        }
+        let tex_path = self.dir.join(&name);
+        let dir = self.dir;
+        self.read
+            .entry(tex_path.clone())
+            .or_insert_with(|| {
+                let file = name.rsplit('/').next().unwrap_or(&name);
+                let candidates = [tex_path.clone(), dir.join(file), dir.join("textures").join(file)];
+                match candidates.iter().find_map(|p| image::open(p).ok()) {
+                    Some(img) => {
+                        let img = img.to_rgba8();
+                        Some(Arc::new(Image { width: img.width(), height: img.height(), rgba: img.into_raw() }))
+                    }
+                    None => {
+                        log::warn!("Couldn't load texture {}", tex_path.display());
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+}
+
+/// Whether an image reads as a tangent-space normal map (bluish, red and green around the
+/// middle) rather than a bump map's grey.
+pub(crate) fn looks_like_normal_map(image: &Image) -> bool {
+    let (mut sum, mut n) = ([0u64; 3], 0u64);
+    for px in image.rgba.chunks_exact(4).step_by(37) {
+        for c in 0..3 {
+            sum[c] += px[c] as u64;
+        }
+        n += 1;
+    }
+    let n = n.max(1);
+    let [r, g, b] = sum.map(|s| (s / n) as u8);
+    b >= 170 && (90..=165).contains(&r) && (90..=165).contains(&g)
+}
+
+/// What an .mtl said: its colour, and each map it names, with PBR extensions (Pr, Pm, Ke) as
+/// Blender and others write them. A bump line that holds a normal map is read as one.
+fn obj_material(out: &mut Material, mat: &tobj::Material, pictures: &mut Pictures) {
+    if let Some(d) = mat.diffuse {
+        out.base_color = [d[0], d[1], d[2], 1.0];
+    }
+    if let Some(tex) = mat.diffuse_texture.as_deref().and_then(|t| pictures.get(t)) {
+        out.base_color = [1.0; 4];
+        out.base_color_texture = Some(tex);
+    }
+    let unknown = |keys: &[&str]| -> Option<&str> {
+        mat.unknown_param.iter().find(|(k, _)| keys.iter().any(|w| k.eq_ignore_ascii_case(w))).map(|(_, v)| v.as_str())
+    };
+    let grey = |image: Arc<Image>| ChannelMap { image, channel: 0 };
+    if let Some(img) = unknown(&["map_Pr"]).and_then(|t| pictures.get(t)) {
+        out.roughness_texture = Some(grey(img));
+        out.roughness = 1.0;
+    }
+    if let Some(img) = unknown(&["map_Pm"]).and_then(|t| pictures.get(t)) {
+        out.metallic_texture = Some(grey(img));
+        out.metallic = 1.0;
+    }
+    if let Some(img) = unknown(&["map_Ke"]).and_then(|t| pictures.get(t)) {
+        out.emissive_texture = Some(img);
+    }
+    if let Some(img) = unknown(&["map_ao", "map_occlusion"]).and_then(|t| pictures.get(t)) {
+        out.occlusion_texture = Some(grey(img));
+    }
+    if let Some(img) = unknown(&["disp", "map_disp", "displacement"]).and_then(|t| pictures.get(t)) {
+        out.height_texture = Some(grey(img));
+    }
+    let bump = mat.normal_texture.as_deref().or_else(|| unknown(&["norm", "map_bump"])).and_then(|t| pictures.get(t));
+    if let Some(img) = bump {
+        if looks_like_normal_map(&img) {
+            out.normal_texture = Some(img);
+        } else if out.height_texture.is_none() {
+            out.height_texture = Some(grey(img));
+        }
+    }
+    if let Some(img) = mat.dissolve_texture.as_deref().and_then(|t| pictures.get(t)) {
+        // The colour's own alpha when it's the same file, a grey map otherwise.
+        let same = out.base_color_texture.as_ref().is_some_and(|c| Arc::ptr_eq(c, &img));
+        out.opacity_texture = Some(ChannelMap { image: img, channel: if same { 3 } else { 0 } });
+    }
 }
 
 fn load_fbx(path: &Path) -> Result<Mesh> {
@@ -588,6 +780,7 @@ fn load_fbx(path: &Path) -> Result<Mesh> {
     // FBX material element id (None = no material) -> index into out.materials.
     let mut material_slots: std::collections::HashMap<Option<u32>, usize> = Default::default();
     let mut tri = Vec::new();
+    let mut pictures = Default::default();
 
     for node in scene.nodes.iter() {
         let Some(fmesh) = &node.mesh else { continue };
@@ -614,7 +807,7 @@ fn load_fbx(path: &Path) -> Result<Mesh> {
             let material = node.materials.get(part.index as usize).or_else(|| fmesh.materials.get(part.index as usize));
             let slot = *material_slots.entry(material.map(|m| m.element.element_id)).or_insert_with(|| {
                 out.materials.push(match material {
-                    Some(m) => fbx_material(m, dir),
+                    Some(m) => fbx_material(m, dir, &mut pictures),
                     None => Material::named(node.element.name.to_string()),
                 });
                 out.materials.len() - 1
@@ -669,9 +862,10 @@ fn load_fbx(path: &Path) -> Result<Mesh> {
     Ok(out)
 }
 
-/// An FBX material's base colour, roughness, metalness and base colour texture, from its PBR
-/// maps where the exporter wrote them and the classic diffuse ones where it didn't.
-fn fbx_material(m: &ufbx::Material, dir: &Path) -> Material {
+/// An FBX material's base colour, roughness, metalness and every texture it names (colour,
+/// normal, roughness, metalness, occlusion, opacity, glow, height), from its PBR maps where
+/// the exporter wrote them and the classic ones where it didn't.
+fn fbx_material(m: &ufbx::Material, dir: &Path, pictures: &mut std::collections::HashMap<u32, Option<Arc<Image>>>) -> Material {
     let mut out = Material::named(m.element.name.to_string());
     let (pbr, fbx) = (&m.pbr, &m.fbx);
     let colour = if pbr.base_color.has_value { &pbr.base_color } else { &fbx.diffuse_color };
@@ -690,10 +884,43 @@ fn fbx_material(m: &ufbx::Material, dir: &Path) -> Material {
             out.metallic = pbr.metalness.value_vec4.x as f32;
         }
     }
-    let texture = pbr.base_color.texture.as_ref().or(fbx.diffuse_color.texture.as_ref());
-    if let Some(img) = texture.and_then(|tex| fbx_texture(tex, dir)) {
+    let mut picture = |map: &ufbx::MaterialMap| -> Option<Arc<Image>> {
+        let tex = map.texture.as_ref()?;
+        pictures.entry(tex.element.element_id).or_insert_with(|| fbx_texture(tex, dir).map(Arc::new)).clone()
+    };
+    if let Some(img) = picture(&pbr.base_color).or_else(|| picture(&fbx.diffuse_color)) {
         out.base_color = [1.0; 4];
         out.base_color_texture = Some(img);
+    }
+    let grey = |image: Arc<Image>| ChannelMap { image, channel: 0 };
+    if let Some(img) = picture(&pbr.roughness) {
+        out.roughness_texture = Some(grey(img));
+        out.roughness = 1.0;
+    }
+    if let Some(img) = picture(&pbr.metalness) {
+        out.metallic_texture = Some(grey(img));
+        out.metallic = 1.0;
+    }
+    out.occlusion_texture = picture(&pbr.ambient_occlusion).map(grey);
+    if let Some(img) = picture(&pbr.emission_color).or_else(|| picture(&fbx.emission_color)) {
+        let factor = if pbr.emission_factor.has_value { pbr.emission_factor.value_vec4.x as f32 } else { 1.0 };
+        out.emissive = [factor.max(0.0); 3];
+        out.emissive_texture = Some(img);
+    }
+    if let Some(img) = picture(&pbr.opacity) {
+        // The colour's own alpha when it's the same file, a grey map otherwise.
+        let same = out.base_color_texture.as_ref().is_some_and(|c| Arc::ptr_eq(c, &img));
+        out.opacity_texture = Some(ChannelMap { image: img, channel: if same { 3 } else { 0 } });
+    }
+    out.normal_texture = picture(&pbr.normal_map).or_else(|| picture(&fbx.normal_map));
+    out.height_texture = picture(&pbr.displacement_map).or_else(|| picture(&fbx.displacement)).map(grey);
+    // A bump slot holds either: a normal map from exporters that have no normal slot, else a height.
+    if let Some(img) = picture(&fbx.bump) {
+        if out.normal_texture.is_none() && looks_like_normal_map(&img) {
+            out.normal_texture = Some(img);
+        } else if out.height_texture.is_none() && !looks_like_normal_map(&img) {
+            out.height_texture = Some(grey(img));
+        }
     }
     out
 }
@@ -1209,5 +1436,93 @@ mod tangent_tests {
             let t = Vec3::from([vert.tangent[0], vert.tangent[1], vert.tangent[2]]);
             assert!((t.length() - 1.0).abs() < 1e-4 && t.dot(Vec3::Z).abs() < 1e-4, "{vert:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod imported_map_tests {
+    use super::*;
+
+    fn write_png(dir: &Path, name: &str, rgba: [u8; 4]) {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        img.save(dir.join(name)).unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("umber-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A one-triangle glTF whose material names a map of every kind.
+    #[test]
+    fn a_gltf_brings_every_map_it_names() {
+        let dir = temp_dir("gltf-maps");
+        for (name, px) in [("base.png", [200, 30, 30, 128]), ("mr.png", [255, 51, 204, 255]), ("normal.png", [128, 128, 255, 255]), ("glow.png", [255, 200, 0, 255])] {
+            write_png(&dir, name, px);
+        }
+        let mut bin = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(dir.join("tri.bin"), &bin).unwrap();
+        let json = r#"{
+          "asset": {"version": "2.0"},
+          "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0, "name": "Lid"}],
+          "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+          "materials": [{"name": "Painted",
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 1}, "roughnessFactor": 1.0, "metallicFactor": 1.0},
+            "normalTexture": {"index": 2}, "occlusionTexture": {"index": 1}, "emissiveTexture": {"index": 3}, "emissiveFactor": [1, 1, 1],
+            "alphaMode": "MASK", "alphaCutoff": 0.3}],
+          "textures": [{"source": 0}, {"source": 1}, {"source": 2}, {"source": 3}],
+          "images": [{"uri": "base.png"}, {"uri": "mr.png"}, {"uri": "normal.png"}, {"uri": "glow.png"}],
+          "buffers": [{"uri": "tri.bin", "byteLength": 60}],
+          "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}]
+        }"#;
+        std::fs::write(dir.join("tri.gltf"), json).unwrap();
+        let mesh = load(&dir.join("tri.gltf")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let m = &mesh.materials[0];
+        assert_eq!(m.name, "Painted");
+        assert!(m.base_color_texture.is_some() && m.normal_texture.is_some() && m.emissive_texture.is_some());
+        let (rough, metal, occ) = (m.roughness_texture.as_ref().unwrap(), m.metallic_texture.as_ref().unwrap(), m.occlusion_texture.as_ref().unwrap());
+        assert_eq!((rough.channel, metal.channel, occ.channel), (1, 2, 0), "green, blue and red of the packed map");
+        assert!(Arc::ptr_eq(&rough.image, &metal.image) && Arc::ptr_eq(&rough.image, &occ.image), "one image, read three ways");
+        assert_eq!(m.alpha_cutoff, Some(0.3));
+        assert_eq!(m.opacity_texture.as_ref().unwrap().channel, 3);
+        assert_eq!(m.emissive, [1.0; 3]);
+    }
+
+    #[test]
+    fn an_obj_brings_the_maps_its_mtl_names() {
+        let dir = temp_dir("obj-maps");
+        for (name, px) in [("c.png", [200, 30, 30, 255]), ("n.png", [128, 128, 255, 255]), ("r.png", [100, 100, 100, 255]), ("bump.png", [60, 60, 60, 255])] {
+            write_png(&dir, name, px);
+        }
+        std::fs::write(dir.join("t.obj"), "mtllib t.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl m\nf 1/1 2/2 3/3\n").unwrap();
+        std::fs::write(dir.join("t.mtl"), "newmtl m\nKd 1 1 1\nmap_Kd c.png\nmap_Bump -bm 1.0 n.png\nmap_Pr r.png\ndisp bump.png\n").unwrap();
+        let mesh = load(&dir.join("t.obj")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let m = &mesh.materials[0];
+        assert!(m.base_color_texture.is_some());
+        assert!(m.normal_texture.is_some(), "a bump line holding a normal map is a normal map, options skipped");
+        assert_eq!(m.roughness_texture.as_ref().unwrap().channel, 0);
+        assert_eq!(m.roughness, 1.0, "the map is the whole roughness");
+        assert!(m.height_texture.is_some());
+    }
+
+    #[test]
+    fn a_bump_line_holding_grey_is_a_height_map() {
+        let dir = temp_dir("obj-bump");
+        write_png(&dir, "b.png", [90, 90, 90, 255]);
+        std::fs::write(dir.join("t.obj"), "mtllib t.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m\nf 1 2 3\n").unwrap();
+        std::fs::write(dir.join("t.mtl"), "newmtl m\nbump b.png\n").unwrap();
+        let mesh = load(&dir.join("t.obj")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(mesh.materials[0].normal_texture.is_none());
+        assert!(mesh.materials[0].height_texture.is_some());
     }
 }

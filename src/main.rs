@@ -30,6 +30,7 @@ mod live;
 mod material_maker;
 mod materials;
 mod icons;
+mod import_maps;
 mod mesh;
 mod palette;
 mod photo_material;

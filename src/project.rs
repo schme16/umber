@@ -37,6 +37,9 @@ use crate::mesh::{Material, Mesh, Submesh, Vertex};
 use crate::texset::{BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, PaintPixels, size, TextureSet};
 
 pub const EXTENSION: &str = "umber";
+/// A set's imported occlusion and normal maps, under `sets/<set>/`.
+const IMPORTED_AO: &str = "imported_ao.png";
+const IMPORTED_NORMAL: &str = "imported_normal.png";
 /// Bumped when a change means older Umbers can't read the file.
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "project.json";
@@ -572,6 +575,9 @@ pub struct Snapshot {
     manifest: Manifest,
     mesh: Vec<u8>,
     textures: Vec<Readback>,
+    /// The normal and occlusion maps models came with, by set: written as PNGs, which is slow
+    /// enough to leave to the worker.
+    imported: Vec<(usize, Arc<crate::texset::ImportedBytes>)>,
 }
 
 impl Snapshot {
@@ -618,7 +624,8 @@ impl Snapshot {
             sets: set_infos,
             settings,
         };
-        Snapshot { device: device.clone(), manifest, mesh: bytes, textures }
+        let imported = sets.iter().enumerate().filter_map(|(s, set)| set.imported.as_ref().map(|i| (s, Arc::new(i.snapshot())))).collect();
+        Snapshot { device: device.clone(), manifest, mesh: bytes, textures, imported }
     }
 
     /// Steps [`Snapshot::write`] counts through: one per texture, plus the mesh and the rename.
@@ -655,6 +662,16 @@ impl Snapshot {
         zip.start_file(MESH, deflated)?;
         zip.write_all(&self.mesh)?;
         done.fetch_add(1, Ordering::Relaxed);
+        for (s, maps) in &self.imported {
+            if let Some(ao) = &maps.ao {
+                zip.start_file(format!("sets/{s}/{IMPORTED_AO}"), stored)?;
+                png(&mut zip, ao, maps.size, image::ExtendedColorType::L8)?;
+            }
+            if let Some(normal) = &maps.normal {
+                zip.start_file(format!("sets/{s}/{IMPORTED_NORMAL}"), stored)?;
+                png(&mut zip, normal, maps.size, image::ExtendedColorType::Rgba8)?;
+            }
+        }
 
         // Several maps at once, read back and encoded by a few workers that keep their buffers
         // from one map to the next, then written in order. A pool of output buffers keeps how
@@ -812,6 +829,8 @@ struct LoadedSet {
     selected: usize,
     glass: crate::texset::Glass,
     layers: Vec<LoadedLayer>,
+    /// Imported occlusion (a byte a texel) and normal map (RGBA8).
+    imported: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
 struct LoadedLayer {
@@ -923,7 +942,9 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
                 LoadedLayer { info, pixels, mask, live }
             })
             .collect();
-        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers });
+        let ao = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_AO}"), true, set_size).ok().map(|px| px.chunks_exact(4).map(|p| p[0]).collect());
+        let normal = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_NORMAL}"), false, set_size).ok();
+        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers, imported: (ao, normal) });
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(Loaded { mesh, settings: manifest.settings, sets, size: manifest.size })
@@ -1135,6 +1156,9 @@ impl Loaded {
                 let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
                 made.glass = set.glass;
+                if set.imported.0.is_some() || set.imported.1.is_some() {
+                    made.imported = Some(std::rc::Rc::new(crate::texset::Imported::new(device, queue, set.size, set.imported.0, set.imported.1)));
+                }
                 made
             })
             .collect();
@@ -1286,6 +1310,32 @@ fn manifest_name(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::texset::{f16_to_f32, read_level, tests::gpu};
+
+    /// The normal and occlusion maps a model came with are saved with the set and come back.
+    #[test]
+    fn imported_maps_round_trip() {
+        let (device, queue) = gpu();
+        let compositor = Compositor::new(&device, &queue);
+        let mut mesh = crate::mesh::cube();
+        let n = 512;
+        let pic = |rgba: [u8; 4]| std::sync::Arc::new(crate::mesh::Image { width: 4, height: 4, rgba: rgba.iter().copied().cycle().take(64).collect() });
+        mesh.materials[0].occlusion_texture = Some(crate::mesh::ChannelMap { image: pic([90, 0, 0, 255]), channel: 0 });
+        mesh.materials[0].normal_texture = Some(pic([200, 120, 210, 255]));
+        let set = compositor.new_set(&device, &queue, &mesh.materials[0], n);
+        let before = set.imported.clone().expect("the maps came in");
+        let dir = std::env::temp_dir().join(format!("umber-test-imported-{}", std::process::id()));
+        let path = dir.join("pot.umber");
+        let snapshot = Snapshot::take(&device, &queue, &mesh, std::slice::from_ref(&set), Settings::default(), None);
+        assert_eq!(crate::texset::copy_deferred(&device, &queue, u64::MAX), 0);
+        snapshot.write(&path, &AtomicU32::new(0)).unwrap();
+        let (_, _, sets, _) = read(&path, &AtomicU32::new(0)).unwrap().into_sets(&device, &queue, &compositor);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let after = sets[0].imported.as_ref().expect("and came back");
+        assert_eq!(after.size, n);
+        assert!(after.ao == before.ao, "occlusion changed");
+        assert!(after.normal == before.normal, "normal map changed");
+        assert_eq!(after.ao.as_ref().unwrap()[7], 90);
+    }
 
     /// Paint, a mask, a fill and every setting survive a save and reopen exactly.
     #[test]

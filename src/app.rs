@@ -1838,7 +1838,9 @@ impl UmberApp {
                 nl
             })
             .collect();
-        self.compositor.set_with(device, set.name.clone(), layers, set.selected, n)
+        let mut resized = self.compositor.set_with(device, set.name.clone(), layers, set.selected, n);
+        resized.imported = set.imported.as_ref().map(|i| Rc::new(i.resampled(device, queue, n)));
+        resized
     }
 
     /// Change the texture size of the whole work: every material's layers and masks are
@@ -2363,6 +2365,7 @@ impl UmberApp {
             set.touch();
             set.selection = None;
             set.bakes = None;
+            set.imported = None;
         }
         let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
         let keeps = old.keeps_vertices(self.mesh.as_ref().expect("just set"));
@@ -7655,7 +7658,7 @@ impl UmberApp {
             Source::Graph(g) => Ok(if std::env::var_os("UMBER_GRAPH_CPU").is_some() { None } else { self.graph_gpu.borrow_mut().render(&self.rs.device, &self.rs.queue, g, 2048) }.unwrap_or_else(|| g.render(512))),
             Source::Model(i) => {
                 let img = self.mesh.as_ref().and_then(|m| m.materials.get(*i)).and_then(|m| m.base_color_texture.clone());
-                img.map(brush_texture::Pixels::from_image).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
+                img.map(|i| brush_texture::Pixels::from_image((*i).clone())).ok_or_else(|| anyhow::anyhow!("the model has no texture there"))
             }
             Source::File(path) => brush_texture::load_file(path),
         }
