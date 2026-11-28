@@ -172,6 +172,14 @@ xvfb-run -a $GODOT --gpu-index 1 --path . --import
 xvfb-run -a $GODOT --gpu-index 1 --path . -s check.gd 2>&1 | grep ERROR
 ```
 
+To check a graph's Godot shader draws the colours Umber does, write a few and draw them in Godot
+(unshaded, straight on), which prints how far each is off in 8-bit steps:
+
+```bash
+UMBER_PARITY_DIR=/tmp/parity cargo test --release write_parity_shaders -- --ignored
+scripts/shader-parity.sh /tmp/parity
+```
+
 Graphs draw on the GPU for fills (`graph_gpu.rs`), checked against the CPU drawing by the
 `gpu_matches_cpu` test. `UMBER_GRAPH_CPU=1` makes the app use the CPU, to compare;
 `UMBER_GRAPH_GPU_SHEET=out.png cargo test --release graph_gpu_sheet -- --ignored` draws a

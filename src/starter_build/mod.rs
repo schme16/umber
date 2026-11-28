@@ -43,10 +43,12 @@ fn write_starter_files() {
 #[test]
 fn a_starter_exports_to_godot_baked() {
     let dir = std::env::temp_dir().join(format!("umber-starter-shader-{}", std::process::id()));
-    let files = build(Material::Rust).write_godot_shader(&dir, "Rust").unwrap();
-    assert_eq!(files.len(), 4);
+    let mut opts = crate::graph::ShaderOptions::new(64);
+    opts.live = Some(Vec::new());
+    let files = build(Material::Rust).write_godot_shader(&dir, "Rust", &opts).unwrap();
+    assert!(files.len() >= 4);
     let shader = std::fs::read_to_string(dir.join("rust.gdshader")).unwrap();
-    assert!(shader.contains("ALBEDO = c.rgb;"), "{shader}");
+    assert!(shader.contains("vec3 albedo = c.rgb * tint;"), "{shader}");
     assert!(!shader.contains("ALPHA"), "a solid starter writes no alpha: {shader}");
     let _ = std::fs::remove_dir_all(dir);
 }

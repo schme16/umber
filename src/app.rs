@@ -1106,6 +1106,11 @@ pub struct UmberApp {
     my_materials: Vec<library::Saved>,
     /// Shared materials dropped or opened, waiting on "Add to your materials?".
     offered_materials: Vec<library::Saved>,
+    /// A Godot shader waiting on which of a big graph's settings stay live: where it goes, what it
+    /// is called, and each choice's node, words and whether it's ticked.
+    shader_live: Option<(PathBuf, String, Vec<(usize, String, bool)>)>,
+    /// A Godot shader being written (a big one takes seconds): its message when it's done.
+    shader_job: Option<mpsc::Receiver<String>>,
     /// Material Maker materials dropped or opened, waiting on "Add to your materials?", and
     /// one being drawn by Material Maker (its name and the worker).
     offered_ptex: Vec<PathBuf>,
@@ -1517,6 +1522,8 @@ impl UmberApp {
             graph_gpu: Default::default(),
             my_materials: library::load(),
             offered_materials: Vec::new(),
+            shader_live: None,
+            shader_job: None,
             offered_ptex: Vec::new(),
             mm_job: None,
             cc0: cc0_browser::Browser::new(cc.egui_ctx.clone()),
@@ -13617,13 +13624,92 @@ impl UmberApp {
         };
         let name = self.mesh.as_ref().map(|m| Path::new(&m.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_default();
         let name = if name.is_empty() { "material".to_owned() } else { format!("{name} material") };
-        self.toast = Some((
-            match self.graph.write_godot_shader(&dir, &name) {
-                Ok(files) => format!("Wrote a Godot shader, its material and {} textures to {}.", files.len().saturating_sub(2), home_relative(&dir)),
+        // A graph too big for a shader to redo asks which of its settings stay live.
+        let choices = self.graph.shader_live_choices();
+        if self.graph.shader_is_big() && !choices.is_empty() {
+            self.shader_live = Some((dir, name, choices.into_iter().map(|(n, what)| (n, what, true)).collect()));
+            return;
+        }
+        self.write_shader(&dir, &name, None);
+    }
+
+    /// Write the graph's Godot shader at the project's map size, with `live` of a big graph's
+    /// nodes keeping their settings (all of them when `None`).
+    fn write_shader(&mut self, dir: &Path, name: &str, live: Option<Vec<usize>>) {
+        if self.shader_job.is_some() {
+            self.toast = Some(("Still writing the last Godot shader.".to_owned(), self.now));
+            return;
+        }
+        let mut opts = graph::ShaderOptions::new(texset::size());
+        opts.live = live;
+        opts.relief = self.mesh.as_ref().map(|m| export::relief_scale(m.as_ref())).filter(|r| *r > 0.0);
+        let (graph, dir, name, ctx) = (self.graph.clone(), dir.to_owned(), name.to_owned(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("shader".into()).spawn(move || {
+            let msg = match graph.write_godot_shader(&dir, &name, &opts) {
+                Ok(files) => format!("Wrote a Godot shader, its material and {} pictures at {} px to {}.", files.len().saturating_sub(2), opts.size, home_relative(&dir)),
                 Err(e) => format!("Couldn't write the shader: {e:#}"),
-            },
-            self.now,
-        ));
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        match spawned {
+            Ok(_) => {
+                self.shader_job = Some(rx);
+                self.toast = Some((format!("Writing the Godot shader at {} px…", texset::size()), self.now));
+            }
+            Err(e) => self.toast = Some((format!("Couldn't start writing the shader: {e}"), self.now)),
+        }
+    }
+
+    /// Tell what a finished shader write came to.
+    fn poll_shader_job(&mut self) {
+        if let Some(rx) = &self.shader_job {
+            if let Ok(msg) = rx.try_recv() {
+                self.toast = Some((msg, self.now));
+                self.shader_job = None;
+            }
+        }
+    }
+
+    /// "Which settings stay live in Godot?" for a graph too big for a shader to redo: the rest is
+    /// drawn into pictures.
+    fn shader_live_modal(&mut self, ctx: &egui::Context) {
+        let Some((_, _, choices)) = &mut self.shader_live else { return };
+        let mut go = None;
+        let modal = egui::Modal::new(egui::Id::unique("shader-live")).frame(theme::panel_frame().inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(egui::RichText::new("Which settings stay live in Godot?").font(theme::semibold(17.0)));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("This material has too many parts for a shader to redo, so most of it goes as pictures. The ticked ones stay settings you can change in Godot's Inspector.").color(pal().text_2));
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (_, what, on) in choices.iter_mut() {
+                    ui.checkbox(on, what.as_str());
+                }
+            });
+            ui.add_space(20.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if widgets::button(ui, "Write shader", true, 36.0).clicked() {
+                    go = Some(true);
+                }
+                if widgets::button(ui, "Cancel", false, 36.0).clicked() {
+                    go = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && go.is_none() {
+            go = Some(false);
+        }
+        if let Some(write) = go {
+            if let Some((dir, name, choices)) = self.shader_live.take() {
+                if write {
+                    let live = choices.iter().filter(|c| c.2).map(|c| c.0).collect();
+                    self.write_shader(&dir, &name, Some(live));
+                }
+            }
+        }
     }
 
     /// The material graph: nodes wired into a material, previewed, then painted or filled.
@@ -15019,6 +15105,8 @@ impl eframe::App for UmberApp {
         self.render_out_ui(&ctx);
         self.save_changes_modal(&ctx);
         self.offered_material_modal(&ctx);
+        self.shader_live_modal(&ctx);
+        self.poll_shader_job();
         self.offered_ptex_modal(&ctx);
         self.retag_modal(&ctx);
 
