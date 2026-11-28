@@ -2539,6 +2539,51 @@ mod tests {
         assert_eq!(alpha(-0.25, 0.0)[3], 0, "removed");
     }
 
+    /// Lettering that has been smudged lands as the smudged picture, and moving it (or retyping
+    /// it, which draws a different picture) leaves no copy of the old lettering where it was:
+    /// no texel of the old spot keeps any paint.
+    #[test]
+    fn a_smudged_lettering_moved_or_retyped_leaves_no_copy_behind() {
+        use crate::picture_ops::{apply_to_text, Kind, Op};
+        let (device, queue) = gpu();
+        let (vb, ib, _) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        // A bar of letters, with the smudge run over it.
+        let picture = |bar_rows: std::ops::Range<usize>| {
+            let rgba = (0..32 * 32).flat_map(|i| if bar_rows.contains(&(i / 32)) && (4..28).contains(&(i % 32)) { [200, 20, 20, 255] } else { [200, 20, 20, 0] }).collect();
+            let mut px = crate::brush_texture::Pixels::from_image(crate::mesh::Image { width: 32, height: 32, rgba });
+            px.height = crate::mesh::Image { width: 32, height: 32, rgba: vec![128; 32 * 32 * 4] };
+            let mut smudge = Op::new(Kind::Smudge, 0.1, 0.8, 0.6, [0; 3]);
+            smudge.points = vec![[0.5, 0.5], [0.5, 0.2]];
+            apply_to_text(&mut px, &[smudge]);
+            px
+        };
+        let decal = Paint { decal: true, colour: [0.0, 1.0, 0.0], ..paint() };
+        let texel = |x: f32, y: f32| (((x + 1.0) * 0.5 * size() as f32) as u32, ((1.0 - y) * 0.5 * size() as f32) as u32);
+        let alpha_at = |x: f32, y: f32| {
+            let (u, v) = texel(x, y);
+            read_texel(&device, &queue, &pixels.color, u, v, 4)[3]
+        };
+        let old_spot = || -> u32 { (0..9).flat_map(|i| (0..9).map(move |j| (-0.18 + 0.045 * i as f32, -0.18 + 0.045 * j as f32))).map(|(x, y)| alpha_at(x, y) as u32).sum() };
+
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.set_decal(&crate::brush_texture::GpuTexture::upload(&device, &queue, &picture(14..18)));
+        let at = crate::decal::Placed::new(Vec3::ZERO, Vec3::Z, Vec3::Y, 0.4, 0.0, 1.0);
+        brush.paint(&device, &queue, &mesh, &at.view(4.0), &decal, &[crate::decal::Placed::dab(1.0)]);
+        assert!(old_spot() > 0, "the smudged lettering is there");
+
+        // Retyped (a different picture, the same smudge over it) and moved: the old spot is clean.
+        brush.restart(&device, &queue);
+        brush.set_decal(&crate::brush_texture::GpuTexture::upload(&device, &queue, &picture(10..22)));
+        let moved = at.moved_to(Vec3::new(0.6, 0.0, 0.0), Vec3::Z);
+        brush.paint(&device, &queue, &mesh, &moved.view(4.0), &decal, &[crate::decal::Placed::dab(1.0)]);
+        assert_eq!(old_spot(), 0, "nothing of the old lettering is left where it was");
+        assert!(alpha_at(0.6, 0.0) > 0, "and it's painted where it went");
+        brush.cancel(&device, &queue);
+    }
+
     #[test]
     fn grain_keeps_paint_off_its_low_points_until_pushed() {
         let (device, queue) = gpu();

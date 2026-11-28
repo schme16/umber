@@ -6612,7 +6612,8 @@ impl UmberApp {
             self.gradient_overlay(ui.painter());
         }
         if self.workspace == Workspace::Paint && self.tool.is_decal() && self.mesh.is_some() && self.flat.is_none() {
-            let ghost_at = if hand || nav_drag || !response.hovered() || self.decal_open { None } else { hover };
+            // Text has no faint copy of itself under the pointer: after it's moved that read as a blurred second copy.
+            let ghost_at = if hand || nav_drag || !response.hovered() || self.decal_open || self.tool == Tool::Text { None } else { hover };
             self.decal_overlay(ui.painter(), rect, ghost_at);
         }
 
