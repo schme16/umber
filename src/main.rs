@@ -34,6 +34,7 @@ mod mesh;
 mod palette;
 mod photo_material;
 mod pen;
+mod pick;
 mod practice;
 mod project;
 mod psd;

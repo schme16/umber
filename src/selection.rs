@@ -21,6 +21,8 @@ pub enum Combine {
     New,
     Add,
     Remove,
+    /// Keeps only what both the old selection and the new shape cover.
+    Intersect,
 }
 
 /// How the Select tool picks.
@@ -33,6 +35,40 @@ pub enum Shape {
     Wand,
     /// Paint over part of an area and the selection grows out to its edges.
     Quick,
+    /// Draw round it freehand; letting go closes the loop.
+    Lasso,
+    /// Click the corners; a click on the first one (or a double click) closes it.
+    Polygon,
+    /// Click along the outline and the line between clicks snaps to the edges it passes.
+    Magnetic,
+    /// Click a piece of the model: a mesh part, a UV island, a flat face or a colour ID.
+    Object,
+}
+
+/// What the Object tool takes in with a click.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Unit {
+    /// Everything joined to it: one separate piece of the mesh.
+    #[default]
+    Part,
+    /// Its UV island.
+    Island,
+    /// The flat face it is on (triangles that bend less than the edge angle).
+    Face,
+    /// Every part the bake gave the same colour ID.
+    ColourId,
+}
+
+impl Unit {
+    pub const ALL: [Unit; 4] = [Unit::Part, Unit::Island, Unit::Face, Unit::ColourId];
+    pub fn name(self) -> &'static str {
+        match self {
+            Unit::Part => "Mesh part",
+            Unit::Island => "UV island",
+            Unit::Face => "Flat face",
+            Unit::ColourId => "Colour ID",
+        }
+    }
 }
 
 /// A selection: the map on the GPU and the same grey values in memory, one byte a texel.
@@ -69,7 +105,178 @@ pub fn combine(base: Option<&[u8]>, shape: &[u8], how: Combine) -> Vec<u8> {
         // Taking a shape out of no selection leaves everything else selected.
         (Combine::Remove, None) => shape.iter().map(|&s| 255 - s).collect(),
         (Combine::Remove, Some(b)) => b.iter().zip(shape).map(|(&a, &s)| ((a as u32 * (255 - s as u32) + 127) / 255) as u8).collect(),
+        // Everything was selected, so keeping what the shape covers is the shape.
+        (Combine::Intersect, None) => shape.to_vec(),
+        (Combine::Intersect, Some(b)) => b.iter().zip(shape).map(|(&a, &s)| a.min(s)).collect(),
     }
+}
+
+/// One row of a polygon: the dab-sized strip across `y` from `x0` to `x1`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Span {
+    pub y: f32,
+    pub x0: f32,
+    pub x1: f32,
+}
+
+/// The inside of a closed polygon (corners in view pixels), as one strip every `step` pixels
+/// down it, taken through the middle of each strip. Even-odd, so a loop that crosses itself
+/// leaves its crossing out.
+pub fn polygon_spans(points: &[[f32; 2]], step: f32) -> Vec<Span> {
+    let mut out = Vec::new();
+    if points.len() < 3 || step <= 0.0 {
+        return out;
+    }
+    let top = points.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+    let bottom = points.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+    let mut y = top + step * 0.5;
+    let mut xs: Vec<f32> = Vec::new();
+    while y < bottom + step * 0.5 {
+        let yc = y.min(bottom);
+        xs.clear();
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            if (a[1] <= yc) != (b[1] <= yc) {
+                xs.push(a[0] + (yc - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        for pair in xs.chunks_exact(2) {
+            if pair[1] - pair[0] > 0.01 {
+                out.push(Span { y: yc, x0: pair[0], x1: pair[1] });
+            }
+        }
+        y += step;
+    }
+    out
+}
+
+/// How much a pixel looks like part of an edge, 0 (flat) to 1: the brightness step to its
+/// neighbours, and wherever `ids` (what each pixel shows: 0 the background, else a piece) changes.
+/// `rgba` and `ids` are `w` by `h`.
+pub fn edge_strength(rgba: &[u8], ids: &[u32], w: usize, h: usize) -> Vec<f32> {
+    let luma = |i: usize| (rgba[i * 4] as f32 * 0.299 + rgba[i * 4 + 1] as f32 * 0.587 + rgba[i * 4 + 2] as f32 * 0.114) / 255.0;
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let (r, d) = (if x + 1 < w { i + 1 } else { i }, if y + 1 < h { i + w } else { i });
+            let l = if x > 0 { i - 1 } else { i };
+            let u = if y > 0 { i - w } else { i };
+            let g = ((luma(r) - luma(l)).abs() + (luma(d) - luma(u)).abs()) * 0.5;
+            let mut e = (g * 6.0).min(1.0);
+            if ids[r] != ids[l] || ids[d] != ids[u] || ids[i] != ids[r] || ids[i] != ids[d] {
+                e = 1.0;
+            }
+            out[i] = e;
+        }
+    }
+    out
+}
+
+/// The cheapest way from `from` to `to` over a `w` by `h` grid, where stepping onto a pixel
+/// costs more the less it looks like an edge (`edge`, 0 to 1 from [`edge_strength`]): the
+/// line a magnetic lasso follows. Kept to the box the two corners make, `margin` pixels wider,
+/// so a long drag across a big view costs little. Pixels from `from` to `to`, both included.
+pub fn snap_path(edge: &[f32], w: usize, h: usize, from: [i32; 2], to: [i32; 2], margin: i32) -> Vec<[i32; 2]> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let clamp = |p: [i32; 2]| [p[0].clamp(0, w as i32 - 1), p[1].clamp(0, h as i32 - 1)];
+    let (from, to) = (clamp(from), clamp(to));
+    let x0 = (from[0].min(to[0]) - margin).max(0);
+    let y0 = (from[1].min(to[1]) - margin).max(0);
+    let x1 = (from[0].max(to[0]) + margin).min(w as i32 - 1);
+    let y1 = (from[1].max(to[1]) + margin).min(h as i32 - 1);
+    let (bw, bh) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
+    let local = |p: [i32; 2]| (p[1] - y0) as usize * bw + (p[0] - x0) as usize;
+    let mut best = vec![f32::MAX; bw * bh];
+    let mut came = vec![u32::MAX; bw * bh];
+    // Costs as whole thousandths, so the heap can order them.
+    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
+    best[local(from)] = 0.0;
+    heap.push(Reverse((0, local(from) as u32)));
+    while let Some(Reverse((cost, at))) = heap.pop() {
+        let at = at as usize;
+        if cost as f32 / 1000.0 > best[at] + 1e-3 {
+            continue;
+        }
+        let p = [x0 + (at % bw) as i32, y0 + (at / bw) as i32];
+        if p == to {
+            break;
+        }
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let q = [p[0] + dx, p[1] + dy];
+            if q[0] < x0 || q[0] > x1 || q[1] < y0 || q[1] > y1 {
+                continue;
+            }
+            let step = if dx != 0 && dy != 0 { 1.414 } else { 1.0 };
+            // Flat ground costs 1 a pixel, an edge a tenth of that, so it pays to detour onto one.
+            let c = best[at] + step * (0.1 + 0.9 * (1.0 - edge[q[1] as usize * w + q[0] as usize]));
+            let l = local(q);
+            if c < best[l] {
+                best[l] = c;
+                came[l] = at as u32;
+                heap.push(Reverse(((c * 1000.0) as u64, l as u32)));
+            }
+        }
+    }
+    let mut path = vec![to];
+    let mut at = local(to);
+    while at != local(from) {
+        let prev = came[at];
+        if prev == u32::MAX {
+            return vec![from, to];
+        }
+        at = prev as usize;
+        path.push([x0 + (at % bw) as i32, y0 + (at / bw) as i32]);
+    }
+    path.reverse();
+    path
+}
+
+/// Texels covered by triangles in UV space (`size` across): each as three corners in 0..1,
+/// counting a texel when its middle is inside, or within under one texel of the edge, so a
+/// thin sliver or a seam doesn't lose its edge texels. A triangle outside the first tile of
+/// the UV square is counted as if it sat in it.
+pub fn triangles_mask(triangles: impl Iterator<Item = [[f32; 2]; 3]>, size: usize) -> Vec<u8> {
+    let mut out = vec![0u8; size * size];
+    let n = size as f32;
+    for t in triangles {
+        let p = t.map(|c| [c[0] * n, c[1] * n]);
+        let shift = [(p[0][0].min(p[1][0]).min(p[2][0]) / n).floor() * n, (p[0][1].min(p[1][1]).min(p[2][1]) / n).floor() * n];
+        let p = p.map(|c| [c[0] - shift[0], c[1] - shift[1]]);
+        let lo = [p.iter().map(|c| c[0]).fold(f32::MAX, f32::min), p.iter().map(|c| c[1]).fold(f32::MAX, f32::min)];
+        let hi = [p.iter().map(|c| c[0]).fold(f32::MIN, f32::max), p.iter().map(|c| c[1]).fold(f32::MIN, f32::max)];
+        let (xa, xb) = ((lo[0] - 1.0).floor().max(0.0) as usize, ((hi[0] + 1.0).ceil().max(0.0) as usize).min(size));
+        let (ya, yb) = ((lo[1] - 1.0).floor().max(0.0) as usize, ((hi[1] + 1.0).ceil().max(0.0) as usize).min(size));
+        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if area.abs() < 1e-9 {
+            continue;
+        }
+        let sign = area.signum();
+        // How far a texel's middle may sit outside an edge, in texels.
+        let slack = 0.75;
+        let edges = [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])];
+        for y in ya..yb {
+            for x in xa..xb {
+                let c = [x as f32 + 0.5, y as f32 + 0.5];
+                let inside = edges.iter().all(|(a, b)| {
+                    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-6);
+                    let d = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * sign / len;
+                    d >= -slack
+                });
+                if inside {
+                    out[y * size + x] = 255;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A shape of the texels whose colour ID is `id`.
+pub fn from_ids(ids: &[u16], id: u16) -> Vec<u8> {
+    ids.iter().map(|&v| if v == id { 255 } else { 0 }).collect()
 }
 
 /// Soften edges by about `radius` texels: three box blurs, which together look like a
@@ -200,6 +407,77 @@ mod tests {
         assert_eq!(combine(Some(&base), &shape, Combine::Add), vec![255, 255, 255, 0]);
         assert_eq!(combine(Some(&base), &shape, Combine::Remove), vec![0, 0, 255, 0]);
         assert_eq!(combine(None, &shape, Combine::Remove), vec![0, 0, 255, 255], "taken out of everything");
+        assert_eq!(combine(Some(&base), &shape, Combine::Intersect), vec![0, 255, 0, 0], "only what both cover");
+        assert_eq!(combine(None, &shape, Combine::Intersect), shape.to_vec(), "kept out of everything is the shape");
+    }
+
+    #[test]
+    fn a_polygon_gives_strips_across_its_inside() {
+        // A 10 by 10 square from (2, 3): strips every 2 px, each the full width.
+        let square = [[2.0, 3.0], [12.0, 3.0], [12.0, 13.0], [2.0, 13.0]];
+        let spans = polygon_spans(&square, 2.0);
+        assert_eq!(spans.len(), 5);
+        assert!(spans.iter().all(|s| (s.x0 - 2.0).abs() < 1e-4 && (s.x1 - 12.0).abs() < 1e-4));
+        assert!((spans[0].y - 4.0).abs() < 1e-4 && (spans[4].y - 12.0).abs() < 1e-4);
+        // A triangle narrows towards its point.
+        let tri = [[0.0, 0.0], [20.0, 0.0], [10.0, 20.0]];
+        let spans = polygon_spans(&tri, 1.0);
+        let widths: Vec<f32> = spans.iter().map(|s| s.x1 - s.x0).collect();
+        assert!(widths.windows(2).all(|w| w[0] >= w[1]), "narrower going down");
+        let area: f32 = widths.iter().sum();
+        assert!((area - 200.0).abs() < 4.0, "area {area}");
+        // A bow tie (crossing itself) never gives a strip wider than its box.
+        let bow = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]];
+        let spans = polygon_spans(&bow, 1.0);
+        assert!(spans.iter().all(|s| s.x1 - s.x0 < 10.0 + 1e-3));
+        assert!(polygon_spans(&bow[..2], 1.0).is_empty(), "two corners enclose nothing");
+    }
+
+    #[test]
+    fn the_magnetic_line_follows_an_edge_it_passes() {
+        // A 40 by 20 view with a bright bar one row thick along y = 10 on a dark ground.
+        let (w, h) = (40, 20);
+        let mut rgba = vec![20u8; w * h * 4];
+        for x in 0..w {
+            for c in 0..3 {
+                rgba[(10 * w + x) * 4 + c] = 250;
+            }
+        }
+        let ids = vec![1u32; w * h];
+        let edge = edge_strength(&rgba, &ids, w, h);
+        let path = snap_path(&edge, w, h, [2, 9], [37, 11], 6);
+        assert_eq!(path.first(), Some(&[2, 9]));
+        assert_eq!(path.last(), Some(&[37, 11]));
+        let on_bar = path.iter().filter(|p| (9..=11).contains(&p[1])).count();
+        assert!(on_bar as f32 > path.len() as f32 * 0.9, "{on_bar} of {} on the bar", path.len());
+        // Where nothing stands out it goes straight.
+        let flat = vec![0.0; w * h];
+        let path = snap_path(&flat, w, h, [2, 2], [30, 2], 6);
+        assert!(path.iter().all(|p| p[1] == 2), "no detours on flat ground");
+    }
+
+    #[test]
+    fn a_piece_boundary_is_an_edge_even_where_colours_match() {
+        let (w, h) = (8, 4);
+        let rgba = vec![100u8; w * h * 4];
+        let ids: Vec<u32> = (0..w * h).map(|i| if i % w < 4 { 1 } else { 2 }).collect();
+        let e = edge_strength(&rgba, &ids, w, h);
+        assert_eq!(e[w + 3], 1.0);
+        assert_eq!(e[w + 1], 0.0);
+    }
+
+    #[test]
+    fn triangles_fill_their_texels_and_hug_the_edge() {
+        // The lower left half of a 16 texel square.
+        let m = triangles_mask([[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]].into_iter(), 16);
+        assert_eq!(m[0], 255);
+        assert_eq!(m[15 * 16], 255);
+        assert_eq!(m[15], 255, "the corner on the long edge is touched");
+        assert_eq!(m[15 * 16 + 15], 0, "the far corner is out");
+        let n = m.iter().filter(|&&v| v == 255).count();
+        assert!((136..=180).contains(&n), "about half a 16 texel square: {n}");
+        let ids = [1u16, 2, 2, 3];
+        assert_eq!(from_ids(&ids, 2), vec![0, 255, 255, 0]);
     }
 
     #[test]
@@ -239,5 +517,16 @@ mod tests {
         let anywhere = similar(&colours, size, &[seed], [200, 10, 10], 0.9, false);
         assert_eq!(anywhere.iter().filter(|&&v| v == 255).count(), 6 * size);
         assert_eq!(average(&colours, &[0, 3]), [105, 10, 105]);
+    }
+
+    #[test]
+    fn every_triangle_of_the_cube_covers_texels() {
+        let m = crate::mesh::cube();
+        for t in 0..12 {
+            let idx = &m.indices[t * 3..t * 3 + 3];
+            let uvs: Vec<[f32; 2]> = idx.iter().map(|&i| m.vertices[i as usize].uv).collect();
+            let mask = triangles_mask([[uvs[0], uvs[1], uvs[2]]].into_iter(), 256);
+            assert!(mask.iter().any(|&v| v == 255), "triangle {t} {uvs:?}");
+        }
     }
 }

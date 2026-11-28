@@ -182,6 +182,48 @@ pub(crate) enum Reach {
     /// Only the face the stroke starts on: triangles that bend less than the edge angle from
     /// their neighbours.
     Face,
+    /// Fills only: the one triangle clicked.
+    Triangle,
+    /// Fills only: the quad a clicked triangle is half of.
+    Quad,
+    /// Fills only: the whole separate piece of the mesh clicked.
+    Part,
+}
+
+impl Reach {
+    /// The fills' choices, with what each does.
+    const FILLS: [(Reach, &'static str, &'static str); 5] = [
+        (Reach::All, "UV island", "The island of the UV layout under the click"),
+        (Reach::Face, "One face", "The flat face under the click: triangles that bend less than the edge angle"),
+        (Reach::Triangle, "Triangle", "Just the triangle under the click"),
+        (Reach::Quad, "Quad", "The quad under the click: a triangle and the flat one it was cut from"),
+        (Reach::Part, "Mesh part", "The whole separate piece of the model under the click"),
+    ];
+}
+
+/// A lasso being drawn with the Select tool.
+struct Lasso {
+    shape: Shape,
+    combine: Combine,
+    /// The outline so far, in view points: every point of a freehand drag, the corners of a
+    /// polygon, or the snapped line of a magnetic lasso.
+    points: Vec<Pos2>,
+    /// A magnetic lasso: how many of `points` are fixed by clicks, and the line from there to
+    /// the pointer as it would be if you clicked now.
+    fixed: usize,
+    live: Vec<Pos2>,
+    /// Where the pointer was when `live` was worked out, in pixels.
+    live_for: Option<[i32; 2]>,
+    /// When and where the last click was, to take a double click as closing the loop.
+    last_click: (f64, Pos2),
+}
+
+/// What a magnetic lasso follows: how much each pixel of the view looks like an edge.
+struct Magnet {
+    edge: Vec<f32>,
+    size: [u32; 2],
+    /// The camera it was worked out for; it is made again if the view moves.
+    view: glam::Mat4,
 }
 
 /// How wide the Blur tool's softening reaches, in points, for its 0 to 1 slider: it grows
@@ -315,6 +357,8 @@ struct BrushSettings {
     /// How the Select tool picks, and what a new pick does to the selection there.
     select_shape: selection::Shape,
     select_combine: selection::Combine,
+    /// What the Object select takes in with a click.
+    select_unit: selection::Unit,
     /// Texels of soft edge round a new selection.
     feather: f32,
     /// 0..1: how alike a colour must be for the wand and quick select to take it in.
@@ -481,6 +525,7 @@ impl Default for BrushSettings {
             mirror_centre: None,
             select_shape: selection::Shape::Rectangle,
             select_combine: selection::Combine::New,
+            select_unit: selection::Unit::Part,
             feather: 0.0,
             similarity: 0.85,
             contiguous: true,
@@ -1034,6 +1079,12 @@ pub struct UmberApp {
     /// A rectangle or ellipse being dragged out: where the drag started and is now, in points,
     /// and what it will do to the selection.
     marquee: Option<(Pos2, Pos2, Combine)>,
+    /// A lasso being drawn, and the edges a magnetic one follows.
+    lasso: Option<Lasso>,
+    magnet: Option<Magnet>,
+    /// The Fill tool's press: where it started and is now, in points, and whether Shift was
+    /// held (fill the whole material). Let go, it fills what was clicked or boxed in.
+    fill_drag: Option<(Pos2, Pos2, bool)>,
     /// A quick select stroke: its texture set, the map it paints, and what it will do.
     quick: Option<(usize, Rc<Mask>, Combine)>,
     /// What Copy or Cut took last.
@@ -1515,6 +1566,9 @@ impl UmberApp {
             renaming: None,
             mask_alone: false,
             marquee: None,
+            lasso: None,
+            magnet: None,
+            fill_drag: None,
             quick: None,
             clipboard: None,
             pasting: None,
@@ -3838,6 +3892,8 @@ impl UmberApp {
         Some(match cmd {
             Cmd::Tool(t) => self.tool == t,
             Cmd::SelectShape(shape) => self.tool == Tool::Select && self.brush.select_shape == shape,
+            Cmd::ObjectUnit(u) => self.brush.select_unit == u,
+            Cmd::FillReach(r) => self.brush.fill_reach == r,
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some() && self.split.is_none(),
@@ -4155,6 +4211,16 @@ impl UmberApp {
             Cmd::SelectShape(shape) => {
                 self.tool = Tool::Select;
                 self.brush.select_shape = shape;
+                self.lasso = None;
+            }
+            Cmd::ObjectUnit(unit) => {
+                self.tool = Tool::Select;
+                self.brush.select_shape = Shape::Object;
+                self.brush.select_unit = unit;
+            }
+            Cmd::FillReach(reach) => {
+                self.tool = Tool::Fill;
+                self.brush.fill_reach = reach;
             }
             Cmd::SelectAll => self.select_all(),
             Cmd::Deselect => self.deselect(),
@@ -4810,6 +4876,8 @@ impl UmberApp {
             || self.seam_drag.is_some()
             || self.seam_trace.is_some()
             || self.marquee.is_some()
+            || self.lasso.is_some()
+            || self.fill_drag.is_some()
             || self.split_dragging;
         if (!down || pressed) && !busy
             && let Some(p) = pos
@@ -5216,7 +5284,10 @@ impl UmberApp {
                             self.stroke_frame(&[origin], rect, ppp, &cam);
                         }
                     }
-                    Tool::Fill => self.fill_at(origin, rect, shift, &cam),
+                    // Shift fills the whole material at once; otherwise a click or a dragged box
+                    // fills once it's let go.
+                    Tool::Fill if shift => self.fill_at(origin, rect, true, &cam),
+                    Tool::Fill => self.fill_drag = Some((origin, origin, false)),
                     Tool::Gradient => {
                         if self.begin_stroke(origin, rect) {
                             self.stroke_frame(&[origin], rect, ppp, &cam);
@@ -5376,6 +5447,28 @@ impl UmberApp {
         if self.marquee.is_some() {
             self.marquee_frame(hover, primary_down && in_paint, rect, ppp, &cam);
         }
+        if self.lasso.is_some() {
+            if self.tool == Tool::Select {
+                self.lasso_frame(ui, hover, primary_down && in_paint, rect, ppp);
+            } else {
+                self.lasso = None;
+            }
+        }
+        if let Some((from, to, whole)) = self.fill_drag {
+            if primary_down && in_paint && self.tool == Tool::Fill {
+                self.fill_drag = Some((from, hover.unwrap_or(to), whole));
+            } else {
+                self.fill_drag = None;
+                let r = Rect::from_two_pos(from, to);
+                if self.tool == Tool::Fill {
+                    if r.width() < 4.0 && r.height() < 4.0 {
+                        self.fill_at(from, rect, whole, &cam);
+                    } else {
+                        self.fill_boxed(r, rect, ppp, &cam);
+                    }
+                }
+            }
+        }
         self.stats.cpu("Painting", painting.elapsed());
 
         let compositing = std::time::Instant::now();
@@ -5452,6 +5545,42 @@ impl UmberApp {
                 _ => Color32::WHITE,
             };
             p.add(shape(Stroke::new(1.2, colour)));
+        }
+        if let Some((a, b, _)) = self.fill_drag
+            && a.distance(b) >= 4.0
+        {
+            let p = ui.painter_at(rect);
+            let r = Rect::from_two_pos(a, b);
+            p.add(egui::Shape::rect_stroke(r, CornerRadius::ZERO, Stroke::new(3.0, Color32::from_black_alpha(170)), egui::StrokeKind::Middle));
+            p.add(egui::Shape::rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.2, pal().accent), egui::StrokeKind::Middle));
+        }
+        if let Some(l) = &self.lasso {
+            let p = ui.painter_at(rect);
+            let mut outline = l.points.clone();
+            if l.shape == Shape::Magnetic {
+                outline.extend(l.live.iter().skip(1));
+            } else if l.shape == Shape::Polygon
+                && let Some(h) = hover
+            {
+                outline.push(h);
+            }
+            let colour = match l.combine {
+                Combine::Remove => Color32::from_rgb(0xf0, 0x9a, 0x8a),
+                _ => Color32::WHITE,
+            };
+            if outline.len() >= 2 {
+                p.add(egui::Shape::line(outline.clone(), Stroke::new(3.0, Color32::from_black_alpha(170))));
+                p.add(egui::Shape::line(outline.clone(), Stroke::new(1.2, colour)));
+                // How it will close.
+                if let (Some(&first), Some(&last)) = (outline.first(), outline.last()) {
+                    p.extend(egui::Shape::dashed_line(&[last, first], Stroke::new(1.0, colour.gamma_multiply(0.7)), 5.0, 4.0));
+                }
+            }
+            if let Some(&first) = l.points.first() {
+                let near = l.points.len() >= 3 && hover.is_some_and(|h| h.distance(first) < 9.0);
+                p.circle_stroke(first, if near { 7.0 } else { 4.0 }, Stroke::new(3.0, Color32::from_black_alpha(170)));
+                p.circle_stroke(first, if near { 7.0 } else { 4.0 }, Stroke::new(1.2, if near { pal().accent } else { colour }));
+            }
         }
         self.uv_overlays(&ui.painter_at(rect), rect, hover.filter(|_| response.hovered()), seam_mode);
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
@@ -8543,10 +8672,89 @@ impl UmberApp {
         }
     }
 
-    /// Fill the UV island under `pos` (or with `whole`, the whole material) on the selected
-    /// paint layer.
+    /// Fill what's under `pos` on the selected paint layer: the unit the Fill tool is set to
+    /// (a UV island, a face, a triangle, a quad or a mesh part), or with `whole`, the whole
+    /// material.
     fn fill_at(&mut self, pos: Pos2, rect: Rect, whole: bool, cam: &brush::View) {
         let Some(hit) = self.activate_set_at(pos, rect) else { return };
+        let members = if whole { None } else { Some(self.unit_members(&[hit.triangle], self.brush.fill_reach)) };
+        self.fill_triangles(members, cam);
+    }
+
+    /// Fill every unit the Fill tool is set to that has a triangle showing inside `boxed` (in
+    /// points), on the selected paint layer: a marquee of triangles, quads, parts or islands.
+    fn fill_boxed(&mut self, boxed: Rect, rect: Rect, ppp: f32, cam: &brush::View) {
+        let seeds = self.visible_in(boxed, rect, ppp);
+        if seeds.is_empty() {
+            return;
+        }
+        // The material the box starts on is the one that's worked in.
+        if let Some(mesh) = &self.mesh
+            && let Some(&first) = seeds.first()
+        {
+            let set = mesh.material_of(first as usize);
+            if set != self.active_set && set < self.sets.len() {
+                self.active_set = set;
+            }
+        }
+        let members = self.unit_members(&seeds.iter().map(|&t| t as usize).collect::<Vec<_>>(), self.brush.fill_reach);
+        self.fill_triangles(Some(members), cam);
+    }
+
+    /// The triangles showing inside `boxed` (in points), nearest only, as the camera sees them
+    /// now.
+    fn visible_in(&self, boxed: Rect, rect: Rect, ppp: f32) -> Vec<u32> {
+        let Some(mesh) = &self.mesh else { return Vec::new() };
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let aspect = rect.width() / rect.height().max(1.0);
+        let ids = crate::pick::triangle_buffer(mesh, self.camera.projection(aspect) * self.camera.view(), size);
+        let r = (boxed.translate(-rect.min.to_vec2())) * ppp;
+        crate::pick::triangles_in(&ids, size, [r.min.x, r.min.y, r.max.x, r.max.y])
+    }
+
+    /// Every triangle of the units (as `reach` cuts them up) the `seeds` are in: a flag for
+    /// each triangle of the mesh.
+    fn unit_members(&mut self, seeds: &[usize], reach: Reach) -> Vec<bool> {
+        let Some(mesh) = &self.mesh else { return Vec::new() };
+        let tris = mesh.triangle_count();
+        let mut out = vec![false; tris];
+        let by = |labels: &[u32], out: &mut Vec<bool>| {
+            let wanted: std::collections::HashSet<u32> = seeds.iter().filter_map(|&t| labels.get(t).copied()).collect();
+            for (t, l) in labels.iter().enumerate() {
+                out[t] = wanted.contains(l);
+            }
+        };
+        match reach {
+            Reach::Triangle => seeds.iter().filter(|&&t| t < tris).for_each(|&t| out[t] = true),
+            Reach::Quad => {
+                for &t in seeds.iter().filter(|&&t| t < tris) {
+                    out[t] = true;
+                    if let Some(p) = mesh.quad_partner(t) {
+                        out[p] = true;
+                    }
+                }
+            }
+            Reach::Part => by(&mesh.parts(), &mut out),
+            Reach::Face => {
+                let angle = self.brush.edge_angle;
+                if self.faces.as_ref().is_none_or(|(a, _)| *a != angle) {
+                    self.faces = Some((angle, mesh.faces(angle)));
+                }
+                if let Some((_, faces)) = &self.faces {
+                    by(faces, &mut out);
+                }
+            }
+            Reach::All => {
+                let islands = self.islands.get_or_insert_with(|| mesh.uv_islands());
+                by(islands, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Fill the triangles flagged in `members` (all of the material with `None`) on the selected
+    /// paint layer, or its mask in mask mode.
+    fn fill_triangles(&mut self, members: Option<Vec<bool>>, cam: &brush::View) {
         self.history.record_stack_changes(&mut self.sets);
         let Some((mask, paint)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
@@ -8558,29 +8766,22 @@ impl UmberApp {
 
         let island_buffer;
         let island_boxes;
-        let face_buffer;
-        let draw = if whole {
-            draw
-        } else if self.brush.fill_reach == Reach::Face {
-            let mut draw = draw;
-            face_buffer = Self::face_index_buffer(mesh, &mut self.faces, self.brush.edge_angle, hit.triangle, &draw.ranges, device);
-            draw.only = face_buffer.as_ref().map(|(b, n)| (b, *n));
-            draw
-        } else {
-            let islands = self.islands.get_or_insert_with(|| mesh.uv_islands());
-            let island = islands[hit.triangle];
+        let draw = if let Some(members) = &members {
             let mut indices = Vec::new();
             for r in &draw.ranges {
                 for tri in (r.start / 3)..(r.end / 3) {
-                    if islands[tri as usize] == island {
+                    if members.get(tri as usize).copied().unwrap_or(false) {
                         indices.extend_from_slice(&mesh.indices[tri as usize * 3..tri as usize * 3 + 3]);
                     }
                 }
             }
+            if indices.is_empty() {
+                return;
+            }
             island_buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
                 device,
                 &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor {
-                    label: Some("fill island"),
+                    label: Some("fill triangles"),
                     contents: bytemuck::cast_slice(&indices),
                     usage: eframe::egui_wgpu::wgpu::BufferUsages::INDEX,
                 },
@@ -8588,6 +8789,8 @@ impl UmberApp {
             island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
             brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
+        } else {
+            draw
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
@@ -8646,7 +8849,9 @@ impl UmberApp {
     /// What a new pick does to the selection: Shift adds, Ctrl takes away, otherwise the
     /// brush bar's choice.
     fn select_combine(&self, shift: bool, ctrl: bool) -> Combine {
-        if shift {
+        if shift && ctrl {
+            Combine::Intersect
+        } else if shift {
             Combine::Add
         } else if ctrl {
             Combine::Remove
@@ -8658,7 +8863,7 @@ impl UmberApp {
     /// A press with the Select tool. Returns whether it started a stroke (quick select).
     fn select_press(&mut self, pos: Pos2, rect: Rect, combine: Combine) -> bool {
         match self.brush.select_shape {
-            Shape::Rectangle | Shape::Ellipse => {
+            Shape::Rectangle | Shape::Ellipse | Shape::Object => {
                 self.marquee = Some((pos, pos, combine));
                 false
             }
@@ -8667,10 +8872,173 @@ impl UmberApp {
                 false
             }
             Shape::Quick => self.begin_quick(pos, rect, combine),
+            Shape::Lasso => {
+                self.lasso = Some(Lasso { shape: Shape::Lasso, combine, points: vec![pos], fixed: 1, live: Vec::new(), live_for: None, last_click: (0.0, pos) });
+                false
+            }
+            Shape::Polygon | Shape::Magnetic => {
+                self.lasso_click(pos, rect, combine);
+                false
+            }
         }
     }
 
-    /// Follow a rectangle or ellipse being dragged, and select with it once let go.
+    /// A click of a polygon or magnetic lasso: the first starts it, the next add a corner, and
+    /// a click on the first corner (or a double click) closes it.
+    fn lasso_click(&mut self, pos: Pos2, rect: Rect, combine: Combine) {
+        let shape = self.brush.select_shape;
+        let ppp = self.view.1;
+        let now = self.now;
+        let Some(l) = self.lasso.as_mut() else {
+            self.lasso = Some(Lasso { shape, combine, points: vec![pos], fixed: 1, live: Vec::new(), live_for: None, last_click: (now, pos) });
+            if shape == Shape::Magnetic {
+                self.refresh_magnet(rect, ppp);
+            }
+            return;
+        };
+        let (when, was) = l.last_click;
+        l.last_click = (now, pos);
+        let closes = l.points.len() >= 3 && (pos.distance(l.points[0]) < 9.0 || (now - when < 0.4 && pos.distance(was) < 6.0));
+        if closes {
+            self.finish_lasso(rect, ppp);
+            return;
+        }
+        if l.shape == Shape::Magnetic && !l.live.is_empty() {
+            let live = std::mem::take(&mut l.live);
+            l.points.extend(live.into_iter().skip(1));
+        } else {
+            l.points.push(pos);
+        }
+        l.fixed = l.points.len();
+        l.live_for = None;
+    }
+
+    /// Work out how much each pixel of the view looks like an edge, for a magnetic lasso to
+    /// follow: the shading, and where one piece of the model gives way to another or to the
+    /// background. Again if the camera has moved since.
+    fn refresh_magnet(&mut self, rect: Rect, ppp: f32) {
+        let view = self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view();
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        if self.magnet.as_ref().is_some_and(|m| m.view == view && m.size == size) {
+            return;
+        }
+        let Some(mesh) = &self.mesh else { return };
+        let ids = crate::pick::triangle_buffer(mesh, view, size);
+        let pieces = mesh.parts();
+        let islands = mesh.uv_islands();
+        // What a pixel shows: nothing, or a piece and its UV island, so a seam counts as an edge too.
+        let shows: Vec<u32> = ids.iter().map(|&t| if t == crate::pick::NONE { 0 } else { 1 + pieces[t as usize].wrapping_mul(7919) ^ islands[t as usize].wrapping_mul(104729) }).collect();
+        let params = self.frame_params(rect);
+        self.renderer.sync(&self.rs.device, &self.sets, None);
+        let rgba = self.renderer.render_offscreen(&self.rs, size, &params, Some(Color32::from_gray(128)));
+        self.renderer.release_offscreen(&self.rs);
+        let edge = selection::edge_strength(&rgba, &shows, size[0] as usize, size[1] as usize);
+        self.magnet = Some(Magnet { edge, size, view });
+    }
+
+    /// Follow a lasso being drawn: a freehand one grows while the pen is down and closes when
+    /// it lifts; a polygon or magnetic one takes Enter to close, Backspace to take back a corner
+    /// and Esc to give up.
+    fn lasso_frame(&mut self, ui: &egui::Ui, hover: Option<Pos2>, down: bool, rect: Rect, ppp: f32) {
+        let (esc, enter, back) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Backspace)));
+        if esc {
+            self.lasso = None;
+            return;
+        }
+        let Some(shape) = self.lasso.as_ref().map(|l| l.shape) else { return };
+        match shape {
+            Shape::Lasso => {
+                if down {
+                    if let (Some(h), Some(l)) = (hover, self.lasso.as_mut())
+                        && l.points.last().is_none_or(|p| p.distance(h) > 2.0)
+                    {
+                        l.points.push(h);
+                    }
+                } else {
+                    self.finish_lasso(rect, ppp);
+                }
+            }
+            _ => {
+                if enter {
+                    self.finish_lasso(rect, ppp);
+                    return;
+                }
+                if back
+                    && let Some(l) = self.lasso.as_mut()
+                {
+                    if l.points.len() <= 1 {
+                        self.lasso = None;
+                        return;
+                    }
+                    // A magnetic corner takes its snapped line with it: back to the last one clicked.
+                    l.points.pop();
+                    if let Some(i) = l.points.iter().rposition(|p| *p == l.last_click.1) {
+                        l.points.truncate(i + 1);
+                    }
+                    l.fixed = l.points.len();
+                    l.live.clear();
+                    l.live_for = None;
+                }
+                if shape == Shape::Magnetic {
+                    self.refresh_magnet(rect, ppp);
+                    self.magnet_follow(hover, rect, ppp);
+                }
+            }
+        }
+    }
+
+    /// The magnetic line from the last click to the pointer.
+    fn magnet_follow(&mut self, hover: Option<Pos2>, rect: Rect, ppp: f32) {
+        let (Some(h), Some(m), Some(l)) = (hover, self.magnet.as_ref(), self.lasso.as_mut()) else { return };
+        let px = |p: Pos2| {
+            let v = (p - rect.min) * ppp;
+            [v.x.round() as i32, v.y.round() as i32]
+        };
+        let to = px(h);
+        if l.live_for == Some(to) {
+            return;
+        }
+        l.live_for = Some(to);
+        let from = l.points.last().copied().unwrap_or(h);
+        let path = selection::snap_path(&m.edge, m.size[0] as usize, m.size[1] as usize, px(from), to, 48);
+        l.live = path.into_iter().map(|p| rect.min + egui::vec2(p[0] as f32, p[1] as f32) / ppp).collect();
+    }
+
+    /// Close the lasso (a magnetic one snaps its last stretch back to the start) and select what
+    /// it holds.
+    fn finish_lasso(&mut self, rect: Rect, ppp: f32) {
+        let Some(mut l) = self.lasso.take() else { return };
+        if l.shape == Shape::Magnetic
+            && let (Some(m), Some(&last), Some(&first)) = (self.magnet.as_ref(), l.points.last(), l.points.first())
+        {
+            let px = |p: Pos2| {
+                let v = (p - rect.min) * ppp;
+                [v.x.round() as i32, v.y.round() as i32]
+            };
+            let path = selection::snap_path(&m.edge, m.size[0] as usize, m.size[1] as usize, px(last), px(first), 48);
+            l.points.extend(path.into_iter().skip(1).map(|p| rect.min + egui::vec2(p[0] as f32, p[1] as f32) / ppp));
+        }
+        if l.points.len() < 3 {
+            // A click that went nowhere lets go of the selection, as the marquee does.
+            if l.combine == Combine::New {
+                self.deselect();
+            }
+            return;
+        }
+        let pts: Vec<[f32; 2]> = l.points.iter().map(|p| [(p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp]).collect();
+        let step = 2.0;
+        // A strip a little taller than its step, so neighbours overlap and never leave a seam.
+        let height = step * 2.0;
+        let dabs: Vec<Dab> = selection::polygon_spans(&pts, step)
+            .into_iter()
+            .map(|s| Dab { center: [(s.x0 + s.x1) * 0.5, s.y], axis: [1.0, 0.0], radius: height * 0.5, squash: (s.x1 - s.x0) / height, strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] })
+            .collect();
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let cam = self.brush_view(rect, size);
+        self.select_by_dabs(&dabs, true, l.combine, &cam);
+    }
+
+    /// Follow a rectangle, ellipse or object box being dragged, and select with it once let go.
     fn marquee_frame(&mut self, hover: Option<Pos2>, down: bool, rect: Rect, ppp: f32, cam: &brush::View) {
         let Some((from, to, combine)) = self.marquee else { return };
         if down {
@@ -8680,16 +9048,31 @@ impl UmberApp {
         }
         self.marquee = None;
         let r = Rect::from_two_pos(from, to);
+        let object = self.brush.select_shape == Shape::Object;
         if r.width() < 3.0 && r.height() < 3.0 {
-            // A click without a drag lets go of the selection, as in other painting apps.
-            if combine == Combine::New {
+            if object {
+                // A tap picks the piece under it.
+                self.object_select(&[], from, rect, combine);
+            } else if combine == Combine::New {
+                // A click without a drag lets go of the selection, as in other painting apps.
                 self.deselect();
             }
+            return;
+        }
+        if object {
+            let seeds = self.visible_in(r, rect, ppp);
+            self.object_select(&seeds, from, rect, combine);
             return;
         }
         let (w, h) = (r.width() * ppp, r.height() * ppp);
         let c = (r.center() - rect.min) * ppp;
         let dab = Dab { center: [c.x, c.y], axis: [1.0, 0.0], radius: (h * 0.5).max(1.0), squash: w / h.max(1.0), strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] };
+        self.select_by_dabs(&[dab], self.brush.select_shape == Shape::Rectangle, combine, cam);
+    }
+
+    /// Select what `dabs` (rectangles or ellipses in view pixels) cover on the model, as every
+    /// material's selection, as one undo step.
+    fn select_by_dabs(&mut self, dabs: &[Dab], square: bool, combine: Combine, cam: &brush::View) {
         let paint = brush::Paint {
             mode: brush::Mode::Paint,
             colour: [1.0; 3],
@@ -8708,7 +9091,7 @@ impl UmberApp {
             stamped: false,
             grain: None,
             decal: false,
-            square: self.brush.select_shape == Shape::Rectangle,
+            square,
             source: None,
             smear: false,
             blur: None,
@@ -8725,10 +9108,72 @@ impl UmberApp {
             }
             let scratch = Mask::black(device, queue, self.sets[i].size);
             self.brush_engine.begin(device, queue, brush::Target::Mask(&scratch));
-            self.brush_engine.paint(device, queue, &draw, cam, &paint, &[dab]);
+            self.brush_engine.paint(device, queue, &draw, cam, &paint, dabs);
             self.brush_engine.end(device, queue);
             let (_, px) = scratch.read_rgba(device, queue);
             shapes.push((i, px.chunks_exact(4).map(|c| c[0]).collect()));
+        }
+        self.commit_selection(shapes, combine);
+    }
+
+    /// Select whole pieces of the model: the units the Object select is set to that the `seeds`
+    /// (triangles) are in, or with none, the one under `at`. A colour ID takes every part the
+    /// bake gave that ID, on the material under `at`.
+    fn object_select(&mut self, seeds: &[u32], at: Pos2, rect: Rect, combine: Combine) {
+        let hit = self.pick(at, rect);
+        if seeds.is_empty() && hit.is_none() {
+            if combine == Combine::New {
+                self.deselect();
+            }
+            return;
+        }
+        let unit = self.brush.select_unit;
+        if unit == selection::Unit::ColourId {
+            let Some(hit) = hit else { return };
+            let Some(mesh) = &self.mesh else { return };
+            let set = mesh.material_of(hit.triangle);
+            let Some(s) = self.sets.get(set) else { return };
+            let Some(bakes) = s.bakes.as_ref() else {
+                self.toast = Some(("Colour IDs come from a bake. Bake from a high-poly model in the UV workspace first.".into(), self.now));
+                return;
+            };
+            let uv = mesh.uv_at(&hit);
+            let n = bakes.size as usize;
+            let (x, y) = ((uv.x.rem_euclid(1.0) * n as f32) as usize, (uv.y.rem_euclid(1.0) * n as f32) as usize);
+            let id = bakes.ids[y.min(n - 1) * n + x.min(n - 1)];
+            if id == highpoly::NO_ID {
+                self.toast = Some(("No colour ID there. Bake again from Mesh maps in the UV workspace.".into(), self.now));
+                return;
+            }
+            let shape = selection::from_ids(&bakes.ids, id);
+            self.active_set = set;
+            self.commit_selection(vec![(set, shape)], combine);
+            return;
+        }
+        let reach = match unit {
+            selection::Unit::Part => Reach::Part,
+            selection::Unit::Island => Reach::All,
+            _ => Reach::Face,
+        };
+        let seeds: Vec<usize> = if seeds.is_empty() { hit.iter().map(|h| h.triangle).collect() } else { seeds.iter().map(|&t| t as usize).collect() };
+        let members = self.unit_members(&seeds, reach);
+        let Some(mesh) = &self.mesh else { return };
+        let mut by_set: Vec<Vec<[[f32; 2]; 3]>> = vec![Vec::new(); self.sets.len()];
+        for (t, _) in members.iter().enumerate().filter(|(_, m)| **m) {
+            let set = mesh.material_of(t);
+            if let Some(list) = by_set.get_mut(set) {
+                let idx = &mesh.indices[t * 3..t * 3 + 3];
+                list.push([0, 1, 2].map(|k| mesh.vertices[idx[k] as usize].uv));
+            }
+        }
+        let shapes: Vec<(usize, Vec<u8>)> = by_set
+            .into_iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty())
+            .map(|(i, l)| (i, selection::triangles_mask(l.into_iter(), self.sets[i].size as usize)))
+            .collect();
+        if let Some(first) = shapes.first() {
+            self.active_set = first.0;
         }
         self.commit_selection(shapes, combine);
     }
@@ -10623,7 +11068,7 @@ impl UmberApp {
                             widgets::vdivider(ui, 24.0);
                             self.reach_controls(ui, true);
                             widgets::vdivider(ui, 24.0);
-                            hint(ui, "Shift+click fills the whole material");
+                            hint(ui, "Click, or drag a box over several; Shift+click fills the whole material");
                         }
                         Tool::Gradient => self.gradient_controls(ui),
                         Tool::Picker => hint(ui, "Click the model to pick up its colour and material"),
@@ -10684,9 +11129,28 @@ impl UmberApp {
     /// The Select tool's shapes, and what a new pick does to the selection.
     fn select_shape_controls(&mut self, ui: &mut egui::Ui) {
         let b = &mut self.brush;
-        widgets::segmented(ui, &mut b.select_shape, &[(Shape::Rectangle, "Rectangle"), (Shape::Ellipse, "Ellipse"), (Shape::Wand, "Wand"), (Shape::Quick, "Quick")], 30.0);
+        let shapes = [
+            (Shape::Rectangle, "Rectangle"),
+            (Shape::Ellipse, "Ellipse"),
+            (Shape::Lasso, "Freehand lasso"),
+            (Shape::Polygon, "Polygonal lasso"),
+            (Shape::Magnetic, "Magnetic lasso"),
+            (Shape::Wand, "Magic wand"),
+            (Shape::Quick, "Quick select"),
+            (Shape::Object, "Object select"),
+        ]
+        .map(|(s, n)| (s, n, commands::get(Cmd::SelectShape(s)).about));
+        let before = b.select_shape;
+        choice_menu(ui, "Shape", &mut b.select_shape, &shapes);
+        if b.select_shape == Shape::Object {
+            let units = selection::Unit::ALL.map(|u| (u, u.name(), commands::get(Cmd::ObjectUnit(u)).about));
+            choice_menu(ui, "Takes", &mut b.select_unit, &units);
+        }
         widgets::vdivider(ui, 24.0);
-        widgets::segmented(ui, &mut b.select_combine, &[(Combine::New, "New"), (Combine::Add, "Add"), (Combine::Remove, "Remove")], 30.0);
+        widgets::segmented(ui, &mut b.select_combine, &[(Combine::New, "New"), (Combine::Add, "Add"), (Combine::Remove, "Subtract"), (Combine::Intersect, "Intersect")], 30.0);
+        if b.select_shape != before {
+            self.lasso = None;
+        }
     }
 
     /// Feather, and for the wand and quick select how alike colours must be.
@@ -10705,7 +11169,14 @@ impl UmberApp {
         }
         widgets::vdivider(ui, 24.0);
         let key = |c| commands::key_label(c).unwrap_or_default();
-        hint(ui, &format!("Shift adds, Ctrl takes away, {} lets go", key(Cmd::Deselect)));
+        let how = match b.select_shape {
+            Shape::Polygon => "Click the corners; click the first one, double-click or Enter closes. Backspace takes one back, Esc gives up. ",
+            Shape::Magnetic => "Click along the outline and it snaps to edges. Click the start, double-click or Enter closes. Backspace takes one back. ",
+            Shape::Lasso => "Draw round it and let go. ",
+            Shape::Object => "Click a piece, or drag a box over several. ",
+            _ => "",
+        };
+        hint(ui, &format!("{how}Shift adds, Ctrl takes away, Shift+Ctrl keeps what's in both, {} lets go", key(Cmd::Deselect)));
     }
 
     /// The Decal tool's row of the brush bar: picture, size, turn, opacity, then what it
@@ -11207,12 +11678,14 @@ impl UmberApp {
     fn reach_controls(&mut self, ui: &mut egui::Ui, fill: bool) {
         widgets::caps_label(ui, if fill { "Fills" } else { "Paints on" });
         let b = &mut self.brush;
-        let (reach, options) = if fill {
-            (&mut b.fill_reach, [(Reach::All, "UV island"), (Reach::Face, "One face")])
+        let reach = if fill {
+            let options = Reach::FILLS.map(|(r, n, _)| (r, n, commands::get(Cmd::FillReach(r)).about));
+            choice_menu(ui, "", &mut b.fill_reach, &options);
+            &mut b.fill_reach
         } else {
-            (&mut b.stroke_reach, [(Reach::All, "Everything"), (Reach::Face, "One face")])
+            widgets::segmented(ui, &mut b.stroke_reach, &[(Reach::All, "Everything"), (Reach::Face, "One face")], 30.0);
+            &mut b.stroke_reach
         };
-        widgets::segmented(ui, reach, &options, 30.0);
         if *reach == Reach::Face {
             slider_with_value(ui, "Edge", &mut b.edge_angle, BrushSettings::default().edge_angle, 5.0..=90.0, 64.0, |v| format!("{v:.0}°"), "Where one face ends: a bend sharper than this. Lower keeps to flatter parts; higher follows rounder ones");
         } else if !fill && self.flat.is_some() {
@@ -15558,6 +16031,28 @@ fn take_default(r: &mut egui::Response, reset: bool, value: &mut f32, default: f
 }
 
 /// A quiet line of help text in a bar.
+/// A button showing the current choice that opens a list of all of them, each with what it does
+/// in its hover; for a choice with too many options to sit in the bar side by side. Whether
+/// the choice changed.
+fn choice_menu<T: PartialEq + Copy>(ui: &mut egui::Ui, caption: &str, value: &mut T, options: &[(T, &str, &str)]) -> bool {
+    let now = options.iter().find(|o| o.0 == *value).map_or("", |o| o.1);
+    let label = if caption.is_empty() { format!("{now} \u{25be}") } else { format!("{caption}: {now} \u{25be}") };
+    let mut lit = true;
+    let r = widgets::chip(ui, &label, &mut lit);
+    let mut changed = false;
+    egui::Popup::menu(&r).show(|ui| {
+        ui.set_min_width(220.0);
+        for (v, name, about) in options {
+            if ui.selectable_label(*value == *v, *name).on_hover_text(*about).clicked() {
+                *value = *v;
+                changed = true;
+                ui.close();
+            }
+        }
+    });
+    changed
+}
+
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(pal().text_3).size(12.0));
 }
