@@ -1140,6 +1140,14 @@ pub struct UmberApp {
     picking_mirror_centre: bool,
     /// Height shown as depth in the view (parallax), not only through the normal map.
     parallax: bool,
+    /// The model's triangle edges drawn over it, and how strongly.
+    wireframe: bool,
+    wire_opacity: f32,
+    /// The view's name shown in the corner of the viewport, and when it was set.
+    view_flash: Option<(String, f64)>,
+    /// The baked map shown on the model: which view, which bake each set had, and the masks.
+    bake_view: Option<(ViewMode, Vec<usize>, Vec<Rc<Mask>>)>,
+    views_open: bool,
     /// The practice model being worked through, and which of its steps is showing.
     practice: Option<Progress>,
     /// Creases and where things touch shaded from the view (ambient occlusion and contact
@@ -1541,6 +1549,11 @@ impl UmberApp {
             picking_mirror_centre: false,
             picking_id: false,
             parallax: true,
+            wireframe: false,
+            wire_opacity: 0.5,
+            view_flash: None,
+            bake_view: None,
+            views_open: false,
             practice: None,
             occlusion: true,
             id_preview: None,
@@ -2454,6 +2467,7 @@ impl UmberApp {
             overlay: Overlay::Off,
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
             occlusion: self.occlusion,
+            wireframe: 0.0,
         }
     }
 
@@ -2521,7 +2535,7 @@ impl UmberApp {
                 Back::Colour => Some(s.colour),
                 Back::Environment => Some(pal().viewport),
             };
-            self.renderer.sync(&self.rs.device, &self.sets, None);
+            self.renderer.sync(&self.rs.device, &self.sets, &[]);
             let pixels = self.renderer.render_offscreen(&self.rs, job.size, &params, background);
             job.send(pixels);
         }
@@ -3056,8 +3070,7 @@ impl UmberApp {
             self.secondary = colour(c);
         }
         self.active_set = s.active_set.min(self.sets.len().saturating_sub(1));
-        let modes = [ViewMode::Lit, ViewMode::Colour, ViewMode::UvCheck, ViewMode::Normals, ViewMode::Stretch];
-        if let Some(mode) = modes.into_iter().find(|m| format!("{m:?}") == s.view_mode) {
+        if let Some(mode) = ViewMode::ALL.into_iter().find(|m| format!("{m:?}") == s.view_mode) {
             self.view_mode = mode;
         }
         self.light_yaw = s.light_yaw.unwrap_or(self.light_yaw);
@@ -3715,6 +3728,7 @@ impl UmberApp {
             Cmd::MirrorCentre => self.picking_mirror_centre,
             Cmd::Light(p) => self.light_preset == p && !(self.env_on && self.renderer.has_environment()),
             Cmd::View(v) => self.view_mode == v,
+            Cmd::Wireframe => self.wireframe,
             Cmd::Workspace(w) => self.workspace == w,
             Cmd::PaintColour if self.tool == Tool::Decal => b.decal_channels[0],
             Cmd::PaintRough if self.tool == Tool::Decal => b.decal_channels[1],
@@ -3777,6 +3791,8 @@ impl UmberApp {
                 | Cmd::ZoomToCursor
                 | Cmd::SpinOnFlick
                 | Cmd::View(_)
+                | Cmd::CycleView(_)
+                | Cmd::Wireframe
                 | Cmd::Stats
                 | Cmd::YourColours
                 | Cmd::SaveColour
@@ -4139,6 +4155,14 @@ impl UmberApp {
                 if self.workspace == Workspace::Uv {
                     self.workspace = Workspace::Paint;
                 }
+                self.flash_view();
+            }
+            Cmd::CycleView(back) => {
+                self.run(Cmd::View(self.view_mode.step(back)));
+            }
+            Cmd::Wireframe => {
+                self.wireframe = !self.wireframe;
+                self.view_flash = Some((if self.wireframe { "Wireframe on" } else { "Wireframe off" }.into(), self.now));
             }
             Cmd::Workspace(w) => self.workspace = w,
             Cmd::Unwrap(method) => {
@@ -4764,6 +4788,7 @@ impl UmberApp {
             flat: self.flat_params(rect),
             overlay: match (self.mask_mode, self.mask_alone) {
                 _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
+                (false, _) if self.shows_bake() => Overlay::Alone,
                 (false, _) if density => Overlay::Density,
                 (false, _) if islands => Overlay::Islands,
                 (false, _) if self.view_mode == ViewMode::Stretch => Overlay::Heat,
@@ -4773,7 +4798,73 @@ impl UmberApp {
             },
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
             occlusion: self.occlusion,
+            wireframe: if self.wireframe { self.wire_opacity } else { 0.0 },
         }
+    }
+
+    /// The view's name low in the viewport: a moment, then it fades, so you can always
+    /// tell which view you stepped to without a label taking room.
+    fn draw_view_flash(&mut self, ui: &egui::Ui, rect: Rect) {
+        let Some((text, at)) = &self.view_flash else { return };
+        let age = (self.now - at) as f32;
+        const HOLD: f32 = 1.4;
+        const FADE: f32 = 0.5;
+        if age > HOLD + FADE {
+            self.view_flash = None;
+            return;
+        }
+        let alpha = (1.0 - (age - HOLD) / FADE).clamp(0.0, 1.0);
+        ui.ctx().request_repaint();
+        let painter = ui.painter_at(rect);
+        let galley = painter.layout_no_wrap(text.clone(), theme::semibold(15.0), pal().text.gamma_multiply(alpha));
+        let pad = egui::vec2(12.0, 7.0);
+        // Centred in the room between the tool rail and the panels, above the view bar's toasts.
+        let size = galley.size() + pad * 2.0;
+        let r = Rect::from_min_size(egui::pos2((rect.left() + 92.0 + rect.right() - 352.0) * 0.5 - size.x * 0.5, rect.bottom() - 150.0 - size.y), size);
+        painter.rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha((170.0 * alpha) as u8));
+        painter.galley(r.min + pad, galley, Color32::WHITE);
+    }
+
+    /// Whether a map baked from the model is shown on it, in grey.
+    fn shows_bake(&self) -> bool {
+        self.view_mode.is_bake() && self.workspace != Workspace::Uv && !self.mask_mode && !self.picking_id
+    }
+
+    /// The baked map the view is on, for each texture set: the bake's own, or a flat dark grey
+    /// where a set hasn't been baked. Made again only when the view or a bake changes.
+    fn bake_view_masks(&mut self) -> Vec<(usize, Rc<Mask>, bool)> {
+        let mode = self.view_mode;
+        let key: Vec<usize> = self.sets.iter().map(|s| s.bakes.as_ref().map_or(0, |b| Rc::as_ptr(b) as usize)).collect();
+        if !self.bake_view.as_ref().is_some_and(|(m, k, _)| *m == mode && *k == key) {
+            let (device, queue) = (&self.rs.device, &self.rs.queue);
+            let masks = self
+                .sets
+                .iter()
+                .map(|set| match &set.bakes {
+                    Some(b) => {
+                        let grey = match mode {
+                            ViewMode::Curvature => &b.curvature,
+                            ViewMode::Thickness => &b.thickness,
+                            _ => &b.ao,
+                        };
+                        Rc::new(Mask::upload_grey(device, queue, b.size, grey))
+                    }
+                    None => Rc::new(Mask::upload_grey(device, queue, 2, &[40; 4])),
+                })
+                .collect();
+            self.bake_view = Some((mode, key, masks));
+        }
+        let masks = self.bake_view.as_ref().map(|(.., m)| m.as_slice()).unwrap_or_default();
+        masks.iter().enumerate().map(|(i, m)| (i, m.clone(), false)).collect()
+    }
+
+    /// Name the view low in the viewport for a moment, and say if a bake is missing.
+    fn flash_view(&mut self) {
+        let mut name = self.view_mode.name().to_owned();
+        if self.view_mode.is_bake() && self.sets.iter().all(|s| s.bakes.is_none()) {
+            name.push_str(": not baked yet (Bake, in the material panel)");
+        }
+        self.view_flash = Some((name, self.now));
     }
 
     /// Whether islands are coloured by their density: asked for, in the UV workspace, with no
@@ -5262,6 +5353,7 @@ impl UmberApp {
         let density = self.density_overlay();
         let params = self.frame_params(rect);
         let stretch = (self.view_mode == ViewMode::Stretch && !self.mask_mode).then(|| self.stretch_overlay()).flatten();
+        let baked = if self.shows_bake() { self.bake_view_masks() } else { Vec::new() };
         let shown = if let (true, Some((_, m))) = (self.picking_id, &self.id_preview) {
             Some((self.active_set, m, false))
         } else if self.mask_mode {
@@ -5273,7 +5365,9 @@ impl UmberApp {
         } else {
             stretch.as_ref().map(|m| (self.active_set, m, false))
         };
-        self.renderer.sync(&self.rs.device, &self.sets, shown);
+        // A baked map is shown on every set; anything else on the active one.
+        let overlays: Vec<(usize, &Rc<Mask>, bool)> = if baked.is_empty() { shown.into_iter().collect() } else { baked.iter().map(|(i, m, inv)| (*i, m, *inv)).collect() };
+        self.renderer.sync(&self.rs.device, &self.sets, &overlays);
         let drawing = std::time::Instant::now();
         let tex = self.renderer.render(&self.rs, size, &params);
         if self.bench.is_some() {
@@ -5282,6 +5376,7 @@ impl UmberApp {
         self.stats.cpu("Drawing the model", drawing.elapsed());
         self.stats.draws = self.renderer.draw_counts();
         ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+        self.draw_view_flash(ui, rect);
 
         if let Some((a, b, combine)) = self.marquee {
             let r = Rect::from_two_pos(a, b);
@@ -7315,6 +7410,7 @@ impl UmberApp {
             overlay: Overlay::Off,
             relief: 0.0,
             occlusion: false,
+            wireframe: 0.0,
         };
         for set in &mut self.sets {
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
@@ -9278,6 +9374,7 @@ impl UmberApp {
             overlay: Overlay::Off,
             relief: 0.0,
             occlusion: false,
+            wireframe: 0.0,
         };
         let uvs = self.renderer.uvs_on_screen(&self.rs, size, &params);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -12640,6 +12737,7 @@ impl UmberApp {
         let free_center_x = (vp.left() + 92.0 + vp.right() - 352.0) * 0.5;
         let mut camera_button = None;
         let mut light_button = None;
+        let mut views_button = None;
         egui::Area::new(egui::Id::unique("view_bar"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -12653,18 +12751,23 @@ impl UmberApp {
                         };
                         ui.label(egui::RichText::new(status).font(theme::mono(12.0)).color(pal().text_3));
                         ui.add_space(6.0);
-                        widgets::segmented(
-                            ui,
-                            &mut self.view_mode,
-                            &[
-                                (ViewMode::Lit, "Lit"),
-                                (ViewMode::Colour, "Colour"),
-                                (ViewMode::UvCheck, "UV check"),
-                                (ViewMode::Normals, "Normals"),
-                                (ViewMode::Stretch, "Stretch"),
-                            ],
-                            36.0,
-                        );
+                        let before = self.view_mode;
+                        widgets::segmented(ui, &mut self.view_mode, &[(ViewMode::Lit, "Lit"), (ViewMode::Colour, "Colour")], 36.0);
+                        if self.view_mode != before {
+                            self.flash_view();
+                        }
+                        // Every other view: one map on its own, a bake, the checks, the wireframe.
+                        let other = !matches!(self.view_mode, ViewMode::Lit | ViewMode::Colour);
+                        let mut on = other || self.views_open || self.wireframe;
+                        let label = if other { self.view_mode.name() } else { "Views" };
+                        let tip = format!("{}: roughness, metal, height and the other maps on their own, the checks and the wireframe", commands::tip(Cmd::CycleView(false)));
+                        let b = widgets::chip(ui, label, &mut on).on_hover_text(tip);
+                        if b.clicked() {
+                            self.views_open = !self.views_open;
+                            self.camera_open = false;
+                            self.light_open = false;
+                        }
+                        views_button = Some(b.rect);
                         widgets::vdivider(ui, 18.0);
                         let mut flat = self.flat.is_some() && self.split.is_none();
                         let flat_tip = format!("{}: {}", commands::tip(Cmd::FlatView), commands::get(Cmd::FlatView).about);
@@ -12681,17 +12784,22 @@ impl UmberApp {
                         if b.clicked() {
                             self.camera_open = !self.camera_open;
                             self.light_open = false;
+                            self.views_open = false;
                         }
                         camera_button = Some(b.rect);
                         let l = widgets::icon_button(ui, icons::SUN, self.light_open, 36.0, &self.tip(Cmd::LightingPanel));
                         if l.clicked() {
                             self.light_open = !self.light_open;
                             self.camera_open = false;
+                            self.views_open = false;
                         }
                         light_button = Some(l.rect);
                     });
                 });
             });
+        if let (true, Some(button)) = (self.views_open, views_button) {
+            self.views_popover(ctx, button);
+        }
         if let (true, Some(button)) = (self.camera_open, camera_button) {
             self.camera_popover(ctx, button);
         }
@@ -12845,6 +12953,68 @@ impl UmberApp {
     }
 
     /// How the camera moves, opened from the view bar.
+    /// Every way of seeing the model, opened from the view bar: the maps on their own, what was
+    /// baked, the checks, and the wireframe over any of them.
+    fn views_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let mut pick = None;
+        let popover = egui::Area::new(egui::Id::unique("views_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(button.center_top() - egui::vec2(0.0, 18.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(300.0);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "Views");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.views_open = false;
+                            }
+                        });
+                    });
+                    let groups: [(&str, &[ViewMode]); 4] = [
+                        ("Shading", &[ViewMode::Lit, ViewMode::Colour, ViewMode::Normals]),
+                        ("Maps, one at a time", &[ViewMode::Roughness, ViewMode::Metal, ViewMode::Height, ViewMode::Occlusion, ViewMode::Glow, ViewMode::Alpha]),
+                        ("Baked from the model", &[ViewMode::Curvature, ViewMode::Thickness, ViewMode::BakedOcclusion]),
+                        ("Checks", &[ViewMode::UvCheck, ViewMode::Stretch]),
+                    ];
+                    for (name, modes) in groups {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(name).color(pal().text_2).size(12.0));
+                        ui.horizontal_wrapped(|ui| {
+                            for &m in modes {
+                                let mut on = self.view_mode == m;
+                                let tip = format!("{}: {}", commands::tip(Cmd::View(m)), commands::get(Cmd::View(m)).about);
+                                if widgets::chip(ui, m.name(), &mut on).on_hover_text(tip).clicked() {
+                                    pick = Some(m);
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let tip = format!("{}: {}", commands::tip(Cmd::Wireframe), commands::get(Cmd::Wireframe).about);
+                        if widgets::chip(ui, "Wireframe", &mut self.wireframe).on_hover_text(tip).clicked() {
+                            self.view_flash = None;
+                        }
+                        ui.add_enabled_ui(self.wireframe, |ui| {
+                            widgets::track_slider(ui, &mut self.wire_opacity, 0.1..=1.0, 140.0).on_hover_text("How strongly the edges show");
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let how = format!("{} steps through the views, {} shows the wireframe.", commands::key_label(Cmd::CycleView(false)).unwrap_or_default(), commands::key_label(Cmd::Wireframe).unwrap_or_default());
+                    ui.label(egui::RichText::new(how).color(pal().text_3).size(11.5));
+                });
+            });
+        if let Some(m) = pick {
+            self.run(Cmd::View(m));
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) {
+            self.views_open = false;
+        }
+    }
+
     fn camera_popover(&mut self, ctx: &egui::Context, button: Rect) {
         let mut prefs = self.cam_prefs;
         let popover = egui::Area::new(egui::Id::unique("camera_popover"))

@@ -225,6 +225,17 @@ fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(mix(c, vec3<f32>(0.75, 0.06, 0.04), (1.0 - shown) * 0.6), 1.0);
 }
 
+/// One channel of the material on its own: roughness, metal, height, occlusion, glow (as the
+/// colour it gives off) or alpha. Greys are shown as painted, so the grey on screen is the
+/// grey in the map.
+fn solo(mode: u32, albedo: vec3<f32>, glow: f32, mat: vec4<f32>, alpha: f32) -> vec3<f32> {
+    if (mode == 9u) {
+        return albedo * clamp(glow, 0.0, 1.0);
+    }
+    let v = select(select(select(select(mat.r, mat.g, mode == 6u), mat.b, mode == 7u), mat.a, mode == 8u), alpha, mode == 10u);
+    return vec3<f32>(pow(clamp(v, 0.0, 1.0), 2.2));
+}
+
 /// Show the selection over the finished colour: what's outside it a little darker, and a
 /// dashed line along its edge, the same width on screen however close the camera is.
 fn with_selection(c: vec4<f32>, uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {
@@ -466,7 +477,9 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
 
     // Cut out where it was painted see-through; green is the clear coat.
     let extra = textureSampleGrad(extra_tex, samp, uv, duv_dx, duv_dy);
-    if (extra.r < 0.5) {
+    let mode = u32(g.params.z + 0.5);
+    // The alpha view shows the cut-out parts too, as black.
+    if (extra.r < 0.5 && mode != 10u) {
         discard;
     }
     let coat = extra.g;
@@ -524,15 +537,20 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     }
     var n = normalize(t * nt.x + b_up * nt.y + ng * nt.z);
 
-    let mode = u32(g.params.z + 0.5);
     if (mode == 2u) {
         albedo = uv_checker(i.uv);
     }
-    if (mode == 1u) {
-        return with_selection(with_mask(albedo, uv), uv, i.clip.xy);
-    }
-    if (mode == 3u) {
-        return with_selection(with_mask(pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2)), uv), uv, i.clip.xy);
+    // The unlit views: colour, normals, and one channel on its own. One way out, for the
+    // compiler's sake: each copy of the mask and selection code costs seconds to build.
+    if (mode == 1u || mode == 3u || (mode >= 5u && mode <= 10u)) {
+        var shown = albedo;
+        if (mode == 3u) {
+            shown = pow(n * 0.5 + vec3<f32>(0.5), vec3<f32>(2.2));
+        }
+        if (mode >= 5u) {
+            shown = solo(mode, albedo, glow, mat, extra.r);
+        }
+        return with_selection(with_mask(shown, uv), uv, i.clip.xy);
     }
 
     if (mode == 2u) {
@@ -808,6 +826,11 @@ fn vs_flat(@builtin(vertex_index) i: u32) -> FlatOut {
 /// model.
 @fragment
 fn fs_flat(i: FlatOut) -> @location(0) vec4<f32> {
-    let c = textureSample(color_tex, samp, i.uv).rgb;
+    let mode = u32(g.params.z + 0.5);
+    let col = textureSample(color_tex, samp, i.uv);
+    var c = col.rgb;
+    if (mode >= 5u && mode <= 10u) {
+        c = solo(mode, col.rgb, col.a, textureSample(mat_tex, samp, i.uv), textureSample(extra_tex, samp, i.uv).r);
+    }
     return with_selection(with_mask(c, i.uv), i.uv, i.clip.xy);
 }
