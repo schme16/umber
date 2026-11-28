@@ -13977,7 +13977,9 @@ impl UmberApp {
             };
             self.insert_layer(layer);
             self.record_stack_changes();
-            self.sets[set].touch();
+            // Only this layer and the ones above it are new: what is under it is composited as it was.
+            let at = self.sets[set].selected;
+            self.sets[set].touch_from(at);
             return;
         }
         self.add_layer(false);
@@ -14116,7 +14118,9 @@ impl UmberApp {
         {
             if layer.placed.as_ref().is_some_and(|p| p.lays_from_settings()) {
                 layer.laid_again();
-                s.touch();
+                // Only this layer's settings changed: the stack under it stays as composited.
+                let at = s.selected;
+                s.touch_from(at);
                 return;
             }
             // What it is filled with now can't be laid from settings: it gets pixels of its own to lay it into.

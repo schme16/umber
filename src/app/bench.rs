@@ -46,6 +46,9 @@ enum Step {
     GpuView(&'static str),
     /// Every texture set composited again and again, timed as a whole.
     GpuComposite(&'static str),
+    /// A Placement slider on a fill dragged, the layer that many below the top: each tick lays it
+    /// again as the slider does and composites, timed as a whole.
+    GpuSlider(&'static str, usize),
     Save,
     /// The project just saved, opened again: how long until it's on screen, and the longest
     /// the window stood still meanwhile.
@@ -76,7 +79,7 @@ impl Step {
             Step::Starters => "starter_materials_drawn",
             Step::Previews => "shelf_balls",
             Step::View { name, .. } | Step::Paint { name, .. } | Step::Run { name, .. } | Step::Panels { name, .. } => name,
-            Step::GpuView(name) | Step::GpuComposite(name) => name,
+            Step::GpuView(name) | Step::GpuComposite(name) | Step::GpuSlider(name, _) => name,
             Step::Save => "save_project",
             Step::OpenProject => "open_project",
             Step::Export => "export_godot",
@@ -212,7 +215,7 @@ impl Bench {
         let fills: Vec<Step> = std::env::var("UMBER_BENCH_FILLS").ok().and_then(|v| v.parse::<usize>().ok()).map_or_else(Vec::new, |n| {
             let mut v = vec![Previews, Starters, Open(PathBuf::from(std::env::var("UMBER_BENCH_MODEL").unwrap_or_else(|_| "assets/practice/chest.glb".into()))), Wait(10), Run { name: "texture_size_4k", cmd: Cmd::TextureSize(3) }];
             v.extend((0..n).map(|_| Run { name: "fill_material_layer", cmd: Cmd::FillNewLayer }));
-            v.extend([View { name: "view_still", orbit: false }, View { name: "view_turning_fills", orbit: true }, GpuView("gpu_view_fills"), GpuComposite("gpu_composite_fills"), Memory]);
+            v.extend([View { name: "view_still", orbit: false }, View { name: "view_turning_fills", orbit: true }, GpuView("gpu_view_fills"), GpuComposite("gpu_composite_fills"), GpuSlider("gpu_slider_top_fill", 0), GpuSlider("gpu_slider_middle_fill", n / 2), Memory]);
             // UMBER_BENCH_HOLD=n: then n frames more before it closes, for a screenshot.
             v.extend(std::env::var("UMBER_BENCH_HOLD").ok().and_then(|h| h.parse().ok()).map(Wait));
             v
@@ -675,6 +678,30 @@ impl Bench {
                 let quick = app.compositor.only_top;
                 let size = app.sets.first().map_or(0, |s| s.size);
                 self.report.insert(name.into(), json!({ "ms": ms, "painting_top_ms": top_ms, "painting_top_quick": quick, "layers": layers, "sets": app.sets.len(), "texture": size }));
+                self.next(app);
+            }
+            Step::GpuSlider(name, below) => {
+                let (name, below) = (*name, *below);
+                let set = app.active_set;
+                let Some(at) = app.sets.get(set).and_then(|s| s.layers.len().checked_sub(1 + below)) else {
+                    self.next(app);
+                    return true;
+                };
+                app.sets[set].selected = at;
+                let mut tick = 0;
+                let ms = gpu_ms(app, 20, |app| {
+                    tick += 1;
+                    let set = app.active_set;
+                    if let Some(texture) = app.sets[set].layers[at].placed.as_mut().and_then(|p| p.paint.texture.as_mut()) {
+                        texture.rotation = (tick % 90) as f32 * 0.01;
+                    }
+                    // What the Placement sliders do: a fill laid from its settings is laid again by
+                    // the compositor, one with pixels has them painted again.
+                    app.relay_placed(None);
+                    app.compositor.update(&app.rs.device, &app.rs.queue, &mut app.sets[set]);
+                });
+                let resumed = app.compositor.resumed;
+                self.report.insert(name.into(), json!({ "ms": ms, "resumed": resumed, "layer": at }));
                 self.next(app);
             }
             Step::Save => {

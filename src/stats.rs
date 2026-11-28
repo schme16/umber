@@ -105,11 +105,12 @@ impl Slot {
         }
     }
 
-    pub fn compute(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+    /// For one of several passes that are timed as one: the first starts the clock, the last stops it.
+    pub fn compute_part(&self, first: bool, last: bool) -> wgpu::ComputePassTimestampWrites<'_> {
         wgpu::ComputePassTimestampWrites {
             query_set: &self.set,
-            beginning_of_pass_write_index: Some(self.begin),
-            end_of_pass_write_index: Some(self.begin + 1),
+            beginning_of_pass_write_index: first.then_some(self.begin),
+            end_of_pass_write_index: last.then_some(self.begin + 1),
         }
     }
 }
