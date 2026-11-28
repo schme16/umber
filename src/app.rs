@@ -361,6 +361,8 @@ struct BrushSettings {
     select_combine: selection::Combine,
     /// What the Object select takes in with a click.
     select_unit: selection::Unit,
+    /// How big the Materials shelf's balls are, across in points (see [`BALL_SIDE_RANGE`]).
+    shelf_ball: f32,
     /// Texels of soft edge round a new selection.
     feather: f32,
     /// 0..1: how alike a colour must be for the wand and quick select to take it in.
@@ -528,6 +530,7 @@ impl Default for BrushSettings {
             select_shape: selection::Shape::Rectangle,
             select_combine: selection::Combine::New,
             select_unit: selection::Unit::Part,
+            shelf_ball: BALL_SIDE_DEFAULT,
             feather: 0.0,
             similarity: 0.85,
             contiguous: true,
@@ -15125,6 +15128,10 @@ impl UmberApp {
                 ui.allocate_ui_with_layout(egui::vec2(wide, 28.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_width(wide);
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                    // How big the balls are, drawn again at the new size as it moves.
+                    ui.add_space(16.0);
+                    widgets::track_slider(ui, &mut self.brush.shelf_ball, BALL_SIDE_RANGE, 90.0).on_hover_text("How big the material balls are, 32 to 128 px across");
+                    ui.add_sized([40.0, 18.0], egui::Label::new(egui::RichText::new(format!("{:.0} px", self.brush.shelf_ball)).font(theme::mono(12.0))));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = widgets::icon_button(ui, icons::X, false, 28.0, "Close, back to painting (Esc)").clicked();
                         photo = widgets::button(ui, "Material from a photo…", false, 28.0).on_hover_text(commands::get(Cmd::PhotoMaterial).about).clicked();
@@ -16018,6 +16025,7 @@ impl eframe::App for UmberApp {
         }
         self.poll_baking();
         self.step_smart_refresh();
+        set_ball_side(self.brush.shelf_ball);
         self.bake_shelf(false);
         self.step_smart();
         self.take_out_trash();
@@ -16874,15 +16882,31 @@ mod tests {
 /// [`UmberApp::ball_pixels`]).
 const BALL_GRAPH_SIZE: u32 = 512;
 
-/// How big the shelf's balls are, as a share of what they were (88 points across): 1.0 the old
-/// size, 0.5 half, one third a third. Switch it here, or try one with UMBER_BALL_SCALE=0.333.
-const BALL_SCALE: f32 = 0.5;
+/// How big the shelf's balls are, across in points, as the slider on the shelf sets it.
+const BALL_SIDE_RANGE: std::ops::RangeInclusive<f32> = 32.0..=128.0;
+/// What they started at: half the old 88.
+const BALL_SIDE_DEFAULT: f32 = 44.0;
 /// The old size, across, in points.
 const BALL_SIDE: f32 = 88.0;
 
+static BALL_SIDE_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Take the slider's size, for the shelf and the balls it draws.
+fn set_ball_side(points: f32) {
+    BALL_SIDE_NOW.store(points.clamp(*BALL_SIDE_RANGE.start(), *BALL_SIDE_RANGE.end()).to_bits(), Ordering::Relaxed);
+}
+
+/// How big a ball is, across, in points.
+fn ball_side() -> f32 {
+    match BALL_SIDE_NOW.load(Ordering::Relaxed) {
+        0 => BALL_SIDE_DEFAULT,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// How big the shelf's balls are, as a share of what they were (88 points across).
 fn ball_scale() -> f32 {
-    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var("UMBER_BALL_SCALE").ok().and_then(|v| v.parse().ok()).filter(|s: &f32| (0.2..=1.5).contains(s)).unwrap_or(BALL_SCALE))
+    ball_side() / BALL_SIDE
 }
 
 /// The room between balls: the old 10, less as they get smaller.
