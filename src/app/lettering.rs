@@ -35,7 +35,7 @@ impl UmberApp {
             let shown: Vec<&String> = families.iter().filter(|f| filter.is_empty() || f.to_lowercase().contains(&filter)).collect();
             let mut chosen = None;
             let mut file = false;
-            egui::ScrollArea::vertical().id_salt("font_list").max_height(200.0).auto_shrink([false, true]).show_rows(ui, 26.0, shown.len() + 2, |ui, range| {
+            egui::ScrollArea::vertical().id_salt("font_list").min_scrolled_height(260.0).max_height(260.0).auto_shrink([false, true]).show_rows(ui, 26.0, shown.len() + 2, |ui, range| {
                 for i in range {
                     match i {
                         0 => {
