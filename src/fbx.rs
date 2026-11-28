@@ -19,6 +19,27 @@ mod rig;
 pub struct MaterialMaps {
     pub colour: Option<String>,
     pub normal: Option<String>,
+    /// Where it glows (the colour times its glow, sRGB); the material then glows by [`crate::export::GLOW_STRENGTH`].
+    pub emission: Option<String>,
+}
+
+/// An sRGB-encoded channel as linear light. FBX files hold vertex colours the first way (as
+/// Blender writes them, and reads them back by default) and glTF the second.
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light as an sRGB-encoded channel.
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 enum Prop {
@@ -274,6 +295,24 @@ fn material_objects(mesh: &Mesh, maps: &[MaterialMaps], models: &[i64], id: &mut
     for (i, material) in mesh.materials.iter().enumerate() {
         let material_id = id();
         let c = material.base_color;
+        let mut properties = vec![
+            p("DiffuseColor", "Color", "", "A", vec![Prop::F64(c[0] as f64), Prop::F64(c[1] as f64), Prop::F64(c[2] as f64)]),
+            p("DiffuseFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
+            p("SpecularColor", "Color", "", "A", vec![Prop::F64(0.2), Prop::F64(0.2), Prop::F64(0.2)]),
+            p("ShininessExponent", "Number", "", "A", vec![Prop::F64(((1.0 - material.roughness as f64) * 100.0).max(2.0))]),
+        ];
+        // Glow: a map is the colour and the engines' strength goes in the factor (as the glTF has it);
+        // a file's flat glow is its colour, its strength beyond 1 in the factor, as Blender reads them.
+        let mapped = maps.get(i).is_some_and(|m| m.emission.is_some());
+        if mapped {
+            properties.push(p("EmissiveColor", "Color", "", "A", vec![Prop::F64(1.0), Prop::F64(1.0), Prop::F64(1.0)]));
+            properties.push(p("EmissiveFactor", "Number", "", "A", vec![Prop::F64(crate::export::GLOW_STRENGTH as f64)]));
+        } else if material.emissive_flat {
+            let strength = material.emissive.iter().copied().fold(1.0f32, f32::max);
+            let e = material.emissive.map(|v| (v / strength) as f64);
+            properties.push(p("EmissiveColor", "Color", "", "A", vec![Prop::F64(e[0]), Prop::F64(e[1]), Prop::F64(e[2])]));
+            properties.push(p("EmissiveFactor", "Number", "", "A", vec![Prop::F64(strength as f64)]));
+        }
         objects.push(node(
             "Material",
             vec![Prop::I64(material_id), named(&material.name, "Material"), s("")],
@@ -281,26 +320,21 @@ fn material_objects(mesh: &Mesh, maps: &[MaterialMaps], models: &[i64], id: &mut
                 node("Version", vec![Prop::I32(102)], vec![]),
                 node("ShadingModel", vec![s("phong")], vec![]),
                 node("MultiLayer", vec![Prop::I32(0)], vec![]),
-                node(
-                    "Properties70",
-                    vec![],
-                    vec![
-                        p("DiffuseColor", "Color", "", "A", vec![Prop::F64(c[0] as f64), Prop::F64(c[1] as f64), Prop::F64(c[2] as f64)]),
-                        p("DiffuseFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
-                        p("SpecularColor", "Color", "", "A", vec![Prop::F64(0.2), Prop::F64(0.2), Prop::F64(0.2)]),
-                        p("ShininessExponent", "Number", "", "A", vec![Prop::F64(((1.0 - material.roughness as f64) * 100.0).max(2.0))]),
-                    ],
-                ),
+                node("Properties70", vec![], properties),
             ],
         ));
         for &model_id in models {
             connections.push(node("C", vec![s("OO"), Prop::I64(material_id), Prop::I64(model_id)], vec![]));
         }
         let Some(m) = maps.get(i) else { continue };
-        for (file, slot) in [(&m.colour, "DiffuseColor"), (&m.normal, "NormalMap")] {
+        for (file, slot) in [(&m.colour, "DiffuseColor"), (&m.normal, "NormalMap"), (&m.emission, "EmissiveColor")] {
             let Some(file) = file else { continue };
             let (texture_id, video_id) = (id(), id());
-            let label = format!("{}_{}", material.name, if slot == "NormalMap" { "normal" } else { "colour" });
+            let label = format!("{}_{}", material.name, match slot {
+                "NormalMap" => "normal",
+                "EmissiveColor" => "emission",
+                _ => "colour",
+            });
             objects.push(node(
                 "Video",
                 vec![Prop::I64(video_id), named(&label, "Video"), s("Clip")],
@@ -473,8 +507,8 @@ mod tests {
             crate::mesh::Submesh { material: 1, index_start: 18, index_count: 18 },
         ];
         let maps = vec![
-            MaterialMaps { colour: Some("crate_wood_albedo.png".into()), normal: Some("crate_wood_normal.png".into()) },
-            MaterialMaps { colour: Some("crate_metal_albedo.png".into()), normal: None },
+            MaterialMaps { colour: Some("crate_wood_albedo.png".into()), normal: Some("crate_wood_normal.png".into()), emission: Some("crate_wood_emission.png".into()) },
+            MaterialMaps { colour: Some("crate_metal_albedo.png".into()), normal: None, emission: None },
         ];
         let bytes = encode(&mesh, "crate", &maps);
         let dir = std::env::temp_dir().join(format!("umber-fbx-test-{}", std::process::id()));
@@ -495,7 +529,53 @@ mod tests {
         let scene = ufbx::load_file(path.to_str().unwrap(), ufbx::LoadOpts::default()).expect("ufbx reads it");
         let names: Vec<String> = scene.textures.iter().map(|t| t.relative_filename.to_string()).collect();
         assert!(names.contains(&"crate_wood_normal.png".to_string()), "{names:?}");
-        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"crate_wood_emission.png".to_string()), "{names:?}");
+        assert_eq!(names.len(), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Glow goes out as Blender writes it (the colour, the strength in the factor) and a glow map as
+    /// the emission texture, so Blender, Godot and Umber itself read it back as glow.
+    #[test]
+    fn glow_goes_out_with_the_material() {
+        let dir = std::env::temp_dir().join(format!("umber-fbx-glow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut mesh = crate::mesh::cube();
+        mesh.name = "lamp".into();
+        let mut flat = crate::mesh::Material::named("flat");
+        flat.emissive = [3.0, 1.5, 0.0];
+        flat.emissive_flat = true;
+        let mut dim = crate::mesh::Material::named("dim");
+        dim.emissive = [0.5, 0.25, 0.0];
+        dim.emissive_flat = true;
+        mesh.materials = vec![flat, dim, crate::mesh::Material::named("mapped"), crate::mesh::Material::named("dark")];
+        mesh.submeshes = (0..4).map(|k| crate::mesh::Submesh { material: k, index_start: k as u32 * 9, index_count: 9 }).collect();
+        // The glow map is a real picture, so Umber reads it back too.
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 120, 0, 255])).save(dir.join("lamp_mapped_emission.png")).unwrap();
+        let maps = vec![MaterialMaps::default(), MaterialMaps::default(), MaterialMaps { emission: Some("lamp_mapped_emission.png".into()), ..Default::default() }, MaterialMaps::default()];
+        let path = dir.join("lamp.fbx");
+        std::fs::write(&path, encode(&mesh, "lamp", &maps)).unwrap();
+        let scene = ufbx::load_file(path.to_str().unwrap(), ufbx::LoadOpts::default()).expect("ufbx reads it");
+        let by = |name: &str| scene.materials.iter().find(|m| m.element.name.to_string() == name).unwrap();
+        let glow = |name: &str| {
+            let m = by(name);
+            let (c, f) = (&m.fbx.emission_color, &m.fbx.emission_factor);
+            (c.has_value.then(|| [c.value_vec4.x as f32, c.value_vec4.y as f32, c.value_vec4.z as f32]), f.has_value.then(|| f.value_vec4.x as f32), c.texture.is_some())
+        };
+        let (c, f, t) = glow("flat");
+        assert_eq!((c, f, t), (Some([1.0, 0.5, 0.0]), Some(3.0), false), "strength beyond 1 goes in the factor");
+        let (c, f, t) = glow("dim");
+        assert_eq!((c, f, t), (Some([0.5, 0.25, 0.0]), Some(1.0), false));
+        let (c, f, t) = glow("mapped");
+        assert_eq!((c, f, t), (Some([1.0; 3]), Some(crate::export::GLOW_STRENGTH), true), "a map carries the colour");
+        let (c, _, t) = glow("dark");
+        assert!(c.is_none_or(|c| c == [0.0; 3]) && !t, "no glow stays dark");
+        // Umber reads it back as it would a glow from Blender: flat where it has no map, a map where it has.
+        let back = crate::mesh::load(&path).expect("the FBX reads back");
+        let find = |name: &str| back.materials.iter().find(|m| m.name == name).unwrap();
+        assert!(find("flat").emissive_flat && (find("flat").emissive[0] - 3.0).abs() < 1e-3, "{:?}", find("flat").emissive);
+        assert!(find("mapped").emissive_texture.is_some() && !find("mapped").emissive_flat);
+        assert!(!find("dark").emissive_flat && find("dark").emissive_texture.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

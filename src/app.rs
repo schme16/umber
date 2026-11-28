@@ -2897,8 +2897,9 @@ impl UmberApp {
                     .map(|&i| {
                         let mine = || plan.files.iter().filter(move |(set, ..)| *set == i);
                         fbx::MaterialMaps {
-                            colour: mine().find(|(_, spec, _)| spec.srgb).map(|(.., f)| f.clone()),
+                            colour: mine().find(|(_, spec, _)| spec.srgb && !spec.name.eq_ignore_ascii_case("emission")).map(|(.., f)| f.clone()),
                             normal: mine().find(|(_, spec, _)| spec.name.eq_ignore_ascii_case("normal")).map(|(.., f)| f.clone()),
+                            emission: mine().find(|(_, spec, _)| spec.name.eq_ignore_ascii_case("emission")).map(|(.., f)| f.clone()),
                         }
                     })
                     .collect();
