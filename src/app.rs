@@ -2849,8 +2849,6 @@ impl UmberApp {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                let mut gone = None;
-                let n_channels = m.channels.len();
                 for (k, c) in m.channels.iter_mut().enumerate() {
                     let label = ["R", "G", "B", "A"].get(k).copied().unwrap_or("");
                     egui::ComboBox::from_id_salt(("preset_channel", i, k)).selected_text(format!("{label} {}", c.short())).width(62.0).show_ui(ui, |ui| {
@@ -2858,12 +2856,9 @@ impl UmberApp {
                             ui.selectable_value(c, ch, ch.label());
                         }
                     });
-                    if n_channels > 1 && ui.small_button("×").on_hover_text("Take this channel out").clicked() {
-                        gone = Some(k);
-                    }
                 }
-                if let Some(k) = gone {
-                    m.channels.remove(k);
+                if m.channels.len() > 1 && ui.small_button("-").on_hover_text("Take the last channel out").clicked() {
+                    m.channels.pop();
                 }
                 if m.channels.len() < 4 && ui.small_button("+").on_hover_text("Pack another channel into this file").clicked() {
                     m.channels.push(maps::Ch::Zero);
@@ -3327,27 +3322,32 @@ impl UmberApp {
                     self.maps_custom = Some(p.name.clone());
                 }
             }
-            ui.separator();
-            if ui.selectable_label(false, "New preset…").on_hover_text("Pack the channels your own way and save it, to pick again any time: RMA, ORM with height in alpha, whatever your shader reads").clicked() {
-                edit = Some(None);
-            }
         });
         ui.add_space(4.0);
-        match self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)) {
-            Some(p) => {
-                ui.label(egui::RichText::new(p.about()).color(pal().text_3));
-                if ui.small_button("Edit this preset").clicked() {
-                    edit = Some(Some(p.name.clone()));
-                }
+        let current = self.maps_custom.as_ref().and_then(|n| self.custom_presets.iter().find(|p| &p.name == n)).map(|p| (p.name.clone(), p.about()));
+        match &current {
+            Some((_, about)) => {
+                ui.label(egui::RichText::new(about).color(pal().text_3));
             }
             None => {
                 ui.label(egui::RichText::new(self.maps_preset.about()).color(pal().text_3));
             }
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, "New preset…", false, 28.0).on_hover_text("Pack the channels your own way and save it, to pick again any time: RMA, ORM with height in alpha, whatever your shader reads").clicked() {
+                edit = Some(None);
+            }
+            if let Some((name, _)) = &current
+                && widgets::button(ui, "Edit this preset", false, 28.0).clicked()
+            {
+                edit = Some(Some(name.clone()));
+            }
+        });
         if let Some(which) = edit {
             self.preset_editor = Some(match which.and_then(|n| self.custom_presets.iter().find(|p| p.name == n).cloned()) {
                 Some(p) => PresetEditor { was: Some(p.name.clone()), preset: p, error: None },
-                None => PresetEditor { was: None, preset: maps::CustomPreset { name: String::new(), maps: self.pack_maps() }, error: None },
+                None => PresetEditor { was: None, preset: maps::CustomPreset { name: String::new(), maps: maps::examples().remove(0).maps }, error: None },
             });
         }
         if self.preset_editor.is_some() {
