@@ -1,8 +1,8 @@
 # Clone and smudge on the built-in cube: two dark stripes, Ctrl+click on one with the Clone
 # stamp and paint a copy lower down, then smudge across the other.
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 for i in 1 2 3 4; do key bracketright; done
 drag 360 520 900 480 60
 drag 380 640 900 600 60

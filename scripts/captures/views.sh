@@ -4,10 +4,10 @@
 #   FIRST_FRAME_WAIT=300 BIN=target/release/umber scripts/capture.sh scripts/captures/views.sh assets/practice/chest.glb
 pal() { key ctrl+k; pause 0.3; xdotool type --delay 20 "$1"; pause 0.3; key Return; pause 1; }
 pause 3
-click 840 278
+click_text "Got it"
 # Paint roughness, metal and height as well as colour, so each map has something in it.
-click 588 134
-click 653 134
+click_text "Metal"
+click_text "Height"
 drag 600 520 960 640 30
 drag 560 400 900 420 30
 pause 0.5
@@ -65,7 +65,7 @@ pause 2.5
 shot views-wire-flat
 key Tab
 pause 1.5
-click 735 960
+click_text "UV check"
 pause 0.6
 shot views-popover
 click 1100 800

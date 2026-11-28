@@ -3,11 +3,11 @@
 # red, and Match density bringing it back. Run with BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
-click 751 26
+click_text "UV"
 pause 1
-click 847 166
+click_text "Got it"
 key shift+Tab
 pause 0.5
 pal "Texel density view"
@@ -25,7 +25,7 @@ move 1420 600
 for i in 1 2 3 4 5 6 7 8; do xdotool click 5; sleep 0.05; done
 pause 0.6
 shot density-panel
-click 1534 552
+click_text "Faces"
 pause 1.5
 move 1150 850
 pause 0.5

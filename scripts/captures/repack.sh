@@ -8,21 +8,21 @@ pause 0.3
 drag 620 700 980 330 50
 pause 0.5
 shot painted
-click 751 26
+click_text "UV"
 pause 1
 shot before
-click 1438 762
+click_text "Repack"
 pause 1.5
 shot after
-click 696 26
+click_text "Paint"
 pause 1.2
 shot painted-after
-click 751 26
+click_text "UV"
 pause 0.8
 key ctrl+z
 pause 1.2
 shot undone
-click 696 26
+click_text "Paint"
 pause 1.2
 shot painted-undone
 stop_record

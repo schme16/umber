@@ -1,6 +1,6 @@
 # The Blur tool: two hard strokes side by side in two colours, then Blur (R) dragged down where they meet, then undo.
 # Shots in target/captures: blur-1 (hard), blur-2 (softened), blur-3 (after undo).
-click 842 641
+click_text "Cube"
 pause 1.5
 click 934 94
 pause 0.3

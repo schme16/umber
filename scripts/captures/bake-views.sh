@@ -2,9 +2,9 @@
 # panel, rivets), then step through the views. Make the model first (make-highpoly-test.py).
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj BIN=target/release/umber scripts/capture.sh scripts/captures/bake-views.sh
 # Stills: bake-1-colour-id, bake-2-normal, bake-3-popover, bake-4-curvature.
-click_text "Cube" 842 574          # Cube on the welcome card
+click_text "Cube"          # Cube on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 turn() {
     move "$1" "$2"; xdotool mousedown 3
@@ -25,7 +25,7 @@ shot bake-1-colour-id
 cmd "Baked normal view"
 pause 0.8
 shot bake-2-normal
-click_text "Views" 703 960
+click_text "Baked normal"
 pause 0.6
 shot bake-3-popover
 key Escape

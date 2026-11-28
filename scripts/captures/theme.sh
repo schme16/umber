@@ -12,14 +12,14 @@ views() {
     key question; pause 0.6; shot theme-$1-sheet; key Escape; pause 0.4
     key ctrl+k; pause 0.4; xdotool type --delay 30 "Paint workspace"; pause 0.5; key Return; pause 0.8
     rail_colour; pause 0.6; shot theme-$1-colour; key Escape; click 1100 800; pause 0.4
-    click 1495 318; pause 0.6; shot theme-$1-blend; key Escape; pause 0.4
+    click_text "Normal" 1 1250,0,100000,100000; pause 0.6; shot theme-$1-blend; key Escape; pause 0.4
     move 47 146; pause 1.5; shot theme-$1-tooltip
     move 800 600; key q; pause 0.6; shot theme-$1-wheel; key Escape; pause 0.4
 }
 move 1 1
 pause 1
 shot theme-dark-welcome
-click 774 640
+click_text "Sphere"
 pause 2
 drag 700 450 900 520 25
 pause 0.5

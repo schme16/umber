@@ -1,6 +1,6 @@
 # Project files: paint the cube, see it marked unsaved, save with Ctrl+S, change it again,
 # then Ctrl+Q shows "Save changes?". Run with UMBER_SAVE_PATH and UMBER_RECOVERY_DIR set.
-click 842 641
+click_text "Cube"
 pause 1
 drag 540 520 1060 400 60
 pause 0.4

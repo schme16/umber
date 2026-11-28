@@ -2,10 +2,10 @@
 # picked off the middle, and another stroke mirrored round that.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
 stroke() { move $1 $2; xdotool mousedown 1; for i in $(seq 0 20); do xdotool mousemove $(($1 + i * $3 / 20)) $(($2 + i * $4 / 20)); sleep 0.02; done; xdotool mouseup 1; pause 0.5; }
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
-click 573 959
+click_text "Got it"
+click_text "Lit"
 pause 0.5
 for i in 1 2 3; do key bracketright; done
 pal "Mirror across X"

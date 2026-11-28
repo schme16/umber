@@ -1,6 +1,6 @@
 # The pressure curve thumbnail in the brush bar, and its popover.
 shot pen-1-bar
-click 158 130
+click_text "Pressure curve"
 move 900 600
 pause 0.5
 shot pen-2-popover

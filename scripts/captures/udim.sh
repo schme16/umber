@@ -22,14 +22,14 @@ drag 700 640 940 420 120
 pause 1
 move 1100 880
 shot udim-3d-stroke
-click 820 960
+click_text "Camera: how dragging"
 pause 2.5
 move 1100 880
 shot udim-both
 pause 1.5
-click 820 960
+click_text "Camera: how dragging"
 pause 1
-click 768 960
+click_text "Both"
 pause 2.5
 move 1100 880
 shot udim-flat

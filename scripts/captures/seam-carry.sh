@@ -1,12 +1,11 @@
 # Painting across a seam in the texture view, on the Industrial barrel practice model: the
 # split view, then a stroke from inside the body's left strip out past its left edge, which joins
 # another strip on the model. Run with BIN=target/release/umber.
-click 842 641
+click_text "Industrial barrel"
 pause 2
-click 838 277
-click 580 304
-pause 0.5
+click_text "Leave the steps"        # the practice card
 pause 1
+click_text "Got it"
 key shift+Tab
 pause 1.5
 move 1200 980

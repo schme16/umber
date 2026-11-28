@@ -18537,6 +18537,7 @@ impl eframe::App for UmberApp {
             self.stats.memory = self.memory();
         }
         self.stats.end_frame(&self.rs.device, &self.rs.queue);
+        crate::widget_names::dump(&ctx);
     }
 }
 
@@ -19145,6 +19146,7 @@ enum RowClick {
 #[allow(clippy::too_many_arguments)]
 fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str, edit: Option<&mut String>, lifted: bool) -> RowOut {
     let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, layer.name.clone()));
     let full = rect;
     if indent {
         // A folder's layers sit in from its heading, with a line down to show what's inside.

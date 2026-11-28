@@ -1,9 +1,9 @@
 # Tablet layout on the built-in cube: the tool wheel (Q) at the pointer, the interface at
 # Large, and the panels folded away (\).
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 move 760 520
 pause 0.3
 key q

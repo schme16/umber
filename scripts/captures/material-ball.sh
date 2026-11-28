@@ -5,36 +5,36 @@
 # Stills: material-ball-1-plain, -2-wood, -3-blue, -4-rust, -5-after. Videos:
 # material-ball-roughness, material-ball-slider.
 mark() { echo "$1 $(date +%s.%N)" >> "$OUT/marks.txt"; }
-click_text "Sphere" 763 574        # Sphere on the welcome card
+click_text "Sphere"        # Sphere on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 rail_colour         # the front dot
 pause 1.5
-click 134 236        # Colour
+click_text "Colour" 2        # Colour
 pause 0.5
 click 200 437        # a blue-green on the hue strip
 pause 0.3
 click 290 290        # bright and saturated
 pause 0.5
-click 279 236        # Material
+click_text "Material"        # Material
 pause 1.5
 shot material-ball-1-plain
 pick() {             # from the open popup: Texture, a material from the shelf (which closes it), the dot again
-    click 204 236; pause 0.8
-    click "$1" "$2"; pause 0.8
+    click_text "Texture"; pause 0.8
+    click_text "$1"; pause 0.8
     rail_colour; pause 3
 }
-pick 291 407         # wood
+pick "Wood"
 shot material-ball-2-wood
-pick 235 351         # blue paint
+pick "Painted metal"        # blue paint
 shot material-ball-3-blue
-pick 291 351         # rust
+pick "Rust"
 shot material-ball-4-rust
 # Plain colour again: Roughness down to glossy and back up.
-click 134 236        # Colour
+click_text "Colour" 2        # Colour
 pause 0.5
-click 279 236        # Material
+click_text "Material"        # Material
 pause 1.5
 move 800 800
 pause 0.5
@@ -46,7 +46,7 @@ mark roughness-end
 pause 0.8
 stop_record
 # Wood once more: Scale, Turn, then Height down to flat and back up.
-pick 291 407
+pick "Wood"
 move 800 800
 pause 0.5
 record material-ball-slider

@@ -4,9 +4,9 @@
 # environment out and the rig lights it, with nothing but the grey view behind.
 # Stills: transmission-sphere-1 (before), transmission-sphere-2 (after).
 #   UMBER_ENV_FILE=$PWD/assets/environments/forest.hdr STARTING_POINT=0 BIN=target/release/umber scripts/capture.sh scripts/captures/transmission-sphere.sh
-click_text "Sphere" 763 574        # Sphere on the welcome card
+click_text "Sphere"        # Sphere on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 20 "$1"; pause 0.6; key Return; pause 1; }
 if [ -n "${UMBER_ENV_FILE:-}" ]; then
@@ -17,15 +17,15 @@ move 1590 990
 pause 0.6
 shot transmission-sphere-1
 cmd "Paint transmission"
-click 763 134        # the Effects chip
+click_text "Effects: Transmission"        # the Effects chip
 pause 0.6
 case "${STARTING_POINT:-0}" in
-    0) click 735 453 ;;
-    1) click 799 453 ;;
-    2) click 880 453 ;;
-    3) click 968 453 ;;
-    4) click 1030 453 ;;
-    5) click 1066 453 ;;
+    0) click_text "Clear glass" ;;
+    1) click_text "Water" ;;
+    2) click_text "Frosted plastic" ;;
+    3) click_text "Green bottle" ;;
+    4) click_text "Tea" ;;
+    5) click_text "Milk" ;;
 esac
 pause 0.4
 click 1150 860       # empty background: closes the popover

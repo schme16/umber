@@ -4,16 +4,16 @@
 # Shots: the image dialog, the video dialog, the video part way. The files land in
 # UMBER_RENDER_DIR (Cube.png, Cube turntable.mp4), to check with `file` and `ffprobe`.
 pal() { key ctrl+k; pause 0.3; xdotool type --delay 20 "$1"; pause 0.3; key Return; pause 0.8; }
-click 842 575
+click_text "Cube"
 pause 0.5
 pal "Save image"
 shot render-image-dialog
-click 955 696
+click_text "Save image…"
 pause 4
 shot render-image-saved
 pal "Save turntable video"
 shot render-video-dialog
-click 958 763
+click_text "Save video…"
 pause 1.5
 shot render-video-part-way
 pause 25

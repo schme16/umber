@@ -3,7 +3,7 @@
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
 key Escape
-click 751 26
+click_text "UV"
 pause 1.5
 pal "Mark seams"
 move 1200 980

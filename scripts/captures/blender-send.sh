@@ -13,7 +13,7 @@ record send-to-umber
 pause 2
 blend 1.0
 pause 3
-click 840 278      # the first-run tip
+click_text "Got it"      # the first-run tip
 pause 1
 drag 600 500 850 560 30
 drag 650 620 800 420 30

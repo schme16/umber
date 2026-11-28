@@ -98,6 +98,7 @@ fn segmented_to<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, 
         }
         let color = if on { pal().seg_text_on } else { pal().seg_text };
         painter.text(r.center(), Align2::CENTER_CENTER, *label, font.clone(), color);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *label));
         if resp.clicked() && !on {
             *value = *opt;
             changed = true;
@@ -124,6 +125,7 @@ pub fn chip(ui: &mut Ui, label: &str, on: &mut bool) -> Response {
     };
     painter.rect(rect, CornerRadius::same(8), bg, Stroke::new(1.0, line), egui::StrokeKind::Inside);
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -160,6 +162,7 @@ pub fn button_sized(ui: &mut Ui, label: &str, primary: bool, width: f32, height:
     };
     painter.rect_filled(rect, CornerRadius::same(9), bg);
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     response
 }
 

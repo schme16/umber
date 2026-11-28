@@ -13,6 +13,11 @@
 #   shot NAME       PNG of the whole screen -> $OUT/NAME.png
 #   record NAME     start an MP4 of the screen -> $OUT/NAME.mp4
 #   stop_record     finish it
+#   click_text NAME [N] [BOX]   click a button, tab, chip or tool by its name (see below), not by pixels
+#   rail_tool NAME, rail_colour, rail_swap   the tool rail, on a tall window or a short one
+#
+# A NEW SCRIPT clicks by name with click_text and the rail helpers, so it survives a panel moving or a
+# tool being added. A raw click X Y is for the model or the canvas only, which have no name.
 #
 # Vulkan draws on the real card under Xvfb (only presenting goes through X), so this is the
 # GPU path, not llvmpipe: the log line "GPU: ..." in $OUT/umber.log says which adapter ran.
@@ -36,6 +41,8 @@ mkdir -p "$OUT"
 export UMBER_CONFIG_DIR=${UMBER_CONFIG_DIR:-$(mktemp -d)}
 # Likewise recovery copies, so a capture never leaves "unsaved work" on the real welcome card.
 export UMBER_RECOVERY_DIR=${UMBER_RECOVERY_DIR:-$(mktemp -d)}
+# Umber lists the widgets it has drawn, by name and place, in here (src/widget_names.rs), for click_text.
+export UMBER_WIDGETS=$(mktemp -d)/widgets.json
 
 # Whether the screen is all black, as it is before the first frame lands, and as it stays when
 # the card's frames never reach Xvfb (seen with NVIDIA now and then: it then works again later).
@@ -73,7 +80,11 @@ done
 sleep ${SETTLE:-2}
 
 move() { xdotool mousemove "$1" "$2"; sleep 0.15; }
-click() { move "$1" "$2"; xdotool mousedown 1; sleep 0.05; xdotool mouseup 1; sleep 0.4; }
+# CLICK_LOG=file notes what each click lands on, by name, to turn a script's pixels into names.
+click() {
+    [ -z "${CLICK_LOG:-}" ] || [ "${BASH_SOURCE[1]}" != "$STEPS" ] || echo "$(basename "$STEPS"):${BASH_LINENO[0]} click $1 $2 -> $(at "$1" "$2" || echo '(nothing)')" >> "$CLICK_LOG"
+    move "$1" "$2"; xdotool mousedown 1; sleep 0.05; xdotool mouseup 1; sleep 0.4
+}
 drag() {
     local n=${5:-20}
     move "$1" "$2"; xdotool mousedown 1
@@ -85,32 +96,43 @@ drag() {
 # No window manager runs under Xvfb, so give the window keyboard focus first.
 key() { xdotool windowfocus --sync "$WIN" 2>/dev/null || true; xdotool key "$@"; sleep 0.3; }
 pause() { sleep "$1"; }
-# Find buttons by what they say or where the rail puts them, not by pixels that move whenever a
-# panel or a tool is added (see capture_find.py). If the words can't be read, the pixels the
-# script gave are the way in, so a script that still has the right ones keeps working.
+# Find buttons by name, never by pixels, which move whenever a panel or a tool is added. Umber
+# writes every named widget and its box to $UMBER_WIDGETS (src/widget_names.rs) and
+# capture_find.py looks the name up there: no OCR, and the same on a short window or a tall one.
+# A new script uses these helpers, so a click on the model or the canvas is the only raw X Y in it.
 FIND="$PWD/scripts/capture_find.py"
-#   click_text WORDS [X Y]   click the middle of those words on screen; X Y is the fallback
-click_text() {
-    local at=""
-    for _ in 1 2 3; do
-        import -window root "$OUT/.find.png"
-        at=$(python3 -I "$FIND" text "$OUT/.find.png" "$1") && break
-        at=""; sleep 0.5
+#   click_text NAME [N] [X0,Y0,X1,Y1]   click the middle of the Nth (default 1st) widget called NAME: a label,
+#                       or the first words of an icon's tooltip ("Brush" for "Brush (B)"). The box keeps it
+#                       to what sits inside. Waits up to 5 s for it to appear, then tries reading the
+#                       screen with tesseract, then fails.
+click_text() { local at; at=$(find_text "$@") || return 1; click $at; }
+#   rclick_text NAME [N] [BOX]   the same with the right button (a context menu)
+rclick_text() { local at; at=$(find_text "$@") || return 1; move $at; xdotool click 3; sleep 0.4; }
+find_text() {
+    local at="" i
+    sleep 0.2
+    for i in $(seq 1 25); do
+        at=$(python3 -I "$FIND" name "$UMBER_WIDGETS" "$@") && break
+        at=""; sleep 0.2
     done
     if [ -z "$at" ]; then
-        [ $# -ge 3 ] || { echo "couldn't find '$1' on screen" >&2; return 1; }
-        echo "couldn't read '$1' on screen; clicking $2 $3 instead" >&2
-        at="$2 $3"
+        import -window root "$OUT/.find.png"
+        at=$(python3 -I "$FIND" text "$OUT/.find.png" "$1" "${2:-1}") || at=""
     fi
-    # shellcheck disable=SC2086
-    click $at
+    [ -n "$at" ] || { echo "couldn't find '$1' on screen" >&2; return 1; }
+    echo "$at"
 }
-#   rail_tool NAME           click a tool on the rail: Brush, Eraser, Smudge, Blur, Fill, Gradient, Clone,
-#                            Decal, Text, Path, Select or Picker (a window about 800 px tall or more)
-rail_tool() { click $(python3 -I "$FIND" rail "$1"); }
+#   at X Y    what is under that pixel, by name (for finding out what to click)
+at() { python3 -I "$FIND" at "$UMBER_WIDGETS" "$1" "$2"; }
+#   rail_tool NAME   a tool on the rail: Brush, Eraser, Smudge, Blur, Fill, Gradient, Clone, Decal, Text,
+#                    Path, Select or Picker. One across on a tall window, two across on a short one.
+rail_tool() {
+    case "$1" in Clone) set -- "Clone stamp";; Picker) set -- "Colour picker";; esac
+    click_text "$1" 1 0,0,140,100000
+}
 #   rail_colour / rail_swap  the colour dots on the rail, and the swap button under them
-rail_colour() { click $(python3 -I "$FIND" rail colour); }
-rail_swap() { click $(python3 -I "$FIND" rail swap); }
+rail_colour() { click_text "Colour" 1 0,0,140,100000; }
+rail_swap() { click_text "Swap colours" 1 0,0,140,100000; }
 shot() {
     import -window root "$OUT/$1.png"
     if black; then echo "warning: $1 is all black" >&2; fi

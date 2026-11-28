@@ -1,21 +1,20 @@
 # The Materials shelf with a search, a tag filter, a favourite and the tags editor. Give it a
 # settings folder (UMBER_CONFIG_DIR) with a couple of saved materials in materials/.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 pal "Materials workspace"
 pause 1.5
 move 1000 800
 pause 0.5
 shot shelf-all
-move 158 300
-xdotool click 3
+rclick_text "Rust"
 pause 0.6
 shot shelf-menu
-click 220 315
+click_text "Add to favourites"
 pause 0.8
-click 200 152
+click_text "Search materials"
 pause 0.3
 xdotool type --delay 40 "rus"
 pause 1
@@ -27,7 +26,7 @@ pause 0.3
 move 1000 800
 pause 0.6
 shot shelf-fav
-click 133 192
+click_text "Worn painted metal"
 pause 0.8
 move 1000 800
 pause 0.5

@@ -3,9 +3,9 @@
 # picked at 1K, added to your materials, and painted with. Set UMBER_CACHE_DIR to a folder
 # of your own to keep what's fetched between runs (or to look at the offline case).
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 pause 0.6
 shot cc0-shelf
 pal "Browse free materials"
@@ -13,25 +13,25 @@ pause 6
 move 1000 900
 pause 1
 shot cc0-polyhaven
-click 446 182
+click_text "ambientCG"
 pause 6
 move 1000 900
 pause 1
 shot cc0-ambientcg
-click 158 330
+click_text "Fabric 087"
 pause 3
 move 1000 900
 pause 0.6
 shot cc0-picked
-click 148 845
+click_text "1K"
 pause 0.5
-click 790 910
+click_text "Add to my materials"
 pause 1
 move 1000 900
 shot cc0-downloading
 pause 8
 shot cc0-added
-click 790 910
+click_text "Paint with it"
 pause 1.5
 drag 560 420 1000 600 40
 drag 560 600 1000 400 40

@@ -1,6 +1,6 @@
 # Painting on the built-in cube: strokes across face seams, a fill, a mask stroke, then undo, undo, redo.
 # Records target/captures/painting.mp4 and ends on a still, final.png.
-click 842 641
+click_text "Cube"
 pause 1
 record painting
 pause 0.5

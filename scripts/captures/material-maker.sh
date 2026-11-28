@@ -8,15 +8,15 @@ click 911 553
 pause 1
 shot mm-drawing
 pause 5
-click 842 641
+click_text "Cube"
 pause 1.5
-click 838 277
+click_text "Got it"
 pal "Materials workspace"
 pause 1.5
 move 1000 880
 pause 1
 shot mm-shelf
-click 190 155
+click_text "Search materials"
 xdotool type --delay 40 "rusted"
 pause 1
 move 1000 880
@@ -24,9 +24,9 @@ pause 0.8
 shot mm-found
 click 158 300
 pause 0.5
-click 284 405
+click_text "Skin" 2
 pause 2
-click 696 26
+click_text "Paint"
 pause 1
 move 1150 850
 pause 0.8

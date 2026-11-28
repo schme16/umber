@@ -2,7 +2,7 @@
 # gradient bar and the colour strip wrap rather than run under the layers panel. Shots in target/captures:
 # tablet-helpers-brush, -gradient, -blur, and -large (the interface at Large).
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
-click 683 475
+click_text "Cube"
 pause 1.5
 pause 0.5
 shot tablet-helpers-brush

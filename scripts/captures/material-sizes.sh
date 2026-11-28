@@ -4,7 +4,7 @@
 # with a row per material.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
 pause 2
-click 838 277
+click_text "Got it"
 pause 0.5
 pal "This material's size: 512"
 pause 2
@@ -23,7 +23,7 @@ pause 1
 move 1150 900
 pause 0.5
 shot strokes
-click 751 26
+click_text "UV"
 pause 1
 move 1430 700
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do xdotool click 5; sleep 0.05; done

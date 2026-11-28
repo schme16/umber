@@ -2,7 +2,7 @@
 #   python3 scripts/make-highpoly-test.py target/models
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/highpoly.sh
 # Stills: hp-1-before, hp-2-panel, hp-3-after, hp-4-turned, hp-5-flat.
-click_text "Cube" 842 574        # Cube on the welcome card
+click_text "Cube"        # Cube on the welcome card
 pause 1.5
 # Right-drag turns the model.
 turn() {
