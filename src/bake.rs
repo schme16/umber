@@ -55,15 +55,21 @@ pub struct HighBake {
     pub height: Vec<u8>,
     pub height_view: wgpu::TextureView,
     pub missed: f32,
+    /// Parts of the game model that baked from the high-poly part named for them, of the
+    /// parts it has: (0, 0) when names weren't matched.
+    pub matched: (usize, usize),
 }
 
-/// A high-poly model to bake from: the model, its triangles on the GPU, and how far the rays
-/// reach either side of the game model's surface, in model units.
+/// A high-poly model to bake from: the model, its triangles on the GPU, how far the rays
+/// reach either side of the game model's surface (in model units), the cage they start from
+/// if there is one, and how they're cast.
 pub struct FromHigh<'a> {
     pub model: &'a crate::highpoly::HighPoly,
     pub vertices: &'a wgpu::Buffer,
     pub indices: &'a wgpu::Buffer,
     pub reach: f32,
+    pub cage: Option<&'a Mesh>,
+    pub rays: crate::highpoly::Rays,
 }
 
 /// Which bake a mask is made from, and how.
@@ -560,6 +566,7 @@ impl Pending {
                 height_view: height_texture.create_view(&Default::default()),
                 height: t.height,
                 missed: if t.covered == 0 { 0.0 } else { t.missed as f32 / t.covered as f32 },
+                matched: t.matched,
             }
         });
         Bakes { size, curvature: cpu.curvature, thickness: cpu.thickness, normal: cpu.normal, ao: cpu.ao, ao_view, ids: cpu.ids, up: cpu.up, high }
@@ -680,11 +687,18 @@ pub fn start(
             );
         };
         let started = std::time::Instant::now();
-        traced = Some(crate::highpoly::trace(mesh, ranges, h.model, size, h.reach, |y, rows, points, normals| {
+        traced = Some(crate::highpoly::trace(mesh, ranges, &crate::highpoly::Cast { high: h.model, cage: h.cage, reach: h.reach, rays: h.rays }, size, |y, rows, points, normals| {
             write(&layout_pos, y, rows, points);
             write(&layout_normal, y, rows, normals);
         }));
-        log::info!("traced {size}x{size} texels against {} triangles in {:.2}s", h.model.mesh.triangle_count(), started.elapsed().as_secs_f32());
+        log::info!(
+            "traced {size}x{size} texels against {} triangles ({} rays a texel, {}{}) in {:.2}s",
+            h.model.mesh.triangle_count(),
+            h.rays.samples,
+            if h.rays.averaged { "averaged normals" } else { "model normals" },
+            if h.cage.is_some() { ", cage" } else { "" },
+            started.elapsed().as_secs_f32()
+        );
     }
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake layout") });
     if high.is_none() {

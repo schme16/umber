@@ -5,6 +5,12 @@
 //! and thickness out from (see [`crate::bake`]).
 //!
 //! The rays run on every core through a bounding-volume tree of the high-poly triangles.
+//!
+//! Where both models name their parts (`Finger_low`, `Finger_high`), each part of the game
+//! model only bakes from the high-poly parts of the same name, so a finger never picks up its
+//! neighbour's detail. An optional cage, a copy of the game model with its vertices pushed out,
+//! says where each ray starts; the rays can run along averaged normals so they don't part at
+//! hard edges; and each texel can take 4 or 16 rays, averaged, for smooth bevels.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -23,6 +29,83 @@ pub struct HighPoly {
     /// Each triangle's colour ID: its material when there are several, otherwise the
     /// separate piece of the model it's part of.
     ids: Vec<u16>,
+    /// The model's parts, each with a tree of its own triangles, for baking part to part. Empty
+    /// unless the model names at least two different parts.
+    groups: Groups,
+}
+
+/// A high-poly model's parts, by the name they bake onto (see [`match_name`]).
+#[derive(Default)]
+struct Groups {
+    names: Vec<String>,
+    bvhs: Vec<Bvh>,
+}
+
+/// How the rays are cast, besides how far they reach.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Rays {
+    /// Each part of the game model only bakes from the high-poly parts named for it.
+    pub match_names: bool,
+    /// Rays run along normals averaged where corners meet, rather than each corner's own, so
+    /// they don't part (or cross) along hard edges.
+    pub averaged: bool,
+    /// Rays a texel: 1, 4 or 16. They're averaged, which smooths jagged bevels.
+    pub samples: u32,
+}
+
+impl Default for Rays {
+    fn default() -> Self {
+        Self { match_names: true, averaged: false, samples: 1 }
+    }
+}
+
+impl Rays {
+    /// Sub-samples along each side of a texel.
+    fn grid(self) -> u32 {
+        match self.samples {
+            16.. => 4,
+            4..=15 => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// What a bake casts rays with: the detailed model, an optional cage, and how.
+pub struct Cast<'a> {
+    pub high: &'a HighPoly,
+    /// The game model with its vertices pushed out (same triangles, same order): rays start
+    /// on it and head for the game model's surface. Without one they start `reach` out along
+    /// the normal.
+    pub cage: Option<&'a Mesh>,
+    pub reach: f32,
+    pub rays: Rays,
+}
+
+/// The name a part is matched by: lower case, without a trailing Blender `.001` or a
+/// `_low` / `_high` marker (also `_lp`, `_hp`, `-low`, ` high`, `.low`...).
+pub fn match_name(name: &str) -> String {
+    let mut s = name.trim().to_lowercase();
+    if let Some((head, tail)) = s.rsplit_once('.')
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = head.to_string();
+    }
+    for marker in ["lowpoly", "highpoly", "low", "high", "lp", "hp"] {
+        if let Some(head) = s.strip_suffix(marker)
+            && let Some(head) = head.strip_suffix(['_', '-', '.', ' '])
+            && !head.trim().is_empty()
+        {
+            return head.trim().to_string();
+        }
+    }
+    s
+}
+
+/// Whether a cage can stand in for the game model: the same triangles, in the same order.
+pub fn cage_fits(low: &Mesh, cage: &Mesh) -> bool {
+    low.triangle_count() == cage.triangle_count()
 }
 
 impl HighPoly {
@@ -34,7 +117,14 @@ impl HighPoly {
     pub fn from_mesh(path: PathBuf, mesh: Mesh) -> Self {
         let bvh = Bvh::build(&mesh);
         let ids = triangle_ids(&mesh);
-        Self { path, mesh, bvh, ids }
+        let groups = Groups::of(&mesh);
+        Self { path, mesh, bvh, ids, groups }
+    }
+
+    /// How many differently named parts the model can bake part to part with (0 when it has
+    /// fewer than two).
+    pub fn named_parts(&self) -> usize {
+        self.groups.names.len()
     }
 
     pub fn name(&self) -> String {
@@ -52,6 +142,31 @@ impl HighPoly {
         }
         let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(vert(k).pos));
         (b - a).cross(c - a).normalize_or(Vec3::Z)
+    }
+}
+
+impl Groups {
+    /// One tree for each differently named part, when there are two or more to tell apart.
+    fn of(mesh: &Mesh) -> Self {
+        if !crate::parts::usable(mesh) {
+            return Self::default();
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut tris: Vec<Vec<u32>> = Vec::new();
+        for p in &mesh.parts {
+            let name = match_name(&p.name);
+            let k = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name);
+                tris.push(Vec::new());
+                names.len() - 1
+            });
+            tris[k].extend(p.index_start / 3..(p.index_start + p.index_count) / 3);
+        }
+        if names.len() < 2 {
+            return Self::default();
+        }
+        let bvhs = tris.iter().map(|t| Bvh::build_subset(mesh, t)).collect();
+        Self { names, bvhs }
     }
 }
 
@@ -197,8 +312,20 @@ const LEAF: usize = 4;
 
 impl Bvh {
     pub(crate) fn build(mesh: &Mesh) -> Self {
-        let corners: Vec<[Vec3; 3]> =
-            mesh.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].pos))).collect();
+        Self::build_tris(mesh, None)
+    }
+
+    /// A tree of just these triangles of the mesh (not none); they keep their numbers in it.
+    fn build_subset(mesh: &Mesh, tris: &[u32]) -> Self {
+        Self::build_tris(mesh, Some(tris))
+    }
+
+    fn build_tris(mesh: &Mesh, only: Option<&[u32]>) -> Self {
+        let corner = |t: &[u32]| [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].pos));
+        let corners: Vec<[Vec3; 3]> = match only {
+            None => mesh.indices.chunks_exact(3).map(corner).collect(),
+            Some(only) => only.iter().map(|&t| corner(&mesh.indices[t as usize * 3..t as usize * 3 + 3])).collect(),
+        };
         let centre: Vec<Vec3> = corners.iter().map(|c| (c[0] + c[1] + c[2]) / 3.0).collect();
         let mut ids: Vec<u32> = (0..corners.len() as u32).collect();
         let bounds = |ids: &[u32]| {
@@ -238,6 +365,13 @@ impl Bvh {
         let mut slots = vec![0u32; ids.len()];
         for (slot, &i) in ids.iter().enumerate() {
             slots[i as usize] = slot as u32;
+        }
+        if let Some(only) = only {
+            // Hits are numbered as the mesh does; the hint of `closest` isn't used on these.
+            for i in &mut ids {
+                *i = only[*i as usize];
+            }
+            slots.clear();
         }
         Self { nodes, tris, ids, slots }
     }
@@ -425,14 +559,17 @@ pub struct Traced {
     /// RGBA tangent-space normal, OpenGL convention (+Y towards the top of the image), alpha
     /// 255 where the game model covers the texel.
     pub normal_map: Vec<u8>,
-    /// Texels the game model covers, and how many of those found nothing within reach.
     /// The colour ID of the high-poly surface each texel's ray met ([`NO_ID`] for none).
     pub ids: Vec<u16>,
     /// How far out (above 128) or in (below) the high-poly surface is from the game model's,
     /// over the reach either side: 255 is a full reach out, 0 a full reach in.
     pub height: Vec<u8>,
+    /// Texels the game model covers, and how many of those found nothing within reach.
     pub covered: usize,
     pub missed: usize,
+    /// Parts of the game model that baked from the high-poly part of the same name, of the
+    /// parts this layout has: (0, 0) when names weren't matched.
+    pub matched: (usize, usize),
 }
 
 /// Rows traced at once. Each band's points are handed over and dropped before the next, so
@@ -440,13 +577,77 @@ pub struct Traced {
 const CHUNK_ROWS: u32 = 256;
 /// Rows each thread takes at a time.
 const BAND_ROWS: u32 = 8;
+/// What a triangle with no named match has in `Rig::group`: it bakes from all of the model.
+const ANY: u32 = u32::MAX;
+
+/// What the threads share while tracing.
+struct Rig<'a> {
+    low: &'a Mesh,
+    cast: &'a Cast<'a>,
+    size: u32,
+    /// Per triangle of the game model, which of the high-poly parts it bakes from ([`ANY`]
+    /// for all of it). Empty when names aren't matched.
+    group: Vec<u32>,
+    /// Per vertex, the direction rays run: the normal averaged with those of the corners at
+    /// the same place. Empty to use each vertex's own.
+    ray_normal: Vec<Vec3>,
+}
+
+impl<'a> Rig<'a> {
+    fn new(low: &'a Mesh, ranges: &[Range<u32>], cast: &'a Cast<'a>, size: u32) -> (Self, (usize, usize)) {
+        let mut matched = (0, 0);
+        let mut group = Vec::new();
+        if cast.rays.match_names && cast.high.named_parts() > 0 && crate::parts::usable(low) {
+            group = vec![ANY; low.triangle_count()];
+            let mut of_part = Vec::with_capacity(low.parts.len());
+            for p in &low.parts {
+                let name = match_name(&p.name);
+                let g = cast.high.groups.names.iter().position(|n| *n == name).map_or(ANY, |g| g as u32);
+                group[(p.index_start / 3) as usize..((p.index_start + p.index_count) / 3) as usize].fill(g);
+                of_part.push(g);
+            }
+            // Counted over the parts this layout draws.
+            let mut seen = std::collections::HashSet::new();
+            for r in ranges {
+                for t in (r.start / 3)..(r.end / 3) {
+                    let part = low.parts.partition_point(|p| p.index_start + p.index_count <= t * 3);
+                    if part < low.parts.len() && seen.insert(part) {
+                        matched.1 += 1;
+                        matched.0 += (of_part[part] != ANY) as usize;
+                    }
+                }
+            }
+        }
+        let ray_normal = if cast.rays.averaged { averaged_normals(low) } else { Vec::new() };
+        (Self { low, cast, size, group, ray_normal }, matched)
+    }
+}
+
+/// Each vertex's normal averaged with those of the vertices at the same place.
+fn averaged_normals(mesh: &Mesh) -> Vec<Vec3> {
+    let (lo, hi) = mesh.bounds();
+    let scale = (1u32 << 20) as f32 / (hi - lo).max_element().max(1e-6);
+    let mut at = std::collections::HashMap::with_capacity(mesh.vertices.len());
+    let spot: Vec<[i32; 3]> = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let q = ((Vec3::from(v.pos) - lo) * scale).round().as_ivec3();
+            let key = [q.x, q.y, q.z];
+            *at.entry(key).or_insert(Vec3::ZERO) += Vec3::from(v.normal);
+            key
+        })
+        .collect();
+    spot.iter().zip(&mesh.vertices).map(|(k, v)| at[k].normalize_or(Vec3::from(v.normal).normalize_or(Vec3::Z))).collect()
+}
 
 /// Trace the triangles in `ranges` of `low` (one texture set) at `size` texels a side.
 /// `rows(y, count, points, normals)` gets each finished band: per texel, the point on the
 /// high-poly model and its normal (w is 1 where the game model covers the texel).
-pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reach: f32, mut rows: impl FnMut(u32, u32, &[[f32; 4]], &[[f32; 4]])) -> Traced {
+pub fn trace(low: &Mesh, ranges: &[Range<u32>], cast: &Cast, size: u32, mut rows: impl FnMut(u32, u32, &[[f32; 4]], &[[f32; 4]])) -> Traced {
     let s = size as usize;
     let fsize = size as f32;
+    let (rig, matched) = Rig::new(low, ranges, cast, size);
     // Each triangle of the layout, listed under every band of rows it touches.
     let bands = size.div_ceil(BAND_ROWS) as usize;
     let mut in_band: Vec<Vec<u32>> = vec![Vec::new(); bands];
@@ -499,7 +700,7 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
                     let (mut cov, mut miss) = (0, 0);
                     loop {
                         let Some((band, p, nrm, m, id, h)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
-                        let (c, mi) = trace_band(low, high, size, reach, band, &in_band[band as usize], p, nrm, m, id, h);
+                        let (c, mi) = trace_band(&rig, band, &in_band[band as usize], p, nrm, m, id, h);
                         cov += c;
                         miss += mi;
                     }
@@ -514,16 +715,85 @@ pub fn trace(low: &Mesh, ranges: &[Range<u32>], high: &HighPoly, size: u32, reac
         missed += m;
         rows(y0, count, &points[..n], &normals[..n]);
     }
-    Traced { normal_map, ids, height, covered, missed }
+    Traced { normal_map, ids, height, covered, missed, matched }
+}
+
+/// What one ray found: where, which way the surface faces there (turned to face the way the
+/// game model does), the same in the game model's tangent space, its colour ID, and how far
+/// out from the game model's surface it is over the reach.
+struct Hit {
+    point: Vec3,
+    normal: Vec3,
+    tangent_space: Vec3,
+    id: u16,
+    up: f32,
+}
+
+/// The game model at one place in a triangle: the point, its own normal and tangent frame,
+/// and the ray to cast.
+struct Spot {
+    point: Vec3,
+    normal: Vec3,
+    tangent: Vec3,
+    bitangent: Vec3,
+    origin: Vec3,
+    dir: Vec3,
+    /// How far the origin is out from the surface, along the ray.
+    out: f32,
+    max: f32,
+}
+
+/// The place at barycentric weights `w` of triangle `tri` of the game model.
+fn spot(rig: &Rig, tri: u32, w: [f32; 3]) -> Spot {
+    let low = rig.low;
+    let reach = rig.cast.reach;
+    let idx = &low.indices[tri as usize * 3..tri as usize * 3 + 3];
+    let v = [0, 1, 2].map(|k| &low.vertices[idx[k] as usize]);
+    let pick = |f: &dyn Fn(usize) -> Vec3| -> Vec3 { f(0) * w[0] + f(1) * w[1] + f(2) * w[2] };
+    let point = pick(&|k| Vec3::from(v[k].pos));
+    let normal = pick(&|k| Vec3::from(v[k].normal)).normalize_or(Vec3::Z);
+    let t4: Vec4 = (0..3).map(|k| Vec4::from(v[k].tangent) * w[k]).sum();
+    let sign = if v[0].tangent[3] < 0.0 { -1.0 } else { 1.0 };
+    let tangent = (t4.truncate() - normal * normal.dot(t4.truncate())).normalize_or(normal.any_orthonormal_vector());
+    let bitangent = -normal.cross(tangent) * sign;
+    let along = if rig.ray_normal.is_empty() { normal } else { pick(&|k| rig.ray_normal[idx[k] as usize]).normalize_or(normal) };
+    let (mut origin, mut dir, mut out) = (point + along * reach, -along, reach);
+    if let Some(cage) = rig.cast.cage {
+        let ci = &cage.indices[tri as usize * 3..tri as usize * 3 + 3];
+        let start = pick(&|k| Vec3::from(cage.vertices[ci[k] as usize].pos));
+        let to = point - start;
+        let len = to.length();
+        // A cage vertex sitting on the surface has no direction of its own: keep the normal's.
+        if len > 1e-6 {
+            (origin, dir, out) = (start, to / len, len);
+        }
+    }
+    Spot { point, normal, tangent, bitangent, origin, dir, out, max: out + reach }
+}
+
+/// Cast the ray of `at`: what it meets of the high-poly model, if anything.
+fn cast_ray(rig: &Rig, tri: u32, at: &Spot) -> Option<Hit> {
+    let high = rig.cast.high;
+    let bvh = match rig.group.get(tri as usize) {
+        Some(&g) if g != ANY => &high.groups.bvhs[g as usize],
+        _ => &high.bvh,
+    };
+    let (ht, t, u, v) = bvh.nearest(at.origin, at.dir, at.max)?;
+    // Out from the game model's surface is up: the ray started `out` outside it.
+    let up = (at.out - t) / rig.cast.reach;
+    let mut hn = high.normal(ht, u, v);
+    // Detail modelled with its normals inside out still faces the way the game model does.
+    if hn.dot(at.normal) < 0.0 {
+        hn = -hn;
+    }
+    let tangent_space = Vec3::new(hn.dot(at.tangent), hn.dot(at.bitangent), hn.dot(at.normal)).normalize_or(Vec3::Z);
+    Some(Hit { point: at.origin + at.dir * t, normal: hn, tangent_space, id: high.ids[ht as usize], up })
 }
 
 /// One band of rows: every texel the band's triangles cover, traced.
 #[allow(clippy::too_many_arguments)]
 fn trace_band(
-    low: &Mesh,
-    high: &HighPoly,
-    size: u32,
-    reach: f32,
+    rig: &Rig,
     band: u32,
     tris: &[u32],
     points: &mut [[f32; 4]],
@@ -532,15 +802,16 @@ fn trace_band(
     ids: &mut [u16],
     heights: &mut [u8],
 ) -> (usize, usize) {
+    let (low, size) = (rig.low, rig.size);
     let s = size as usize;
     let fsize = size as f32;
+    let grid = rig.cast.rays.grid();
     let row0 = band * BAND_ROWS;
     let rows = (points.len() / s) as u32;
     let (mut covered, mut missed) = (0, 0);
     for &tri in tris {
         let idx = &low.indices[tri as usize * 3..tri as usize * 3 + 3];
-        let v = [0, 1, 2].map(|k| &low.vertices[idx[k] as usize]);
-        let uv = v.map(|v| Vec2::from(v.uv) * fsize);
+        let uv = [0, 1, 2].map(|k| Vec2::from(low.vertices[idx[k] as usize].uv) * fsize);
         let area = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]);
         if area.abs() < 1e-12 {
             continue;
@@ -553,49 +824,64 @@ fn trace_band(
         if x1 < x0 as i64 || y1 < y0 as i64 {
             continue;
         }
+        // Each corner's weight at a place in the layout is the share of the triangle on the
+        // far side of it.
+        let weights = |c: Vec2| {
+            let l0 = (uv[2] - uv[1]).perp_dot(c - uv[1]) / area;
+            let l1 = (uv[0] - uv[2]).perp_dot(c - uv[2]) / area;
+            [l0, l1, 1.0 - l0 - l1]
+        };
+        const EPS: f32 = -1e-5;
         for y in y0..=y1 as u32 {
             for x in x0..=x1 as u32 {
-                let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                // Each corner's weight is the share of the triangle on the far side of it.
-                let l0 = (uv[2] - uv[1]).perp_dot(c - uv[1]) / area;
-                let l1 = (uv[0] - uv[2]).perp_dot(c - uv[2]) / area;
-                let l2 = 1.0 - l0 - l1;
-                const EPS: f32 = -1e-5;
-                if l0 < EPS || l1 < EPS || l2 < EPS {
+                let w = weights(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
+                if w.iter().any(|&l| l < EPS) {
                     continue;
                 }
-                let w = [l0, l1, l2];
-                let pick = |f: &dyn Fn(usize) -> Vec3| -> Vec3 { f(0) * w[0] + f(1) * w[1] + f(2) * w[2] };
-                let p = pick(&|k| Vec3::from(v[k].pos));
-                let n = pick(&|k| Vec3::from(v[k].normal)).normalize_or(Vec3::Z);
-                let t4: Vec4 = (0..3).map(|k| Vec4::from(v[k].tangent) * w[k]).sum();
-                let sign = if v[0].tangent[3] < 0.0 { -1.0 } else { 1.0 };
-
                 let i = (y - row0) as usize * s + x as usize;
                 covered += 1;
-                let (hp, mut hn) = match high.bvh.nearest(p + n * reach, -n, reach * 2.0) {
-                    Some((ht, t, u, vv)) => {
-                        ids[i] = high.ids[ht as usize];
-                        // Out from the game model's surface is up: the ray started a reach out.
-                        let up = (reach - t) / reach;
-                        heights[i] = ((up * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        (p + n * reach - n * t, high.normal(ht, u, vv))
+                // Rays from the centre, or from a grid of places in the texel (those inside
+                // the triangle), averaged.
+                let mut first = None;
+                let (mut sum_p, mut sum_n, mut sum_t, mut sum_up) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.0f32);
+                let mut votes = [NO_ID; 16];
+                let mut hits = 0usize;
+                for sy in 0..grid {
+                    for sx in 0..grid {
+                        let w = if grid == 1 {
+                            w
+                        } else {
+                            let o = Vec2::new((sx as f32 + 0.5) / grid as f32, (sy as f32 + 0.5) / grid as f32);
+                            let w = weights(Vec2::new(x as f32, y as f32) + o);
+                            if w.iter().any(|&l| l < EPS) {
+                                continue;
+                            }
+                            w
+                        };
+                        let at = spot(rig, tri, w);
+                        if let Some(h) = cast_ray(rig, tri, &at) {
+                            sum_p += h.point;
+                            sum_n += h.normal;
+                            sum_t += h.tangent_space;
+                            sum_up += h.up;
+                            votes[hits] = h.id;
+                            hits += 1;
+                        }
+                        first.get_or_insert(at);
                     }
-                    None => {
-                        missed += 1;
-                        (p, n)
-                    }
-                };
-                // Detail modelled with its normals inside out still faces the way the game
-                // model does.
-                if hn.dot(n) < 0.0 {
-                    hn = -hn;
                 }
+                let first = first.unwrap_or_else(|| spot(rig, tri, w));
+                let k = hits.max(1) as f32;
+                let (hp, hn, nt) = if hits > 0 {
+                    ids[i] = most_common(&votes[..hits]);
+                    heights[i] = (((sum_up / k) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    (sum_p / k, sum_n.normalize_or(first.normal), sum_t.normalize_or(Vec3::Z))
+                } else {
+                    missed += 1;
+                    (first.point, first.normal, Vec3::Z)
+                };
                 points[i] = [hp.x, hp.y, hp.z, 1.0];
                 normals[i] = [hn.x, hn.y, hn.z, 1.0];
-                let t = (t4.truncate() - n * n.dot(t4.truncate())).normalize_or(n.any_orthonormal_vector());
-                let b_up = -n.cross(t) * sign;
-                let nt = Vec3::new(hn.dot(t), hn.dot(b_up), hn.dot(n)).normalize_or(Vec3::Z);
                 let px = &mut normal_map[i * 4..i * 4 + 4];
                 px[0] = ((nt.x * 0.5 + 0.5) * 255.0).round() as u8;
                 px[1] = ((nt.y * 0.5 + 0.5) * 255.0).round() as u8;
@@ -605,6 +891,18 @@ fn trace_band(
         }
     }
     (covered, missed)
+}
+
+/// The ID that comes up most (the first of equals).
+fn most_common(ids: &[u16]) -> u16 {
+    let mut best = (ids[0], 0usize);
+    for &id in ids {
+        let n = ids.iter().filter(|&&o| o == id).count();
+        if n > best.1 {
+            best = (id, n);
+        }
+    }
+    best.0
 }
 
 /// How far the rays reach by default: a share of the game model's size.
@@ -651,7 +949,7 @@ mod tests {
         let low = tube(8);
         let ranges = [0..low.indices.len() as u32];
         let high = HighPoly::from_mesh(PathBuf::from("tube"), tube(256));
-        let t = trace(&low, &ranges, &high, 128, 0.1, |_, _, _, _| {});
+        let t = trace(&low, &ranges, &Cast { high: &high, cage: None, reach: 0.1, rays: Rays::default() }, 128, |_, _, _, _| {});
         let px: Vec<&[u8]> = t.normal_map.chunks_exact(4).filter(|p| p[3] == 255).collect();
         assert!(px.len() > 128 * 128 / 2);
         let flat = px.iter().filter(|p| p[2] > 250).count() as f32 / px.len() as f32;
@@ -693,7 +991,7 @@ mod tests {
         let ranges = [0..low.indices.len() as u32];
         let flat_of = |high: &HighPoly| {
             let mut rows_seen = 0;
-            let t = trace(&low, &ranges, high, 128, 0.1, |_, n, _, _| rows_seen += n);
+            let t = trace(&low, &ranges, &Cast { high, cage: None, reach: 0.1, rays: Rays::default() }, 128, |_, n, _, _| rows_seen += n);
             assert_eq!(rows_seen, 128);
             let px: Vec<&[u8]> = t.normal_map.chunks_exact(4).filter(|p| p[3] == 255).collect();
             assert!(px.len() > 128 * 128 / 2, "the sphere covers most of its layout");
@@ -705,5 +1003,176 @@ mod tests {
         let (a, b) = (flat_of(&smooth), flat_of(&bumps));
         assert!(a > 0.95, "a finer sphere is all but flat in tangent space: {a}");
         assert!(b < a - 0.2, "the bumps tilt the normals: {b} vs {a}");
+    }
+
+    // ------------------------------------------------------------ part to part, cage, rays
+
+    /// A flat unit square at height `z` facing +Z (or -Z), its UVs filling the box from `uv0`
+    /// to `uv1`, appended to `verts` and `indices`.
+    fn quad(verts: &mut Vec<crate::mesh::Vertex>, indices: &mut Vec<u32>, z: f32, up: bool, uv0: [f32; 2], uv1: [f32; 2]) {
+        let base = verts.len() as u32;
+        let n = [0.0, 0.0, if up { 1.0 } else { -1.0 }];
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let uv = [uv0[0] + (uv1[0] - uv0[0]) * x, uv0[1] + (uv1[1] - uv0[1]) * (1.0 - y)];
+            verts.push(crate::mesh::Vertex { pos: [x, y, z], normal: n, uv, tangent: [0.0; 4] });
+        }
+        let tri = if up { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+        indices.extend(tri.map(|i| base + i));
+    }
+
+    fn named(mut m: Mesh, parts: &[(&str, u32)]) -> Mesh {
+        let mut at = 0;
+        m.parts = parts
+            .iter()
+            .map(|&(name, tris)| {
+                let p = crate::mesh::Part { name: name.into(), parents: Vec::new(), index_start: at, index_count: tris * 3 };
+                at += tris * 3;
+                p
+            })
+            .collect();
+        m
+    }
+
+    /// Two panels 0.05 apart, facing each other, as close fingers do: the plate (left half of
+    /// the layout) looks up at the lid, which sits within its reach.
+    fn facing_panels() -> (Mesh, Mesh) {
+        let (mut lv, mut li) = (Vec::new(), Vec::new());
+        quad(&mut lv, &mut li, 0.0, true, [0.0, 0.0], [0.5, 1.0]);
+        quad(&mut lv, &mut li, 0.05, false, [0.5, 0.0], [1.0, 1.0]);
+        crate::mesh::compute_tangents(&mut lv, &li);
+        let low = named(Mesh::test_mesh(lv, li), &[("Plate_low", 2), ("Lid_low.001", 2)]);
+        let (mut hv, mut hi) = (Vec::new(), Vec::new());
+        quad(&mut hv, &mut hi, 0.005, true, [0.0, 0.0], [1.0, 1.0]);
+        quad(&mut hv, &mut hi, 0.045, false, [0.0, 0.0], [1.0, 1.0]);
+        let high = named(Mesh::test_mesh(hv, hi), &[("Plate_high", 2), ("Lid_high", 2)]);
+        (low, high)
+    }
+
+    #[test]
+    fn names_match_without_their_markers() {
+        for (a, b) in [("Finger_low", "finger_HIGH"), ("Finger_low.001", "Finger"), ("Arm-lp", "Arm_hp"), ("Arm low", "Arm.high")] {
+            assert_eq!(match_name(a), match_name(b), "{a} and {b}");
+        }
+        assert_ne!(match_name("Finger_low"), match_name("Thumb_high"));
+        // A name that merely ends in the letters is left alone.
+        assert_eq!(match_name("Below"), "below");
+        assert_eq!(match_name("high"), "high");
+    }
+
+    #[test]
+    fn a_part_only_bakes_from_the_high_poly_part_named_for_it() {
+        let (low, high) = facing_panels();
+        let ranges = [0..low.indices.len() as u32];
+        let high = HighPoly::from_mesh(PathBuf::from("panels"), high);
+        assert_eq!(high.named_parts(), 2);
+        let ids_on = |rays: Rays, left: bool| {
+            let t = trace(&low, &ranges, &Cast { high: &high, cage: None, reach: 0.1, rays }, 32, |_, _, _, _| {});
+            let (x0, x1) = if left { (0, 16) } else { (16, 32) };
+            let mut seen = std::collections::BTreeSet::new();
+            for y in 0..32 {
+                for x in x0..x1 {
+                    if t.normal_map[(y * 32 + x) * 4 + 3] == 255 {
+                        seen.insert(t.ids[y * 32 + x]);
+                    }
+                }
+            }
+            (seen, t.matched)
+        };
+        let all = Rays { match_names: false, ..Rays::default() };
+        let (bleed, _) = ids_on(all, true);
+        assert!(bleed.len() == 1 && !bleed.contains(&0), "unmatched, the plate catches the lid above it: {bleed:?}");
+        let (plate, matched) = ids_on(Rays::default(), true);
+        let (lid, _) = ids_on(Rays::default(), false);
+        assert_eq!(plate.into_iter().collect::<Vec<_>>(), vec![0], "matched, the plate bakes from its own");
+        assert_eq!(lid.into_iter().collect::<Vec<_>>(), vec![1], "and the lid from its own");
+        assert_eq!(matched, (2, 2));
+    }
+
+    #[test]
+    fn parts_without_a_match_bake_from_everything() {
+        let (low, high) = facing_panels();
+        let low = named(low, &[("Plate_low", 2), ("Stray", 2)]);
+        let ranges = [0..low.indices.len() as u32];
+        let high = HighPoly::from_mesh(PathBuf::from("panels"), high);
+        let t = trace(&low, &ranges, &Cast { high: &high, cage: None, reach: 0.1, rays: Rays::default() }, 32, |_, _, _, _| {});
+        assert_eq!(t.matched, (1, 2));
+        assert_eq!(t.missed, 0);
+    }
+
+    /// A ridge across the middle of a texel: one ray lands on a slope, several on both.
+    #[test]
+    fn supersampling_averages_a_bevel() {
+        let (mut lv, mut li) = (Vec::new(), Vec::new());
+        quad(&mut lv, &mut li, 0.0, true, [0.0, 0.0], [1.0, 1.0]);
+        crate::mesh::compute_tangents(&mut lv, &li);
+        let low = Mesh::test_mesh(lv, li);
+        // The ridge at x = 0.53, in texel 8 of 16, sloping 45 degrees either side of it.
+        let a = std::f32::consts::FRAC_1_SQRT_2;
+        let ridge = 0.53;
+        let (mut hv, mut hi) = (Vec::new(), Vec::new());
+        for (x0, z0, x1, z1, n) in [(0.0, 0.0, ridge, ridge, [-a, 0.0, a]), (ridge, ridge, 1.0, 2.0 * ridge - 1.0, [a, 0.0, a])] {
+            let base = hv.len() as u32;
+            let v = |x, y, z| crate::mesh::Vertex { pos: [x, y, z], normal: n, uv: [0.0; 2], tangent: [0.0; 4] };
+            hv.extend([v(x0, 0.0, z0), v(x1, 0.0, z1), v(x1, 1.0, z1), v(x0, 1.0, z0)]);
+            hi.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let high = HighPoly::from_mesh(PathBuf::from("roof"), Mesh::test_mesh(hv, hi));
+        let ranges = [0..low.indices.len() as u32];
+        let tilt = |samples| {
+            let rays = Rays { samples, ..Rays::default() };
+            let t = trace(&low, &ranges, &Cast { high: &high, cage: None, reach: 1.0, rays }, 16, |_, _, _, _| {});
+            // The texel the ridge is in, on any row.
+            t.normal_map[(8 * 16 + 8) * 4] as i32 - 128
+        };
+        let (one, four, sixteen) = (tilt(1), tilt(4), tilt(16));
+        assert!(one.abs() > 30, "one ray leans with the slope it lands on: {one}");
+        assert!(four.abs() < 12 && sixteen.abs() < 12, "several rays see both sides: {four}, {sixteen}");
+    }
+
+    #[test]
+    fn a_cage_reaches_detail_the_surface_rays_cannot() {
+        let (mut lv, mut li) = (Vec::new(), Vec::new());
+        quad(&mut lv, &mut li, 0.0, true, [0.0, 0.0], [1.0, 1.0]);
+        crate::mesh::compute_tangents(&mut lv, &li);
+        let low = Mesh::test_mesh(lv, li);
+        // Detail half a unit up, far beyond the reach.
+        let (mut hv, mut hi) = (Vec::new(), Vec::new());
+        quad(&mut hv, &mut hi, 0.5, true, [0.0, 0.0], [1.0, 1.0]);
+        let high = HighPoly::from_mesh(PathBuf::from("far"), Mesh::test_mesh(hv, hi));
+        let (mut cv, mut ci) = (Vec::new(), Vec::new());
+        quad(&mut cv, &mut ci, 0.6, true, [0.0, 0.0], [1.0, 1.0]);
+        let cage = Mesh::test_mesh(cv, ci);
+        assert!(cage_fits(&low, &cage));
+        let ranges = [0..low.indices.len() as u32];
+        let without = trace(&low, &ranges, &Cast { high: &high, cage: None, reach: 0.05, rays: Rays::default() }, 16, |_, _, _, _| {});
+        let with = trace(&low, &ranges, &Cast { high: &high, cage: Some(&cage), reach: 0.05, rays: Rays::default() }, 16, |_, _, _, _| {});
+        assert_eq!(without.missed, without.covered, "from the surface, the rays fall short");
+        assert_eq!(with.missed, 0, "from the cage, they reach it");
+        // Half a unit out, over a reach of 0.05, is well past the top of the height map.
+        assert!(with.height.contains(&255));
+    }
+
+    #[test]
+    fn averaged_normals_agree_at_a_hard_edge() {
+        let cube = crate::mesh::cube();
+        let avg = averaged_normals(&cube);
+        for (i, v) in cube.vertices.iter().enumerate() {
+            for (j, w) in cube.vertices.iter().enumerate() {
+                if v.pos == w.pos {
+                    assert!((avg[i] - avg[j]).length() < 1e-5, "corners at {:?} share a ray direction", v.pos);
+                }
+            }
+            // Three faces meet at a cube's corner: the average points out along the diagonal.
+            assert!(avg[i].abs().to_array().iter().all(|c| (c - 0.577_35).abs() < 1e-3), "{:?}", avg[i]);
+        }
+    }
+
+    #[test]
+    fn a_tree_of_some_triangles_numbers_them_as_the_mesh_does() {
+        let (low, _) = facing_panels();
+        let tree = Bvh::build_subset(&low, &[2, 3]);
+        let hit = tree.nearest(Vec3::new(0.5, 0.5, 1.0), Vec3::new(0.0, 0.0, -1.0), 2.0).expect("hits the lid");
+        assert!(hit.0 == 2 || hit.0 == 3, "triangle {}", hit.0);
+        assert!((hit.1 - 0.95).abs() < 1e-4);
     }
 }

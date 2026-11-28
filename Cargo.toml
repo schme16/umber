@@ -23,6 +23,8 @@ x11rb = { version = "0.13", features = ["xinput"] }
 xatlas-rs-v2 = "0.1.4"
 ufbx = "0.11"
 serde_json = "1"
+# Watches the open model file, and the folder Blender drops its sends in.
+notify = "8"
 # Undo keeps painted tiles in main memory, packed with lz4.
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 zip = { version = "9.8.0", default-features = false, features = ["deflate-flate2"] }

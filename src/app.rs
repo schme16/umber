@@ -31,6 +31,7 @@ use crate::parts;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
+use crate::bridge;
 use crate::cc0_browser;
 use crate::highpoly::{self, HighPoly};
 use crate::remodel;
@@ -808,6 +809,14 @@ impl Opening {
     }
 }
 
+/// `umber --export`: the project is opened with its window hidden, exported, and the program exits.
+struct CliExport {
+    what: crate::cli::Export,
+    started: std::time::Instant,
+    /// The export has been started and is being waited for.
+    writing: bool,
+}
+
 /// A new version of the model being read and matched to the old one on a worker.
 struct Remodeling {
     path: PathBuf,
@@ -1309,6 +1318,10 @@ pub struct UmberApp {
     high_loading: Option<(PathBuf, mpsc::Receiver<Result<HighPoly, String>>, bool)>,
     /// How far the rays reach either side of the game model's surface, as a share of its size.
     high_reach: f32,
+    /// How those rays are cast: names matched, normals averaged, rays a texel.
+    high_rays: highpoly::Rays,
+    /// A cage for them to start from: a copy of the game model with its vertices pushed out.
+    high_cage: Option<(PathBuf, Rc<Mesh>)>,
     /// The selected layer's colour adjustments are showing.
     adjust_open: bool,
     /// The tool wheel, open round this point.
@@ -1582,6 +1595,16 @@ pub struct UmberApp {
     save_job: Option<SaveJob>,
     opening: Option<Opening>,
     remodeling: Option<Remodeling>,
+    /// The file the open model was read from, watched for changes ("Model changed: Update?").
+    model_watch: Option<bridge::ModelWatch>,
+    /// Listens for models sent from Blender and the like; `None` for a command-line export.
+    bridge: Option<bridge::Bridge>,
+    /// Sends heard but not yet acted on, which wait while something else is opening.
+    sends: Vec<bridge::Request>,
+    /// `umber --export`: what to write, and how far along it is.
+    cli_export: Option<CliExport>,
+    /// How the last export or maps export ended, for `umber --export` to report.
+    export_outcome: Option<Result<String, String>>,
     /// An HDR panorama being decoded on a worker, and whether to light with it once it's in.
     env_loading: Option<(PathBuf, bool, mpsc::Receiver<Result<image::Rgba32FImage, String>>)>,
     /// Unsaved work is copied here now and then, for the welcome card to offer after a crash.
@@ -1788,6 +1811,8 @@ impl UmberApp {
             high_poly: None,
             high_loading: None,
             high_reach: highpoly::DEFAULT_REACH,
+            high_rays: highpoly::Rays::default(),
+            high_cage: None,
             adjust_open: false,
             generator: None,
             generator_preview: None,
@@ -1936,6 +1961,11 @@ impl UmberApp {
             save_job: None,
             opening: None,
             remodeling: None,
+            model_watch: None,
+            bridge: bridge::Bridge::start(&cc.egui_ctx),
+            sends: Vec::new(),
+            cli_export: None,
+            export_outcome: None,
             env_loading: None,
             recovery_path: None,
             recovery_state: None,
@@ -2175,6 +2205,7 @@ impl UmberApp {
         }
         self.no_uv_offer_dismissed = false;
         self.high_poly = None;
+        self.high_cage = None;
         self.high_loading = None;
         self.visibility.show_all();
         self.stroke_end = None;
@@ -2661,6 +2692,14 @@ impl UmberApp {
                 None => return,
             },
         };
+        self.export_maps_to(dir);
+    }
+
+    /// Write the maps to `dir`.
+    fn export_maps_to(&mut self, dir: PathBuf) {
+        if self.maps_job.is_some() || self.mesh.is_none() {
+            return;
+        }
         self.maps_dir = Some(dir.clone());
         let Some(plan) = self.maps_plan(&dir) else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
@@ -2737,28 +2776,28 @@ impl UmberApp {
             Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("The export stopped unexpectedly")),
         };
         let job = self.maps_job.take().expect("checked above");
-        self.toast = Some((
-            match outcome {
-                Ok(written) => format!(
-                    "Wrote {} {} maps{}{} to {}.",
-                    written.files,
-                    self.pack_name(),
-                    if written.skipped > 0 { format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() }) } else { String::new() },
-                    match (self.maps_with_model, self.maps_with_fbx) {
-                        (true, true) => " and the model as .glb and .fbx",
-                        (true, false) => " and the model as a .glb",
-                        (false, true) => " and the model as an .fbx",
-                        (false, false) => "",
-                    },
-                    home_relative(&job.plan.dir)
-                ),
-                Err(e) => {
-                    log::error!("{e:#}");
-                    format!("{e:#}")
-                }
-            },
-            self.now,
-        ));
+        let failed = outcome.is_err();
+        let text = match outcome {
+            Ok(written) => format!(
+                "Wrote {} {} maps{}{} to {}.",
+                written.files,
+                self.pack_name(),
+                if written.skipped > 0 { format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() }) } else { String::new() },
+                match (self.maps_with_model, self.maps_with_fbx) {
+                    (true, true) => " and the model as .glb and .fbx",
+                    (true, false) => " and the model as a .glb",
+                    (false, true) => " and the model as an .fbx",
+                    (false, false) => "",
+                },
+                home_relative(&job.plan.dir)
+            ),
+            Err(e) => {
+                log::error!("{e:#}");
+                format!("{e:#}")
+            }
+        };
+        self.export_outcome = Some(if failed { Err(text.clone()) } else { Ok(text.clone()) });
+        self.toast = Some((text, self.now));
     }
 
     // ---------------------------------------------------------------- saving a render
@@ -2978,11 +3017,13 @@ impl UmberApp {
                     _ => format!("Exported {what} to {}.", home_relative(&plan.dir)),
                 };
                 self.toast = Some((msg.clone(), self.now));
+                self.export_outcome = Some(Ok(msg.clone()));
                 self.last_export = Some((msg, self.now));
             }
             Err(e) => {
                 log::error!("{e:#}");
                 self.toast = Some((format!("{e:#}"), self.now));
+                self.export_outcome = Some(Err(format!("{e:#}")));
             }
         }
     }
@@ -3846,6 +3887,8 @@ impl UmberApp {
         self.shadow = s.shadow.unwrap_or(self.shadow);
         self.bake_pending = s.baked.unwrap_or(false);
         self.high_reach = s.high_reach.unwrap_or(highpoly::DEFAULT_REACH);
+        self.high_rays = s.high_rays.unwrap_or_default();
+        self.high_cage = s.high_cage.filter(|p| p.is_file()).and_then(|p| self.read_cage(&p).ok());
         if let Some(path) = s.high_poly.filter(|p| p.is_file()) {
             // Baked again once it's read, by bake_pending.
             self.load_high_poly(path, false);
@@ -3915,6 +3958,8 @@ impl UmberApp {
             baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
             high_poly: self.high_poly.as_ref().map(|h| h.model.path.clone()).or_else(|| self.high_loading.as_ref().map(|l| l.0.clone())),
             high_reach: Some(self.high_reach),
+            high_rays: Some(self.high_rays),
+            high_cage: self.high_cage.as_ref().map(|c| c.0.clone()),
             seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
             pinned: {
                 let mut p: Vec<usize> = self.pinned.iter().copied().collect();
@@ -10261,6 +10306,8 @@ impl UmberApp {
                 vertices: &h.vertices,
                 indices: &h.indices,
                 reach: (hi - lo).length() * self.high_reach,
+                cage: self.high_cage.as_ref().map(|c| &*c.1).filter(|c| highpoly::cage_fits(mesh, c)),
+                rays: self.high_rays,
             });
             let size = self.sets[i].size;
             jobs.push((i, size, bake::start(&kit, device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, self.sets[i].padding_texture(), size, high)));
@@ -10338,6 +10385,10 @@ impl UmberApp {
 
     fn start_remodel(&mut self, path: PathBuf) {
         let Some(old) = self.mesh.as_deref().cloned() else { return };
+        // Whatever the file holds now is what's being brought in.
+        if let Some(watch) = self.model_watch.as_mut().filter(|w| w.path() == path) {
+            watch.acknowledge();
+        }
         let sizes: Vec<u32> = self.sets.iter().map(|s| s.size).collect();
         let (progress, total) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
         let (tx, rx) = mpsc::channel();
@@ -10563,6 +10614,42 @@ impl UmberApp {
             Err(e) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.toast = Some((format!("Couldn't read {name} as a high-poly model: {e}"), self.now));
+            }
+        }
+    }
+
+    /// Read a cage for the high-poly bake: this model with its vertices pushed out, the same
+    /// triangles in the same order.
+    fn read_cage(&self, path: &Path) -> Result<(PathBuf, Rc<Mesh>), String> {
+        let cage = mesh::load_with(path, false).map_err(|e| format!("{e:#}"))?;
+        if let Some(m) = &self.mesh
+            && !highpoly::cage_fits(m, &cage)
+        {
+            return Err(format!(
+                "it has {} triangles and the model has {}. A cage is the model with its vertices pushed out: the same triangles in the same order",
+                fmt_count(cage.triangle_count()),
+                fmt_count(m.triangle_count())
+            ));
+        }
+        Ok((path.to_path_buf(), Rc::new(cage)))
+    }
+
+    fn choose_cage(&mut self) {
+        let start = self.high_poly.as_ref().and_then(|h| h.model.path.parent().map(Path::to_owned));
+        let mut dialog = self.dialog().set_title("Which model is the cage?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        // Captures preset the file, since the dialog would open on the real desktop.
+        let Some(path) = std::env::var_os("UMBER_CAGE_FILE").map(PathBuf::from).or_else(|| dialog.pick_file()) else { return };
+        match self.read_cage(&path) {
+            Ok(cage) => {
+                self.high_cage = Some(cage);
+                self.bake_maps();
+            }
+            Err(e) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast = Some((format!("Can't use {name} as a cage: {e}"), self.now));
             }
         }
     }
@@ -14534,6 +14621,70 @@ impl UmberApp {
         if let Some(m) = bakes.and_then(|b| b.high.as_ref()).map(|h| h.missed).filter(|&m| m > 0.02) {
             ui.label(egui::RichText::new(format!("{:.0}% of the model found nothing within reach.", m * 100.0)).color(pal().warn).size(12.0));
         }
+        ui.add_space(4.0);
+        self.ray_rows(ui, &h, bakes);
+    }
+
+    /// How the high-poly rays are cast: part to part by name, along averaged normals, from a
+    /// cage, and how many a texel. They take effect on the next bake.
+    fn ray_rows(&mut self, ui: &mut egui::Ui, h: &HighGpu, bakes: Option<&bake::Bakes>) {
+        let names = h.model.named_parts();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::chip(ui, "Match parts by name", &mut self.high_rays.match_names)
+                .on_hover_text("Each part of this model only bakes from the high-poly part with the same name, so close-together parts don't print on each other. Name them Finger_low and Finger_high (or .001 copies); parts with no match bake from all of it");
+            let mut averaged = self.high_rays.averaged;
+            if widgets::chip(ui, "Averaged normals", &mut averaged)
+                .on_hover_text("Rays run along normals averaged where corners meet, so they don't part at hard edges. Off, they follow the model's own normals")
+                .changed()
+            {
+                self.high_rays.averaged = averaged;
+            }
+        });
+        if self.high_rays.match_names {
+            let text = match bakes.and_then(|b| b.high.as_ref()).map(|b| b.matched) {
+                Some((m, of)) if of > 0 => Some(format!("{m} of {of} parts matched by name")),
+                _ if names == 0 => Some("The high-poly model's parts aren't named apart yet: it bakes as one".to_owned()),
+                _ => None,
+            };
+            if let Some(text) = text {
+                hint(ui, &text);
+            }
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            hint(ui, "Anti-aliasing");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut samples = self.high_rays.samples;
+                if widgets::segmented(ui, &mut samples, &[(1, "1x"), (4, "4x"), (16, "16x")], 28.0) {
+                    self.high_rays.samples = samples;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            match self.high_cage.clone() {
+                Some((path, cage)) => {
+                    let fits = self.mesh.as_ref().is_none_or(|m| highpoly::cage_fits(m, &cage));
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let colour = if fits { pal().text } else { pal().warn };
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Cage: {name}")).color(colour).size(12.0)).truncate())
+                        .on_hover_text(if fits { path.display().to_string() } else { "This cage no longer has the model's triangles, so it's left out".to_owned() });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_action(ui, icons::X, true, 24.0, "Bake without the cage").clicked() {
+                            self.high_cage = None;
+                        }
+                    });
+                }
+                None => {
+                    if widgets::button(ui, "Add a cage…", false, 24.0)
+                        .on_hover_text("A copy of this model with its vertices pushed out past the detail, the same triangles in the same order. Rays start on it, so thin or crowded parts can't be missed or caught by a neighbour")
+                        .clicked()
+                    {
+                        self.choose_cage();
+                    }
+                }
+            }
+        });
     }
 
     /// The offer to unwrap a model that arrived without UVs, and progress while one runs.
@@ -17150,6 +17301,162 @@ impl UmberApp {
         }
     }
 
+    // ---------------------------------------------------------------- other programs
+
+    /// Look after the file the model came from, and what other programs have sent.
+    fn poll_bridge(&mut self, ctx: &egui::Context) {
+        let watched = self.model_watch.as_ref().map(|w| w.path().to_owned());
+        if watched != self.model_path {
+            self.model_watch = self.model_path.as_deref().filter(|p| p.is_file()).map(|p| bridge::ModelWatch::new(ctx, p));
+        }
+        if let Some(watch) = &mut self.model_watch {
+            watch.poll(ctx);
+        }
+        if let Some(bridge) = &mut self.bridge {
+            self.sends.extend(bridge.poll());
+        }
+        // One at a time, and not while the last is still being read or a question is up.
+        if !self.sends.is_empty() && self.opening.is_none() && self.remodeling.is_none() && self.pending.is_none() {
+            let send = self.sends.remove(0);
+            self.carry_out_send(ctx, send);
+        }
+    }
+
+    /// A model sent from Blender or another program: update the open one with it, or open it.
+    fn carry_out_send(&mut self, ctx: &egui::Context, send: bridge::Request) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let same = self.model_path.as_deref().is_some_and(|p| p == send.file || std::fs::canonicalize(p).ok() == std::fs::canonicalize(&send.file).ok());
+        let update = match send.mode {
+            bridge::Mode::Open => false,
+            bridge::Mode::Update => self.mesh.is_some(),
+            bridge::Mode::Auto => same,
+        };
+        if !update {
+            self.open_path(&send.file);
+        } else if let Some(why) = self.unavailable(Cmd::UpdateModel) {
+            self.toast = Some((why, self.now));
+        } else {
+            self.start_remodel(send.file);
+        }
+    }
+
+    /// The quiet bar offered when the model's file has changed on disk.
+    fn model_changed_banner(&mut self, ctx: &egui::Context, vp: Rect) {
+        if !self.model_watch.as_ref().is_some_and(|w| w.changed()) || self.unavailable(Cmd::UpdateModel).is_some() || self.pending.is_some() || self.opening.is_some() {
+            return;
+        }
+        let Some(path) = self.model_watch.as_ref().map(|w| w.path().to_owned()) else { return };
+        let (mut update, mut dismiss) = (false, false);
+        egui::Area::new(egui::Id::unique("model changed"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            // Just above the view bar, and above a message or the mask bar if one is there.
+            .fixed_pos(egui::pos2((vp.left() + 92.0 + vp.right() - 352.0) * 0.5, vp.bottom() - 16.0 - 48.0 - 10.0 - if self.mask_mode { 52.0 } else { 0.0 } - if self.toast.is_some() { 52.0 } else { 0.0 }))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin { left: 14, right: 6, top: 5, bottom: 5 }).show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(egui::RichText::new(icons::BOX).font(theme::icon_font(16.0)).color(pal().text_3));
+                        ui.label(egui::RichText::new("Model changed: Update?").font(theme::medium(13.0)).color(pal().text))
+                            .on_hover_text(format!("{} was saved again. Update brings the new shape in and moves your paint with it; Ctrl+Z puts it back", path.display()));
+                        ui.add_space(4.0);
+                        update = widgets::button(ui, "Update", true, 30.0).on_hover_text("Update model…, with this file").clicked();
+                        dismiss = widgets::icon_action(ui, icons::X, true, 28.0, "Not now").clicked();
+                    });
+                });
+            });
+        if update {
+            self.start_remodel(path);
+        } else if dismiss && let Some(w) = &mut self.model_watch {
+            w.acknowledge();
+        }
+    }
+
+    // ---------------------------------------------------------------- umber --export
+
+    /// `umber --export`: once the project is open, written out, and reported.
+    pub fn export_from_command_line(&mut self, what: crate::cli::Export) {
+        // Nobody's there to send anything.
+        self.bridge = None;
+        self.cli_export = Some(CliExport { what, started: std::time::Instant::now(), writing: false });
+    }
+
+    fn finish_command_line(&mut self, outcome: Result<String, String>) -> ! {
+        match outcome {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0);
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// Step `umber --export` along: wait for the project and its bakes, start the export, wait for it.
+    fn drive_command_line(&mut self, ctx: &egui::Context) {
+        let Some(cli) = self.cli_export.as_ref() else { return };
+        // A hidden window gets frames only while something asks for them.
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        if cli.started.elapsed() > std::time::Duration::from_secs(30 * 60) {
+            self.finish_command_line(Err("The export took more than half an hour, so it was stopped.".into()));
+        }
+        if cli.writing {
+            if self.export_job.is_none()
+                && self.maps_job.is_none()
+                && let Some(outcome) = self.export_outcome.take()
+            {
+                self.finish_command_line(outcome);
+            }
+            return;
+        }
+        if self.opening.is_some() {
+            return;
+        }
+        if self.mesh.is_none() {
+            let why = self.toast.as_ref().map(|t| t.0.clone()).unwrap_or_else(|| format!("Couldn't open {}", cli.what.project.display()));
+            self.finish_command_line(Err(why));
+        }
+        // The project's mesh bakes are made again on opening; the maps should include them.
+        if self.bake_pending || self.baking.is_some() || self.high_loading.is_some() {
+            return;
+        }
+        let what = &cli.what;
+        let Some(project) = self.project_path.clone() else { return };
+        let beside = project.parent().map(Path::to_owned).unwrap_or_default();
+        if !self.mesh.as_ref().is_some_and(|m| m.has_uvs) {
+            self.finish_command_line(Err("This model has no UVs, so its maps wouldn't line up. Unwrap it in Umber first.".into()));
+        }
+        self.export_outcome = None;
+        match what.preset.clone() {
+            None => {
+                let dir = what.out.clone().or_else(|| self.export_dir.clone()).unwrap_or_else(|| beside.join("export"));
+                self.export_dir = Some(dir.clone());
+                self.start_export(dir);
+            }
+            Some(name) => {
+                if let Some(custom) = self.custom_presets.iter().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+                    self.maps_custom = Some(custom.name.clone());
+                } else if let Some(preset) = crate::cli::find_preset(&name) {
+                    (self.maps_preset, self.maps_custom) = (preset, None);
+                } else {
+                    let mut known: Vec<String> = maps::Preset::ALL.iter().map(|p| p.name().to_owned()).collect();
+                    known.extend(self.custom_presets.iter().map(|p| p.name.clone()));
+                    self.finish_command_line(Err(format!("No maps preset called {name}. Try one of: {}.", known.join(", "))));
+                }
+                let dir = what.out.clone().or_else(|| self.maps_dir.clone()).unwrap_or_else(|| beside.join("maps"));
+                self.export_maps_to(dir);
+            }
+        }
+        if self.export_job.is_none() && self.maps_job.is_none() {
+            let why = self.toast.as_ref().map(|t| t.0.clone()).unwrap_or_else(|| "The export didn't start.".into());
+            self.finish_command_line(Err(why));
+        }
+        if let Some(cli) = &mut self.cli_export {
+            cli.writing = true;
+        }
+    }
+
     fn toast(&mut self, ctx: &egui::Context, vp: Rect, now: f64) {
         let Some((msg, at)) = &self.toast else { return };
         let button = self.toast_button.filter(|b| b.2 == *at);
@@ -17242,6 +17549,8 @@ impl eframe::App for UmberApp {
         self.poll_saves(&ctx);
         self.poll_opening();
         self.poll_remodeling();
+        self.poll_bridge(&ctx);
+        self.drive_command_line(&ctx);
         self.poll_environment();
         self.sync_brush_tip();
         self.pen.feed_touches(&ctx);
@@ -17348,6 +17657,7 @@ impl eframe::App for UmberApp {
         } else {
             self.workspace_placard(&ctx, vp);
             self.unwrap_card(&ctx, vp);
+            self.model_changed_banner(&ctx, vp);
         }
         if self.cc0.hdri_open
             && let Some(action) = self.cc0.show_hdris(&ctx, vp)

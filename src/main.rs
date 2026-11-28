@@ -3,11 +3,13 @@
 mod abr;
 mod app;
 mod bake;
+mod bridge;
 mod brush;
 mod brush_texture;
 mod brush_preset;
 mod brush_tip;
 mod camera;
+mod cli;
 mod cc0;
 mod cc0_browser;
 mod commands;
@@ -119,7 +121,7 @@ fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("umber=info,wgpu=warn"))
         .init();
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Umber")
             .with_app_id("umber")
@@ -164,11 +166,43 @@ fn main() -> eframe::Result {
             }
         }
     }
-    let initial_file = args.get(1).map(std::path::PathBuf::from);
+    let mut initial_file = args.get(1).map(std::path::PathBuf::from);
+    let mut export = None;
+    match cli::parse(&args[1..]) {
+        Err(e) => {
+            eprintln!("{e}\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+        Ok(Some(cli::Command::Send(send))) => match bridge::send(&send.file, send.mode) {
+            Ok(true) => {
+                println!("Sent {} to the running Umber.", send.file.display());
+                std::process::exit(0);
+            }
+            // None running: start one on the file.
+            Ok(false) => initial_file = Some(send.file),
+            Err(e) => {
+                eprintln!("couldn't send {}: {e:#}", send.file.display());
+                std::process::exit(1);
+            }
+        },
+        Ok(Some(cli::Command::Export(e))) => {
+            // No window to look at: it opens the project, writes the export and exits.
+            options.viewport = options.viewport.with_visible(false);
+            initial_file = Some(e.project.clone());
+            export = Some(e);
+        }
+        Ok(None) => {}
+    }
 
     eframe::run_native(
         "Umber",
         options,
-        Box::new(move |cc| Ok(Box::new(app::UmberApp::new(cc, initial_file)))),
+        Box::new(move |cc| {
+            let mut app = app::UmberApp::new(cc, initial_file);
+            if let Some(e) = export {
+                app.export_from_command_line(e);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

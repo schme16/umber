@@ -26,6 +26,8 @@ Linux only for now. You need a Vulkan driver.
 | Frame the model | | F |
 | Open a model (glTF, OBJ, FBX, STL, PLY) | Drop a file on the window | Ctrl+O |
 | Bring in a changed version of the model and keep the paint | **Update model…** (the arrow beside Open, or the palette): every layer and mask follows, and mesh maps bake again | |
+| Update the model when its file changes, or send it from Blender | Umber watches the file the model came from and offers **Model changed: Update?**; the Blender add-on in `tools/blender` sends the selection to a running Umber (`umber --send model.glb` does the same from a terminal) | |
+| Export without opening a window | `umber --export project.umber [--preset <name>] [--out <folder>]` writes what **Export to Godot** writes, or with a preset what **Export maps…** writes, then exits (on a server, under `xvfb-run`) | |
 | Tools | Tool rail on the left | B E S G C D W I |
 | Paint | Left drag with Brush or Eraser | |
 | Select part of the model | Select tool: drag a rectangle or ellipse, click with the wand, or paint with quick select. Shift adds, Ctrl takes away; painting stays inside | W, Ctrl+A, Ctrl+D, Ctrl+Shift+I |
