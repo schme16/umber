@@ -1247,6 +1247,10 @@ pub struct UmberApp {
     high_loading: Option<(PathBuf, mpsc::Receiver<Result<HighPoly, String>>, bool)>,
     /// How far the rays reach either side of the game model's surface, as a share of its size.
     high_reach: f32,
+    /// How those rays are cast: names matched, normals averaged, rays a texel.
+    high_rays: highpoly::Rays,
+    /// A cage for them to start from: a copy of the game model with its vertices pushed out.
+    high_cage: Option<(PathBuf, Rc<Mesh>)>,
     /// The selected layer's colour adjustments are showing.
     adjust_open: bool,
     /// The tool wheel, open round this point.
@@ -1705,6 +1709,8 @@ impl UmberApp {
             high_poly: None,
             high_loading: None,
             high_reach: highpoly::DEFAULT_REACH,
+            high_rays: highpoly::Rays::default(),
+            high_cage: None,
             adjust_open: false,
             generator: None,
             generator_preview: None,
@@ -2084,6 +2090,7 @@ impl UmberApp {
         }
         self.no_uv_offer_dismissed = false;
         self.high_poly = None;
+        self.high_cage = None;
         self.high_loading = None;
         self.visibility.show_all();
         self.stroke_end = None;
@@ -3751,6 +3758,8 @@ impl UmberApp {
         self.shadow = s.shadow.unwrap_or(self.shadow);
         self.bake_pending = s.baked.unwrap_or(false);
         self.high_reach = s.high_reach.unwrap_or(highpoly::DEFAULT_REACH);
+        self.high_rays = s.high_rays.unwrap_or_default();
+        self.high_cage = s.high_cage.filter(|p| p.is_file()).and_then(|p| self.read_cage(&p).ok());
         if let Some(path) = s.high_poly.filter(|p| p.is_file()) {
             // Baked again once it's read, by bake_pending.
             self.load_high_poly(path, false);
@@ -3820,6 +3829,8 @@ impl UmberApp {
             baked: Some(self.sets.iter().any(|s| s.bakes.is_some())),
             high_poly: self.high_poly.as_ref().map(|h| h.model.path.clone()).or_else(|| self.high_loading.as_ref().map(|l| l.0.clone())),
             high_reach: Some(self.high_reach),
+            high_rays: Some(self.high_rays),
+            high_cage: self.high_cage.as_ref().map(|c| c.0.clone()),
             seams: self.seams.iter().map(|(a, b)| [a.map(f32::from_bits), b.map(f32::from_bits)]).collect(),
             pinned: {
                 let mut p: Vec<usize> = self.pinned.iter().copied().collect();
@@ -10092,6 +10103,8 @@ impl UmberApp {
                 vertices: &h.vertices,
                 indices: &h.indices,
                 reach: (hi - lo).length() * self.high_reach,
+                cage: self.high_cage.as_ref().map(|c| &*c.1).filter(|c| highpoly::cage_fits(mesh, c)),
+                rays: self.high_rays,
             });
             let size = self.sets[i].size;
             jobs.push((i, size, bake::start(&kit, device, queue, mesh, draw.vertices, draw.indices, &draw.ranges, self.sets[i].padding_texture(), size, high)));
@@ -10394,6 +10407,42 @@ impl UmberApp {
             Err(e) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.toast = Some((format!("Couldn't read {name} as a high-poly model: {e}"), self.now));
+            }
+        }
+    }
+
+    /// Read a cage for the high-poly bake: this model with its vertices pushed out, the same
+    /// triangles in the same order.
+    fn read_cage(&self, path: &Path) -> Result<(PathBuf, Rc<Mesh>), String> {
+        let cage = mesh::load_with(path, false).map_err(|e| format!("{e:#}"))?;
+        if let Some(m) = &self.mesh
+            && !highpoly::cage_fits(m, &cage)
+        {
+            return Err(format!(
+                "it has {} triangles and the model has {}. A cage is the model with its vertices pushed out: the same triangles in the same order",
+                fmt_count(cage.triangle_count()),
+                fmt_count(m.triangle_count())
+            ));
+        }
+        Ok((path.to_path_buf(), Rc::new(cage)))
+    }
+
+    fn choose_cage(&mut self) {
+        let start = self.high_poly.as_ref().and_then(|h| h.model.path.parent().map(Path::to_owned));
+        let mut dialog = self.dialog().set_title("Which model is the cage?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        // Captures preset the file, since the dialog would open on the real desktop.
+        let Some(path) = std::env::var_os("UMBER_CAGE_FILE").map(PathBuf::from).or_else(|| dialog.pick_file()) else { return };
+        match self.read_cage(&path) {
+            Ok(cage) => {
+                self.high_cage = Some(cage);
+                self.bake_maps();
+            }
+            Err(e) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast = Some((format!("Can't use {name} as a cage: {e}"), self.now));
             }
         }
     }
@@ -14267,6 +14316,70 @@ impl UmberApp {
         if let Some(m) = bakes.and_then(|b| b.high.as_ref()).map(|h| h.missed).filter(|&m| m > 0.02) {
             ui.label(egui::RichText::new(format!("{:.0}% of the model found nothing within reach.", m * 100.0)).color(pal().warn).size(12.0));
         }
+        ui.add_space(4.0);
+        self.ray_rows(ui, &h, bakes);
+    }
+
+    /// How the high-poly rays are cast: part to part by name, along averaged normals, from a
+    /// cage, and how many a texel. They take effect on the next bake.
+    fn ray_rows(&mut self, ui: &mut egui::Ui, h: &HighGpu, bakes: Option<&bake::Bakes>) {
+        let names = h.model.named_parts();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::chip(ui, "Match parts by name", &mut self.high_rays.match_names)
+                .on_hover_text("Each part of this model only bakes from the high-poly part with the same name, so close-together parts don't print on each other. Name them Finger_low and Finger_high (or .001 copies); parts with no match bake from all of it");
+            let mut averaged = self.high_rays.averaged;
+            if widgets::chip(ui, "Averaged normals", &mut averaged)
+                .on_hover_text("Rays run along normals averaged where corners meet, so they don't part at hard edges. Off, they follow the model's own normals")
+                .changed()
+            {
+                self.high_rays.averaged = averaged;
+            }
+        });
+        if self.high_rays.match_names {
+            let text = match bakes.and_then(|b| b.high.as_ref()).map(|b| b.matched) {
+                Some((m, of)) if of > 0 => Some(format!("{m} of {of} parts matched by name")),
+                _ if names == 0 => Some("The high-poly model's parts aren't named apart yet: it bakes as one".to_owned()),
+                _ => None,
+            };
+            if let Some(text) = text {
+                hint(ui, &text);
+            }
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            hint(ui, "Anti-aliasing");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut samples = self.high_rays.samples;
+                if widgets::segmented(ui, &mut samples, &[(1, "1x"), (4, "4x"), (16, "16x")], 28.0) {
+                    self.high_rays.samples = samples;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            match self.high_cage.clone() {
+                Some((path, cage)) => {
+                    let fits = self.mesh.as_ref().is_none_or(|m| highpoly::cage_fits(m, &cage));
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let colour = if fits { pal().text } else { pal().warn };
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Cage: {name}")).color(colour).size(12.0)).truncate())
+                        .on_hover_text(if fits { path.display().to_string() } else { "This cage no longer has the model's triangles, so it's left out".to_owned() });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_action(ui, icons::X, true, 24.0, "Bake without the cage").clicked() {
+                            self.high_cage = None;
+                        }
+                    });
+                }
+                None => {
+                    if widgets::button(ui, "Add a cage…", false, 24.0)
+                        .on_hover_text("A copy of this model with its vertices pushed out past the detail, the same triangles in the same order. Rays start on it, so thin or crowded parts can't be missed or caught by a neighbour")
+                        .clicked()
+                    {
+                        self.choose_cage();
+                    }
+                }
+            }
+        });
     }
 
     /// The offer to unwrap a model that arrived without UVs, and progress while one runs.

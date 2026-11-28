@@ -326,6 +326,12 @@ pub struct Settings {
     pub high_poly: Option<PathBuf>,
     #[serde(default)]
     pub high_reach: Option<f32>,
+    /// How its rays were cast (names matched, averaged normals, rays a texel), and the cage
+    /// they started from.
+    #[serde(default)]
+    pub high_rays: Option<crate::highpoly::Rays>,
+    #[serde(default)]
+    pub high_cage: Option<PathBuf>,
     /// Edges marked as seams, by their ends.
     pub seams: Vec<[[f32; 3]; 2]>,
     /// Triangles whose UV islands are pinned, so repacking leaves them be.
