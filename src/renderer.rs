@@ -1619,3 +1619,84 @@ struct NoLive {
     texture: wgpu::TextureView,
     uniform: wgpu::Buffer,
 }
+
+#[cfg(test)]
+mod tonemap_tests {
+    use eframe::egui_wgpu::wgpu;
+    use wgpu::util::DeviceExt;
+
+    /// The viewport shader's tonemappers, run on a ramp of scene light: `result[mode][i]` is
+    /// what grey `ramp()[i]` becomes (red channel; the ramp is grey, so all three agree).
+    fn run() -> (Vec<f32>, Vec<Vec<f32>>) {
+        let (device, queue) = crate::texset::tests::gpu();
+        let source = include_str!("shaders/viewport.wgsl");
+        let (a, b) = (source.find("fn aces(").expect("aces"), source.find("fn uv_checker(").expect("uv_checker"));
+        let wgsl = format!(
+            "struct Globals {{ misc: vec4<f32> }};\n@group(0) @binding(0) var<uniform> g: Globals;\n@group(0) @binding(1) var<storage, read> ramp: array<f32>;\n@group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;\n{}\n@compute @workgroup_size(1)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {{ let x = ramp[id.x]; out[id.x] = vec4<f32>(tonemap(vec3<f32>(x)), 1.0); }}\n",
+            &source[a..b]
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tonemap test"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        let ramp: Vec<f32> = (0..=64).map(|i| (i as f32 / 64.0).powi(2) * 8.0).collect();
+        let ramp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ramp), usage: wgpu::BufferUsages::STORAGE });
+        let mut results = Vec::new();
+        for mode in 0..4 {
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[1.0f32, 0.0, mode as f32, 0.0]), usage: wgpu::BufferUsages::UNIFORM });
+            let out = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: ramp.len() as u64 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: ramp.len() as u64 * 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: ramp_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: out.as_entire_binding() },
+                ],
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(ramp.len() as u32, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out, 0, &read, 0, ramp.len() as u64 * 16);
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            let data: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&read.slice(..).get_mapped_range().expect("mapped")).chunks_exact(4).map(|p| p[0]).collect();
+            results.push(data);
+        }
+        (ramp, results)
+    }
+
+    fn at(ramp: &[f32], result: &[f32], x: f32) -> f32 {
+        let i = ramp.iter().position(|&r| r >= x).expect("on the ramp");
+        result[i]
+    }
+
+    #[test]
+    fn every_tonemapper_stays_in_range_and_only_ever_brightens_with_the_light() {
+        let (ramp, results) = run();
+        for (mode, r) in results.iter().enumerate() {
+            assert!(r.iter().all(|v| (0.0..=1.0).contains(v)), "mode {mode} stays within the screen's range");
+            assert!(r.windows(2).all(|w| w[1] >= w[0] - 1e-4), "mode {mode} never darkens as light rises");
+            assert!(r[0] < 0.02, "mode {mode}: black stays black, not {}", r[0]);
+            assert!(*r.last().unwrap() > 0.85, "mode {mode}: 8 times white is bright, not {}", r.last().unwrap());
+        }
+        // Linear is the light itself, clipped.
+        for (x, v) in ramp.iter().zip(&results[3]) {
+            assert!((v - x.min(1.0)).abs() < 1e-5, "linear {x} -> {v}");
+        }
+        // Neutral leaves ordinary colours alone (to within the 0.04 it lifts off the bottom).
+        assert!((at(&ramp, &results[2], 0.5) - 0.46).abs() < 0.05);
+        // Mid grey stays mid grey under AgX and ACES, the point of both curves.
+        for mode in [0usize, 1] {
+            let v = at(&ramp, &results[mode], 0.18);
+            assert!((0.12..=0.32).contains(&v), "mode {mode} maps 18% grey to {v}");
+        }
+        // The curves differ where it matters: a bright highlight.
+        let high: Vec<f32> = results.iter().map(|r| at(&ramp, r, 2.0)).collect();
+        assert!(high[3] > high[0] && high[0] > high[1], "linear clips, ACES is brighter than AgX at 2.0: {high:?}");
+    }
+}
