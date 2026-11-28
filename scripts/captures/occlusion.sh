@@ -6,7 +6,7 @@ cmd() { key ctrl+k; pause 0.4; xdotool type --delay 20 "$1"; pause 0.6; key Retu
 pause 1
 click 537 297        # Auto-unwrap
 pause 4
-click 838 277        # Got it, on the first tip
+click_text "Got it" 838 277        # Got it, on the first tip
 pause 0.5
 click 528 958        # Lit, in the view bar (unwrapping leaves it on UV check)
 pause 3

@@ -1,9 +1,9 @@
 # Brush presets: keep a brush, bring in Photoshop brushes, pick one and paint with it.
 #   UMBER_BRUSH_IMPORT=some.abr BIN=target/release/umber scripts/capture.sh scripts/captures/presets.sh
 # Stills: presets-empty, presets-imported, presets-painted.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.8; }
 cmd "Brush presets"

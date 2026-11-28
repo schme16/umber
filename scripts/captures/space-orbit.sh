@@ -2,7 +2,7 @@
 # Stills: space-before, space-after.
 click 763 574        # Sphere
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 drag 700 450 900 450 25
 pause 0.5
 move 1300 950

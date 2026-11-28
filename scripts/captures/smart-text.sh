@@ -3,9 +3,9 @@
 #   BIN=target/release/umber scripts/capture.sh scripts/captures/smart-text.sh
 # Stills: smart-1-placed, smart-2-layer, smart-3-editing, smart-4-retyped, smart-5-reset,
 # smart-6-flattened. Video: smart-edit.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.8; }
 cmd "Decal picture"
@@ -27,7 +27,7 @@ move 700 850
 pause 0.5
 shot smart-2-layer
 record smart-edit
-click 1324 379       # Edit decal
+click_text "Edit decal" 1324 379       # Edit decal
 pause 1
 shot smart-3-editing
 # Slide it aside, then retype it in another font.

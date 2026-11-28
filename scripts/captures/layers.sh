@@ -1,9 +1,9 @@
 # Hand-painting layer basics: alpha lock, merge down, and dragging layers into a new order.
 #   BIN=target/release/umber scripts/capture.sh scripts/captures/layers.sh
 # Stills: layers-lock-off, layers-lock-on, layers-merged. Videos: layers-drag.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.6; }
 drag 650 450 900 520 25      # a stroke on Paint layer 1

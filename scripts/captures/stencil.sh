@@ -1,9 +1,9 @@
 # The View projection's stencil: the picture over the view, placed with N and a drag, then painted.
 #   BIN=target/release/umber scripts/capture.sh scripts/captures/stencil.sh
 # Stills: stencil-0-popover, stencil-1-over, stencil-2-moved, stencil-3-painted. Video: stencil-move.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.8; }
 cmd "Paint with a texture"

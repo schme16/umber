@@ -6,7 +6,7 @@
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.8; }
 park() { move 1300 900; pause 0.6; }
 pause 2
-click 838 277          # Got it, on the tip
+click_text "Got it" 838 277          # Got it, on the tip
 pause 0.5
 cmd "New fill layer"
 pause 1
@@ -16,7 +16,7 @@ pause 0.5
 click 456 134          # brush paints height only
 click 523 134
 click 653 134
-click 41 587           # brush paints: height down to 0.25, a dent
+rail_colour           # brush paints: height down to 0.25, a dent
 pause 0.5
 drag 253 531 154 531 10
 click 305 27

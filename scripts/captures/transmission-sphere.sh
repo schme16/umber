@@ -4,9 +4,9 @@
 # environment out and the rig lights it, with nothing but the grey view behind.
 # Stills: transmission-sphere-1 (before), transmission-sphere-2 (after).
 #   UMBER_ENV_FILE=$PWD/assets/environments/forest.hdr STARTING_POINT=0 BIN=target/release/umber scripts/capture.sh scripts/captures/transmission-sphere.sh
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 20 "$1"; pause 0.6; key Return; pause 1; }
 if [ -n "${UMBER_ENV_FILE:-}" ]; then
@@ -30,7 +30,7 @@ esac
 pause 0.4
 click 1150 860       # empty background: closes the popover
 pause 0.5
-click 47 290         # the fill tool: all of the layer at once, the far side too
+rail_tool Fill         # the fill tool: all of the layer at once, the far side too
 click 800 525
 pause 0.8
 move 1590 990

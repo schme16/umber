@@ -1,8 +1,8 @@
 # The Materials shelf with each material rendered on a sphere under the Studio HDRI.
 # Stills: previews-1-shelf, previews-2-scrolled.
-click 842 574        # Cube on the welcome card
+click_text "Cube" 842 574        # Cube on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 key ctrl+k; pause 0.4; xdotool type --delay 20 "Materials workspace"; pause 0.6; key Return
 pause 12
