@@ -1361,6 +1361,11 @@ pub struct UmberApp {
     /// show as a result (`None`: all), and the Parts list.
     visibility: parts::Visibility,
     shown: Option<Arc<Vec<bool>>>,
+    /// Each set's selection with the hidden triangles taken out, made when a stroke first needs
+    /// it: the selection it was made from, the hiding it was made under (see
+    /// [`Self::visibility_changes`]), and the result.
+    selection_cuts: std::cell::RefCell<std::collections::HashMap<usize, (Rc<Vec<u8>>, u64, Rc<texset::Mask>)>>,
+    visibility_changes: u64,
     parts_open: bool,
     /// The next tap on the model hides, or isolates, the part it lands on.
     part_pick: Option<PartPick>,
@@ -1879,6 +1884,8 @@ impl UmberApp {
             light_open: false,
             visibility: parts::Visibility::default(),
             shown: None,
+            selection_cuts: Default::default(),
+            visibility_changes: 0,
             parts_open: false,
             part_pick: None,
             bake_thumbs: None,
@@ -3344,7 +3351,31 @@ impl UmberApp {
         self.visibility.trim(mesh);
         let (shown, drawn) = visibility_views(&self.visibility, mesh);
         self.shown = shown;
+        self.visibility_changes += 1;
         self.renderer.set_drawn(drawn);
+    }
+
+    /// What painting through set `set`'s selection reaches: the selection, less the texels of
+    /// triangles that are hidden, so a stroke or a fill inside it can't land on a part you can't
+    /// see. The selection itself keeps them, and shows them again when the part does.
+    fn paint_selection(&self, set: usize) -> Option<Rc<texset::Mask>> {
+        Some(self.paint_through(set, self.sets.get(set)?.selection.as_ref()?))
+    }
+
+    /// [`Self::paint_selection`] for a selection already in hand.
+    fn paint_through(&self, set: usize, selection: &Selection) -> Rc<texset::Mask> {
+        let (Some(shown), Some(mesh)) = (&self.shown, &self.mesh) else { return selection.mask.clone() };
+        let mut cuts = self.selection_cuts.borrow_mut();
+        if let Some((bytes, at, mask)) = cuts.get(&set) {
+            if Rc::ptr_eq(bytes, &selection.bytes) && *at == self.visibility_changes {
+                return mask.clone();
+            }
+        }
+        let size = self.sets[set].size as usize;
+        let Some(cut) = parts::cut_selection(mesh, shown, set, &selection.bytes, size) else { return selection.mask.clone() };
+        let mask = Selection::upload(&self.rs.device, &self.rs.queue, cut).mask;
+        cuts.insert(set, (selection.bytes.clone(), self.visibility_changes, mask.clone()));
+        mask
     }
 
     /// Whether the next click picks a part, as a tap armed by the command or the key held down:
@@ -3430,7 +3461,7 @@ impl UmberApp {
                             }
                         });
                     });
-                    ui.label(egui::RichText::new("Hiding is only the view: strokes skip hidden parts, and the export still has them all.").color(pal().text_3));
+                    ui.label(egui::RichText::new("Hiding is only the view: strokes, and any selection you paint through, skip hidden parts, and the export still has them all.").color(pal().text_3));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let (mut hide, mut solo) = (self.part_pick.is_some_and(|p| !p.isolate), self.part_pick.is_some_and(|p| p.isolate));
@@ -9645,8 +9676,8 @@ impl UmberApp {
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this stroke until you show it.", layer.name), self.now));
         }
-        let selection = self.sets[set].selection.as_ref().map(|s| s.mask.view());
-        self.brush_engine.set_selection(selection);
+        let selection = self.paint_selection(set);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
         self.brush_engine.set_live(live);
         self.brush_engine.set_locked(locked);
@@ -9674,7 +9705,7 @@ impl UmberApp {
             // A selection has a shape in each tile's texture, and a tile with none of it is out of reach.
             let selection = match tiles::reach(&self.sets, s) {
                 tiles::Reach::Everywhere => None,
-                tiles::Reach::Only(x) => Some(x.mask.clone()),
+                tiles::Reach::Only(x) => Some(self.paint_through(s, x)),
                 tiles::Reach::Nothing => continue,
             };
             let selected = self.sets[set].selected;
@@ -10295,7 +10326,8 @@ impl UmberApp {
             (false, _, Some(p)) => brush::Target::Layer(p),
             _ => return None,
         };
-        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
+        let selection = self.paint_selection(set);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.brush_engine.begin(device, queue, target);
         self.brush_engine.set_live(live);
         self.brush_engine.set_locked(locked);
@@ -11797,9 +11829,9 @@ impl UmberApp {
         if let Some(layer) = self.sets[set].layers.get_mut(sel) {
             layer.unplace(device, queue);
         }
-        let s = &self.sets[set];
         let cam = brush::View { view_proj: glam::Mat4::IDENTITY, eye: glam::Vec3::ZERO, size: [1, 1], along: None, flat: false };
-        self.brush_engine.set_selection(s.selection.as_ref().map(|x| x.mask.view()));
+        let selection = self.paint_selection(set);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
         let paint = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, ..self.paint_values() };
         self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
@@ -12122,7 +12154,8 @@ impl UmberApp {
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this decal until you show it.", layer.name), self.now));
         }
-        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
+        let selection = self.paint_selection(set);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
         self.brush_engine.set_locked(locked);
         let siblings = self.begin_decal_tiles(set, mask, Vec::new());
@@ -12285,7 +12318,7 @@ impl UmberApp {
         for (k, s) in tiles::group(&self.sets, set).into_iter().filter(|&s| s != set).enumerate() {
             let selection = match tiles::reach(&self.sets, s) {
                 tiles::Reach::Everywhere => None,
-                tiles::Reach::Only(x) => Some(x.mask.clone()),
+                tiles::Reach::Only(x) => Some(self.paint_through(s, x)),
                 tiles::Reach::Nothing => continue,
             };
             let selected = self.sets[set].selected;
@@ -13949,7 +13982,10 @@ impl UmberApp {
             draw.reach = boxes.as_deref();
             match tiles::reach(&self.sets, tile) {
                 tiles::Reach::Everywhere => self.brush_engine.set_selection(None),
-                tiles::Reach::Only(x) => self.brush_engine.set_selection(Some(x.mask.view())),
+                tiles::Reach::Only(x) => {
+                    let selection = self.paint_through(tile, x);
+                    self.brush_engine.set_selection(Some(selection.view()));
+                }
                 tiles::Reach::Nothing => continue,
             }
             self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
@@ -14119,7 +14155,8 @@ impl UmberApp {
             self.history.push_as(label, Change::Group(before_steps));
         }
         self.brush_engine.set_texture(&brush_texture);
-        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
+        let selection = self.paint_selection(set);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.sets[set].touch();
     }
 
@@ -18862,7 +18899,12 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 
 /// A path with the home folder shown as ~.
 fn home_relative(path: &Path) -> String {
-    match std::env::var_os("HOME").map(PathBuf::from) {
+    // Windows has no HOME, only USERPROFILE.
+    home_relative_to(path, std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
+}
+
+fn home_relative_to(path: &Path, home: Option<PathBuf>) -> String {
+    match home {
         Some(home) if path.starts_with(&home) && path != home => {
             format!("~/{}", path.strip_prefix(&home).unwrap_or(path).display())
         }
@@ -19379,6 +19421,18 @@ mod tests {
         assert_eq!((held.look.scale, held.look.turn), (0.25, 90.0));
         let old: BrushSettings = serde_json::from_value(serde_json::json!({ "size": 12.0 })).unwrap();
         assert!(old.back_material.is_none() && old.dots.is_none());
+    }
+
+    /// The home folder is shown as ~, with a Windows home (`C:\Users\me`, from USERPROFILE) as well.
+    #[test]
+    fn the_home_folder_shows_as_a_tilde() {
+        let home = Some(PathBuf::from("/home/me"));
+        assert_eq!(home_relative_to(Path::new("/home/me/Models/pot.glb"), home.clone()), "~/Models/pot.glb");
+        assert_eq!(home_relative_to(Path::new("/home/me"), home.clone()), "/home/me");
+        assert_eq!(home_relative_to(Path::new("/mnt/pot.glb"), home), "/mnt/pot.glb");
+        assert_eq!(home_relative_to(Path::new("/mnt/pot.glb"), None), "/mnt/pot.glb");
+        #[cfg(windows)]
+        assert_eq!(home_relative_to(Path::new(r"C:\Users\me\Models\pot.glb"), Some(PathBuf::from(r"C:\Users\me"))), r"~/Models\pot.glb");
     }
 
     /// Every setting a brush preset keeps is one the brush really has under that name, and a
