@@ -7765,7 +7765,7 @@ impl UmberApp {
         }
         let px = self.ball_pixels(source)?;
         self.previews_this_frame += 1;
-        let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
+        let img = self.renderer.render_preview(&self.rs, &px, &light, ball_pixels());
         if let Some(key) = &key
             && let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect())
         {
@@ -7850,7 +7850,7 @@ impl UmberApp {
                 self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return false;
             };
-            let img = self.renderer.render_preview(&self.rs, &px, &light, 192);
+            let img = self.renderer.render_preview(&self.rs, &px, &light, ball_pixels());
             if let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect()) {
                 crate::disk_cache::store(&key, &rgba);
             }
@@ -7881,7 +7881,7 @@ impl UmberApp {
             (Some(p), true) => crate::disk_cache::file_key(p),
             _ => "rig".into(),
         };
-        Some(format!("ball {what} 192 {:?} {} {} {env}", light.preset, light.yaw, light.exposure))
+        Some(format!("ball {what} {} {:?} {} {} {env}", ball_pixels(), light.preset, light.yaw, light.exposure))
     }
 
     fn texture_thumb(&mut self, source: &Source) -> Option<egui::TextureHandle> {
@@ -14276,8 +14276,11 @@ impl UmberApp {
                         sections.push((if f.is_empty() { "Yours".to_owned() } else { format!("Yours: {f}") }, here));
                     }
                 }
-                let cols = ((width + 10.0) / 98.0).floor().max(3.0) as usize;
-                let side = ((width - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
+                let (gap, ball) = (ball_gap(), BALL_SIDE * ball_scale());
+                let cols = ((width + gap) / (ball + gap)).floor().max(3.0) as usize;
+                let side = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                // Names don't fit under a small ball; the hover has it.
+                let named = side >= 64.0;
                 let mut star = None;
                 // Down to the foot of the view from wherever the tags end, less the row of
                 // buttons under it, so the shelf never grows past it and gets pushed up over the
@@ -14308,7 +14311,7 @@ impl UmberApp {
                         ui.add_space(4.0);
                         for row in list.chunks(cols) {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.spacing_mut().item_spacing.x = gap;
                                 for t in row {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -14334,7 +14337,9 @@ impl UmberApp {
                                         if fav {
                                             ui.painter().text(rect.right_top() + egui::vec2(-8.0, 8.0), Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), pal().accent);
                                         }
-                                        ui.add(egui::Label::new(egui::RichText::new(&t.name).color(if on { pal().text } else { pal().text_2 }).size(12.0)).truncate());
+                                        if named {
+                                            ui.add(egui::Label::new(egui::RichText::new(&t.name).color(if on { pal().text } else { pal().text_2 }).size(12.0)).truncate());
+                                        }
                                         let mut hover = if t.tags.is_empty() { t.name.clone() } else { format!("{}\n{}", t.name, t.tags.join(", ")) };
                                         if let Some(c) = t.mine.as_ref().and_then(|m| m.credit.as_ref()) {
                                             hover.push_str(&format!("\nby {c}"));
@@ -15713,6 +15718,28 @@ mod tests {
 /// How big a library material's graph is drawn for its ball on the shelf (see
 /// [`UmberApp::ball_pixels`]).
 const BALL_GRAPH_SIZE: u32 = 512;
+
+/// How big the shelf's balls are, as a share of what they were (88 points across): 1.0 the old
+/// size, 0.5 half, one third a third. Switch it here, or try one with UMBER_BALL_SCALE=0.333.
+const BALL_SCALE: f32 = 0.5;
+/// The old size, across, in points.
+const BALL_SIDE: f32 = 88.0;
+
+fn ball_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| std::env::var("UMBER_BALL_SCALE").ok().and_then(|v| v.parse().ok()).filter(|s: &f32| (0.2..=1.5).contains(s)).unwrap_or(BALL_SCALE))
+}
+
+/// The room between balls: the old 10, less as they get smaller.
+fn ball_gap() -> f32 {
+    (10.0 * ball_scale()).clamp(5.0, 10.0)
+}
+
+/// How many pixels across a ball is drawn, enough for twice the points it's shown at, so a
+/// smaller ball costs less to fill the shelf with (192 at the old size, 96 at half).
+fn ball_pixels() -> u32 {
+    (((192.0 * ball_scale() / 16.0).round() * 16.0) as u32).clamp(64, 192)
+}
 
 fn library_sources() -> &'static [Source] {
     static ALL: std::sync::OnceLock<Vec<Source>> = std::sync::OnceLock::new();
