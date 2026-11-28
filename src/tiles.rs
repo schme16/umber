@@ -220,6 +220,93 @@ pub fn mirror(sets: &mut [TextureSet], from: usize, device: &wgpu::Device, queue
     stale
 }
 
+/// The model as UDIM models are exchanged: each joined tile's UVs back where its tile lies (1001
+/// is 0 to 1, 1002 is 1 to 2, 1011 is up one), and the tiles of a material one material again.
+/// `joined` says, for each of the mesh's materials, whether it is a tile that shares a stack.
+/// Also gives, for each material of the result, the material (and so set) whose maps stand for
+/// it: the first tile's. Triangles stay in their order.
+pub fn true_udims(mesh: &crate::mesh::Mesh, joined: &[bool]) -> (crate::mesh::Mesh, Vec<usize>) {
+    let tile = |m: usize| -> Option<(&str, u32)> { joined.get(m).copied().filter(|j| *j).and_then(|_| mesh.materials.get(m)).and_then(|mat| parts(&mat.name)) };
+    // Each old material's new one: tiles of a base name share, lowest tile first.
+    let mut new_of = vec![0usize; mesh.materials.len()];
+    let mut stand_for: Vec<usize> = Vec::new();
+    let mut bases: Vec<(String, usize)> = Vec::new();
+    let mut order: Vec<usize> = (0..mesh.materials.len()).collect();
+    order.sort_by_key(|&m| tile(m).map_or(0, |(_, n)| n));
+    for &m in &order {
+        match tile(m) {
+            Some((base, _)) => match bases.iter().find(|(b, _)| b == base) {
+                Some(&(_, i)) => new_of[m] = i,
+                None => {
+                    bases.push((base.to_owned(), stand_for.len()));
+                    new_of[m] = stand_for.len();
+                    stand_for.push(m);
+                }
+            },
+            None => {
+                new_of[m] = stand_for.len();
+                stand_for.push(m);
+            }
+        }
+    }
+    // Present them in the order the materials were in, by their first tile.
+    let mut by_first: Vec<usize> = (0..stand_for.len()).collect();
+    by_first.sort_by_key(|&i| (0..mesh.materials.len()).find(|&m| new_of[m] == i).unwrap_or(usize::MAX));
+    let mut rank = vec![0usize; by_first.len()];
+    for (r, &i) in by_first.iter().enumerate() {
+        rank[i] = r;
+    }
+    let new_of: Vec<usize> = new_of.into_iter().map(|i| rank[i]).collect();
+    let stand_for: Vec<usize> = by_first.iter().map(|&i| stand_for[i]).collect();
+
+    let mut out = mesh.clone();
+    out.materials = stand_for
+        .iter()
+        .map(|&m| {
+            let mut material = mesh.materials[m].clone();
+            if let Some((base, _)) = tile(m) {
+                material.name = base.to_owned();
+            }
+            material
+        })
+        .collect();
+    // A vertex a tile uses is moved into the tile; one two tiles use is made again for the second.
+    let mut claimed: Vec<Option<[i32; 2]>> = vec![None; mesh.vertices.len()];
+    let mut again: std::collections::HashMap<(u32, [i32; 2]), u32> = std::collections::HashMap::new();
+    let mut submeshes: Vec<crate::mesh::Submesh> = Vec::new();
+    for sub in &mesh.submeshes {
+        let o = tile(sub.material).map_or([0.0; 2], |(_, n)| origin_of(n));
+        let key = [o[0] as i32, o[1] as i32];
+        for k in sub.index_start as usize..(sub.index_start + sub.index_count) as usize {
+            let v = mesh.indices[k];
+            match claimed[v as usize] {
+                None => {
+                    claimed[v as usize] = Some(key);
+                    let uv = &mut out.vertices[v as usize].uv;
+                    (uv[0], uv[1]) = (uv[0] + o[0], uv[1] + o[1]);
+                }
+                Some(c) if c == key => {}
+                Some(_) => {
+                    let n = *again.entry((v, key)).or_insert_with(|| {
+                        let mut copy = mesh.vertices[v as usize];
+                        copy.uv = [copy.uv[0] + o[0], copy.uv[1] + o[1]];
+                        out.vertices.push(copy);
+                        out.vertices.len() as u32 - 1
+                    });
+                    out.indices[k] = n;
+                }
+            }
+        }
+        let material = new_of[sub.material];
+        match submeshes.last_mut() {
+            Some(last) if last.material == material && last.index_start + last.index_count == sub.index_start => last.index_count += sub.index_count,
+            _ => submeshes.push(crate::mesh::Submesh { material, index_start: sub.index_start, index_count: sub.index_count }),
+        }
+    }
+    out.submeshes = submeshes;
+    (out, stand_for)
+}
+
 /// Whether anything in a joined group's stacks needs [`mirror`]ing: some tile's stack has changed
 /// since it was last recorded. The one to take as the truth is `active` if it is among them.
 pub fn changed(sets: &[TextureSet], active: usize) -> Vec<usize> {
@@ -367,5 +454,62 @@ mod stack_tests {
         assert!((at.offset[0] + 2.5).abs() < 1e-5 && at.offset[1].abs() < 1e-5, "{:?}", at.offset);
         let up = placed([0.0, -1.0]).laid().unwrap();
         assert!((up.offset[1] - 2.5).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    use crate::mesh::{split_udim_tiles, Mesh, Vertex};
+
+    /// A strip of quads whose UVs run 0 to 2, so it is UDIM tiles 1001 and 1002 meeting on a line of
+    /// vertices that both use.
+    fn two_tile_strip() -> Mesh {
+        let (cols, rows) = (8usize, 2usize);
+        let mut vertices = Vec::new();
+        for j in 0..=rows {
+            for i in 0..=cols {
+                let u = 2.0 * i as f32 / cols as f32;
+                vertices.push(Vertex { pos: [i as f32, j as f32, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, j as f32 / rows as f32], tangent: [1.0, 0.0, 0.0, 1.0] });
+            }
+        }
+        let mut indices = Vec::new();
+        for j in 0..rows {
+            for i in 0..cols {
+                let a = (j * (cols + 1) + i) as u32;
+                let b = a + cols as u32 + 1;
+                indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        Mesh::test_mesh(vertices, indices)
+    }
+
+    /// Opened as tiles and exported as UDIMs, a model's UVs and triangles are what the file had,
+    /// with the tiles one material.
+    #[test]
+    fn exported_udims_have_the_uvs_the_file_had() {
+        let original = two_tile_strip();
+        let mut mesh = original.clone();
+        assert_eq!(split_udim_tiles(&mut mesh), 2);
+        assert_eq!(mesh.materials.len(), 2);
+        assert!(mesh.vertices.iter().all(|v| (0.0..=1.0).contains(&v.uv[0])), "in the tiles each is painted in, the UVs are 0 to 1");
+        let (out, stand_for) = true_udims(&mesh, &[true, true]);
+        assert_eq!(out.materials.len(), 1);
+        assert_eq!(out.materials[0].name, "Default");
+        assert_eq!(stand_for, vec![0], "the first tile's maps stand for the material");
+        assert_eq!(out.indices.len(), original.indices.len());
+        assert_eq!(out.submeshes.iter().map(|s| s.index_count).sum::<u32>(), original.indices.len() as u32);
+        assert!(out.submeshes.iter().all(|s| s.material == 0));
+        for (k, &i) in out.indices.iter().enumerate() {
+            let (v, was) = (out.vertices[i as usize], original.vertices[original.indices[k] as usize]);
+            assert_eq!(v.pos, was.pos, "the same triangle corner {k}");
+            assert!((v.uv[0] - was.uv[0]).abs() < 1e-6 && (v.uv[1] - was.uv[1]).abs() < 1e-6, "corner {k}: {:?} against {:?}", v.uv, was.uv);
+        }
+        assert!(out.vertices.iter().any(|v| v.uv[0] > 1.5), "1002 is 1 to 2");
+        // Tiles that aren't joined stay as they are: two materials, each in its own square.
+        let (split, stand_for) = true_udims(&mesh, &[false, false]);
+        assert_eq!(split.materials.len(), 2);
+        assert_eq!(stand_for, vec![0, 1]);
+        assert!(split.vertices.iter().all(|v| v.uv[0] <= 1.0));
     }
 }

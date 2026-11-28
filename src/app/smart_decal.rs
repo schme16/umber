@@ -91,8 +91,21 @@ impl UmberApp {
         self.mask_mode = false;
         self.sync_decal_picture();
 
+        // The same layer in the other tiles of the material is cleared for it too.
+        let mut olds = Vec::new();
+        for s in tiles::group(&self.sets, set_index).into_iter().filter(|&s| s != set_index) {
+            let layer = self.sets[s].layers.get_mut(sel);
+            olds.push(layer.and_then(|l| {
+                let old = l.pixels().cloned()?;
+                l.set_pixels(Some(Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()))));
+                l.alpha_lock = false;
+                l.placed = None;
+                Some(old)
+            }));
+        }
         self.brush_engine.set_selection(self.sets[set_index].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&fresh));
+        let siblings = self.begin_decal_tiles(set_index, false, olds);
         let st = DecalState {
             set: set_index,
             target: Painted::Layer(fresh),
@@ -105,6 +118,7 @@ impl UmberApp {
             grip: None,
             smart: true,
             edit: Some((object, old)),
+            siblings,
         };
         self.decal = Some(st);
         self.decal_open = true;
@@ -135,6 +149,12 @@ impl UmberApp {
             Some((object, old)) => {
                 set.layers[at].set_pixels(Some(old));
                 set.layers[at].decal = Some(object);
+                // And in the other tiles, the paint their layers held.
+                for tile in st.siblings {
+                    if let (Some(old), Some(layer)) = (tile.old, self.sets.get_mut(tile.set).and_then(|s| s.layers.get_mut(at))) {
+                        layer.set_pixels(Some(old));
+                    }
+                }
             }
             None if st.smart => {
                 set.layers.remove(at);

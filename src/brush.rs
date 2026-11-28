@@ -3086,4 +3086,32 @@ mod tests {
             assert!(red(&left, N - 1, y).abs_diff(red(&right, 0, y)) <= 2);
         }
     }
+
+    /// A fill over a UDIM material's tiles covers all of each: laid once for the material, every
+    /// tile's own texture is filled to its edges.
+    #[test]
+    fn a_fill_covers_every_tile_of_a_material() {
+        const N: u32 = 256;
+        let (device, queue) = gpu();
+        let v = |x: f32, y: f32, u: f32| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(-2.0, -1.0, 0.0), v(0.0, -1.0, 1.0), v(0.0, 1.0, 1.0), v(-2.0, 1.0, 0.0), v(0.0, -1.0, 0.0), v(2.0, -1.0, 1.0), v(2.0, 1.0, 1.0), v(0.0, 1.0, 0.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let view = View { view_proj: Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 0.1, 10.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [512, 256], along: None, flat: false };
+        let tiles = [texset::PaintPixels::new(&device, N), texset::PaintPixels::new(&device, N)];
+        let mut engine = BrushEngine::new(&device, &queue);
+        for (k, pixels) in tiles.iter().enumerate() {
+            let draw = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![k as u32 * 6..k as u32 * 6 + 6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
+            engine.begin(&device, &queue, Target::Layer(pixels));
+            engine.paint(&device, &queue, &draw, &view, &Paint { mode: Mode::Fill, ..paint() }, &[]);
+            assert!(engine.end(&device, &queue).is_some());
+        }
+        for (k, pixels) in tiles.iter().enumerate() {
+            let (_, bytes) = texset::read_level(&device, &queue, &pixels.color, 0, 4);
+            let missing = bytes.chunks_exact(4).filter(|t| t[0] < 250).count();
+            assert_eq!(missing, 0, "tile {k}: {missing} texels of {} unfilled", N * N);
+        }
+    }
 }
