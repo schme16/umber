@@ -50,6 +50,8 @@ pub enum Cmd {
     OpenBrushTip,
     /// Saved brushes, to pick, keep and bring in from Photoshop.
     BrushPresets,
+    /// The Brush paints popup, on its Material tab.
+    MaterialTab,
     /// Move, scale and turn the stencil of the View projection by dragging the view.
     StencilAdjust,
     /// Put the selected decal layer's decal back in the Decal tool's hands.
@@ -410,7 +412,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::YourColours, "Your colours", G::Brush, &[], "palette swatches swatch saved favourites favorites colour color library strip", "Show a strip of colours you've kept, under the brush bar: click one to paint with it"),
     c(Cmd::SaveColour, "Keep this colour", G::Brush, &[], "add save swatch favourite favorite store remember colour color", "Add the colour you're painting with to your colours"),
     c(Cmd::ForgetColour, "Drop this colour", G::Brush, &[], "remove delete forget swatch unsave colour color", "Take the colour you're painting with out of your colours"),
-    c(Cmd::SwapColours, "Swap colours", G::Brush, &[key(Key::X)], "switch exchange primary secondary color foreground background", "Swap the front and back colours"),
+    c(Cmd::SwapColours, "Swap colours", G::Brush, &[key(Key::X)], "switch exchange primary secondary color foreground background dots material texture", "Swap the front and back dots: each colour goes with the material it holds, if it holds one"),
     c(Cmd::ColourPanel, "Brush colour…", G::Brush, &[], "color pick choose hue palette wheel roughness metalness", "Choose the colour and material values the brush paints"),
     c(Cmd::BrushTexture, "Paint with a texture…", G::Brush, &[], "image picture photo pattern stamp stencil bricks wood planks tiles grunge dirt triplanar material materials steel rust leather concrete brass gold copper slate moss rubber fabric shelf", "Paint a pattern or an image instead of one colour"),
     c(Cmd::OpenBrushTexture, "Open texture image…", G::Brush, &[], "load png jpg jpeg photo picture file stamp stencil import set material height normal roughness metal displacement bump detail ambientcg polyhaven", "Pick an image for the brush to paint with. Pick any map of a texture set and its height (or normal), roughness and metal maps come too"),
@@ -427,6 +429,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::FlattenDecal, "Flatten decal", G::Layers, &[], "decal text lettering label logo sticker rasterise rasterize bake smart object flatten plain paint", "Make the selected decal layer plain paint: it can't be moved or retyped after, and you can paint on it"),
     c(Cmd::StencilAdjust, "Move the stencil", G::Brush, &[key(Key::N)], "stencil project projection view picture image photo logo decal position place move scale resize turn rotate overlay see through hold drag", "While a picture is laid on from the View: drag the view to place it (Shift scales, Ctrl turns, the wheel scales) instead of painting. Hold it while you drag, or tap it to stay in this mode and tap again to paint"),
     c(Cmd::StencilShow, "Show the stencil", G::Brush, &[], "stencil overlay see through translucent picture view projection hide show opacity", "Draw the picture see-through over the view while it's laid on from the View, so you see where it will land"),
+    c(Cmd::MaterialTab, "Material adjustments…", G::Brush, &[], "material quick adjust adjustments scale turn repeats roughness metalness height glow alpha coat sheen subsurface transmission dot channel", "Open the Material tab of Brush paints: how the front dot's texture lies (scale, turn, repeats) and how much of each channel the brush paints with it"),
     c(Cmd::BrushPresets, "Brush presets…", G::Brush, &[], "saved brushes favourite favorite keep save store preset presets library collection tool", "Pick a saved brush, or keep the one you've set up (tip, size, spacing, flow, hardness, grain and what it paints) to use again"),
     c(Cmd::ImportBrushes, "Import Photoshop brushes…", G::Brush, &[], "abr photoshop brush brushes import load tips pack download", "Bring in the tips of a Photoshop brush file (.abr) as presets, with the spacing and angle each was saved with"),
     c(Cmd::ReachAll, "Paint everything under the brush", G::Brush, &[], "reach all faces sides wrap around round over corners edges geometry", "Strokes reach every surface the brush covers, round corners too"),
@@ -968,6 +971,7 @@ mod tests {
         ("paper grain", Cmd::BrushTip),
         ("custom brush", Cmd::OpenBrushTip),
         ("save my brush", Cmd::BrushPresets),
+        ("quick material adjustments", Cmd::MaterialTab),
         ("move the stencil", Cmd::StencilAdjust),
         ("change the text on my decal", Cmd::EditDecal),
         ("edit text", Cmd::EditDecal),

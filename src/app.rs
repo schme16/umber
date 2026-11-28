@@ -1,6 +1,7 @@
 //! Application state and the Graphite shell: top bar, full-bleed viewport, floating panels.
 
 mod bench;
+mod dots;
 mod layers;
 mod smart_decal;
 mod lettering;
@@ -41,6 +42,7 @@ use crate::practice::{self, Progress};
 use crate::generators;
 use crate::graph;
 use crate::layer_merge;
+use dots::PaintsTab;
 use crate::library;
 use crate::material_maker;
 use crate::help::{self, Tip};
@@ -350,6 +352,18 @@ struct BrushSettings {
     palette: Option<Vec<[u8; 3]>>,
     /// The palette strip under the brush bar is showing.
     palette_shown: bool,
+    /// The back dot's material, if it holds one: it swaps with the front's (see `dots`).
+    back_material: Option<DotMaterial>,
+    /// The two dots' colours, front then back, kept with the brush in the preferences so the next
+    /// session starts with them (a project keeps its own).
+    dots: Option<[[u8; 4]; 2]>,
+}
+
+/// A material a colour dot holds: the texture and the settings it was set to (see `dots`).
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+struct DotMaterial {
+    source: Source,
+    look: MaterialLook,
 }
 
 /// How many materials' settings are kept, the ones used longest ago going first.
@@ -360,7 +374,7 @@ const RECENT_KEPT: usize = 40;
 /// A material's own settings, remembered for it: how its pattern is laid and which of its
 /// channels the brush paints, and how strongly. The brush's size, opacity, flow and hardness
 /// aren't here; they stay with the brush whatever material it paints.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct MaterialLook {
     scale: f32,
@@ -426,6 +440,12 @@ impl MaterialLook {
 /// The settings kept for each material by the last session, newest used first.
 fn remembered_looks(tips: &help::Tips) -> Vec<(String, MaterialLook)> {
     tips.material_looks().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+/// The two dots' colours the last session left, front then back.
+fn remembered_dots(tips: &help::Tips) -> Option<[Color32; 2]> {
+    let b = remembered_brush(tips);
+    b.dots.map(|d| d.map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])))
 }
 
 /// The brush the last session left, else the default one. A project opened later brings its own.
@@ -512,6 +532,8 @@ impl Default for BrushSettings {
             gradient_radial: false,
             gradient_fade: false,
             palette: None,
+            back_material: None,
+            dots: None,
             palette_shown: true,
         }
     }
@@ -1082,6 +1104,12 @@ pub struct UmberApp {
     primary: Color32,
     secondary: Color32,
     colour_open: bool,
+    /// The Brush paints popup's tab, and whether the popup was up last frame (it starts on the
+    /// tab that suits what the brush paints with).
+    paints_tab: PaintsTab,
+    colour_was_open: bool,
+    /// The small picture of the back dot's material.
+    back_thumb: Option<(Source, egui::TextureHandle)>,
     /// Where the brush bar was drawn last frame, for the colour strip to sit under.
     brush_bar_rect: Rect,
     /// How far across the tool rail reaches, in points from the window's left: it's two tools wide on a short screen, and the bars sit beside it.
@@ -1595,9 +1623,12 @@ impl UmberApp {
             pending_look: None,
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
-            primary: Color32::from_rgb(0x3b, 0x2a, 0x1a),
-            secondary: Color32::from_rgb(0xe8, 0xcf, 0xa4),
+            primary: remembered_dots(&tips).map_or(Color32::from_rgb(0x3b, 0x2a, 0x1a), |d| d[0]),
+            secondary: remembered_dots(&tips).map_or(Color32::from_rgb(0xe8, 0xcf, 0xa4), |d| d[1]),
             colour_open: false,
+            paints_tab: PaintsTab::Colour,
+            colour_was_open: false,
+            back_thumb: None,
             brush_bar_rect: Rect::NOTHING,
             rail_right: 78.0,
             compositor,
@@ -3609,6 +3640,7 @@ impl UmberApp {
     /// [`AUTOSAVE_EVERY`] seconds, never mid-stroke.
     /// Keeps the brush settings for the next session, once they've stopped changing for a moment.
     fn remember_brush(&mut self, ctx: &egui::Context) {
+        self.brush.dots = Some([self.primary.to_array(), self.secondary.to_array()]);
         let Ok(value) = serde_json::to_value(&self.brush) else { return };
         let current = (value, self.brush.curve);
         match &self.brush_change {
@@ -4337,7 +4369,7 @@ impl UmberApp {
             // A seventh smaller or bigger, and at least a whole pixel, so small brushes step 1, 2, 3.
             Cmd::BrushSmaller => self.brush.size = (self.brush.size / 1.15).round().min(self.brush.size.round() - 1.0).max(1.0),
             Cmd::BrushBigger => self.brush.size = (self.brush.size * 1.15).round().max(self.brush.size.round() + 1.0).min(1000.0),
-            Cmd::SwapColours => std::mem::swap(&mut self.primary, &mut self.secondary),
+            Cmd::SwapColours => self.swap_dots(),
             Cmd::ColourPanel => {
                 self.workspace = Workspace::Paint;
                 self.colour_open = true;
@@ -4357,6 +4389,15 @@ impl UmberApp {
                 self.tip_open = true;
             }
             Cmd::OpenBrushTip => self.open_brush_tip(),
+            Cmd::MaterialTab => {
+                self.workspace = Workspace::Paint;
+                if !self.tool.strokes() {
+                    self.tool = Tool::Brush;
+                }
+                self.paints_tab = PaintsTab::Material;
+                self.colour_was_open = true;
+                self.colour_open = true;
+            }
             Cmd::BrushPresets => {
                 self.workspace = Workspace::Paint;
                 if !self.tool.strokes() {
@@ -10574,6 +10615,12 @@ impl UmberApp {
                     let p = ui.painter();
                     let back = puck.max - Vec2::splat(15.0);
                     p.circle(back, 11.0, self.secondary, Stroke::new(2.0, pal().panel));
+                    if let Some(thumb) = self.back_dot_thumb() {
+                        let r = Rect::from_center_size(back, Vec2::splat(22.0));
+                        egui::Image::new((thumb.id(), r.size())).corner_radius(11).paint_at(ui, r);
+                        ui.painter().circle_stroke(back, 12.5, Stroke::new(1.0, pal().swatch_ring));
+                    }
+                    let p = ui.painter();
                     let front = puck.min + Vec2::splat(17.0);
                     p.circle(front, 13.0, self.primary, Stroke::new(2.0, pal().panel));
                     if let (true, Some((_, thumb, _))) = (self.brush.use_texture, &self.brush_texture) {
@@ -10609,112 +10656,26 @@ impl UmberApp {
                             }
                         });
                     });
-                    let mut textured = self.brush.use_texture;
-                    if widgets::segmented_fill(ui, &mut textured, &[(false, "Colour"), (true, "Texture")], 30.0) {
-                        self.brush.use_texture = textured;
+                    // Three tabs for the front dot: its colour, its texture, and the material's
+                    // quick adjustments (see `dots`). Colour and Texture are what the brush paints
+                    // with; Material is where either is adjusted.
+                    if !self.colour_was_open {
+                        self.paints_tab = if self.brush.use_texture { PaintsTab::Texture } else { PaintsTab::Colour };
+                    }
+                    self.colour_was_open = true;
+                    let before = self.paints_tab;
+                    widgets::segmented_fill(ui, &mut self.paints_tab, &[(PaintsTab::Colour, "Colour"), (PaintsTab::Texture, "Texture"), (PaintsTab::Material, "Material")], 30.0);
+                    if self.paints_tab != before && self.paints_tab != PaintsTab::Material {
+                        self.brush.use_texture = self.paints_tab == PaintsTab::Texture;
                         self.sync_brush_texture();
                     }
                     ui.add_space(8.0);
-                    if self.brush.use_texture {
-                        self.texture_picker(ui, w);
-                    } else {
-                        widgets::colour_picker(ui, &mut self.primary, w);
-                    }
-                    ui.add_space(6.0);
-                    let height_tip = if self.brush.use_texture {
-                        "How deep the texture's bumps go; 0.50 is flat. Turn on Height in the brush bar to paint it"
-                    } else {
-                        "Turn on Height in the brush bar to paint it"
-                    };
-
-                    let decal = self.tool == Tool::Decal;
-                    let maps = if decal {
-                        self.brush_engine.decal_maps()
-                    } else if self.texture_paint().is_some() {
-                        self.brush_engine.texture_maps()
-                    } else {
-                        [false; 2]
-                    };
-                    let height_tip = if decal { "How deep the decal's bumps go; 0.50 is flat. Turn on Height in the brush bar to paint them" } else { height_tip };
-                    let b = &mut self.brush;
-                    let on = if decal { b.decal_channels } else { [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height] };
-                    let bd = BrushSettings::default();
-                    for (on, map, label, value, default, tip) in [
-                        (on[1], maps[0], "Roughness", &mut b.rough, bd.rough, "Turn on Rough in the brush bar to paint it"),
-                        (on[2], maps[1], "Metalness", &mut b.metal, bd.metal, "Turn on Metal in the brush bar to paint it"),
-                        (on[3], decal, "Height", &mut b.height, bd.height, height_tip),
-                    ] {
-                        if map {
-                            // The texture's own map paints this; the slider has nothing to say.
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(label).color(pal().text_2));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let text = match (on, decal) {
-                                        (true, true) => "From the decal",
-                                        (true, false) => "From the texture",
-                                        // Short, so it fits beside the label on a narrow panel.
-                                        (false, _) => "Off",
-                                    };
-                                    let r = ui.label(egui::RichText::new(text).color(pal().text_3));
-                                    if !on {
-                                        r.on_hover_text(tip);
-                                    }
-                                });
-                            });
-                            continue;
+                    match self.paints_tab {
+                        PaintsTab::Colour => {
+                            widgets::colour_picker(ui, &mut self.primary, w);
                         }
-                        ui.add_enabled_ui(on, |ui| {
-                            let r = labelled_slider(ui, label, value, default, 0.0..=1.0, w, |v| format!("{v:.2}"));
-                            r.on_disabled_hover_text(tip);
-                        });
-                    }
-                    // Glow: light of the paint's own colour, for lamps, screens, lava and runes.
-                    // Alpha: how solid the surface stays, for cutting out leaves, fences, holes.
-                    if !decal {
-                        let b = &mut self.brush;
-                        let bd = BrushSettings::default();
-                        ui.add_enabled_ui(b.paint_glow, |ui| {
-                            labelled_slider(ui, "Glow", &mut b.glow, bd.glow, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("How brightly the paint gives off light of its own colour")
-                                .on_disabled_hover_text("Turn on Glow under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_alpha, |ui| {
-                            labelled_slider(ui, "Alpha", &mut b.alpha, bd.alpha, 0.0..=1.0, w, |v| match v {
-                                v if v < 0.5 => format!("{v:.2} cut away"),
-                                v => format!("{v:.2} solid"),
-                            })
-                            .on_hover_text("How solid the paint leaves the surface: below a half it's cut away, for leaves, fences, grilles and holes")
-                            .on_disabled_hover_text("Turn on Alpha under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_coat, |ui| {
-                            labelled_slider(ui, "Coat", &mut b.coat, bd.coat, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("How much glossy varnish lies over the surface: car paint, lacquered wood, wet plastic")
-                                .on_disabled_hover_text("Turn on Coat under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_sheen, |ui| {
-                            labelled_slider(ui, "Sheen", &mut b.sheen, bd.sheen, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("The soft light along the edges of cloth and velvet")
-                                .on_disabled_hover_text("Turn on Sheen under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_subsurface, |ui| {
-                            labelled_slider(ui, "Subsurface", &mut b.subsurface, bd.subsurface, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("Light passing into the surface and out softened and warmed: skin, wax, leaves, marble")
-                                .on_disabled_hover_text("Turn on Subsurface under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_aniso, |ui| {
-                            labelled_slider(ui, "Anisotropy", &mut b.aniso, bd.aniso, 0.0..=1.0, w, |v| format!("{v:.2}"))
-                                .on_hover_text("Highlights stretched across a grain that runs the way you stroke: brushed metal, hair, satin. Needs some roughness to show.")
-                                .on_disabled_hover_text("Turn on Anisotropy under Effects in the brush bar to paint it");
-                        });
-                        ui.add_enabled_ui(b.paint_transmission, |ui| {
-                            labelled_slider(ui, "Transmission", &mut b.transmission, bd.transmission, 0.0..=1.0, w, |v| match v {
-                                v if v < 0.05 => "0.00 opaque".to_owned(),
-                                v if v > 0.95 => format!("{v:.2} clear"),
-                                v => format!("{v:.2}"),
-                            })
-                            .on_hover_text("How much light gets through: glass, water, ice and frosted plastic. The colour you paint is the tint, and Rough makes it frosted or murky.")
-                            .on_disabled_hover_text("Turn on Transmission under Effects in the brush bar to paint it");
-                        });
+                        PaintsTab::Texture => self.texture_picker(ui, w),
+                        PaintsTab::Material => self.material_tab(ui, w),
                     }
                 });
             });
@@ -10724,6 +10685,8 @@ impl UmberApp {
             if press.is_some_and(|p| !popover.response.rect.contains(p) && !resp.response.rect.contains(p)) {
                 self.colour_open = false;
             }
+        } else {
+            self.colour_was_open = false;
         }
     }
 
@@ -10855,17 +10818,13 @@ impl UmberApp {
         widgets::segmented_fill(ui, &mut self.brush.projection, &options, 28.0);
         ui.add(egui::Label::new(egui::RichText::new(self.brush.projection.about()).color(pal().text_3).size(12.0)).wrap());
         ui.add_space(6.0);
-        // Scale moves in doublings, so small and large are equally easy to reach.
-        let mut doublings = self.brush.texture_scale.max(1e-3).log2();
-        labelled_slider(ui, "Scale", &mut doublings, 0.0, -3.0..=3.0, w, |v| format!("×{:.2}", v.exp2()));
-        self.brush.texture_scale = doublings.exp2();
-        labelled_slider(ui, "Turn", &mut self.brush.texture_turn, 0.0, -180.0..=180.0, w, |v| format!("{v:.0}°"));
         if self.brush.projection == Projection::View {
             self.stencil_controls(ui, w);
         }
         ui.add_space(4.0);
-        widgets::chip(ui, "Break up repeats", &mut self.brush.texture_break_up)
-            .on_hover_text("Lays it in patches taken from different places, so it doesn't show as a grid of the same square. Picking a material sets it: on for stone, rust and the like, off for bricks, tiles, weaves and cobbles, which it would cut through");
+        // How big and which way it lies, and how much of each channel it paints, are the
+        // Material tab's.
+        hint(ui, "Scale, turn and the rest are in the Material tab");
     }
 
     /// Your colours: a strip of swatches under the brush bar that stays put while you paint.
@@ -16758,6 +16717,62 @@ fn bundled_environments() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A brush painting with `pattern`, set to `scale` and `turn`.
+    fn painting_with(pattern: brush_texture::Pattern, scale: f32, turn: f32) -> BrushSettings {
+        BrushSettings { use_texture: true, texture: Some(Source::Pattern(pattern)), texture_scale: scale, texture_turn: turn, paint_glow: true, glow: 0.4, ..BrushSettings::default() }
+    }
+
+    /// Swapping the dots takes each dot's material with it, and swapping back puts them right.
+    #[test]
+    fn swapping_the_dots_carries_each_material_with_its_dot() {
+        use brush_texture::Pattern;
+        let mut brush = painting_with(Pattern::Bricks, 2.0, 30.0);
+        let (red, cream) = (Color32::from_rgb(200, 30, 30), Color32::from_rgb(230, 220, 190));
+        brush.back_material = DotMaterial::of(&painting_with(Pattern::Planks, 0.5, -40.0));
+        assert!(brush.back_material.is_some());
+
+        // The dots as swap_dots treats them.
+        let front = (red, DotMaterial::of(&brush));
+        let back = (cream, brush.back_material.clone());
+        let ((p, front_now), (s, back_now)) = dots::swapped(front.clone(), back.clone());
+        assert_eq!((p, s), (cream, red));
+        assert_eq!((front_now.as_ref(), back_now.as_ref()), (back.1.as_ref(), front.1.as_ref()));
+        // What came to the front paints as it was set: its scale and turn, glow and all.
+        front_now.as_ref().unwrap().put_on(&mut brush);
+        assert_eq!((brush.texture_scale, brush.texture_turn), (0.5, -40.0));
+        assert_eq!(brush.texture, Some(Source::Pattern(Pattern::Planks)));
+        assert!(brush.use_texture);
+        // And again puts both back.
+        let ((p, again), (s, behind)) = dots::swapped((p, front_now), (s, back_now));
+        assert_eq!((p, s), (red, cream));
+        assert_eq!(again, front.1);
+        assert_eq!(behind, back.1);
+        // A dot with no material is plain colour: nothing to put on, and the brush stops texturing.
+        let plain = BrushSettings::default();
+        assert_eq!(DotMaterial::of(&plain), None);
+        let mut off = painting_with(Pattern::Bricks, 1.0, 0.0);
+        off.use_texture = false;
+        assert_eq!(DotMaterial::of(&off), None, "a texture chosen but not painting with isn't held by the dot");
+    }
+
+    /// The dots (colours and the back material) go to the project and the preferences with the
+    /// rest of the brush, and come back as they were; a brush saved before dots read as none.
+    #[test]
+    fn the_dots_are_saved_with_the_brush() {
+        use brush_texture::Pattern;
+        let mut brush = painting_with(Pattern::Bricks, 1.5, 12.0);
+        brush.back_material = DotMaterial::of(&painting_with(Pattern::Planks, 0.25, 90.0));
+        brush.dots = Some([[1, 2, 3, 255], [200, 190, 180, 255]]);
+        let value = serde_json::to_value(&brush).unwrap();
+        let back: BrushSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(back.dots, brush.dots);
+        assert_eq!(back.back_material, brush.back_material);
+        let held = back.back_material.as_ref().unwrap();
+        assert_eq!((held.look.scale, held.look.turn), (0.25, 90.0));
+        let old: BrushSettings = serde_json::from_value(serde_json::json!({ "size": 12.0 })).unwrap();
+        assert!(old.back_material.is_none() && old.dots.is_none());
+    }
 
     /// Every setting a brush preset keeps is one the brush really has under that name, and a
     /// preset laid back over the brush reads as the same brush.
