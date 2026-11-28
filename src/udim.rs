@@ -119,6 +119,8 @@ mod tests {
             submeshes: vec![Submesh { material: 0, index_start: 0, index_count: 12 }, Submesh { material: 1, index_start: 12, index_count: 3 }],
             has_uvs: true,
             materials: vec![Material::named("Body"), Material::named("Trim")],
+            parts: Vec::new(),
+            source: None,
         }
     }
 

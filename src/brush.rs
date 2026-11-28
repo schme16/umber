@@ -802,6 +802,9 @@ pub struct MeshDraw<'a> {
     pub reach: Option<&'a TileBoxes>,
     /// The same for the stand-ins; `None` while there are stand-ins copies every tile.
     pub stand_in_reach: Option<&'a TileBoxes>,
+    /// The index ranges that hide what's behind them from the brush; `None`: the whole mesh
+    /// does. With parts hidden, only what's shown does.
+    pub occluders: Option<Vec<Range<u32>>>,
 }
 
 /// What a stroke paints into.
@@ -1930,9 +1933,15 @@ impl BrushEngine {
             pass.set_bind_group(0, &self.dist_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            // Every material occludes, not just the one being painted.
-            let count = (mesh.indices.size() / 4) as u32;
-            pass.draw_indexed(0..count, 0, 0..1);
+            // Every material occludes, not just the one being painted; what's hidden doesn't.
+            match &mesh.occluders {
+                Some(ranges) => {
+                    for r in ranges {
+                        pass.draw_indexed(r.clone(), 0, 0..1);
+                    }
+                }
+                None => pass.draw_indexed(0..(mesh.indices.size() / 4) as u32, 0, 0..1),
+            }
         }
         // The farthest of each block, back to the CPU without waiting, to leave out tiles
         // behind the nearest surfaces from the frames after this.
@@ -2060,7 +2069,7 @@ mod tests {
     fn strokes_mark_the_live_material_they_lay_and_undo_takes_it_back() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let img = crate::mesh::Image { width: 4, height: 4, rgba: [200, 120, 40, 255].repeat(16) };
         let tex = crate::brush_texture::GpuTexture::upload(&device, &queue, &crate::brush_texture::Pixels::from_image(img));
         let pixels = texset::PaintPixels::new(&device, size());
@@ -2107,7 +2116,7 @@ mod tests {
         let sb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&stand), usage: wgpu::BufferUsages::VERTEX });
         let corner = (size() as f32 * 0.04) as u32;
         for (with, painted) in [(false, false), (true, true)] {
-            let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: with.then_some((&sb, 3)), reach: None, stand_in_reach: None, long_z: false };
+            let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: with.then_some((&sb, 3)), reach: None, stand_in_reach: None, occluders: None, long_z: false };
             let pixels = texset::PaintPixels::new(&device, size());
             let mut brush = BrushEngine::new(&device, &queue);
             brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -2128,7 +2137,7 @@ mod tests {
     fn a_gradient_runs_from_one_colour_to_the_other_across_the_view() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let n = size();
         let at = |u: f32| (n as f32 * u) as u32;
         let band = Gradient { from: [27.0, 128.0], to: [229.0, 128.0], radial: false, colour_to: [0.0, 0.0, 1.0], fade: false };
@@ -2158,7 +2167,7 @@ mod tests {
     fn a_gradient_that_fades_ends_in_nothing() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let n = size();
         let pixels = texset::PaintPixels::new(&device, n);
         let mut brush = BrushEngine::new(&device, &queue);
@@ -2175,7 +2184,7 @@ mod tests {
     fn blur_softens_an_edge_and_leaves_what_is_far_from_it() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         // What the view shows: red to the left of the middle, black to the right.
         let mut rgba = Vec::new();
         for _ in 0..256 {
@@ -2204,7 +2213,7 @@ mod tests {
     fn dab_paints_where_the_camera_looks_and_undo_restores() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -2229,7 +2238,7 @@ mod tests {
     fn radial_symmetry_paints_the_copies_round_the_axis() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let n = size() as f32;
         // Where a point of the quad lands on the texture.
         let at = |x: f32, y: f32| (((x + 1.0) * 0.5 * n) as u32, ((1.0 - y) * 0.5 * n) as u32);
@@ -2258,7 +2267,7 @@ mod tests {
     fn alpha_textures_are_made_when_first_painted() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -2288,7 +2297,7 @@ mod tests {
     fn paints_transmission_and_undo_takes_it_away() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -2320,7 +2329,7 @@ mod tests {
     fn painted_transmission_reaches_the_sets_maps() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let mut comp = texset::Compositor::new(&device, &queue);
         let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("Test"), size());
         let layer = texset::Layer::paint(&device, "p", size());
@@ -2352,7 +2361,7 @@ mod tests {
     fn paints_masks_and_undo_restores_them() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let mask = texset::Mask::white(&device, &queue, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 20.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
@@ -2378,7 +2387,7 @@ mod tests {
     fn paints_layers_of_any_size() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let mut brush = BrushEngine::new(&device, &queue);
         for n in [512, 2048, 512] {
             let pixels = texset::PaintPixels::new(&device, n);
@@ -2397,7 +2406,7 @@ mod tests {
     fn stamped_dabs_paint_the_stamp_turned_to_their_angle() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // White on the left half, black on the right.
@@ -2422,7 +2431,7 @@ mod tests {
     fn a_decal_lands_its_picture_and_moving_it_leaves_nothing_behind() {
         let (device, queue) = gpu();
         let (vb, ib, _) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // 8 x 8: the left half opaque red, the right half see-through.
@@ -2466,7 +2475,7 @@ mod tests {
     fn grain_keeps_paint_off_its_low_points_until_pushed() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         // All low point.
@@ -2488,7 +2497,7 @@ mod tests {
     fn opacity_caps_overlapping_dabs_and_erase_removes() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let mid = size() / 2;
@@ -2514,7 +2523,7 @@ mod tests {
     fn texture_paints_its_colours_and_skips_see_through_parts() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         // 8 x 8: the left half opaque red, the right half see-through blue.
         let mut rgba = Vec::new();
         for _ in 0..8 {
@@ -2549,7 +2558,7 @@ mod tests {
     fn texture_paints_its_own_glow_and_cut_out() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         // 8 x 8: the left half solid and glowing, the right half a hole with no glow; sheen and
         // subsurface a half everywhere.
         let (mut rgba, mut surface, mut fx) = (Vec::new(), Vec::new(), Vec::new());
@@ -2604,7 +2613,7 @@ mod tests {
     fn texture_paints_its_own_transmission() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         // 8 x 8: the left half solid, the right half a quarter solid (three quarters through).
         let (mut rgba, mut surface) = (Vec::new(), Vec::new());
         for _ in 0..8 {
@@ -2646,7 +2655,7 @@ mod tests {
             contents: bytemuck::cast_slice(&[0u32, 1, 2]),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: Some((&first, 3)), stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: Some((&first, 3)), stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -2668,7 +2677,7 @@ mod tests {
         let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -2681,6 +2690,27 @@ mod tests {
         brush.end(&device, &queue);
     }
 
+    /// With the square in front hidden, it no longer hides what's behind it: the middle takes paint.
+    #[test]
+    fn a_hidden_surface_no_longer_hides_what_is_behind_it() {
+        let (device, queue) = gpu();
+        let (_, _, view) = quad(&device);
+        let v = |x: f32, y: f32, z: f32| Vertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], uv: [(x + 1.0) * 0.5, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(-1.0, -1.0, 0.0), v(1.0, -1.0, 0.0), v(1.0, 1.0, 0.0), v(-1.0, 1.0, 0.0), v(-0.3, -0.3, 1.0), v(0.3, -0.3, 1.0), v(0.3, 0.3, 1.0), v(-0.3, 0.3, 1.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: Some(vec![0..6]), long_z: false };
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        let dab = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 400.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        brush.paint(&device, &queue, &mesh, &view, &paint(), &[dab]);
+        let mid = size() / 2;
+        assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 255, "the part in front is hidden, so the middle behind it is painted");
+        brush.end(&device, &queue);
+    }
+
     #[test]
     fn a_decal_stops_at_the_first_surface_it_meets() {
         let (device, queue) = gpu();
@@ -2690,7 +2720,7 @@ mod tests {
         let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         brush.begin(&device, &queue, Target::Layer(&pixels));
@@ -2786,6 +2816,7 @@ mod tests {
                 stand_ins: sb.as_ref().zip(stand_ins).map(|(b, s)| (b, s.len() as u32)),
                 reach: with.then_some(&boxes),
                 stand_in_reach: if with { stand_boxes.as_ref() } else { None },
+                occluders: None,
                 long_z: false,
             };
             let pixels = texset::PaintPixels::new(&device, size);

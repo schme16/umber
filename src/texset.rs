@@ -14,6 +14,7 @@
 //! free, and the stack itself is cheap to snapshot.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eframe::egui_wgpu::wgpu;
 use egui::Color32;
@@ -993,6 +994,78 @@ impl Glass {
     pub const DEPTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.5;
 }
 
+/// The normal and occlusion maps a model came with, at its set's size: on the CPU, to save and
+/// resample, and on the GPU for the compositor.
+pub struct Imported {
+    pub size: u32,
+    /// One byte a texel.
+    pub ao: Option<Arc<Vec<u8>>>,
+    /// RGBA8, tangent space.
+    pub normal: Option<Arc<Vec<u8>>>,
+    ao_view: Option<wgpu::TextureView>,
+    normal_view: Option<wgpu::TextureView>,
+}
+
+/// [`Imported`]'s bytes, which can go to another thread.
+pub struct ImportedBytes {
+    pub size: u32,
+    pub ao: Option<Arc<Vec<u8>>>,
+    pub normal: Option<Arc<Vec<u8>>>,
+}
+
+impl Imported {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, ao: Option<Vec<u8>>, normal: Option<Vec<u8>>) -> Self {
+        use wgpu::util::DeviceExt;
+        let upload = |label, format, data: &[u8]| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    data,
+                )
+                .create_view(&Default::default())
+        };
+        Self {
+            size,
+            ao_view: ao.as_ref().map(|d| upload("imported occlusion", MASK_FORMAT, d)),
+            normal_view: normal.as_ref().map(|d| upload("imported normal map", COLOR_FORMAT, d)),
+            ao: ao.map(Arc::new),
+            normal: normal.map(Arc::new),
+        }
+    }
+
+    /// The maps' bytes alone, to save from another thread.
+    pub fn snapshot(&self) -> ImportedBytes {
+        ImportedBytes { size: self.size, ao: self.ao.clone(), normal: self.normal.clone() }
+    }
+
+    /// The same maps at `n` texels a side.
+    pub fn resampled(&self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> Self {
+        let size = self.size;
+        let grow = |data: &[u8], channels: usize| {
+            let rgba: Vec<u8> = match channels {
+                1 => data.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+                _ => data.to_vec(),
+            };
+            let src = image::RgbaImage::from_raw(size, size, rgba).expect("map size matches its pixels");
+            image::imageops::resize(&src, n, n, image::imageops::FilterType::Triangle).into_raw()
+        };
+        let ao = self.ao.as_ref().map(|d| grow(d, 1).chunks_exact(4).map(|p| p[0]).collect());
+        let normal = self.normal.as_ref().map(|d| grow(d, 4));
+        Self::new(device, queue, n, ao, normal)
+    }
+}
+
 pub struct TextureSet {
     pub name: String,
     /// How the material's see-through parts bend and hold light.
@@ -1018,6 +1091,9 @@ pub struct TextureSet {
     /// occlusion darkens the material.
     pub bakes: Option<std::rc::Rc<crate::bake::Bakes>>,
     pub baked_ao: bool,
+    /// The normal and occlusion maps the model file came with, which stand in for bakes until
+    /// there are some (and, for the normal, until a high-poly model gives a better one).
+    pub imported: Option<Rc<Imported>>,
     composited: Option<Vec<Layer>>,
     outputs: Outputs,
     /// Changes whenever the maps are made again (see [`TextureSet::outputs_id`]).
@@ -1720,7 +1796,9 @@ impl Compositor {
     }
 
     /// A texture set seeded from what the model file said: a fill layer with the material's
-    /// colour, roughness and metalness, and the base colour texture as a paint layer above it.
+    /// colour, roughness and metalness, and the file's maps as a paint layer above it (base
+    /// colour, roughness, metalness, height, glow and opacity), with its normal and occlusion
+    /// maps laid under the paint ([`Imported`]).
     pub fn new_set(&self, device: &wgpu::Device, queue: &wgpu::Queue, material: &mesh::Material, size: u32) -> TextureSet {
         let c = material.base_color;
         let base = Fill {
@@ -1731,16 +1809,26 @@ impl Compositor {
             channels: Channels::ALL,
         };
         let mut layers = vec![Layer::fill("Base material", base)];
-        if let Some(image) = &material.base_color_texture {
-            let mut layer = Layer::paint(device, "Imported texture", size);
-            let (rgba, swatch) = prepare_import(image, material.base_color, size);
+        let mut imported = None;
+        if let Some(seed) = crate::import_maps::seed(material, size) {
+            let mut layer = Layer::paint(device, if seed.has_colour { "Imported texture" } else { "Imported maps" }, size);
             let pixels = layer.pixels.as_ref().expect("paint layer has pixels");
-            write_full(queue, &pixels.color, &rgba, 4);
-            layer.swatch = Some(swatch);
+            write_full(queue, &pixels.color, &seed.color, 4);
+            write_full(queue, &pixels.mat, &seed.mat, 8);
+            write_full(queue, &pixels.cov, &seed.cov, 4);
+            if let Some(opacity) = &seed.opacity {
+                write_full(queue, &pixels.ensure_extras(device).extra, opacity, 4);
+            }
+            layer.swatch = seed.swatch.map(|[r, g, b]| Color32::from_rgb(r, g, b));
             layers.push(layer);
+            if seed.ao.is_some() || seed.normal.is_some() {
+                imported = Some(Rc::new(Imported::new(device, queue, size, seed.ao, seed.normal)));
+            }
         }
         let selected = layers.len() - 1;
-        self.set_with(device, material.name.clone(), layers, selected, size)
+        let mut set = self.set_with(device, material.name.clone(), layers, selected, size);
+        set.imported = imported;
+        set
     }
 
     /// A texture set with these layers (bottom first), as a project file reopens it.
@@ -1759,6 +1847,7 @@ impl Compositor {
             selection: None,
             bakes: None,
             baked_ao: true,
+            imported: None,
             composited: None,
             outputs: self.outputs(device, size, false),
             outputs_id: next_outputs_id(),
@@ -2619,11 +2708,11 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 13, resource: view(set.padding.as_ref().unwrap_or(&self.no_padding)) },
                 wgpu::BindGroupEntry {
                     binding: 14,
-                    resource: view(set.bakes.as_ref().filter(|_| set.baked_ao).map(|b| &b.ao_view).unwrap_or(&self.no_ao)),
+                    resource: view(set.bakes.as_ref().filter(|_| set.baked_ao).map(|b| &b.ao_view).or(set.imported.as_ref().filter(|_| set.baked_ao).and_then(|i| i.ao_view.as_ref())).unwrap_or(&self.no_ao)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
-                    resource: view(set.bakes.as_ref().and_then(|b| b.high.as_ref()).map(|h| &h.normal_view).unwrap_or(&self.no_normal)),
+                    resource: view(set.bakes.as_ref().and_then(|b| b.high.as_ref()).map(|h| &h.normal_view).or(set.imported.as_ref().and_then(|i| i.normal_view.as_ref())).unwrap_or(&self.no_normal)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 19,
@@ -3328,36 +3417,6 @@ fn write_full(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bpp: u3
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * bpp), rows_per_image: Some(size.height) },
         size,
     );
-}
-
-/// The imported base colour texture, resized to the set and tinted by the material's colour
-/// factor, with full coverage. Also returns its average colour for the layer thumbnail.
-fn prepare_import(image: &mesh::Image, factor: [f32; 4], size: u32) -> (Vec<u8>, Color32) {
-    let src = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone()).expect("image size matches its pixels");
-    let mut rgba = if image.width == size && image.height == size {
-        src.into_raw()
-    } else {
-        image::imageops::resize(&src, size, size, image::imageops::FilterType::Triangle).into_raw()
-    };
-    let tinted = factor[..3].iter().any(|&f| (f - 1.0).abs() > 1e-4);
-    let to_linear: Vec<f32> = (0..256).map(|v| srgb8_to_linear(v as u8)).collect();
-    let (mut sum, mut n) = ([0u64; 3], 0u64);
-    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
-        if tinted {
-            for c in 0..3 {
-                px[c] = linear_to_srgb8(to_linear[px[c] as usize] * factor[c]);
-            }
-        }
-        px[3] = 255;
-        if i % 61 == 0 {
-            for c in 0..3 {
-                sum[c] += px[c] as u64;
-            }
-            n += 1;
-        }
-    }
-    let n = n.max(1);
-    (rgba, Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8))
 }
 
 /// Read one texel of mip 0 back as bytes.
@@ -4690,6 +4749,106 @@ mod folder_tests {
         assert_eq!(move_in_stack(&mut s, 3, false), Some(2));
         assert_eq!(spell(&s), "BCFad");
         assert_eq!(move_in_stack(&mut s, 2, false), None);
+    }
+}
+
+#[cfg(test)]
+mod imported_maps_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::mesh::{ChannelMap, Image, Material};
+
+    fn solid(w: u32, rgba: [u8; 4]) -> Arc<Image> {
+        Arc::new(Image { width: w, height: w, rgba: rgba.iter().copied().cycle().take((w * w * 4) as usize).collect() })
+    }
+
+    /// A texture set seeded from a model's maps, composited, and the texel at (3, 3) of each map.
+    fn composited(material: &Material, n: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>, TextureSet) {
+        let (device, queue) = tests::gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, material, n);
+        assert!(comp.update(&device, &queue, &mut set));
+        let [color, mat, normal] = set.output_textures().map(|t| read_texel(&device, &queue, t, 3, 3, if t.format() == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 }));
+        (color, mat, normal, set)
+    }
+
+    fn half(bytes: &[u8], channel: usize) -> f32 {
+        f16_to_f32(bytes[channel * 2], bytes[channel * 2 + 1])
+    }
+
+    #[test]
+    fn a_model_with_a_full_set_of_maps_opens_painted_over_them() {
+        let packed = solid(4, [255, 51, 204, 255]); // roughness 0.2, metalness 0.8
+        let mut m = Material::named("Bottle");
+        m.base_color_texture = Some(solid(4, [200, 40, 40, 255]));
+        m.roughness_texture = Some(ChannelMap { image: packed.clone(), channel: 1 });
+        m.metallic_texture = Some(ChannelMap { image: packed, channel: 2 });
+        m.roughness = 1.0;
+        m.metallic = 1.0;
+        m.occlusion_texture = Some(ChannelMap { image: solid(4, [100, 0, 0, 255]), channel: 0 });
+        m.normal_texture = Some(solid(4, [200, 128, 200, 255]));
+        let (color, mat, normal, set) = composited(&m, 256);
+        assert_eq!(set.layers.len(), 2, "the fill and the imported maps");
+        assert_eq!(set.layers[1].name, "Imported texture");
+        assert!(color[0] > 190 && color[1] < 60, "the base colour shows: {color:?}");
+        assert!((half(&mat, 0) - 0.2).abs() < 0.01, "roughness {}", half(&mat, 0));
+        assert!((half(&mat, 1) - 0.8).abs() < 0.01, "metalness {}", half(&mat, 1));
+        assert!((half(&mat, 3) - 100.0 / 255.0).abs() < 0.02, "occlusion {}", half(&mat, 3));
+        assert!(normal[0] > 150, "the normal map leans the surface: {normal:?}");
+        assert!(set.imported.is_some());
+    }
+
+    #[test]
+    fn imported_occlusion_stays_off_when_the_set_says_not_to_darken() {
+        let mut m = Material::named("Pot");
+        m.occlusion_texture = Some(ChannelMap { image: solid(4, [100, 0, 0, 255]), channel: 0 });
+        let (device, queue) = tests::gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let mut set = comp.new_set(&device, &queue, &m, 256);
+        set.baked_ao = false;
+        set.touch();
+        assert!(comp.update(&device, &queue, &mut set));
+        let mat = read_texel(&device, &queue, set.output_textures()[1], 3, 3, 8);
+        assert!((half(&mat, 3) - 1.0).abs() < 0.01, "occlusion {}", half(&mat, 3));
+    }
+
+    #[test]
+    fn imported_maps_survive_a_change_of_size() {
+        let mut m = Material::named("Pot");
+        m.occlusion_texture = Some(ChannelMap { image: solid(4, [100, 0, 0, 255]), channel: 0 });
+        m.normal_texture = Some(solid(4, [200, 128, 200, 255]));
+        let (device, queue) = tests::gpu();
+        let comp = Compositor::new(&device, &queue);
+        let set = comp.new_set(&device, &queue, &m, 256);
+        let bigger = set.imported.as_ref().unwrap().resampled(&device, &queue, 512);
+        assert_eq!(bigger.size, 512);
+        assert_eq!(bigger.ao.as_ref().unwrap().len(), 512 * 512);
+        assert_eq!(bigger.normal.as_ref().unwrap().len(), 512 * 512 * 4);
+        assert_eq!(bigger.ao.as_ref().unwrap()[1000], 100);
+    }
+
+    #[test]
+    fn opacity_and_glow_seed_the_base_layer() {
+        let row = [255, 0, 0, 255, 255, 0, 0, 0];
+        let leaf = Arc::new(Image { width: 2, height: 2, rgba: [row, row].concat() });
+        let mut m = Material::named("Leaf");
+        m.base_color_texture = Some(leaf.clone());
+        m.opacity_texture = Some(ChannelMap { image: leaf, channel: 3 });
+        m.emissive_texture = Some(solid(2, [255, 255, 255, 255]));
+        m.emissive = [1.0; 3];
+        let (device, queue) = tests::gpu();
+        let comp = Compositor::new(&device, &queue);
+        let set = comp.new_set(&device, &queue, &m, 256);
+        let pixels = set.layers[1].pixels.as_ref().unwrap();
+        assert!(pixels.extras().is_some(), "something is see-through");
+        let extra = read_texel(&device, &queue, &pixels.extras().unwrap().extra, 0, 0, 4);
+        assert_eq!(extra[0], 255, "the left half is solid");
+        let extra = read_texel(&device, &queue, &pixels.extras().unwrap().extra, 255, 0, 4);
+        assert_eq!(extra[0], 0, "the right half is cut away");
+        assert_eq!(extra[1], 255, "and covered");
+        let mat = read_texel(&device, &queue, &pixels.mat, 0, 0, 8);
+        assert!(half(&mat, 3) > 0.1, "it glows: {}", half(&mat, 3));
     }
 }
 

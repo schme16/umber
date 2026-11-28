@@ -1,0 +1,1000 @@
+//! Keeping a glTF model's rig, animations, morph targets, vertex colours, second UVs and
+//! node hierarchy through to the export.
+//!
+//! Umber paints a model as one flat triangle list, so none of that is in the mesh it holds.
+//! Instead, a model opened from a glTF keeps its own file (its JSON and the binary data its
+//! accessors point at, with the pictures and materials left out): the [`ModelSource`]. On
+//! export, [`patch`] writes that file back with only what painting changed swapped in: the
+//! materials and their pictures, and each primitive's texture coordinates (and, where an
+//! unwrap split a vertex at a seam, the vertex itself, copied with all its joints, weights,
+//! colours and morph offsets). Nodes, names, skins and animations go through untouched.
+//!
+//! Triangles are matched by their place in the list, which unwrapping keeps, and checked by
+//! position, so a model that has been edited out of step with its source (a UDIM split, a
+//! replaced model) is simply written the plain way instead.
+
+use std::collections::{BTreeSet, HashMap};
+
+use anyhow::{Context, Result, bail};
+use glam::{Mat3, Mat4, Vec3};
+use serde_json::{Value, json};
+
+use crate::mesh::Mesh;
+
+/// One use of a mesh primitive by a node, as the loader laid it into the flat triangle list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Instance {
+    pub node: usize,
+    pub mesh: usize,
+    pub primitive: usize,
+    pub world: Mat4,
+    /// A mirrored node turns its triangles inside out; the loader flips them back.
+    pub flips: bool,
+    /// Where its indices start in the flat list, and how many.
+    pub index_start: u32,
+    pub index_count: u32,
+}
+
+/// A glTF's structure and data, without its pictures and materials.
+pub struct ModelSource {
+    pub json: Value,
+    pub bin: Vec<u8>,
+    pub instances: Vec<Instance>,
+}
+
+/// The extensions that change how vertices are stored, which copying them can't carry along.
+const UNSUPPORTED: [&str; 3] = ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "EXT_mesh_gpu_instancing"];
+
+const ARRAY_BUFFER: u32 = 34962;
+const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+const FLOAT: u32 = 5126;
+const UNSIGNED_INT: u32 = 5125;
+
+// ---------------------------------------------------------------- reading a file
+
+/// The JSON of a .gltf or .glb as it was written, extensions and extras included.
+pub fn raw_json(file: &[u8]) -> Result<Value> {
+    if file.starts_with(b"glTF") {
+        let (json, _) = split_glb(file)?;
+        Ok(serde_json::from_slice(json)?)
+    } else {
+        Ok(serde_json::from_slice(file)?)
+    }
+}
+
+/// A .glb's JSON chunk and its binary chunk.
+fn split_glb(file: &[u8]) -> Result<(&[u8], &[u8])> {
+    let word = |at: usize| -> Result<usize> { Ok(u32::from_le_bytes(file.get(at..at + 4).context("short glb")?.try_into()?) as usize) };
+    let json_len = word(12)?;
+    let json = file.get(20..20 + json_len).context("short glb")?;
+    let at = 20 + json_len;
+    let bin = if at + 8 <= file.len() {
+        let len = word(at)?;
+        file.get(at + 8..at + 8 + len).context("short glb")?
+    } else {
+        &[]
+    };
+    Ok((json, bin))
+}
+
+impl ModelSource {
+    /// The model as imported: its JSON, and the buffers `gltf::import` read for it.
+    pub fn from_import(mut json: Value, buffers: &[&[u8]], instances: Vec<Instance>) -> Result<Self> {
+        let used = json["extensionsUsed"].as_array().cloned().unwrap_or_default();
+        if used.iter().filter_map(Value::as_str).any(|e| UNSUPPORTED.contains(&e)) {
+            bail!("it stores its vertices in a way Umber doesn't copy");
+        }
+        for key in ["images", "textures", "samplers", "materials"] {
+            json.as_object_mut().map(|o| o.remove(key));
+        }
+        let mut bin = Vec::new();
+        compact(&mut json, &|b| buffers.get(b).copied(), &mut bin)?;
+        Ok(Self { json, bin, instances })
+    }
+
+    /// A .glb of the source, for keeping in a project.
+    pub fn to_glb(&self) -> Vec<u8> {
+        glb_bytes(&self.json, &self.bin)
+    }
+
+    /// The source a project kept.
+    pub fn from_glb(file: &[u8]) -> Result<Self> {
+        let (json, bin) = split_glb(file)?;
+        let json: Value = serde_json::from_slice(json)?;
+        let gltf = gltf::Gltf::from_slice_without_validation(file)?;
+        let instances = instances_of(&gltf.document);
+        Ok(Self { json, bin: bin.to_vec(), instances })
+    }
+}
+
+/// The primitives of the default scene as the loader flattens them (its order: last child
+/// first), with the world transform of the node that uses each, and where each one's
+/// triangles start in the flat list.
+pub fn instances_of(doc: &gltf::Document) -> Vec<Instance> {
+    let scene = doc.default_scene().or_else(|| doc.scenes().next());
+    let roots: Vec<gltf::Node> = match &scene {
+        Some(s) => s.nodes().collect(),
+        None => doc.nodes().collect(),
+    };
+    let mut stack: Vec<(gltf::Node, Mat4)> = roots.into_iter().map(|n| (n, Mat4::IDENTITY)).collect();
+    let mut out = Vec::new();
+    let mut at = 0u32;
+    while let Some((node, parent)) = stack.pop() {
+        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        for child in node.children() {
+            stack.push((child, world));
+        }
+        let Some(mesh) = node.mesh() else { continue };
+        let flips = Mat3::from_mat4(world).determinant() < 0.0;
+        for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                continue;
+            }
+            let Some(positions) = prim.get(&gltf::Semantic::Positions) else { continue };
+            let count = prim.indices().map_or(positions.count(), |a| a.count()) as u32;
+            out.push(Instance { node: node.index(), mesh: mesh.index(), primitive: prim.index(), world, flips, index_start: at, index_count: count });
+            at += count;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- accessors
+
+fn component_size(ctype: u64) -> Option<usize> {
+    Some(match ctype {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        _ => return None,
+    })
+}
+
+fn components(kind: &str) -> Option<usize> {
+    Some(match kind {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        _ => return None,
+    })
+}
+
+/// An accessor's elements, tightly packed.
+struct Raw {
+    ctype: u64,
+    kind: String,
+    normalized: bool,
+    count: usize,
+    elem: usize,
+    data: Vec<u8>,
+}
+
+impl Raw {
+    fn element(&self, i: usize) -> &[u8] {
+        &self.data[i * self.elem..(i + 1) * self.elem]
+    }
+
+    fn floats(&self) -> Option<Vec<f32>> {
+        (self.ctype == FLOAT as u64).then(|| self.data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    fn indices(&self) -> Option<Vec<u32>> {
+        Some(match self.ctype {
+            5121 => self.data.iter().map(|&b| b as u32).collect(),
+            5123 => self.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect(),
+            5125 => self.data.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            _ => return None,
+        })
+    }
+}
+
+/// The glTF being worked on: its JSON, and its binary data.
+struct Doc {
+    json: Value,
+    bin: Vec<u8>,
+}
+
+impl Doc {
+    /// Accessor `i`'s elements (a sparse one made whole), or `None` for one this doesn't read.
+    fn read(&self, i: usize) -> Option<Raw> {
+        let a = self.json["accessors"].get(i)?;
+        let ctype = a["componentType"].as_u64()?;
+        let kind = a["type"].as_str()?.to_owned();
+        let elem = component_size(ctype)? * components(&kind)?;
+        let count = a["count"].as_u64()? as usize;
+        let mut data = vec![0u8; count * elem];
+        // Without a view the elements start as zeros (as every sparse accessor's own do).
+        if let Some(v) = a["bufferView"].as_u64() {
+            let view = self.json["bufferViews"].get(v as usize)?;
+            let stride = view["byteStride"].as_u64().map_or(elem, |s| s as usize);
+            let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+            for k in 0..count {
+                let at = start + k * stride;
+                data[k * elem..(k + 1) * elem].copy_from_slice(self.bin.get(at..at + elem)?);
+            }
+        }
+        if let Some(sparse) = a.get("sparse") {
+            let n = sparse["count"].as_u64()? as usize;
+            let bytes = |part: &Value, size: usize| -> Option<Vec<u8>> {
+                let view = self.json["bufferViews"].get(part["bufferView"].as_u64()? as usize)?;
+                let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + part["byteOffset"].as_u64().unwrap_or(0) as usize;
+                Some(self.bin.get(start..start + n * size)?.to_vec())
+            };
+            let isize = component_size(sparse["indices"]["componentType"].as_u64()?)?;
+            let idx = bytes(&sparse["indices"], isize)?;
+            let vals = bytes(&sparse["values"], elem)?;
+            for k in 0..n {
+                let at = match isize {
+                    1 => idx[k] as usize,
+                    2 => u16::from_le_bytes([idx[k * 2], idx[k * 2 + 1]]) as usize,
+                    _ => u32::from_le_bytes([idx[k * 4], idx[k * 4 + 1], idx[k * 4 + 2], idx[k * 4 + 3]]) as usize,
+                };
+                data.get_mut(at * elem..(at + 1) * elem)?.copy_from_slice(&vals[k * elem..(k + 1) * elem]);
+            }
+        }
+        Some(Raw { ctype, kind, normalized: a["normalized"].as_bool().unwrap_or(false), count, elem, data })
+    }
+
+    /// Add `data` as a buffer view and an accessor over it, as a vertex attribute or indices.
+    fn push(&mut self, raw: &Raw, target: u32, bounds: Option<([f32; 3], [f32; 3])>) -> usize {
+        // Vertex elements start on four bytes: a three-byte colour is padded to four.
+        let stride = if target == ARRAY_BUFFER { raw.elem.next_multiple_of(4) } else { raw.elem };
+        let mut bytes = Vec::with_capacity(raw.count * stride);
+        for i in 0..raw.count {
+            bytes.extend_from_slice(raw.element(i));
+            bytes.resize((i + 1) * stride, 0);
+        }
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
+        }
+        let mut view = json!({ "buffer": 0, "byteOffset": self.bin.len(), "byteLength": bytes.len(), "target": target });
+        if target == ARRAY_BUFFER && stride != raw.elem {
+            view["byteStride"] = json!(stride);
+        }
+        self.bin.extend_from_slice(&bytes);
+        let views = self.json["bufferViews"].as_array_mut().expect("views");
+        views.push(view);
+        let view = views.len() - 1;
+        let mut acc = json!({ "bufferView": view, "componentType": raw.ctype, "count": raw.count, "type": raw.kind });
+        if raw.normalized {
+            acc["normalized"] = json!(true);
+        }
+        if let Some((lo, hi)) = bounds {
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        let accessors = self.json["accessors"].as_array_mut().expect("accessors");
+        accessors.push(acc);
+        accessors.len() - 1
+    }
+}
+
+/// `raw`'s elements `rows`, in that order.
+fn gather(raw: &Raw, rows: &[u32]) -> Raw {
+    let mut data = Vec::with_capacity(rows.len() * raw.elem);
+    for &r in rows {
+        data.extend_from_slice(raw.element(r as usize));
+    }
+    Raw { ctype: raw.ctype, kind: raw.kind.clone(), normalized: raw.normalized, count: rows.len(), elem: raw.elem, data }
+}
+
+// ---------------------------------------------------------------- compacting
+
+/// Every accessor the document's meshes, skins and animations use.
+fn live_accessors(json: &Value) -> BTreeSet<usize> {
+    let mut live = BTreeSet::new();
+    let mut take = |v: &Value| {
+        if let Some(i) = v.as_u64() {
+            live.insert(i as usize);
+        }
+    };
+    for mesh in json["meshes"].as_array().into_iter().flatten() {
+        for prim in mesh["primitives"].as_array().into_iter().flatten() {
+            prim["attributes"].as_object().into_iter().flatten().for_each(|(_, v)| take(v));
+            take(&prim["indices"]);
+            for target in prim["targets"].as_array().into_iter().flatten() {
+                target.as_object().into_iter().flatten().for_each(|(_, v)| take(v));
+            }
+        }
+    }
+    for skin in json["skins"].as_array().into_iter().flatten() {
+        take(&skin["inverseBindMatrices"]);
+    }
+    for anim in json["animations"].as_array().into_iter().flatten() {
+        for s in anim["samplers"].as_array().into_iter().flatten() {
+            take(&s["input"]);
+            take(&s["output"]);
+        }
+    }
+    live
+}
+
+/// Rewrite every accessor number the document holds through `map`.
+fn remap_accessors(json: &mut Value, map: &HashMap<usize, usize>) {
+    let fix = |v: &mut Value| {
+        if let Some(i) = v.as_u64() {
+            *v = json!(map[&(i as usize)]);
+        }
+    };
+    if let Some(meshes) = json["meshes"].as_array_mut() {
+        for mesh in meshes {
+            for prim in mesh["primitives"].as_array_mut().into_iter().flatten() {
+                prim["attributes"].as_object_mut().into_iter().flatten().for_each(|(_, v)| fix(v));
+                if prim.get("indices").is_some() {
+                    fix(&mut prim["indices"]);
+                }
+                for target in prim["targets"].as_array_mut().into_iter().flatten() {
+                    target.as_object_mut().into_iter().flatten().for_each(|(_, v)| fix(v));
+                }
+            }
+        }
+    }
+    for skin in json["skins"].as_array_mut().into_iter().flatten() {
+        if skin.get("inverseBindMatrices").is_some() {
+            fix(&mut skin["inverseBindMatrices"]);
+        }
+    }
+    for anim in json["animations"].as_array_mut().into_iter().flatten() {
+        for s in anim["samplers"].as_array_mut().into_iter().flatten() {
+            fix(&mut s["input"]);
+            fix(&mut s["output"]);
+        }
+    }
+}
+
+/// Keep only the accessors something uses, and the buffer views they read, copied into one
+/// buffer (`out`). The buffers' data comes from `buffer`.
+fn compact<'a>(json: &mut Value, buffer: &dyn Fn(usize) -> Option<&'a [u8]>, out: &mut Vec<u8>) -> Result<()> {
+    let live = live_accessors(json);
+    let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
+    let views = json["bufferViews"].as_array().cloned().unwrap_or_default();
+    let mut view_map: HashMap<usize, usize> = HashMap::new();
+    let mut new_views: Vec<Value> = Vec::new();
+    let mut take_view = |old: usize, new_views: &mut Vec<Value>, out: &mut Vec<u8>| -> Result<usize> {
+        if let Some(&n) = view_map.get(&old) {
+            return Ok(n);
+        }
+        let v = views.get(old).context("an accessor reads a view that isn't there")?;
+        let data = buffer(v["buffer"].as_u64().unwrap_or(0) as usize).context("a view reads a buffer that isn't there")?;
+        let start = v["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let len = v["byteLength"].as_u64().context("a view has no length")? as usize;
+        let bytes = data.get(start..start + len).context("a view reaches past its buffer")?;
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        let mut nv = v.clone();
+        nv["buffer"] = json!(0);
+        nv["byteOffset"] = json!(out.len());
+        out.extend_from_slice(bytes);
+        new_views.push(nv);
+        view_map.insert(old, new_views.len() - 1);
+        Ok(new_views.len() - 1)
+    };
+    let mut acc_map = HashMap::new();
+    let mut new_accessors = Vec::new();
+    for &old in &live {
+        let mut a = accessors.get(old).cloned().context("a primitive reads an accessor that isn't there")?;
+        if let Some(v) = a.get("bufferView").and_then(Value::as_u64) {
+            a["bufferView"] = json!(take_view(v as usize, &mut new_views, out)?);
+        }
+        for part in ["indices", "values"] {
+            if let Some(v) = a["sparse"][part].get("bufferView").and_then(Value::as_u64) {
+                a["sparse"][part]["bufferView"] = json!(take_view(v as usize, &mut new_views, out)?);
+            }
+        }
+        new_accessors.push(a);
+        acc_map.insert(old, new_accessors.len() - 1);
+    }
+    remap_accessors(json, &acc_map);
+    json["accessors"] = Value::Array(new_accessors);
+    json["bufferViews"] = Value::Array(new_views);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    json["buffers"] = json!([{ "byteLength": out.len() }]);
+    Ok(())
+}
+
+/// A .glb of `json` and `bin`.
+pub fn glb_bytes(json: &Value, bin: &[u8]) -> Vec<u8> {
+    let mut json = serde_json::to_vec(json).expect("json serialises");
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let mut bin = bin.to_vec();
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+// ---------------------------------------------------------------- patching
+
+/// Where to put what the export makes for the materials: its pictures into the binary data,
+/// then the materials, textures, images and samplers (and the extensions they use) to set.
+pub struct Materials {
+    pub materials: Vec<Value>,
+    pub textures: Vec<Value>,
+    pub images: Vec<Value>,
+    pub samplers: Vec<Value>,
+    pub extensions: Vec<&'static str>,
+}
+
+/// A view and bytes to add to the binary data, returning the view's number.
+pub struct Bin<'a> {
+    doc: &'a mut Doc,
+}
+
+impl Bin<'_> {
+    pub fn push_view(&mut self, bytes: &[u8]) -> usize {
+        while !self.doc.bin.len().is_multiple_of(4) {
+            self.doc.bin.push(0);
+        }
+        let view = json!({ "buffer": 0, "byteOffset": self.doc.bin.len(), "byteLength": bytes.len() });
+        self.doc.bin.extend_from_slice(bytes);
+        let views = self.doc.json["bufferViews"].as_array_mut().expect("views");
+        views.push(view);
+        views.len() - 1
+    }
+}
+
+/// A mesh node in the scene Godot imports from the file, and the Umber material each of its
+/// surfaces wears, for the scene to override them with Umber's `.tres` materials.
+#[derive(Debug, PartialEq)]
+pub struct SceneNode {
+    /// The path to its parent from the scene's root: `.` for the root itself.
+    pub parent: String,
+    pub name: String,
+    /// One per surface, in order; `None` where the file's primitive had no Umber material.
+    pub materials: Vec<Option<usize>>,
+}
+
+/// A name Godot keeps as it is when it builds a node from it.
+fn godot_safe(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '+'))
+}
+
+/// Where Godot puts each mesh node of `json` (with `surfaces` the materials of each mesh's
+/// primitives): a plain mesh node keeps its place in the tree, a skinned one goes under the
+/// `Skeleton3D` Godot makes at the top of its joints. A node it can't be sure of is left out,
+/// and so keeps the material the file gives it.
+fn scene_nodes(json: &Value, surfaces: &HashMap<usize, Vec<Option<usize>>>) -> Vec<SceneNode> {
+    let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
+    let mut parent: HashMap<usize, usize> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        for c in n["children"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+            parent.insert(c as usize, i);
+        }
+    }
+    let name = |i: usize| nodes[i]["name"].as_str().unwrap_or("").to_owned();
+    // Every name has to be one Godot keeps, and used once, or its paths can't be told.
+    let mut all: Vec<String> = (0..nodes.len()).map(name).collect();
+    all.sort();
+    if !(0..nodes.len()).all(|i| godot_safe(&name(i))) || all.windows(2).any(|w| w[0] == w[1]) {
+        return Vec::new();
+    }
+    let skins = json["skins"].as_array().map_or(0, Vec::len);
+    let path_to = |mut at: usize| -> Vec<String> {
+        let mut path = vec![name(at)];
+        while let Some(&p) = parent.get(&at) {
+            path.push(name(p));
+            at = p;
+        }
+        path.reverse();
+        path
+    };
+    let mut out = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let Some(mesh) = n["mesh"].as_u64() else { continue };
+        let Some(materials) = surfaces.get(&(mesh as usize)) else { continue };
+        let (parent_path, name) = match n["skin"].as_u64() {
+            None => {
+                let mut path = path_to(i);
+                let own = path.pop().expect("a path has a node");
+                (path, own)
+            }
+            // The skeleton sits at the parent of the joints' common top; with more than one
+            // skin there would be several, which Godot numbers in an order not worth guessing.
+            Some(skin) if skins == 1 => {
+                let joints: Vec<usize> = json["skins"][skin as usize]["joints"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|j| j as usize).collect();
+                let is_joint: BTreeSet<usize> = joints.iter().copied().collect();
+                let tops: BTreeSet<usize> = joints.iter().copied().filter(|j| parent.get(j).is_none_or(|p| !is_joint.contains(p))).collect();
+                if tops.len() != 1 {
+                    continue;
+                }
+                let top = *tops.iter().next().expect("one top");
+                let mut path = match parent.get(&top) {
+                    Some(&p) => path_to(p),
+                    None => Vec::new(),
+                };
+                path.push("Skeleton3D".to_owned());
+                (path, name(i))
+            }
+            Some(_) => continue,
+        };
+        out.push(SceneNode { parent: if parent_path.is_empty() { ".".into() } else { parent_path.join("/") }, name, materials: materials.clone() });
+    }
+    out
+}
+
+/// The painted model as a .glb, and where its mesh nodes land in Godot's scene.
+pub struct Patched {
+    pub glb: Vec<u8>,
+    pub nodes: Vec<SceneNode>,
+}
+
+/// The source with the painted model's UVs and `materials` in it, as a .glb; `None` when the
+/// model no longer matches its source (so the caller writes it the plain way).
+pub fn patch(source: &ModelSource, mesh: &Mesh, materials: &mut dyn FnMut(&mut Bin) -> Result<Materials>) -> Result<Option<Patched>> {
+    let mut doc = Doc { json: source.json.clone(), bin: source.bin.clone() };
+    let total: u32 = source.instances.iter().map(|i| i.index_count).sum();
+    if source.instances.is_empty() || total as usize != mesh.indices.len() {
+        return Ok(None);
+    }
+    // A mesh two nodes share would need one unwrap for both; the loader laid each its own.
+    let mut seen = BTreeSet::new();
+    if !source.instances.iter().all(|i| seen.insert(i.mesh)) {
+        return Ok(None);
+    }
+    // Which material each triangle is painted with, once.
+    let mut tri_material = vec![0usize; mesh.indices.len() / 3];
+    for sub in &mesh.submeshes {
+        tri_material[sub.index_start as usize / 3..(sub.index_start + sub.index_count) as usize / 3].fill(sub.material);
+    }
+    let (lo, hi) = mesh.bounds();
+    let eps = ((hi - lo).length() * 1e-4).max(1e-6);
+
+    // For each mesh, its primitives' replacements.
+    let mut replaced: HashMap<(usize, usize), Vec<Value>> = HashMap::new();
+    for inst in &source.instances {
+        let prim = doc.json["meshes"][inst.mesh]["primitives"][inst.primitive].clone();
+        let Some(attributes) = prim["attributes"].as_object() else { return Ok(None) };
+        let Some(pos) = prim["attributes"]["POSITION"].as_u64().and_then(|a| doc.read(a as usize)) else { return Ok(None) };
+        let Some(positions) = pos.floats().filter(|_| pos.kind == "VEC3") else { return Ok(None) };
+        let source_index: Vec<u32> = match prim.get("indices").and_then(Value::as_u64) {
+            Some(a) => match doc.read(a as usize).and_then(|r| r.indices()) {
+                Some(i) => i,
+                None => return Ok(None),
+            },
+            None => (0..pos.count as u32).collect(),
+        };
+        if source_index.len() != inst.index_count as usize || source_index.iter().any(|&i| i as usize >= pos.count) {
+            return Ok(None);
+        }
+        let first = inst.index_start as usize / 3;
+        let corner = |j: usize| if inst.flips { [0, 2, 1][j] } else { j };
+        // Each source corner's vertex, and the painted model's vertex there; new vertices are
+        // the distinct pairs, so a seam the unwrap cut gets a vertex on each side.
+        let mut by_material: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut new_of: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for t in 0..inst.index_count as usize / 3 {
+            let material = tri_material[first + t];
+            let at = match by_material.iter().position(|(m, _)| *m == material) {
+                Some(k) => k,
+                None => {
+                    by_material.push((material, Vec::new()));
+                    by_material.len() - 1
+                }
+            };
+            for j in 0..3 {
+                let s = source_index[t * 3 + j];
+                let u = mesh.indices[(first + t) * 3 + corner(j)];
+                let p = Vec3::from_slice(&positions[s as usize * 3..s as usize * 3 + 3]);
+                if (inst.world.transform_point3(p) - Vec3::from(mesh.vertices[u as usize].pos)).length() > eps {
+                    return Ok(None);
+                }
+                let key = (s, u);
+                let n = *new_of.entry(key).or_insert_with(|| {
+                    pairs.push(key);
+                    pairs.len() as u32 - 1
+                });
+                by_material[at].1.push(n);
+            }
+        }
+        // Every vertex the primitive has, in the order the pairs were found.
+        let rows: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+        let mut new_attributes = serde_json::Map::new();
+        for (name, value) in attributes {
+            let Some(acc) = value.as_u64() else { return Ok(None) };
+            match name.as_str() {
+                // The painted UVs, in glTF's top-left convention as Umber holds them.
+                "TEXCOORD_0" => {
+                    let uv: Vec<f32> = pairs.iter().flat_map(|p| mesh.vertices[p.1 as usize].uv).collect();
+                    let raw = Raw { ctype: FLOAT as u64, kind: "VEC2".into(), normalized: false, count: pairs.len(), elem: 8, data: bytemuck::cast_slice(&uv).to_vec() };
+                    new_attributes.insert(name.clone(), json!(doc.push(&raw, ARRAY_BUFFER, None)));
+                }
+                // Written again below from the new UVs.
+                "TANGENT" => {}
+                _ => {
+                    let Some(raw) = doc.read(acc as usize) else { return Ok(None) };
+                    let g = gather(&raw, &rows);
+                    let bounds = (name == "POSITION").then(|| g.floats()).flatten().map(|f| {
+                        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                        for p in f.chunks_exact(3) {
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(p[k]);
+                                hi[k] = hi[k].max(p[k]);
+                            }
+                        }
+                        (lo, hi)
+                    });
+                    new_attributes.insert(name.clone(), json!(doc.push(&g, ARRAY_BUFFER, bounds)));
+                }
+            }
+        }
+        // Umber's own tangents (MikkTSpace, which the normal map was made against), taken back
+        // from the node's space to the mesh's. A mirrored node would need its handedness
+        // turned, which is left for the engine to work out.
+        if !inst.flips {
+            let back = Mat3::from_mat4(inst.world).inverse();
+            let tangents: Vec<f32> = pairs
+                .iter()
+                .flat_map(|p| {
+                    let t = mesh.vertices[p.1 as usize].tangent;
+                    let v = (back * Vec3::new(t[0], t[1], t[2])).normalize_or_zero();
+                    [v.x, v.y, v.z, t[3]]
+                })
+                .collect();
+            let raw = Raw { ctype: FLOAT as u64, kind: "VEC4".into(), normalized: false, count: pairs.len(), elem: 16, data: bytemuck::cast_slice(&tangents).to_vec() };
+            new_attributes.insert("TANGENT".into(), json!(doc.push(&raw, ARRAY_BUFFER, None)));
+        }
+        if !attributes.contains_key("TEXCOORD_0") {
+            let uv: Vec<f32> = pairs.iter().flat_map(|p| mesh.vertices[p.1 as usize].uv).collect();
+            let raw = Raw { ctype: FLOAT as u64, kind: "VEC2".into(), normalized: false, count: pairs.len(), elem: 8, data: bytemuck::cast_slice(&uv).to_vec() };
+            new_attributes.insert("TEXCOORD_0".into(), json!(doc.push(&raw, ARRAY_BUFFER, None)));
+        }
+        // Morph targets move the same vertices.
+        let mut new_targets = Vec::new();
+        for target in prim["targets"].as_array().into_iter().flatten() {
+            let mut t = serde_json::Map::new();
+            for (name, value) in target.as_object().into_iter().flatten() {
+                if name == "TANGENT" {
+                    continue;
+                }
+                let Some(raw) = value.as_u64().and_then(|a| doc.read(a as usize)) else { return Ok(None) };
+                t.insert(name.clone(), json!(doc.push(&gather(&raw, &rows), ARRAY_BUFFER, None)));
+            }
+            new_targets.push(Value::Object(t));
+        }
+        let mut out = Vec::new();
+        for (material, indices) in by_material {
+            let raw = Raw { ctype: UNSIGNED_INT as u64, kind: "SCALAR".into(), normalized: false, count: indices.len(), elem: 4, data: bytemuck::cast_slice(&indices).to_vec() };
+            let mut p = prim.clone();
+            p["attributes"] = Value::Object(new_attributes.clone());
+            p["indices"] = json!(doc.push(&raw, ELEMENT_ARRAY_BUFFER, None));
+            p["material"] = json!(material);
+            p["mode"] = json!(4);
+            if !new_targets.is_empty() {
+                p["targets"] = Value::Array(new_targets.clone());
+            }
+            if let Some(ext) = p.get_mut("extensions").and_then(Value::as_object_mut) {
+                ext.remove("KHR_materials_variants");
+            }
+            out.push(p);
+        }
+        replaced.insert((inst.mesh, inst.primitive), out);
+    }
+
+    // The meshes with their new primitives; any a node didn't draw keep their shape but lose
+    // their materials, which are Umber's now.
+    let mut surfaces: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    for (mi, mesh_json) in doc.json["meshes"].as_array_mut().into_iter().flatten().enumerate() {
+        let old = mesh_json["primitives"].as_array().cloned().unwrap_or_default();
+        let mut prims = Vec::new();
+        for (pi, mut p) in old.into_iter().enumerate() {
+            match replaced.remove(&(mi, pi)) {
+                Some(new) => prims.extend(new),
+                None => {
+                    p.as_object_mut().map(|o| o.remove("material"));
+                    prims.push(p);
+                }
+            }
+        }
+        surfaces.insert(mi, prims.iter().map(|p| p["material"].as_u64().map(|m| m as usize)).collect());
+        mesh_json["primitives"] = Value::Array(prims);
+    }
+    let nodes = scene_nodes(&doc.json, &surfaces);
+
+    // What the cut-away accessors held goes, then the materials' pictures come in.
+    let mut compacted = Vec::new();
+    let bin = std::mem::take(&mut doc.bin);
+    compact(&mut doc.json, &|_| Some(&bin[..]), &mut compacted)?;
+    doc.bin = compacted;
+    let parts = materials(&mut Bin { doc: &mut doc })?;
+    doc.json["materials"] = Value::Array(parts.materials);
+    doc.json["textures"] = Value::Array(parts.textures);
+    doc.json["images"] = Value::Array(parts.images);
+    doc.json["samplers"] = Value::Array(parts.samplers);
+    let mut used: Vec<String> = doc.json["extensionsUsed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    for e in parts.extensions {
+        if !used.iter().any(|u| u == e) {
+            used.push(e.to_owned());
+        }
+    }
+    if !used.is_empty() {
+        doc.json["extensionsUsed"] = json!(used);
+    }
+    doc.json["asset"]["generator"] = json!(concat!("Umber ", env!("CARGO_PKG_VERSION")));
+    while !doc.bin.len().is_multiple_of(4) {
+        doc.bin.push(0);
+    }
+    doc.json["buffers"] = json!([{ "byteLength": doc.bin.len() }]);
+    Ok(Some(Patched { glb: glb_bytes(&doc.json, &doc.bin), nodes }))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::mesh::{Vertex, load};
+
+    /// A quad of two triangles, skinned to two joints, with vertex colours, a second UV set, a
+    /// morph target, an animation, and a child node: everything an export has to carry.
+    pub(crate) fn write_rigged_quad(dir: &std::path::Path) -> std::path::PathBuf {
+        let mut bin: Vec<u8> = Vec::new();
+        let mut views = Vec::new();
+        let mut accessors = Vec::new();
+        let mut add = |bin: &mut Vec<u8>, bytes: &[u8], ctype: u32, count: usize, kind: &str, normalized: bool, bounds: Option<(Value, Value)>| {
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            views.push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len() }));
+            bin.extend_from_slice(bytes);
+            let mut a = json!({ "bufferView": views.len() - 1, "componentType": ctype, "count": count, "type": kind });
+            if normalized {
+                a["normalized"] = json!(true);
+            }
+            if let Some((lo, hi)) = bounds {
+                a["min"] = lo;
+                a["max"] = hi;
+            }
+            accessors.push(a);
+            accessors.len() - 1
+        };
+        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+        let pos = add(&mut bin, &f32s(&positions), 5126, 4, "VEC3", false, Some((json!([0, 0, 0]), json!([1, 1, 0]))));
+        let uv0 = add(&mut bin, &f32s(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]), 5126, 4, "VEC2", false, None);
+        let uv1 = add(&mut bin, &f32s(&[0.25, 0.25, 0.75, 0.25, 0.75, 0.75, 0.25, 0.75]), 5126, 4, "VEC2", false, None);
+        let colour = add(&mut bin, &[255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9], 5121, 4, "VEC3", true, None);
+        let joints = add(&mut bin, &[0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0], 5121, 4, "VEC4", false, None);
+        let weights = add(&mut bin, &f32s(&[1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0]), 5126, 4, "VEC4", false, None);
+        let morph = add(&mut bin, &f32s(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]), 5126, 4, "VEC3", false, None);
+        let indices = add(&mut bin, &[0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), 5123, 6, "SCALAR", false, None);
+        let ident: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0].repeat(2);
+        let ibm = add(&mut bin, &f32s(&ident), 5126, 2, "MAT4", false, None);
+        let times = add(&mut bin, &f32s(&[0.0, 1.0]), 5126, 2, "SCALAR", false, Some((json!([0]), json!([1]))));
+        let moves = add(&mut bin, &f32s(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]), 5126, 2, "VEC3", false, None);
+        std::fs::write(dir.join("rig.bin"), &bin).unwrap();
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "Body", "mesh": 0, "skin": 0, "extras": { "keep": "me" } },
+                { "name": "Hip", "children": [2] },
+                { "name": "Knee", "translation": [0, 1, 0] },
+            ],
+            "meshes": [{ "name": "BodyMesh", "weights": [0.0], "primitives": [{
+                "attributes": { "POSITION": pos, "TEXCOORD_0": uv0, "TEXCOORD_1": uv1, "COLOR_0": colour, "JOINTS_0": joints, "WEIGHTS_0": weights },
+                "targets": [{ "POSITION": morph }], "indices": indices, "material": 0 }] }],
+            "skins": [{ "joints": [1, 2], "inverseBindMatrices": ibm }],
+            "animations": [{ "name": "Bend", "samplers": [{ "input": times, "output": moves }], "channels": [{ "sampler": 0, "target": { "node": 2, "path": "translation" } }] }],
+            "materials": [{ "name": "Skin" }],
+            "buffers": [{ "uri": "rig.bin", "byteLength": bin.len() }],
+            "bufferViews": views,
+            "accessors": accessors,
+        });
+        let path = dir.join("rig.gltf");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        path
+    }
+
+    fn temp(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("umber-keep-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn flat_maps(mesh: &Mesh) -> Vec<crate::export::SetMaps> {
+        let n = 16usize;
+        mesh.materials
+            .iter()
+            .map(|_| crate::export::SetMaps {
+                size: 4,
+                albedo: [200, 100, 50].repeat(n),
+                orm: [255, 128, 0].repeat(n),
+                normal: [128, 128, 255].repeat(n),
+                uses_ao: false,
+                height: None,
+                emission: None,
+                cutout: false,
+                transmission: None,
+                tint: [1.0; 3],
+                glass: crate::texset::Glass::default(),
+                coat: None,
+                sheen: None,
+                subsurface: None,
+                aniso: None,
+                normal16: None,
+                height16: None,
+                baked: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rigged_model_keeps_its_rig_through_an_export() {
+        let dir = temp("rig");
+        let mesh = load(&write_rigged_quad(&dir)).unwrap();
+        assert_eq!(mesh.parts.len(), 1);
+        assert_eq!(mesh.parts[0].name, "Body", "the node's name is kept");
+        assert!(mesh.source.is_some());
+        let out = dir.join("out");
+        let glb = crate::export::write_glb(&out, "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, buffers, images) = gltf::import(&glb).unwrap();
+        assert_eq!(doc.skins().count(), 1, "the skin");
+        assert_eq!(doc.animations().count(), 1, "the animation");
+        assert_eq!(doc.animations().next().unwrap().name(), Some("Bend"));
+        let names: Vec<_> = doc.nodes().filter_map(|n| n.name().map(str::to_owned)).collect();
+        assert_eq!(names, ["Body", "Hip", "Knee"], "the node tree and its names");
+        assert_eq!(doc.nodes().nth(1).unwrap().children().count(), 1, "Hip still has Knee under it");
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        assert_eq!(r.read_positions().unwrap().count(), 4, "no vertex was cut, so none was added");
+        assert!(r.read_joints(0).is_some() && r.read_weights(0).is_some(), "joints and weights");
+        assert_eq!(r.read_colors(0).unwrap().into_rgb_f32().count(), 4, "vertex colours");
+        assert_eq!(r.read_tex_coords(1).unwrap().into_f32().next(), Some([0.25, 0.25]), "the second UV set");
+        assert_eq!(r.read_morph_targets().count(), 1, "the morph target");
+        assert_eq!(doc.meshes().next().unwrap().weights(), Some(&[0.0f32][..]));
+        assert_eq!(doc.materials().next().unwrap().name(), Some("Skin"));
+        assert_eq!(images.len(), 3, "Umber's maps replace the file's pictures");
+        assert!(doc.materials().next().unwrap().pbr_metallic_roughness().base_color_texture().is_some());
+        // The animation's data came through the compacting.
+        let anim = doc.animations().next().unwrap();
+        let ch = anim.channels().next().unwrap();
+        let moved: Vec<f32> = match ch.reader(|b| Some(&buffers[b.index()])).read_outputs().unwrap() {
+            gltf::animation::util::ReadOutputs::Translations(t) => t.flatten().collect(),
+            _ => panic!("translations"),
+        };
+        assert_eq!(moved, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cut_seam_copies_the_vertex_with_its_weights() {
+        let dir = temp("seam");
+        let mut mesh = load(&write_rigged_quad(&dir)).unwrap();
+        // An unwrap that gave each triangle its own corners: six vertices, new UVs.
+        let corners: Vec<u32> = mesh.indices.clone();
+        let mut vertices: Vec<Vertex> = Vec::new();
+        for (k, &i) in corners.iter().enumerate() {
+            let mut v = mesh.vertices[i as usize];
+            v.uv = [k as f32 / 10.0, 0.5];
+            vertices.push(v);
+        }
+        mesh.vertices = vertices;
+        mesh.indices = (0..6).collect();
+        let glb = crate::export::write_glb(&dir.join("out"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, buffers, _) = gltf::import(&glb).unwrap();
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        assert_eq!(r.read_positions().unwrap().count(), 6);
+        let uvs: Vec<[f32; 2]> = r.read_tex_coords(0).unwrap().into_f32().collect();
+        assert_eq!(uvs[4], [0.4, 0.5], "the painted UVs");
+        // Corner 2 is source vertex 2, with weights (1, 0); corner 1 is vertex 1, (0.5, 0.5).
+        let w: Vec<[f32; 4]> = r.read_weights(0).unwrap().into_f32().collect();
+        assert_eq!(w[2], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(w[1], [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(r.read_tex_coords(1).unwrap().into_f32().count(), 6, "the second UVs follow");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Blender writes shape keys as sparse accessors: they come through whole.
+    #[test]
+    fn a_sparse_morph_target_comes_through_whole() {
+        let dir = temp("sparse");
+        let path = write_rigged_quad(&dir);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut bin = std::fs::read(dir.join("rig.bin")).unwrap();
+        // The morph target moves only vertex 2, by (0, 0, 1).
+        let (at_idx, at_val) = (bin.len(), bin.len() + 4);
+        bin.extend_from_slice(&2u16.to_le_bytes());
+        bin.extend_from_slice(&[0, 0]);
+        bin.extend(0.0f32.to_le_bytes());
+        bin.extend(0.0f32.to_le_bytes());
+        bin.extend(1.0f32.to_le_bytes());
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({ "buffer": 0, "byteOffset": at_idx, "byteLength": 2 }));
+        views.push(json!({ "buffer": 0, "byteOffset": at_val, "byteLength": 12 }));
+        let (vi, vv) = (views.len() - 2, views.len() - 1);
+        let morph = doc["meshes"][0]["primitives"][0]["targets"][0]["POSITION"].as_u64().unwrap() as usize;
+        doc["accessors"][morph] = json!({ "componentType": 5126, "count": 4, "type": "VEC3",
+            "sparse": { "count": 1, "indices": { "bufferView": vi, "componentType": 5123 }, "values": { "bufferView": vv } } });
+        doc["buffers"][0]["byteLength"] = json!(bin.len());
+        std::fs::write(dir.join("rig.bin"), &bin).unwrap();
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let mesh = load(&path).unwrap();
+        let glb = crate::export::write_glb(&dir.join("out"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, buffers, _) = gltf::import(&glb).unwrap();
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        let (moves, _, _) = r.read_morph_targets().next().unwrap();
+        assert_eq!(moves.unwrap().collect::<Vec<_>>(), [[0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0; 3]]);
+        assert_eq!(doc.skins().count(), 1, "and the rig is still there");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_model_that_has_changed_shape_exports_the_plain_way() {
+        let dir = temp("plain");
+        let mut mesh = load(&write_rigged_quad(&dir)).unwrap();
+        mesh.vertices[0].pos[0] += 5.0;
+        let glb = crate::export::write_glb(&dir.join("out"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, _, _) = gltf::import(&glb).unwrap();
+        assert_eq!(doc.skins().count(), 0, "one static mesh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_source_survives_a_project_file() {
+        let dir = temp("src");
+        let mesh = load(&write_rigged_quad(&dir)).unwrap();
+        let source = mesh.source.unwrap();
+        let again = ModelSource::from_glb(&source.to_glb()).unwrap();
+        assert_eq!(again.instances, source.instances);
+        assert_eq!(again.json["nodes"], source.json["nodes"]);
+        assert_eq!(again.bin, source.bin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `UMBER_SAMPLE=model.glb UMBER_SAMPLE_OUT=dir cargo test --release export_sample -- --ignored`:
+    /// a real model exported as it would be with its colour left plain, to look at in Godot.
+    #[test]
+    #[ignore = "needs a model; run by hand"]
+    fn export_sample() {
+        let (Some(path), Some(out)) = (std::env::var_os("UMBER_SAMPLE"), std::env::var_os("UMBER_SAMPLE_OUT")) else { return };
+        let mut mesh = load(std::path::Path::new(&path)).unwrap();
+        if std::env::var_os("UMBER_SAMPLE_PLAIN").is_some() {
+            mesh.source = None;
+        }
+        eprintln!("{} parts, source kept: {}", mesh.parts.len(), mesh.source.is_some());
+        // Through the real pipeline: each material seeded from the file, a stripe of red paint
+        // on top, composited and read back.
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut comp = crate::texset::Compositor::new(&device, &queue);
+        let n = 1024u32;
+        let maps: Vec<crate::export::SetMaps> = mesh
+            .materials
+            .iter()
+            .map(|m| {
+                let mut set = comp.new_set(&device, &queue, m, n);
+                let paint = crate::texset::Layer::paint(&device, "Stripe", n);
+                let px = paint.pixels.clone().unwrap();
+                let stripe: Vec<u8> = (0..n * n).flat_map(|i| if (i / n) / 64 % 2 == 0 { [220, 30, 30, 255] } else { [0; 4] }).collect();
+                px.write_map(&queue, 0, &stripe);
+                set.layers.push(paint);
+                set.touch();
+                comp.update(&device, &queue, &mut set);
+                crate::export::read_maps(&device, &queue, &set.maps(), n, false)
+            })
+            .collect();
+        let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+        let plan = crate::export::Plan::new(std::path::Path::new(&out), "sample", &names);
+        crate::export::write(&plan, &mesh, &maps, &std::sync::atomic::AtomicU32::new(0)).unwrap();
+        eprintln!("wrote {}", out.to_string_lossy());
+    }
+}

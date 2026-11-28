@@ -182,6 +182,8 @@ pub struct Lighting {
     /// Radians: turns the key light, or the environment.
     pub yaw: f32,
     pub exposure: f32,
+    /// The target engine's tonemapper, from the export settings.
+    pub tonemap: crate::export::Tonemap,
     /// Light from the loaded environment image instead of the rig.
     pub env: bool,
     /// 0..1: how blurred the environment looks behind the model.
@@ -284,6 +286,9 @@ pub struct ViewportRenderer {
     mesh_sphere: (Vec3, f32),
     /// Whether the model is longer front to back (Z) than across (X).
     long_z: bool,
+    /// What the viewport draws when some parts are hidden: the model's index ranges cut where
+    /// they are, each with its material. `None` draws the whole model.
+    drawn: Option<Vec<(std::ops::Range<u32>, usize)>>,
     mesh_generation: u64,
     pipeline: wgpu::RenderPipeline,
     /// The texture laid flat, for painting in UV space.
@@ -768,7 +773,7 @@ impl ViewportRenderer {
                 usage: wgpu::BufferUsages::STORAGE,
             }),
         };
-        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, wire_pipeline: wire_model, wire_flat_pipeline: wire_flat, wire_layout, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, drawn: None, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, wire_pipeline: wire_model, wire_flat_pipeline: wire_flat, wire_layout, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -1049,13 +1054,29 @@ impl ViewportRenderer {
     pub fn mesh_draw(&self, set: usize) -> Option<crate::brush::MeshDraw<'_>> {
         let mesh = self.mesh.as_ref()?;
         let ranges = mesh.submeshes.iter().filter(|(_, m)| *m == set).map(|(r, _)| r.clone()).collect();
-        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: self.long_z })
+        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: self.long_z })
+    }
+
+    /// Hide parts of the model from the view: only these index ranges are drawn (`None`: all).
+    pub fn set_drawn(&mut self, drawn: Option<Vec<(std::ops::Range<u32>, usize)>>) {
+        self.drawn = drawn;
+    }
+
+    /// [`Renderer::mesh_draw`] for painting: what's hidden takes no stroke, and no longer hides
+    /// what's behind it from the brush.
+    pub fn paint_draw(&self, set: usize) -> Option<crate::brush::MeshDraw<'_>> {
+        let mut draw = self.mesh_draw(set)?;
+        if let Some(drawn) = &self.drawn {
+            draw.ranges = drawn.iter().filter(|(_, m)| *m == set).map(|(r, _)| r.clone()).collect();
+            draw.occluders = Some(drawn.iter().map(|(r, _)| r.clone()).collect());
+        }
+        Some(draw)
     }
 
     /// What a frame of the viewport draws.
     pub fn draw_counts(&self) -> crate::stats::DrawCounts {
         let Some(mesh) = &self.mesh else { return Default::default() };
-        let drawn = mesh.submeshes.iter().filter(|(_, m)| mesh.materials.get(*m).is_some());
+        let drawn = self.drawn.as_deref().unwrap_or(&mesh.submeshes).iter().filter(|(_, m)| mesh.materials.get(*m).is_some());
         let (triangles, draw_calls) = drawn.fold((0u64, 0u32), |(t, d), (r, _)| (t + (r.len() / 3) as u64, d + 1));
         crate::stats::DrawCounts { triangles, draw_calls }
     }
@@ -1078,7 +1099,7 @@ impl ViewportRenderer {
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
             params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode.shader_mode() as f32, (self.source_pass || self.clean_pass) as u32 as f32],
-            misc: [l.exposure, p.relief, 0.0, 0.0],
+            misc: [l.exposure, p.relief, l.tonemap.shader_index(), 0.0],
             key_col: four(key_col),
             fill_col: four(fill_col),
             rim_col: four(rim_col),
@@ -1136,7 +1157,7 @@ impl ViewportRenderer {
             self.ssao.run(&rs.device, &rs.queue, &mut encoder, size, &self.globals_bg, &frame, |pass| {
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                for (range, _) in &mesh.submeshes {
+                for (range, _) in self.drawn.as_deref().unwrap_or(&mesh.submeshes) {
                     pass.draw_indexed(range.clone(), 0, 0..1);
                 }
             });
@@ -1185,7 +1206,7 @@ impl ViewportRenderer {
                 pass.set_bind_group(3, &self.no_behind, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                for (range, material) in &mesh.submeshes {
+                for (range, material) in self.drawn.as_deref().unwrap_or(&mesh.submeshes) {
                     if let Some(bg) = mesh.materials.get(*material) {
                         pass.set_bind_group(1, bg, &[]);
                         pass.draw_indexed(range.clone(), 0, 0..1);
@@ -1249,7 +1270,7 @@ impl ViewportRenderer {
             pass.set_bind_group(3, &behind.group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex.slice(..));
             pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-            for (range, material) in &mesh.submeshes {
+            for (range, material) in self.drawn.as_deref().unwrap_or(&mesh.submeshes) {
                 if let Some(bg) = mesh.materials.get(*material) {
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw_indexed(range.clone(), 0, 0..1);
@@ -1762,4 +1783,85 @@ fn live_bind_entries<'a>(arrays: bool, colours: &'a [&'a wgpu::TextureView], sur
 struct NoLive {
     texture: wgpu::TextureView,
     uniform: wgpu::Buffer,
+}
+
+#[cfg(test)]
+mod tonemap_tests {
+    use eframe::egui_wgpu::wgpu;
+    use wgpu::util::DeviceExt;
+
+    /// The viewport shader's tonemappers, run on a ramp of scene light: `result[mode][i]` is
+    /// what grey `ramp()[i]` becomes (red channel; the ramp is grey, so all three agree).
+    fn run() -> (Vec<f32>, Vec<Vec<f32>>) {
+        let (device, queue) = crate::texset::tests::gpu();
+        let source = include_str!("shaders/viewport.wgsl");
+        let (a, b) = (source.find("fn aces(").expect("aces"), source.find("fn uv_checker(").expect("uv_checker"));
+        let wgsl = format!(
+            "struct Globals {{ misc: vec4<f32> }};\n@group(0) @binding(0) var<uniform> g: Globals;\n@group(0) @binding(1) var<storage, read> ramp: array<f32>;\n@group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;\n{}\n@compute @workgroup_size(1)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {{ let x = ramp[id.x]; out[id.x] = vec4<f32>(tonemap(vec3<f32>(x)), 1.0); }}\n",
+            &source[a..b]
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tonemap test"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        let ramp: Vec<f32> = (0..=64).map(|i| (i as f32 / 64.0).powi(2) * 8.0).collect();
+        let ramp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ramp), usage: wgpu::BufferUsages::STORAGE });
+        let mut results = Vec::new();
+        for mode in 0..4 {
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[1.0f32, 0.0, mode as f32, 0.0]), usage: wgpu::BufferUsages::UNIFORM });
+            let out = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: ramp.len() as u64 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: ramp.len() as u64 * 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: ramp_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: out.as_entire_binding() },
+                ],
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(ramp.len() as u32, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out, 0, &read, 0, ramp.len() as u64 * 16);
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            let data: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&read.slice(..).get_mapped_range().expect("mapped")).chunks_exact(4).map(|p| p[0]).collect();
+            results.push(data);
+        }
+        (ramp, results)
+    }
+
+    fn at(ramp: &[f32], result: &[f32], x: f32) -> f32 {
+        let i = ramp.iter().position(|&r| r >= x).expect("on the ramp");
+        result[i]
+    }
+
+    #[test]
+    fn every_tonemapper_stays_in_range_and_only_ever_brightens_with_the_light() {
+        let (ramp, results) = run();
+        for (mode, r) in results.iter().enumerate() {
+            assert!(r.iter().all(|v| (0.0..=1.0).contains(v)), "mode {mode} stays within the screen's range");
+            assert!(r.windows(2).all(|w| w[1] >= w[0] - 1e-4), "mode {mode} never darkens as light rises");
+            assert!(r[0] < 0.02, "mode {mode}: black stays black, not {}", r[0]);
+            assert!(*r.last().unwrap() > 0.85, "mode {mode}: 8 times white is bright, not {}", r.last().unwrap());
+        }
+        // Linear is the light itself, clipped.
+        for (x, v) in ramp.iter().zip(&results[3]) {
+            assert!((v - x.min(1.0)).abs() < 1e-5, "linear {x} -> {v}");
+        }
+        // Neutral leaves ordinary colours alone (to within the 0.04 it lifts off the bottom).
+        assert!((at(&ramp, &results[2], 0.5) - 0.46).abs() < 0.05);
+        // Mid grey stays mid grey under AgX and ACES, the point of both curves.
+        for mode in [0usize, 1] {
+            let v = at(&ramp, &results[mode], 0.18);
+            assert!((0.12..=0.32).contains(&v), "mode {mode} maps 18% grey to {v}");
+        }
+        // The curves differ where it matters: a bright highlight.
+        let high: Vec<f32> = results.iter().map(|r| at(&ramp, r, 2.0)).collect();
+        assert!(high[3] > high[0] && high[0] > high[1], "linear clips, ACES is brighter than AgX at 2.0: {high:?}");
+    }
 }
