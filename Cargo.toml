@@ -37,6 +37,8 @@ ab_glyph = "0.2"
 pollster = "1.0.3"
 cosmic-text = "0.19"
 wuff = "0.2"
+# Names a font file kept in a project by its bytes, the same from one Umber to the next.
+siphasher = "1"
 
 # Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
 [target.'cfg(target_os = "linux")'.dependencies]

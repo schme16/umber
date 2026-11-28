@@ -14,6 +14,7 @@
 //! again over different letters: a smudge in the texture would have baked the old letters in.
 
 use super::*;
+use crate::fonts::Font;
 use crate::picture_ops::{Kind, Op};
 
 /// A stroke on a text layer being worked out in the text's picture.
@@ -243,6 +244,9 @@ impl UmberApp {
                 self.run(Cmd::EditText);
             }
             hint(ui, "Retype or move the selected text; its smudges and paint stay");
+            if let Some(path) = self.selected_text().and_then(|d| d.source.font_path()).filter(|p| fonts::kept_without_file(p)) {
+                hint(ui, &format!("{} isn't on this computer, so the text uses the copy kept in the project", Font::File(path.to_owned()).name()));
+            }
         } else {
             hint(ui, "Click the model to put the text there");
         }

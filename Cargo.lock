@@ -3948,6 +3948,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "siphasher",
  "tobj",
  "ttf2woff2",
  "ufbx",

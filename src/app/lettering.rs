@@ -19,7 +19,7 @@ impl UmberApp {
             let label = if self.font_open { name } else { format!("{name}…") };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = widgets::button_sized(ui, &label, false, w - 50.0, 28.0);
-                if button.on_hover_text("Any font on this computer, or a font file: .ttf, .otf, .woff and .woff2. Emoji come in colour").clicked() {
+                if button.on_hover_text("Any font on this computer, or a font file: .ttf, .otf, .woff and .woff2. Emoji come in colour.\nA font file is kept inside the project, so the text stays editable when the file moves; it stays under the font's own licence, so check it lets you share it before you send the project on").clicked() {
                     self.font_open = !self.font_open;
                     if self.font_open && self.font_families.is_none() {
                         self.font_families = Some(fonts::families());
@@ -81,7 +81,7 @@ impl UmberApp {
 
     /// Letter in the font file `path` from now on: picked, or dropped on the window.
     pub(super) fn use_font_file(&mut self, path: PathBuf) {
-        match fonts::load_file(&path) {
+        match fonts::pick_file(&path) {
             Ok(family) => {
                 self.toast = Some((format!("Lettering in {family}. The Decal tool's Lettering places it"), self.now));
                 self.decal_font = Font::File(path);
