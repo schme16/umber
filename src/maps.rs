@@ -3,6 +3,8 @@
 //!
 //! The composited maps are read back once, then each file picks its channels from them, so
 //! roughness can go into green for one engine and become smoothness in alpha for another.
+//! Maps nobody painted (glow, coat, sheen, subsurface, anisotropy, see-through, a flat height) are
+//! left out, normal and height can go out as 16-bit PNGs, and the baked mesh maps can come too.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -177,6 +179,30 @@ pub enum Ch {
     GlowB,
 }
 
+impl Ch {
+    /// What this channel reads where nothing was painted into it, for the channels of maps that
+    /// are only written when something was; `None` for the ones that always have something.
+    fn unpainted(self) -> Option<f32> {
+        match self {
+            Ch::Height => Some(0.5),
+            Ch::Alpha => Some(1.0),
+            Ch::Coat | Ch::Transmission | Ch::Sheen | Ch::Subsurface | Ch::Aniso | Ch::GlowR | Ch::GlowG | Ch::GlowB => Some(0.0),
+            _ => None,
+        }
+    }
+
+    /// Whether it says nothing of its own (a flowmap's direction means something only where the
+    /// anisotropy is).
+    fn neutral(self) -> bool {
+        matches!(self, Ch::Zero | Ch::FlowX | Ch::FlowY)
+    }
+
+    /// Whether 16 bits help it: it is a slope or a height.
+    fn deep(self) -> bool {
+        matches!(self, Ch::Nx | Ch::Ny | Ch::NyFlipped | Ch::Nz | Ch::Height)
+    }
+}
+
 /// One file of a preset: its name in the template's `{map}`, and its channels in order.
 #[derive(Clone, Copy, Debug)]
 pub struct MapSpec {
@@ -187,6 +213,21 @@ pub struct MapSpec {
 }
 
 pub const DEFAULT_TEMPLATE: &str = "{model}_{material}_{map}";
+
+/// The baked mesh maps, as they're named in a file name's `{map}`.
+pub const BAKED_NAMES: [&str; 5] = ["baked_ao", "baked_curvature", "baked_thickness", "baked_worldnormal", "baked_id"];
+
+impl MapSpec {
+    /// Whether the map is one that is only written where something was painted into it.
+    fn optional(&self) -> bool {
+        self.channels.iter().all(|c| c.unpainted().is_some() || c.neutral()) && self.channels.iter().any(|c| c.unpainted().is_some())
+    }
+
+    /// Whether `deep` makes it a 16-bit PNG: all slope or height.
+    fn deep(&self) -> bool {
+        self.channels.iter().all(|c| c.deep())
+    }
+}
 
 /// A texture set's composited maps, read back at the export size.
 pub struct Raw {
@@ -203,6 +244,10 @@ pub struct Raw {
     effects: Vec<u8>,
     /// RGBA8, anisotropy in red, its grain's way as a doubled angle in green and blue.
     aniso: Vec<u8>,
+    /// The normal in 16 bits (RGB), when asked for: see [`crate::export::SetMaps::normal16`].
+    normal16: Option<Vec<u16>>,
+    /// The maps baked from the mesh, when asked for and there are some.
+    pub baked: Option<crate::export::BakedMaps>,
 }
 
 /// Anisotropy as glTF and Godot read it, from Umber's map (how much, then the grain's way
@@ -218,17 +263,36 @@ pub fn aniso_flow(texel: [u8; 3]) -> [f32; 3] {
 }
 
 /// Read `set`'s maps back at `size` (one of [`crate::export::SIZES`]).
-pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &crate::texset::SetTextures, size: u32) -> Raw {
+pub fn read(device: &wgpu::Device, queue: &wgpu::Queue, set: &crate::texset::SetTextures, size: u32, deep: bool) -> Raw {
     let level = (set.size / size.clamp(1, set.size)).trailing_zeros();
     let [color, mat, normal] = &set.outputs;
     let (size, color) = texset::read_level(device, queue, color, level, 4);
     let (_, mat) = texset::read_level(device, queue, mat, level, 8);
     let (_, normal) = texset::read_level(device, queue, normal, level, 4);
     let [extra, effects, aniso] = set.read_extras(device, queue, level);
-    Raw { size, color, mat, normal, extra, effects, aniso }
+    let normal16 = deep.then(|| {
+        let heights: Vec<f32> = mat.chunks_exact(8).map(|m| texset::f16_to_f32(m[4], m[5])).collect();
+        let rgb: Vec<u8> = normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        crate::export::normal16_from_height(&heights, size, &rgb)
+    });
+    Raw { size, color, mat, normal, extra, effects, aniso, normal16, baked: None }
 }
 
 impl Raw {
+    /// The normal's `k`th channel at texel `i`, 0..1: the 16-bit one where there is one.
+    fn normal_at(&self, i: usize, k: usize) -> f32 {
+        match &self.normal16 {
+            Some(n) => n[i * 3 + k] as f32 / 65535.0,
+            None => self.normal[i * 4 + k] as f32 / 255.0,
+        }
+    }
+
+    /// Whether the whole of `spec` is what an unpainted map reads (so it isn't worth a file).
+    fn blank(&self, spec: &MapSpec) -> bool {
+        let n = (self.size * self.size) as usize;
+        spec.channels.iter().filter_map(|&c| c.unpainted().map(|u| (c, u))).all(|(c, u)| (0..n).all(|i| (self.get(c, i) - u).abs() <= 2.0 / 255.0))
+    }
+
     /// Channel `c` of texel `i`, 0..1 (colour still sRGB-encoded).
     fn get(&self, c: Ch, i: usize) -> f32 {
         let f16 = |k: usize| texset::f16_to_f32(self.mat[i * 8 + k * 2], self.mat[i * 8 + k * 2 + 1]);
@@ -242,10 +306,10 @@ impl Raw {
             Ch::Metal => f16(1),
             Ch::Height => f16(2),
             Ch::Ao => f16(3),
-            Ch::Nx => byte(&self.normal, 0),
-            Ch::Ny => byte(&self.normal, 1),
-            Ch::NyFlipped => 1.0 - byte(&self.normal, 1),
-            Ch::Nz => byte(&self.normal, 2),
+            Ch::Nx => self.normal_at(i, 0),
+            Ch::Ny => self.normal_at(i, 1),
+            Ch::NyFlipped => 1.0 - self.normal_at(i, 1),
+            Ch::Nz => self.normal_at(i, 2),
             Ch::Zero => 0.0,
             Ch::Alpha => byte(&self.extra, 0),
             Ch::Coat => byte(&self.extra, 1),
@@ -284,12 +348,27 @@ pub struct Plan {
     pub format: Format,
     /// Texture set, which map of the preset, file name.
     pub files: Vec<(usize, MapSpec, String)>,
+    /// Normal and height as 16-bit PNGs (PNG only: TGA is 8-bit, EXR is float already).
+    pub deep: bool,
+    /// Also write the baked mesh maps: texture set, which of [`BAKED_NAMES`], file name.
+    pub baked: Vec<(usize, usize, String)>,
+    pub with_baked: bool,
+}
+
+/// What a write did: files written, and maps nobody painted left out (with any an earlier export
+/// left removed, so an engine doesn't pick them up as this one's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    pub files: usize,
+    pub skipped: usize,
+    pub removed: usize,
 }
 
 impl Plan {
     pub fn new(dir: &Path, template: &str, model: &str, materials: &[&str], preset: Preset, format: Format) -> Plan {
         let model = Path::new(model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut files = Vec::new();
+        let mut baked = Vec::new();
         let mut taken = std::collections::HashSet::new();
         for (i, material) in materials.iter().enumerate() {
             // One material needs no name in its files; several each get theirs. With {udim} in
@@ -315,8 +394,19 @@ impl Plan {
                 }
                 files.push((i, *spec, format!("{unique}.{}", format.ext())));
             }
+            for (k, map) in BAKED_NAMES.iter().enumerate() {
+                let template = template.replace("{udim}", &udim.map_or(String::new(), |n| n.to_string()));
+                let mut unique = file_name(&template, &model, material, map);
+                let name = unique.clone();
+                let mut n = 2;
+                while !taken.insert(unique.clone()) {
+                    unique = format!("{name}_{n}");
+                    n += 1;
+                }
+                baked.push((i, k, format!("{unique}.{}", format.ext())));
+            }
         }
-        Plan { dir: dir.to_owned(), format, files }
+        Plan { dir: dir.to_owned(), format, files, deep: false, baked, with_baked: false }
     }
 }
 
@@ -335,12 +425,29 @@ pub fn file_name(template: &str, model: &str, material: &str, map: &str) -> Stri
     out.trim_end_matches(['_', '.']).to_owned()
 }
 
-/// Encode and write every file of `plan`, counting each one in `done`.
-pub fn write(plan: &Plan, raws: &[Raw], done: &AtomicU32) -> Result<()> {
+/// Take away `path` if an earlier export left one there: it would be picked up as if it were this one's.
+fn remove_stale(path: &Path, written: &mut Written) -> Result<()> {
+    written.skipped += 1;
+    if path.is_file() {
+        std::fs::remove_file(path).with_context(|| format!("Couldn't remove {}", path.display()))?;
+        written.removed += 1;
+    }
+    Ok(())
+}
+
+/// Encode and write every file of `plan` that has something in it, counting each one in `done`
+/// (a map nobody painted is counted, and not written).
+pub fn write(plan: &Plan, raws: &[Raw], done: &AtomicU32) -> Result<Written> {
     std::fs::create_dir_all(&plan.dir).with_context(|| format!("Couldn't make {}", plan.dir.display()))?;
+    let mut written = Written::default();
     for (set, spec, file) in &plan.files {
         let raw = raws.get(*set).context("a texture set went missing")?;
         let path = plan.dir.join(file);
+        if spec.optional() && raw.blank(spec) {
+            remove_stale(&path, &mut written)?;
+            done.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let n = (raw.size * raw.size) as usize;
         let chans = spec.channels;
         let w = raw.size;
@@ -360,6 +467,14 @@ pub fn write(plan: &Plan, raws: &[Raw], done: &AtomicU32) -> Result<()> {
                     image::Rgb32FImage::from_raw(w, w, data).context("sized to match")?.save(&path)
                 }
             }
+            Format::Png if plan.deep && spec.deep() && matches!(chans.len(), 1 | 3) => {
+                let sample = |c: Ch, i: usize| (raw.get(c, i) * 65535.0).round() as u16;
+                let data: Vec<u16> = (0..n).flat_map(|i| chans.iter().map(move |&c| sample(c, i))).collect();
+                match chans.len() {
+                    1 => image::ImageBuffer::<image::Luma<u16>, _>::from_raw(w, w, data).context("sized to match")?.save(&path),
+                    _ => image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(w, w, data).context("sized to match")?.save(&path),
+                }
+            }
             Format::Png | Format::Tga => {
                 let byte = |c: Ch, i: usize| (raw.get(c, i) * 255.0).round() as u8;
                 let data: Vec<u8> = (0..n).flat_map(|i| chans.iter().map(move |&c| byte(c, i))).collect();
@@ -371,9 +486,39 @@ pub fn write(plan: &Plan, raws: &[Raw], done: &AtomicU32) -> Result<()> {
             }
         };
         result.with_context(|| format!("Couldn't write {}", path.display()))?;
+        written.files += 1;
         done.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(())
+    if plan.with_baked {
+        for (set, which, file) in &plan.baked {
+            let Some(baked) = raws.get(*set).and_then(|r| r.baked.as_ref()) else { continue };
+            let path = plan.dir.join(file);
+            // A colour ID of nothing (no high-poly, no parts to tell apart) is no use.
+            if *which == 4 && !baked.has_ids {
+                remove_stale(&path, &mut written)?;
+                continue;
+            }
+            let (data, channels) = match which {
+                0 => (&baked.ao, 1),
+                1 => (&baked.curvature, 1),
+                2 => (&baked.thickness, 1),
+                3 => (&baked.world_normal, 3),
+                _ => (&baked.colour_id, 3),
+            };
+            let w = baked.size;
+            let result = match (plan.format, channels) {
+                (Format::Exr, _) => {
+                    let floats: Vec<f32> = if channels == 1 { data.iter().flat_map(|&v| [v as f32 / 255.0; 3]).collect() } else { data.iter().map(|&v| v as f32 / 255.0).collect() };
+                    image::Rgb32FImage::from_raw(w, w, floats).context("sized to match")?.save(&path)
+                }
+                (_, 1) => image::GrayImage::from_raw(w, w, data.clone()).context("sized to match")?.save(&path),
+                _ => image::RgbImage::from_raw(w, w, data.clone()).context("sized to match")?.save(&path),
+            };
+            result.with_context(|| format!("Couldn't write {}", path.display()))?;
+            written.files += 1;
+        }
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -419,12 +564,12 @@ mod tests {
         // One texel: colour (200, 100, 50), roughness 0.25, metal 1, height 0.5, AO 0.75, normal up.
         let f = |v: f32| half_bytes(v);
         let mat: Vec<u8> = [f(0.25), f(1.0), f(0.5), f(0.75)].concat();
-        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255], effects: vec![0, 0, 0, 255], aniso: vec![0, 128, 128, 255] };
+        let raw = Raw { size: 1, color: vec![200, 100, 50, 255], mat, normal: vec![128, 200, 255, 255], extra: vec![255, 0, 0, 255], effects: vec![0, 0, 0, 255], aniso: vec![0, 128, 128, 255], normal16: None, baked: None };
         assert!((raw.get(Ch::Smooth, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::Ao, 0) - 0.75).abs() < 1e-3);
         assert!((raw.get(Ch::NyFlipped, 0) - (1.0 - 200.0 / 255.0)).abs() < 1e-3);
         // Transmission rides in the extra map's blue.
-        let see_through = Raw { extra: vec![255, 0, 128, 255], ..Raw { size: 1, color: vec![0; 4], mat: vec![0; 8], normal: vec![0; 4], extra: vec![], effects: vec![0; 4], aniso: vec![0; 4] } };
+        let see_through = Raw { extra: vec![255, 0, 128, 255], ..Raw { size: 1, color: vec![0; 4], mat: vec![0; 8], normal: vec![0; 4], extra: vec![], effects: vec![0; 4], aniso: vec![0; 4], normal16: None, baked: None } };
         assert!((see_through.get(Ch::Transmission, 0) - 128.0 / 255.0).abs() < 1e-3);
         assert!(Preset::Godot.maps().iter().any(|m| m.channels == [Ch::Transmission]), "Godot gets a transmission map");
         let hdrp = Preset::UnityHdrp.maps()[1];
@@ -435,12 +580,16 @@ mod tests {
     fn every_format_writes_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("umber-maps-{}", std::process::id()));
         let mat: Vec<u8> = [half_bytes(0.25), half_bytes(1.0), half_bytes(0.5), half_bytes(0.75)].concat().repeat(4);
-        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4), effects: [0, 0, 0, 255].repeat(4), aniso: [0, 128, 128, 255].repeat(4) };
+        let raw = Raw { size: 2, color: [200, 100, 50, 255].repeat(4), mat, normal: [128, 200, 255, 255].repeat(4), extra: [255, 0, 0, 255].repeat(4), effects: [0, 0, 0, 255].repeat(4), aniso: [0, 128, 128, 255].repeat(4), normal16: None, baked: None };
         for format in Format::ALL {
             for preset in Preset::ALL {
                 let plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], preset, format);
                 write(&plan, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
                 for (_, spec, file) in &plan.files {
+                    // Nothing painted into this one: left out.
+                    if spec.optional() && !dir.join(file).exists() {
+                        continue;
+                    }
                     let img = image::open(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
                     assert_eq!(img.width(), 2, "{file}");
                     if spec.name == "MaskMap" && format != Format::Exr {
@@ -450,6 +599,101 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A raw one-colour set, `size` across, with nothing painted but what the caller changes.
+    fn plain_raw(size: u32) -> Raw {
+        let n = (size * size) as usize;
+        let mat: Vec<u8> = [half_bytes(0.5), half_bytes(0.0), half_bytes(0.5), half_bytes(1.0)].concat().repeat(n);
+        Raw { size, color: [200, 100, 50, 0].repeat(n), mat, normal: [128, 128, 255, 255].repeat(n), extra: [255, 0, 0, 255].repeat(n), effects: [0, 0, 0, 255].repeat(n), aniso: [0, 128, 128, 255].repeat(n), normal16: None, baked: None }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("umber-maps-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Maps nobody painted aren't written, and one an earlier export left is taken away; painted ones stay.
+    #[test]
+    fn blank_maps_are_left_out_and_stale_ones_removed() {
+        let dir = scratch("blank");
+        let plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], Preset::Godot, Format::Png);
+        let mut raw = plain_raw(4);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A glow left from before, where nothing glows now.
+        std::fs::write(dir.join("crate_emission.png"), b"old").unwrap();
+        let w = write(&plan, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
+        let written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        for name in ["crate_albedo.png", "crate_orm.png", "crate_normal.png"] {
+            assert!(written.iter().any(|f| f == name), "{name} in {written:?}");
+        }
+        for name in ["crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png", "crate_transmission.png", "crate_anisotropy.png"] {
+            assert!(!written.iter().any(|f| f == name), "{name} left out of {written:?}");
+        }
+        assert_eq!((w.files, w.skipped, w.removed), (3, 7, 1));
+        // Paint glow, coat and a bumpy height: those three come back.
+        for t in raw.color.chunks_exact_mut(4).take(3) {
+            t[3] = 200;
+        }
+        raw.extra[1] = 200;
+        raw.mat[4..6].copy_from_slice(&half_bytes(0.75));
+        let w = write(&plan, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
+        assert_eq!((w.files, w.skipped), (6, 4));
+        for name in ["crate_height.png", "crate_emission.png", "crate_clearcoat.png"] {
+            assert!(dir.join(name).is_file(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 16-bit PNGs carry a height f16 can tell apart where 8 bits can't; TGA stays 8-bit.
+    #[test]
+    fn deep_maps_are_16_bit_pngs() {
+        let dir = scratch("deep");
+        let mut raw = plain_raw(8);
+        // A gentle slope: 64 f16 steps (a 2048th each) over about 3% of the range, where 8 bits make 8 levels.
+        for (i, m) in raw.mat.chunks_exact_mut(8).enumerate() {
+            m[4..6].copy_from_slice(&(0x3800 + i as u16).to_le_bytes());
+        }
+        let mut plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], Preset::Godot, Format::Png);
+        plan.deep = true;
+        write(&plan, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
+        let height = image::open(dir.join("crate_height.png")).unwrap();
+        assert_eq!(height.color(), image::ColorType::L16);
+        let distinct: std::collections::HashSet<u16> = height.to_luma16().pixels().map(|p| p.0[0]).collect();
+        assert!(distinct.len() >= 60, "{} levels", distinct.len());
+        assert_eq!(image::open(dir.join("crate_normal.png")).unwrap().color(), image::ColorType::Rgb16);
+        assert_eq!(image::open(dir.join("crate_orm.png")).unwrap().color(), image::ColorType::Rgb8, "the rest stay 8-bit");
+        // TGA has no 16-bit.
+        let mut tga = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["only"], Preset::Godot, Format::Tga);
+        tga.deep = true;
+        write(&tga, std::slice::from_ref(&raw), &AtomicU32::new(0)).unwrap();
+        assert_eq!(image::open(dir.join("crate_normal.tga")).unwrap().color().bits_per_pixel(), 24);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The baked maps come out beside the rest when asked for, one set per texture set.
+    #[test]
+    fn baked_maps_are_written_when_asked_for() {
+        let dir = scratch("baked");
+        let mut plan = Plan::new(&dir, DEFAULT_TEMPLATE, "crate.glb", &["wood", "iron"], Preset::Godot, Format::Png);
+        let mut raws = [plain_raw(4), plain_raw(4)];
+        let baked = |ids: bool| crate::export::BakedMaps { size: 4, ao: vec![200; 16], curvature: vec![128; 16], thickness: vec![10; 16], world_normal: [128, 255, 128].repeat(16), colour_id: [200, 30, 30].repeat(16), has_ids: ids };
+        raws[0].baked = Some(baked(true));
+        raws[1].baked = Some(baked(false));
+        write(&plan, &raws, &AtomicU32::new(0)).unwrap();
+        assert!(!dir.join("crate_wood_baked_ao.png").exists(), "not asked for");
+        plan.with_baked = true;
+        let w = write(&plan, &raws, &AtomicU32::new(0)).unwrap();
+        for name in ["baked_ao", "baked_curvature", "baked_thickness", "baked_worldnormal", "baked_id"] {
+            assert!(dir.join(format!("crate_wood_{name}.png")).is_file(), "{name}");
+        }
+        assert!(dir.join("crate_iron_baked_ao.png").is_file());
+        assert!(!dir.join("crate_iron_baked_id.png").exists(), "a colour ID of nothing is no use");
+        assert!(w.skipped >= 1);
+        assert_eq!(image::open(dir.join("crate_wood_baked_ao.png")).unwrap().to_luma8().get_pixel(0, 0).0[0], 200);
+        assert_eq!(image::open(dir.join("crate_wood_baked_id.png")).unwrap().to_rgb8().get_pixel(0, 0).0, [200, 30, 30]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

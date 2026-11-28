@@ -283,6 +283,12 @@ pub struct Hit {
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "fbx", "stl", "ply"];
 
 pub fn load(path: &Path) -> Result<Mesh> {
+    load_with(path, true)
+}
+
+/// `load`, optionally without tangents: a model that is only ever traced against (a high-poly
+/// to bake from) needs none, and MikkTSpace takes about 1.3 s for every million triangles.
+pub fn load_with(path: &Path, tangents: bool) -> Result<Mesh> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let mut mesh = match ext.as_str() {
         "glb" | "gltf" => load_gltf(path),
@@ -301,7 +307,9 @@ pub fn load(path: &Path) -> Result<Mesh> {
         mesh.materials.push(Material::named("Material"));
     }
     split_udim_tiles(&mut mesh);
-    compute_tangents(&mut mesh.vertices, &mesh.indices);
+    if tangents {
+        compute_tangents_split(&mut mesh.vertices, &mut mesh.indices);
+    }
     Ok(mesh)
 }
 
@@ -737,36 +745,119 @@ pub(crate) fn compute_normals(verts: &mut [Vertex], indices: &[u32]) {
     }
 }
 
-/// Per-vertex tangents from UV derivatives, accumulated per triangle and made orthogonal to
-/// the normal. Close to MikkTSpace on ordinary meshes; export will want the real thing.
+/// What MikkTSpace gave each triangle corner, in the order of the index list.
+struct CornerTangents<'a> {
+    verts: &'a [Vertex],
+    indices: &'a [u32],
+    out: Vec<Option<bevy_mikktspace::TangentSpace>>,
+}
+
+impl bevy_mikktspace::Geometry for CornerTangents<'_> {
+    fn num_faces(&self) -> usize {
+        self.indices.len() / 3
+    }
+    fn num_vertices_of_face(&self, _face: usize) -> usize {
+        3
+    }
+    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.verts[self.indices[face * 3 + vert] as usize].pos
+    }
+    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.verts[self.indices[face * 3 + vert] as usize].normal
+    }
+    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+        self.verts[self.indices[face * 3 + vert] as usize].uv
+    }
+    fn set_tangent(&mut self, tangent_space: Option<bevy_mikktspace::TangentSpace>, face: usize, vert: usize) {
+        self.out[face * 3 + vert] = tangent_space;
+    }
+}
+
+/// The MikkTSpace tangent of every triangle corner (xyz, then the sign that turns
+/// cross(normal, tangent) into +v), or None where the triangle has no usable UVs. The UVs go in as
+/// stored (v down the image), so the sign is relative to that, the way the shaders read it.
+fn corner_tangents(verts: &[Vertex], indices: &[u32]) -> Vec<Option<[f32; 4]>> {
+    let mut geo = CornerTangents { verts, indices, out: vec![None; indices.len() / 3 * 3] };
+    if bevy_mikktspace::generate_tangents(&mut geo).is_err() {
+        return vec![None; indices.len()];
+    }
+    geo.out
+        .iter()
+        .enumerate()
+        .map(|(c, ts)| {
+            let n = Vec3::from(verts[indices[c] as usize].normal);
+            let t = Vec3::from(ts.as_ref()?.tangent());
+            // Square to the normal, as the engines do before they use it.
+            let t = (t - n * n.dot(t)).try_normalize()?;
+            let w = if ts.as_ref()?.is_orientation_preserving() { 1.0 } else { -1.0 };
+            Some([t.x, t.y, t.z, w])
+        })
+        .collect()
+}
+
+/// Per-vertex tangents from MikkTSpace, the tangent basis Godot, Unreal, Unity and Blender all
+/// bake and shade with, so a normal map baked here reads flat on the model there. A vertex shared
+/// by corners that MikkTSpace gives different tangents (UVs mirrored across it) keeps the first
+/// corner's; `compute_tangents_split` copies such a vertex instead, so each corner gets its own.
 pub(crate) fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
-    let mut tan = vec![Vec3::ZERO; verts.len()];
-    let mut bit = vec![Vec3::ZERO; verts.len()];
-    for tri in indices.chunks_exact(3) {
-        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let (pa, pb, pc) = (Vec3::from(verts[a].pos), Vec3::from(verts[b].pos), Vec3::from(verts[c].pos));
-        let (ta, tb, tc) = (Vec2::from(verts[a].uv), Vec2::from(verts[b].uv), Vec2::from(verts[c].uv));
-        let (e1, e2) = (pb - pa, pc - pa);
-        let (d1, d2) = (tb - ta, tc - ta);
-        let det = d1.x * d2.y - d2.x * d1.y;
-        if det.abs() < 1e-12 {
-            continue;
-        }
-        let r = 1.0 / det;
-        let t = (e1 * d2.y - e2 * d1.y) * r;
-        let bt = (e2 * d1.x - e1 * d2.x) * r;
-        for i in [a, b, c] {
-            tan[i] += t;
-            bit[i] += bt;
+    let corners = corner_tangents(verts, indices);
+    let mut done = vec![false; verts.len()];
+    for (c, t) in corners.iter().enumerate() {
+        let (Some(t), v) = (t, indices[c] as usize) else { continue };
+        if !done[v] {
+            done[v] = true;
+            verts[v].tangent = *t;
         }
     }
-    for (i, v) in verts.iter_mut().enumerate() {
-        let n = Vec3::from(v.normal);
-        let t = tan[i] - n * n.dot(tan[i]);
-        let t = if t.length_squared() > 1e-20 { t.normalize() } else { n.any_orthonormal_vector() };
-        let w = if n.cross(t).dot(bit[i]) < 0.0 { -1.0 } else { 1.0 };
-        v.tangent = [t.x, t.y, t.z, w];
+    for (v, d) in verts.iter_mut().zip(done) {
+        if !d {
+            let n = Vec3::from(v.normal);
+            let t = n.any_orthonormal_vector();
+            v.tangent = [t.x, t.y, t.z, 1.0];
+        }
     }
+}
+
+/// `compute_tangents`, with vertices copied where one is shared by corners whose MikkTSpace
+/// tangents differ (UVs mirrored across it), so every corner keeps its own and the mesh Umber
+/// bakes and shades is the one the glTF is written from. Nothing moves in the index list except
+/// the corners that take a copy; submesh ranges stay as they are. Returns how many were copied.
+pub(crate) fn compute_tangents_split(verts: &mut Vec<Vertex>, indices: &mut [u32]) -> usize {
+    let corners = corner_tangents(verts, indices);
+    let mut first: Vec<Option<[f32; 4]>> = vec![None; verts.len()];
+    let mut copies: std::collections::HashMap<(u32, [i32; 4]), u32> = std::collections::HashMap::new();
+    let same = |a: &[f32; 4], b: &[f32; 4]| a[3] == b[3] && Vec3::from([a[0], a[1], a[2]]).dot(Vec3::from([b[0], b[1], b[2]])) > 0.9999;
+    let mut copied = 0;
+    for (c, t) in corners.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let v = indices[c] as usize;
+        match first[v] {
+            None => {
+                first[v] = Some(*t);
+                verts[v].tangent = *t;
+            }
+            Some(f) if same(&f, t) => {}
+            Some(_) => {
+                let key = (indices[c], t.map(|x| (x * 4096.0).round() as i32));
+                let new = *copies.entry(key).or_insert_with(|| {
+                    let mut copy = verts[v];
+                    copy.tangent = *t;
+                    verts.push(copy);
+                    copied += 1;
+                    verts.len() as u32 - 1
+                });
+                indices[c] = new;
+            }
+        }
+    }
+    for (v, f) in verts.iter_mut().zip(first) {
+        if f.is_none() {
+            let n = Vec3::from(v.normal);
+            let t = n.any_orthonormal_vector();
+            v.tangent = [t.x, t.y, t.z, 1.0];
+        }
+    }
+    copied
 }
 
 // ---- Built-in shapes for trying the app without a file ----
@@ -1037,3 +1128,86 @@ Connections:  {
     }
 }
 
+
+#[cfg(test)]
+mod tangent_tests {
+    use super::*;
+
+    fn v(pos: [f32; 3], uv: [f32; 2]) -> Vertex {
+        Vertex { pos, normal: [0.0, 0.0, 1.0], uv, tangent: [0.0; 4] }
+    }
+
+    /// Hand-worked MikkTSpace answers on a flat triangle facing +z: the tangent runs the way u
+    /// grows, and the sign is -1 exactly when the UVs are mirrored.
+    #[test]
+    fn known_tangents_on_flat_triangles() {
+        let check = |uvs: [[f32; 2]; 3], want: [f32; 4]| {
+            let mut verts = vec![v([0.0, 0.0, 0.0], uvs[0]), v([1.0, 0.0, 0.0], uvs[1]), v([0.0, 1.0, 0.0], uvs[2])];
+            compute_tangents(&mut verts, &[0, 1, 2]);
+            for k in 0..3 {
+                for (a, b) in verts[k].tangent.iter().zip(want) {
+                    assert!((a - b).abs() < 1e-5, "{uvs:?}: got {:?}, want {want:?}", verts[k].tangent);
+                }
+            }
+        };
+        check([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [1.0, 0.0, 0.0, 1.0]);
+        // v running the other way: same tangent, mirrored sign.
+        check([[0.0, 0.0], [1.0, 0.0], [0.0, -1.0]], [1.0, 0.0, 0.0, -1.0]);
+        // u growing down -y (turned a quarter): the tangent turns with it.
+        check([[0.0, 0.0], [0.0, 1.0], [-1.0, 0.0]], [0.0, -1.0, 0.0, 1.0]);
+        // Stretched UVs change nothing but the scale, which the tangent doesn't carry.
+        check([[0.0, 0.0], [4.0, 0.0], [0.0, 0.25]], [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Where UVs are mirrored across a vertex the two sides get different tangents; the split
+    /// version copies the vertex so each triangle keeps its own, the plain one keeps one.
+    #[test]
+    fn a_mirrored_seam_vertex_is_copied() {
+        let verts = vec![
+            v([0.0, 0.0, 0.0], [0.5, 0.5]),
+            v([1.0, 0.0, 0.0], [1.0, 0.5]),
+            v([0.0, 1.0, 0.0], [0.5, 1.0]),
+            v([-1.0, 0.0, 0.0], [1.0, 0.5]),
+            v([0.0, -1.0, 0.0], [0.5, 1.0]),
+        ];
+        let indices = vec![0, 1, 2, 0, 3, 4];
+        let (mut a, mut ia) = (verts.clone(), indices.clone());
+        assert_eq!(compute_tangents_split(&mut a, &mut ia), 1, "one copy of the shared corner");
+        assert_ne!(ia[0], ia[3]);
+        let t = |c: usize| a[ia[c] as usize].tangent;
+        assert!((t(0)[0] - 1.0).abs() < 1e-5 && t(0)[3] == 1.0, "{:?}", t(0));
+        assert!((t(3)[0] + 1.0).abs() < 1e-5 && t(3)[3] == 1.0, "{:?}", t(3));
+        let mut b = verts.clone();
+        compute_tangents(&mut b, &indices);
+        assert_eq!(b.len(), 5, "the plain one never adds a vertex");
+    }
+
+    /// A sphere's tangents are unit, square to the normal and run round the rows of the UV layout.
+    #[test]
+    fn sphere_tangents_run_along_u() {
+        let mut m = sphere(48, 24);
+        compute_tangents(&mut m.vertices, &m.indices);
+        let mut checked = 0;
+        for vert in &m.vertices {
+            let (n, t) = (Vec3::from(vert.normal), Vec3::from([vert.tangent[0], vert.tangent[1], vert.tangent[2]]));
+            assert!((t.length() - 1.0).abs() < 1e-4 && n.dot(t).abs() < 1e-3, "{vert:?}");
+            if n.y.abs() < 0.9 {
+                let round = Vec3::new(n.z, 0.0, -n.x).normalize();
+                assert!(t.dot(round).abs() > 0.99, "{vert:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 500);
+    }
+
+    /// A model with no UVs still gets tangents that are usable, not NaN.
+    #[test]
+    fn no_uvs_still_gives_a_usable_tangent() {
+        let mut verts = vec![v([0.0; 3], [0.0; 2]), v([1.0, 0.0, 0.0], [0.0; 2]), v([0.0, 1.0, 0.0], [0.0; 2])];
+        compute_tangents(&mut verts, &[0, 1, 2]);
+        for vert in &verts {
+            let t = Vec3::from([vert.tangent[0], vert.tangent[1], vert.tangent[2]]);
+            assert!((t.length() - 1.0).abs() < 1e-4 && t.dot(Vec3::Z).abs() < 1e-4, "{vert:?}");
+        }
+    }
+}

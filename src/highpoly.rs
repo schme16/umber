@@ -27,7 +27,7 @@ pub struct HighPoly {
 
 impl HighPoly {
     pub fn load(path: &Path) -> Result<Self> {
-        let mesh = crate::mesh::load(path)?;
+        let mesh = crate::mesh::load_with(path, false)?;
         Ok(Self::from_mesh(path.to_path_buf(), mesh))
     }
 
@@ -624,6 +624,41 @@ mod tests {
         }
         crate::mesh::compute_normals(&mut m.vertices, &m.indices);
         m
+    }
+
+    /// A tube of `sides` flat faces, smooth normals, its UVs wrapped once round.
+    fn tube(sides: u32) -> Mesh {
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        for i in 0..=sides {
+            let a = i as f32 / sides as f32 * std::f32::consts::TAU;
+            let (c, s) = (a.cos(), a.sin());
+            for y in [0.0f32, 1.0] {
+                verts.push(crate::mesh::Vertex { pos: [c, y - 0.5, s], normal: [c, 0.0, s], uv: [i as f32 / sides as f32, 1.0 - y], tangent: [0.0; 4] });
+            }
+        }
+        for i in 0..sides {
+            let (b0, t0, b1, t1) = (i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 3);
+            indices.extend([b0, t0, b1, b1, t0, t1]);
+        }
+        Mesh::test_mesh(verts, indices)
+    }
+
+    /// A coarse tube baked against a fine one reads flat in the basis Godot, Unreal and Blender
+    /// rebuild from the same mesh (MikkTSpace): the texel normals sit on +Z, not tilted round the tube.
+    #[test]
+    fn a_low_poly_tube_bakes_flat_in_the_engine_basis() {
+        let low = tube(8);
+        let ranges = [0..low.indices.len() as u32];
+        let high = HighPoly::from_mesh(PathBuf::from("tube"), tube(256));
+        let t = trace(&low, &ranges, &high, 128, 0.1, |_, _, _, _| {});
+        let px: Vec<&[u8]> = t.normal_map.chunks_exact(4).filter(|p| p[3] == 255).collect();
+        assert!(px.len() > 128 * 128 / 2);
+        let flat = px.iter().filter(|p| p[2] > 250).count() as f32 / px.len() as f32;
+        let mean_x = px.iter().map(|p| p[0] as f32 - 127.5).sum::<f32>() / px.len() as f32;
+        println!("tube flat {flat:.4} mean x {mean_x:.3}");
+        assert!(flat > 0.95, "the tube is flat in tangent space: {flat}");
+        assert!(mean_x.abs() < 1.5, "and not leaning to one side: {mean_x}");
     }
 
     #[test]

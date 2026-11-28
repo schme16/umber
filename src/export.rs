@@ -24,6 +24,101 @@ pub fn sizes_up_to(max: u32) -> Vec<u32> {
     SIZES.into_iter().filter(|&s| s <= max).collect()
 }
 
+/// What an export adds to the usual maps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExportOptions {
+    /// Height and normal maps as 16-bit PNGs, so smooth curves don't band in steps of 1/255.
+    pub deep: bool,
+    /// The maps baked from the mesh (occlusion, curvature, thickness, world normal, colour ID) as well.
+    pub baked: bool,
+}
+
+/// What a write did: files written, and the optional maps nobody painted (not written, with any
+/// an earlier export left behind taken away, since Godot would pick them up again).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    pub files: usize,
+    pub skipped: usize,
+    pub removed: usize,
+}
+
+/// A texture set's baked mesh maps at the export size: grey bytes, and RGB for the world normal
+/// and the colour ID.
+#[derive(Clone)]
+pub struct BakedMaps {
+    pub size: u32,
+    pub ao: Vec<u8>,
+    pub curvature: Vec<u8>,
+    pub thickness: Vec<u8>,
+    pub world_normal: Vec<u8>,
+    pub colour_id: Vec<u8>,
+    /// Whether the colour ID tells anything: some texel is a part of a model.
+    pub has_ids: bool,
+}
+
+/// A texture set's bakes, copied so a worker thread can have them.
+pub struct BakeSource {
+    size: u32,
+    ao: Vec<u8>,
+    curvature: Vec<u8>,
+    thickness: Vec<u8>,
+    normal: Vec<u8>,
+    ids: Vec<u16>,
+}
+
+impl BakeSource {
+    pub fn of(b: &crate::bake::Bakes) -> Self {
+        Self { size: b.size, ao: b.ao.clone(), curvature: b.curvature.clone(), thickness: b.thickness.clone(), normal: b.normal.clone(), ids: b.ids.clone() }
+    }
+}
+
+impl BakedMaps {
+    /// `bakes` at `size`: averaged down from a bigger bake, spread up from a smaller one.
+    pub fn new(bakes: &BakeSource, size: u32) -> Self {
+        let id_rgb: Vec<u8> = bakes.ids.iter().flat_map(|&id| crate::highpoly::id_colour(id)).collect();
+        let resize = |src: &[u8], ch: usize, average: bool| resample(src, bakes.size, size, ch, average);
+        Self {
+            size,
+            ao: resize(&bakes.ao, 1, true),
+            curvature: resize(&bakes.curvature, 1, true),
+            thickness: resize(&bakes.thickness, 1, true),
+            world_normal: resize(&bakes.normal, 3, true),
+            colour_id: resize(&id_rgb, 3, false),
+            has_ids: bakes.ids.iter().any(|&id| id != crate::highpoly::NO_ID),
+        }
+    }
+}
+
+/// `src` (`ch` bytes a texel, `from` across) at `to` across: each new texel the average of the old
+/// ones it covers (or the first of them, for colour IDs, which don't average), or the old one it sits on.
+fn resample(src: &[u8], from: u32, to: u32, ch: usize, average: bool) -> Vec<u8> {
+    if from == to || from == 0 || src.len() < (from * from) as usize * ch {
+        return src.to_vec();
+    }
+    let (from, to) = (from as usize, to as usize);
+    let mut out = vec![0u8; to * to * ch];
+    for y in 0..to {
+        for x in 0..to {
+            let (x0, y0) = (x * from / to, y * from / to);
+            let (x1, y1) = (((x + 1) * from / to).max(x0 + 1), ((y + 1) * from / to).max(y0 + 1));
+            for c in 0..ch {
+                out[(y * to + x) * ch + c] = if average && to < from {
+                    let mut sum = 0u32;
+                    for yy in y0..y1 {
+                        for xx in x0..x1 {
+                            sum += src[(yy * from + xx) * ch + c] as u32;
+                        }
+                    }
+                    (sum as f32 / ((x1 - x0) * (y1 - y0)) as f32).round() as u8
+                } else {
+                    src[(y0 * from + x0) * ch + c]
+                };
+            }
+        }
+    }
+    out
+}
+
 /// One texture set's maps, read back from the GPU.
 pub struct SetMaps {
     pub size: u32,
@@ -61,6 +156,13 @@ pub struct SetMaps {
     /// RGB emission (sRGB): the colour where it glows, scaled by how strongly; `None` when
     /// nothing glows.
     pub emission: Option<Vec<u8>>,
+    /// The normal and the height in 16 bits (RGB, and grey), when asked for: the height is the
+    /// composited one before it was squeezed to 8 bits, and the normal is worked out from it again
+    /// where the GPU's agrees (a normal baked from a high-poly model stays as it was).
+    pub normal16: Option<Vec<u16>>,
+    pub height16: Option<Vec<u16>>,
+    /// The maps baked from the mesh, when asked for and there are some.
+    pub baked: Option<BakedMaps>,
 }
 
 /// How bright full glow is, over the surface's colour: the viewport's `GLOW_STRENGTH`, and the
@@ -69,7 +171,7 @@ pub const GLOW_STRENGTH: f32 = 2.0;
 
 /// Read a texture set's composited maps back at `size` (one of [`SIZES`]).
 /// Read a set's maps back on a worker, from [`TextureSet::maps`].
-pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTextures, size: u32) -> SetMaps {
+pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTextures, size: u32, deep: bool) -> SetMaps {
     let level = (set.size / size.clamp(1, set.size)).trailing_zeros();
     let [color, mat, normal] = &set.outputs;
     let (size, color) = texset::read_level(device, queue, color, level, 4);
@@ -108,8 +210,15 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTe
     });
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut uses_ao = false;
-    let height: Vec<u8> = mat.chunks_exact(8).map(|m| unit(texset::f16_to_f32(m[4], m[5]))).collect();
+    let height_f: Vec<f32> = mat.chunks_exact(8).map(|m| texset::f16_to_f32(m[4], m[5])).collect();
+    let height: Vec<u8> = height_f.iter().map(|&h| unit(h)).collect();
     let height = height.iter().any(|&h| h.abs_diff(128) > 2).then_some(height);
+    let normal: Vec<u8> = normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let (normal16, height16) = if deep {
+        (Some(normal16_from_height(&height_f, size, &normal)), height.is_some().then(|| height_f.iter().map(|&h| (h.clamp(0.0, 1.0) * 65535.0).round() as u16).collect()))
+    } else {
+        (None, None)
+    };
     // Emission: the colour, in linear light, times the glow in alpha, back to sRGB.
     let emission = color.chunks_exact(4).any(|p| p[3] > 2).then(|| {
         let to_lin = |c: u8| {
@@ -155,11 +264,40 @@ pub fn read_maps(device: &wgpu::Device, queue: &wgpu::Queue, set: &texset::SetTe
         subsurface,
         aniso,
         orm,
-        normal: normal.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        normal,
         uses_ao,
         height,
         emission,
+        normal16,
+        height16,
+        baked: None,
     }
+}
+
+/// The tangent-space normal map in 16 bits (RGB, OpenGL convention), worked out from the heights
+/// the way the compositor does (`composite.wgsl`: slopes across and down, `normal_strength` of
+/// them), but from heights it hasn't squeezed to 8 bits first. Where that lands more than two
+/// steps from `gpu`, the 8-bit normal the compositor made (RGB), the texel keeps the compositor's:
+/// there it did something this doesn't know about (a normal baked from a high-poly model laid
+/// under, or heights padded past a UV island's edge).
+pub(crate) fn normal16_from_height(heights: &[f32], size: u32, gpu: &[u8]) -> Vec<u16> {
+    let (n, strength) = (size as usize, texset::normal_strength(size));
+    let at = |x: usize, y: usize| heights[y.min(n - 1) * n + x.min(n - 1)];
+    let mut out = vec![0u16; n * n * 3];
+    for y in 0..n {
+        for x in 0..n {
+            let dx = (at(x + 1, y) - at(x.saturating_sub(1), y)) * 0.5;
+            let dy = (at(x, y + 1) - at(x, y.saturating_sub(1))) * 0.5;
+            let v = glam::Vec3::new(-dx * strength, dy * strength, 1.0).normalize();
+            let i = (y * n + x) * 3;
+            let mine = [0, 1, 2].map(|k| v[k] * 0.5 + 0.5);
+            let agrees = (0..3).all(|k| ((mine[k] * 255.0).round() - gpu[i + k] as f32).abs() <= 2.0);
+            for k in 0..3 {
+                out[i + k] = if agrees { (mine[k].clamp(0.0, 1.0) * 65535.0).round() as u16 } else { gpu[i + k] as u16 * 257 };
+            }
+        }
+    }
+    out
 }
 
 /// A Godot project the export folder sits inside.
@@ -208,6 +346,9 @@ pub struct MaterialFiles {
     /// The transmission map PNG (none where nothing is see-through), and the GLB's name for it.
     pub transmission: String,
     pub transmission_image: String,
+    /// The baked mesh maps (written when asked for): occlusion, curvature, thickness, world
+    /// normal and colour ID.
+    pub baked: [String; 5],
     pub tres: String,
 }
 
@@ -224,6 +365,7 @@ pub struct Plan {
 }
 
 const MAP_SUFFIXES: [&str; 3] = ["albedo", "orm", "normal"];
+const BAKED_SUFFIXES: [&str; 5] = ["bake_ao", "bake_curvature", "bake_thickness", "bake_worldnormal", "bake_id"];
 
 impl Plan {
     pub fn new(dir: &Path, model_name: &str, material_names: &[&str]) -> Plan {
@@ -264,6 +406,7 @@ impl Plan {
                     aniso_image: joined("anisotropy"),
                     transmission: format!("{stem}_{}.png", joined("transmission")),
                     transmission_image: joined("transmission"),
+                    baked: BAKED_SUFFIXES.map(|s| format!("{stem}_{}.png", joined(s))),
                     tres: if tag.is_empty() { format!("{stem}.tres") } else { format!("{stem}_{tag}.tres") },
                 }
             })
@@ -271,19 +414,12 @@ impl Plan {
         Plan { dir: dir.to_owned(), glb: format!("{stem}.glb"), scene: format!("{stem}.tscn"), materials, godot: godot_project(dir) }
     }
 
-    /// Every file name, the scene and model first (height maps only when written).
+    /// The file names every export writes, the scene and model first.
     pub fn files(&self) -> Vec<&str> {
         let mut out = vec![self.scene.as_str(), self.glb.as_str()];
         for m in &self.materials {
             out.push(&m.tres);
             out.extend(m.maps.iter().map(String::as_str));
-            out.push(&m.height);
-            out.push(&m.emission);
-            out.push(&m.coat);
-            out.push(&m.sheen);
-            out.push(&m.subsurface);
-            out.push(&m.aniso);
-            out.push(&m.transmission);
         }
         out
     }
@@ -328,7 +464,7 @@ pub fn total_steps(plan: &Plan) -> u32 {
 /// Encode and write everything in the plan. `maps` runs parallel to `plan.materials` (and to
 /// the mesh's materials). Each file is written beside its final name and renamed into place,
 /// so Godot, watching the folder, never imports half a file.
-pub fn write(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32) -> Result<()> {
+pub fn write(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32) -> Result<Written> {
     write_with_relief(plan, mesh, maps, done, relief_scale(mesh))
 }
 
@@ -353,7 +489,7 @@ pub fn relief_scale(mesh: &Mesh) -> f32 {
     (100.0 * relief / world_per_uv.max(1e-6)).clamp(0.0, 16.0)
 }
 
-fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32, relief: f32) -> Result<()> {
+fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU32, relief: f32) -> Result<Written> {
     std::fs::create_dir_all(&plan.dir).with_context(|| format!("Couldn't create {}", plan.dir.display()))?;
 
     // Encode every PNG at once; this is most of the time an export takes.
@@ -374,64 +510,75 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
     });
     let pngs = pngs.into_iter().collect::<Result<Vec<_>>>()?;
 
+    let mut written = Written::default();
     for (i, files) in plan.materials.iter().enumerate() {
+        let m = &maps[i];
         for (k, name) in files.maps.iter().enumerate() {
-            write_file(&plan.dir.join(name), &pngs[i * 3 + k])?;
+            // The normal goes out in 16 bits when it was asked for; the model carries the 8-bit one.
+            match (k, &m.normal16) {
+                (2, Some(n)) => write_file(&plan.dir.join(name), &encode_png16(n, m.size, 3)?)?,
+                _ => write_file(&plan.dir.join(name), &pngs[i * 3 + k])?,
+            }
+            written.files += 1;
         }
-        // Always written, so the files are always the same set; parallax is only switched on
-        // where the material has some relief.
-        let flat;
-        let grey = match &maps[i].height {
-            Some(h) => h,
-            None => {
-                flat = vec![128u8; (maps[i].size * maps[i].size) as usize];
-                &flat
-            }
-        };
-        write_file(&plan.dir.join(&files.height), &encode_grey_png(grey, maps[i].size)?)?;
-        let height = maps[i].height.is_some();
-        let black;
-        let emission = match &maps[i].emission {
-            Some(e) => e,
-            None => {
-                black = vec![0u8; (maps[i].size * maps[i].size * 3) as usize];
-                &black
-            }
-        };
-        write_file(&plan.dir.join(&files.emission), &encode_png(emission, maps[i].size)?)?;
-        let no_coat;
-        let coat = match &maps[i].coat {
-            Some(c) => c,
-            None => {
-                no_coat = [0u8, 242, 0].repeat((maps[i].size * maps[i].size) as usize);
-                &no_coat
-            }
-        };
-        write_file(&plan.dir.join(&files.coat), &encode_png(coat, maps[i].size)?)?;
-        let blank = [0u8, 128, 0].repeat((maps[i].size * maps[i].size) as usize);
-        write_file(&plan.dir.join(&files.sheen), &encode_png(maps[i].sheen.as_deref().unwrap_or(&blank), maps[i].size)?)?;
-        let none = vec![0u8; (maps[i].size * maps[i].size * 3) as usize];
-        write_file(&plan.dir.join(&files.subsurface), &encode_png(maps[i].subsurface.as_deref().unwrap_or(&none), maps[i].size)?)?;
+        // The rest are written where something was painted into them, and a file an earlier export
+        // left where nothing is any more goes (it would be picked up again as if it were this one's).
+        let size = m.size;
+        let height = m.height.is_some();
+        put(plan, &files.height, m.height.as_ref().map(|h| match &m.height16 {
+            Some(h16) => encode_png16(h16, size, 1),
+            None => encode_grey_png(h, size),
+        }), &mut written)?;
+        put(plan, &files.emission, m.emission.as_ref().map(|e| encode_png(e, size)), &mut written)?;
+        put(plan, &files.coat, m.coat.as_ref().map(|c| encode_png(c, size)), &mut written)?;
+        put(plan, &files.sheen, m.sheen.as_ref().map(|c| encode_png(c, size)), &mut written)?;
+        put(plan, &files.subsurface, m.subsurface.as_ref().map(|c| encode_png(c, size)), &mut written)?;
         // Godot's flowmap: the direction in red and green, how much in alpha.
-        let flow: Vec<u8> = match &maps[i].aniso {
-            Some(a) => a.chunks_exact(3).flat_map(|p| [p[0], p[1], 0, p[2]]).collect(),
-            None => [128u8, 255, 0, 0].repeat((maps[i].size * maps[i].size) as usize),
-        };
-        write_file(&plan.dir.join(&files.aniso), &encode_png(&flow, maps[i].size)?)?;
-        write_file(&plan.dir.join(&files.transmission), &encode_png(maps[i].transmission.as_deref().unwrap_or(&none), maps[i].size)?)?;
-        let mut tres = godot_material(plan, files, maps[i].uses_ao, height.then_some(relief), maps[i].emission.is_some(), maps[i].coat.is_some());
-        tres = godot_effects(plan, files, tres, maps[i].sheen.is_some(), maps[i].subsurface.is_some(), maps[i].aniso.is_some());
-        if maps[i].cutout {
+        put(plan, &files.aniso, m.aniso.as_ref().map(|a| encode_png(&a.chunks_exact(3).flat_map(|p| [p[0], p[1], 0, p[2]]).collect::<Vec<u8>>(), size)), &mut written)?;
+        put(plan, &files.transmission, m.transmission.as_ref().map(|t| encode_png(t, size)), &mut written)?;
+        // The maps baked from the mesh, as extra files for a runtime shader; the material doesn't read them.
+        if let Some(b) = &m.baked {
+            let grey = |v: &Vec<u8>| encode_grey_png(v, b.size);
+            put(plan, &files.baked[0], Some(grey(&b.ao)), &mut written)?;
+            put(plan, &files.baked[1], Some(grey(&b.curvature)), &mut written)?;
+            put(plan, &files.baked[2], Some(grey(&b.thickness)), &mut written)?;
+            put(plan, &files.baked[3], Some(encode_png(&b.world_normal, b.size)), &mut written)?;
+            put(plan, &files.baked[4], b.has_ids.then(|| encode_png(&b.colour_id, b.size)), &mut written)?;
+        }
+        let mut tres = godot_material(plan, files, m.uses_ao, height.then_some(relief), m.emission.is_some(), m.coat.is_some());
+        tres = godot_effects(plan, files, tres, m.sheen.is_some(), m.subsurface.is_some(), m.aniso.is_some());
+        if m.cutout {
             // Cut away below a half, both sides drawn so holes show what's behind.
             tres += "transparency = 2\nalpha_scissor_threshold = 0.5\ncull_mode = 2\n";
         }
-        tres += &godot_see_through(&maps[i]);
+        tres += &godot_see_through(m);
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
+        written.files += 1;
     }
     let glb = glb(plan, mesh, maps, &pngs)?;
     write_file(&plan.dir.join(&plan.glb), &glb)?;
     write_file(&plan.dir.join(&plan.scene), godot_scene(plan, mesh.materials.len()).as_bytes())?;
+    written.files += 2;
     done.fetch_add(1, Ordering::Relaxed);
+    Ok(written)
+}
+
+/// Write `png` as `file`, or, when there is none, take away any `file` an earlier export left.
+fn put(plan: &Plan, file: &str, png: Option<Result<Vec<u8>>>, written: &mut Written) -> Result<()> {
+    let path = plan.dir.join(file);
+    match png {
+        Some(png) => {
+            write_file(&path, &png?)?;
+            written.files += 1;
+        }
+        None => {
+            written.skipped += 1;
+            if path.is_file() {
+                std::fs::remove_file(&path).with_context(|| format!("Couldn't remove {}", path.display()))?;
+                written.removed += 1;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -449,6 +596,15 @@ pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) ->
     let path = dir.join(&plan.glb);
     write_file(&path, &glb(&plan, mesh, maps, &pngs)?)?;
     Ok(path)
+}
+
+/// A 16-bit PNG, grey (`channels` 1) or RGB (3), from `v` a sample at a time, 0 to 65535.
+fn encode_png16(v: &[u16], size: u32, channels: usize) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let kind = if channels == 1 { image::ExtendedColorType::L16 } else { image::ExtendedColorType::Rgb16 };
+    image::codecs::png::PngEncoder::new(&mut out).write_image(bytemuck::cast_slice(v), size, size, kind)?;
+    Ok(out)
 }
 
 fn encode_grey_png(grey: &[u8], size: u32) -> Result<Vec<u8>> {
@@ -604,7 +760,8 @@ fn godot_see_through(maps: &SetMaps) -> String {
 
 /// A binary glTF of the whole model: one mesh, one primitive per material, its maps embedded.
 /// No tangents: glTF readers (Godot included) generate MikkTSpace ones, which is what the spec
-/// asks for when a file has none.
+/// asks for when a file has none. Umber's own are MikkTSpace too, run on this same vertex list
+/// (`mesh::compute_tangents_split`), so a bake made here reads flat there.
 fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut bin: Vec<u8> = Vec::new();
     let mut views = Vec::new();
@@ -884,6 +1041,9 @@ mod tests {
             sheen: None,
             subsurface: None,
             aniso: None,
+            normal16: None,
+            height16: None,
+            baked: None,
         }
     }
 
@@ -907,7 +1067,8 @@ mod tests {
             }
         }
         let single = Plan::new(Path::new("/x"), "crate.obj", &["Anything"]);
-        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png", "crate_height.png", "crate_emission.png", "crate_clearcoat.png", "crate_sheen.png", "crate_subsurface.png", "crate_anisotropy.png", "crate_transmission.png"]);
+        assert_eq!(single.files(), ["crate.tscn", "crate.glb", "crate.tres", "crate_albedo.png", "crate_orm.png", "crate_normal.png"]);
+        assert_eq!(single.materials[0].baked[3], "crate_bake_worldnormal.png");
     }
 
     #[test]
@@ -943,7 +1104,7 @@ mod tests {
         mesh.name = "crate.glb".into();
         let mut set = compositor.new_set(&device, &queue, &mesh.materials[0], crate::texset::size());
         compositor.update(&device, &queue, &mut set);
-        let maps = [read_maps(&device, &queue, &set.maps(), 512)];
+        let maps = [read_maps(&device, &queue, &set.maps(), 512, false)];
         let dir = std::env::temp_dir().join(format!("umber-glb-{}", std::process::id()));
         let path = write_glb(&dir, &mesh.name, &mesh, &maps).unwrap();
         assert_eq!(path.file_name().unwrap(), "crate.glb");
@@ -964,7 +1125,7 @@ mod tests {
         let mut set = compositor.new_set(&device, &queue, &material, crate::texset::size());
         compositor.update(&device, &queue, &mut set);
         for size in [2048, 1024] {
-            let maps = read_maps(&device, &queue, &set.maps(), size);
+            let maps = read_maps(&device, &queue, &set.maps(), size, false);
             assert_eq!(maps.size, size);
             assert_eq!(maps.albedo.len(), (size * size * 3) as usize);
             let mid = ((size / 2 * size + size / 2) * 3) as usize;
@@ -980,6 +1141,132 @@ mod tests {
             assert!(n[0].abs_diff(128) <= 1 && n[1].abs_diff(128) <= 1 && n[2] == 255, "flat {n:?}");
             assert!(!maps.uses_ao);
         }
+    }
+
+    /// What an export of a plain material writes: the three maps, the model, the scene and the
+    /// material, and nothing blank; what was painted comes back with its reference.
+    #[test]
+    fn only_painted_maps_are_written() {
+        let cube = crate::mesh::cube();
+        let dir = scratch("painted");
+        let plan = Plan::new(&dir, "Cube", &["Default"]);
+        let mut maps = [flat_maps(8, [200, 100, 50], 64, 0)];
+        std::fs::create_dir_all(&dir).unwrap();
+        // Left by an earlier export of a glowing material.
+        std::fs::write(dir.join("cube_emission.png"), b"old").unwrap();
+        std::fs::write(dir.join("cube_height.png"), b"old").unwrap();
+        let w = write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["cube.glb", "cube.tres", "cube.tscn", "cube_albedo.png", "cube_normal.png", "cube_orm.png"]);
+        assert_eq!((w.skipped, w.removed), (7, 2));
+        let tres = std::fs::read_to_string(dir.join("cube.tres")).unwrap();
+        for word in ["emission", "heightmap", "clearcoat", "rim", "subsurf", "anisotropy"] {
+            assert!(!tres.contains(word), "{word} in {tres}");
+        }
+        // Painted glow and sheen: those files and references come back.
+        maps[0].emission = Some([255u8, 120, 0].repeat(64));
+        maps[0].sheen = Some([200u8, 128, 0].repeat(64));
+        let w = write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
+        assert!(dir.join("cube_emission.png").is_file() && dir.join("cube_sheen.png").is_file() && !dir.join("cube_clearcoat.png").exists());
+        assert_eq!(w.skipped, 5);
+        let tres = std::fs::read_to_string(dir.join("cube.tres")).unwrap();
+        assert!(tres.contains("emission_texture") && tres.contains("rim_texture"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 16-bit normal and height go out as 16-bit PNGs beside the model, which keeps the 8-bit
+    /// ones inside; the baked maps come too when asked for.
+    #[test]
+    fn deep_and_baked_maps_go_beside_the_model() {
+        let cube = crate::mesh::cube();
+        let dir = scratch("deep");
+        let plan = Plan::new(&dir, "Cube", &["Default"]);
+        let mut maps = [flat_maps(8, [200, 100, 50], 64, 0)];
+        maps[0].height = Some((0..64u32).map(|i| 128 + (i % 8) as u8).collect());
+        maps[0].height16 = Some((0..64u32).map(|i| 32768 + (i % 8) as u16 * 40).collect());
+        maps[0].normal16 = Some([32768u16, 32900, 65535].repeat(64));
+        let b = |v: u8| vec![v; 64];
+        maps[0].baked = Some(BakedMaps { size: 8, ao: b(200), curvature: b(128), thickness: b(9), world_normal: [128u8, 255, 128].repeat(64), colour_id: [1u8, 2, 3].repeat(64), has_ids: true });
+        write(&plan, &cube, &maps, &AtomicU32::new(0)).unwrap();
+        assert_eq!(image::open(dir.join("cube_normal.png")).unwrap().color(), image::ColorType::Rgb16);
+        assert_eq!(image::open(dir.join("cube_height.png")).unwrap().color(), image::ColorType::L16);
+        assert_eq!(image::open(dir.join("cube_albedo.png")).unwrap().color(), image::ColorType::Rgb8);
+        for f in ["cube_bake_ao.png", "cube_bake_curvature.png", "cube_bake_thickness.png", "cube_bake_worldnormal.png", "cube_bake_id.png"] {
+            assert!(dir.join(f).is_file(), "{f}");
+        }
+        assert_eq!(image::open(dir.join("cube_bake_thickness.png")).unwrap().to_luma8().get_pixel(3, 3).0[0], 9);
+        // The glTF inside carries its own 8-bit normal, which any importer reads.
+        let (_, _, images) = gltf::import(dir.join("cube.glb")).unwrap();
+        assert!(images.iter().all(|i| matches!(i.format, gltf::image::Format::R8G8B8 | gltf::image::Format::R8G8B8A8)), "8-bit inside");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Averaged down, spread up, and a colour ID never blends two parts into a third.
+    #[test]
+    fn baked_maps_resample() {
+        let src: Vec<u8> = (0..16u32).map(|i| (i * 10) as u8).collect();
+        assert_eq!(resample(&src, 4, 2, 1, true), [(0 + 10 + 40 + 50) / 4, (20 + 30 + 60 + 70) / 4, (80 + 90 + 120 + 130) / 4, (100 + 110 + 140 + 150) / 4].map(|v| v as u8));
+        assert_eq!(resample(&src, 4, 8, 1, true).len(), 64);
+        let ids = [10u8, 0, 0, 200, 0, 0, 10, 0, 0, 200, 0, 0, 10, 0, 0, 200, 0, 0, 10, 0, 0, 200, 0, 0];
+        let down = resample(&ids, 4, 2, 3, false);
+        assert!(down.chunks_exact(3).all(|p| p[0] == 10 || p[0] == 200), "{down:?}");
+    }
+
+    /// The 16-bit normal agrees with the compositor's 8-bit one where it can, with more steps, and
+    /// keeps the compositor's where it knew something this doesn't.
+    #[test]
+    fn deep_normals_follow_the_compositors() {
+        let size = 64u32;
+        let n = (size * size) as usize;
+        let heights: Vec<f32> = (0..size * size).map(|i| (i % size) as f32 * 0.04).collect();
+        let slope = 0.04 * texset::normal_strength(size);
+        let v = glam::Vec3::new(-slope, 0.0, 1.0).normalize();
+        let mid = ((32 * size + 32) * 3) as usize;
+        // The compositor made this normal from these heights, to a step: 16 bits say the same, finer.
+        let gpu: Vec<u8> = (0..n).flat_map(|_| [0, 1, 2].map(|k| ((v[k] * 0.5 + 0.5) * 255.0).round() as u8)).collect();
+        let agreed = normal16_from_height(&heights, size, &gpu);
+        let x = agreed[mid] as f32 / 65535.0;
+        assert!((x - (v.x * 0.5 + 0.5)).abs() < 1e-4, "16-bit x {x} vs {}", v.x * 0.5 + 0.5);
+        assert!(agreed[mid] % 257 != 0, "more than 8 bits of it: {}", agreed[mid]);
+        // It made a flat normal from the same heights (a baked one laid under, say): that stays.
+        let flat = [128u8, 128, 255].repeat(n);
+        let kept = normal16_from_height(&heights, size, &flat);
+        assert_eq!(&kept[mid..mid + 3], &[128 * 257, 128 * 257, 65535]);
+    }
+
+    /// Read back as 16-bit, a real texture set's normal is the compositor's, to a step of 8 bits,
+    /// and a flat material has no height to write.
+    #[test]
+    fn deep_maps_read_back_from_the_gpu() {
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut compositor = crate::texset::Compositor::new(&device, &queue);
+        let mut set = compositor.new_set(&device, &queue, &crate::mesh::Material::named("Plain"), crate::texset::size());
+        compositor.update(&device, &queue, &mut set);
+        let maps = read_maps(&device, &queue, &set.maps(), 1024, true);
+        let n16 = maps.normal16.as_ref().expect("asked for 16 bits");
+        assert_eq!(n16.len(), maps.normal.len());
+        assert!(n16.iter().zip(&maps.normal).all(|(&a, &b)| (a as i32 / 257 - b as i32).abs() <= 1), "the same normal");
+        assert!(maps.height.is_none() && maps.height16.is_none(), "flat: no height");
+        assert!(read_maps(&device, &queue, &set.maps(), 1024, false).normal16.is_none());
+    }
+
+    /// A real bake of the cube, at half the size it was baked at.
+    #[test]
+    fn a_real_bake_exports_at_the_export_size() {
+        use eframe::wgpu::util::DeviceExt;
+        let (device, queue) = crate::texset::tests::gpu();
+        let mesh = crate::mesh::cube();
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.vertices), usage: wgpu::BufferUsages::VERTEX });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh.indices), usage: wgpu::BufferUsages::INDEX });
+        let bakes = crate::bake::bake(&device, &queue, &mesh, &vertices, &indices, &[0..mesh.indices.len() as u32], None, 512, None);
+        let source = BakeSource::of(&bakes);
+        let out = BakedMaps::new(&source, 256);
+        let n = 256 * 256;
+        assert_eq!((out.size, out.ao.len(), out.curvature.len(), out.thickness.len()), (256, n, n, n));
+        assert_eq!((out.world_normal.len(), out.colour_id.len()), (n * 3, n * 3));
+        assert!(out.ao.iter().any(|&v| v > 230), "open faces");
+        assert!(out.has_ids, "the cube is a part of its own");
     }
 
     /// See-through materials say so in both engines' words: glTF's transmission, index of
