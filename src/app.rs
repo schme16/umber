@@ -13016,6 +13016,12 @@ impl UmberApp {
         }
     }
 
+    /// Whether the material library is up: the Materials workspace, with none of the screens
+    /// opened from it (graph, free materials, Material Maker) over it.
+    fn library_showing(&self) -> bool {
+        self.workspace == Workspace::Materials && self.mesh.is_some() && !self.graph_open && !self.cc0.materials_open && !self.mm_open
+    }
+
     fn workspace_placard(&mut self, ctx: &egui::Context, vp: Rect) {
         if self.workspace == Workspace::Materials {
             if self.graph_open {
@@ -14093,14 +14099,16 @@ impl UmberApp {
         // Tags or a folder to change: the material's name, the text, and whether it's the folder.
         let mut retag: Option<(String, String, bool)> = None;
         let mut smart: Option<Cmd> = None;
-        let width = (vp.width() - 92.0 - 352.0 - 32.0).clamp(320.0, 760.0);
+        // The whole view, less the frame's margin on each side.
+        let width = (vp.width() - 48.0).max(320.0);
         // How wide the panel came out last frame: a row of buttons can push it past `width`,
         // and the header lays out first, so the close button goes by this to sit at the edge.
         let wide_id = egui::Id::unique("material library width");
         let wide = ctx.data(|d| d.get_temp::<f32>(wide_id)).unwrap_or(width).max(width);
-        egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min + egui::vec2(92.0, 16.0)).show(ctx, |ui| {
-            theme::panel_frame().inner_margin(Margin::same(16)).show(ui, |ui| {
+        egui::Area::new(egui::Id::unique("material library")).order(Order::Foreground).fixed_pos(vp.min).show(ctx, |ui| {
+            theme::panel_frame().inner_margin(Margin::same(24)).corner_radius(0).stroke(egui::Stroke::NONE).shadow(egui::Shadow::NONE).show(ui, |ui| {
                 ui.set_width(width);
+                ui.set_min_height(vp.height() - 48.0);
                 ui.allocate_ui_with_layout(egui::vec2(wide, 28.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_width(wide);
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
@@ -14245,7 +14253,7 @@ impl UmberApp {
                 // Down to the foot of the view from wherever the tags end, less the row of
                 // buttons under it, so the shelf never grows past it and gets pushed up over the
                 // workspace switcher.
-                let room = vp.bottom() - 16.0 - 16.0 - 56.0 - ui.cursor().top();
+                let room = vp.bottom() - 24.0 - 56.0 - ui.cursor().top();
                 egui::ScrollArea::vertical().max_height(room.max(160.0)).auto_shrink([false, true]).show(ui, |ui| {
                     for (heading, list) in &sections {
                         if folding.contains(heading) {
@@ -14949,7 +14957,12 @@ impl eframe::App for UmberApp {
         if self.workspace == Workspace::Paint && panels && self.mesh.is_some() {
             self.colour_strip(&ctx, vp);
         }
-        self.tool_rail(&ctx, vp);
+        // The material library is a screen of its own, over the whole view: nothing of the
+        // painting screen shows round it.
+        let library = self.library_showing();
+        if !library {
+            self.tool_rail(&ctx, vp);
+        }
         if self.workspace == Workspace::Paint && panels {
             self.brush_bar(&ctx, vp);
         }
@@ -14957,11 +14970,13 @@ impl eframe::App for UmberApp {
             self.uv_panel(&ctx, vp);
         } else if self.workspace == Workspace::Export {
             self.export_panel(&ctx, vp);
-        } else if panels {
+        } else if panels && !library {
             self.layers_panel(&ctx, vp);
         }
         self.radial_menu(&ctx);
-        self.view_bar(&ctx, vp);
+        if !library {
+            self.view_bar(&ctx, vp);
+        }
         self.mask_banner(&ctx, vp);
         if self.workspace == Workspace::Paint {
             self.generator_panel(&ctx, vp);
