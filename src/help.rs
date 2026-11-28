@@ -417,6 +417,83 @@ pub fn shortcut_sheet(ctx: &egui::Context, open: &mut bool) -> (Option<Cmd>, boo
     (chosen, changed)
 }
 
+// ---------------------------------------------------------------- topics
+
+/// A help topic's blocks: a plain paragraph, or a bold lead-in and what follows it.
+pub enum Block {
+    Para(&'static str),
+    Lead(&'static str, &'static str),
+}
+
+/// How UDIM tiles work, in the order a person needs it.
+pub const UDIM_TOPIC: &[Block] = &[
+    Block::Para("A **UDIM** model spreads its texture over several squares, numbered 1001, 1002 and on: a hero's body in one, the head in the next, each at full resolution. The tiles of one material (Body 1001, Body 1002) are joined in Umber, so they share one list of layers and what you do reaches all of them."),
+    Block::Lead("Paint over the border:", "brush, eraser, fill, gradient, decal and picture fill carry on from one tile into the next, as one undo step. Turn on the flat view and the tiles lie side by side, each with its number."),
+    Block::Lead("Select over the border:", "a marquee, lasso, object pick, magic wand or quick select reaches every tile it touches. Strokes, fills and decals stay inside the selection in all of them."),
+    Block::Lead("Masks:", "a new mask starts the same in every tile. A mask from a selection, a colour ID or a bake is made in each tile from that tile's own part, and each tile keeps the paint on its own mask."),
+    Block::Lead("Arrange the layout:", "in the UV workspace the tiles lie side by side as 1001, 1002 and on. Pick, move, scale, turn and relax islands in any of them together. Dragging an island over a tile's edge doesn't hand it to the next tile's texture: use **Move islands to a new UDIM tile** for that."),
+    Block::Lead("Edit later:", "**Edit path**, **Edit decal** and **Flatten** work on all the tiles at once, as one undo step."),
+    Block::Lead("Old projects:", "a project saved before tiles were joined opens with each tile apart. **Join UDIM tiles into one material** (Ctrl+K, then type join) puts them together, even when their layers differ: layers they share become one, a tile that lacks a layer gets an empty one, and every tile keeps its paint."),
+    Block::Para("**Good to know:** Export writes true UDIM UVs and numbered maps (name.1001.png) for Blender and Unreal, and **Export to Godot** keeps a material per tile. Tiles that aren't joined stay separate materials, with a stack each."),
+];
+
+/// The words of a topic, for the length check.
+#[cfg(test)]
+fn topic_words(blocks: &[Block]) -> usize {
+    blocks.iter().map(|b| match b {
+        Block::Para(t) => t.split_whitespace().count(),
+        Block::Lead(a, b) => a.split_whitespace().count() + b.split_whitespace().count(),
+    }).sum()
+}
+
+/// `text` with the words between `**` marks in bold.
+fn rich(text: &str, size: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for (i, part) in text.split("**").enumerate() {
+        let (font, colour) = if i % 2 == 1 { (theme::semibold(size), pal().text) } else { (egui::FontId::proportional(size), pal().text_2) };
+        job.append(part, 0.0, egui::text::TextFormat { font_id: font, color: colour, ..Default::default() });
+    }
+    job
+}
+
+/// A help topic in a window of its own, closed with Esc, the X or a click outside it.
+pub fn topic_window(ctx: &egui::Context, title: &str, blocks: &[Block], open: &mut bool) {
+    if !*open {
+        return;
+    }
+    let modal = egui::Modal::new(egui::Id::unique("umber help topic"))
+        .backdrop_color(Color32::from_black_alpha(90))
+        .frame(theme::panel_frame().inner_margin(Margin::same(24)))
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(title).font(theme::semibold(17.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, crate::icons::X, false, 30.0, "Close (Esc)").clicked() {
+                        *open = false;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().min_scrolled_height((ctx.content_rect().height() - 170.0).clamp(200.0, 560.0)).max_height((ctx.content_rect().height() - 170.0).clamp(200.0, 620.0)).auto_shrink([false, true]).show(ui, |ui| {
+                for block in blocks {
+                    let text = match block {
+                        Block::Para(t) => (*t).to_owned(),
+                        Block::Lead(lead, t) => format!("**{lead}** {t}"),
+                    };
+                    let mut job = rich(&text, 13.5);
+                    job.wrap.max_width = ui.available_width();
+                    ui.label(job);
+                    ui.add_space(8.0);
+                }
+            });
+        });
+    if modal.should_close() {
+        *open = false;
+    }
+}
+
 // ---------------------------------------------------------------- tips
 
 /// Something worth saying the first time a person meets it, and never again.
@@ -843,6 +920,19 @@ pub fn tip_card(ctx: &egui::Context, pos: egui::Pos2, tip: Tip, tips: &mut Tips)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_udim_topic_is_short_and_in_the_house_voice() {
+        assert!(topic_words(UDIM_TOPIC) < 400, "{} words", topic_words(UDIM_TOPIC));
+        let all: String = UDIM_TOPIC.iter().map(|b| match b { Block::Para(t) => (*t).to_owned(), Block::Lead(a, b) => format!("{a} {b}") }).collect();
+        assert!(!all.contains('\u{2014}') && !all.contains('\u{2013}'), "no dashes that run on");
+        // Every bold mark closes.
+        assert_eq!(all.matches("**").count() % 2, 0);
+        // The commands it names are ones the palette has, under the names it gives.
+        assert!(commands::COMMANDS.iter().any(|c| c.name == "Join UDIM tiles into one material"));
+        assert!(commands::COMMANDS.iter().any(|c| c.name == "Move islands to a new UDIM tile"));
+        assert!(commands::COMMANDS.iter().any(|c| c.name == "Edit path") && commands::COMMANDS.iter().any(|c| c.name == "Edit decal"));
+    }
 
     #[test]
     fn tips_have_words_and_unique_ids() {

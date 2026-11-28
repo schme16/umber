@@ -415,6 +415,63 @@ pub fn similar(colours: &[u8], size: usize, seeds: &[usize], reference: [u8; 3],
     out
 }
 
+/// What `dabs` (rectangles or ellipses in view pixels, seen through `cam`) cover of the model, as a
+/// map for each of the texture sets in `sets` (its index, its size and how it is drawn): the same
+/// view picks out all of a UDIM material's tiles, wherever it crosses from one into the next.
+pub fn shapes_under<'a>(
+    engine: &mut crate::brush::BrushEngine,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cam: &crate::brush::View,
+    dabs: &[crate::brush::Dab],
+    square: bool,
+    sets: impl Iterator<Item = (usize, u32, crate::brush::MeshDraw<'a>)>,
+) -> Vec<(usize, Vec<u8>)> {
+    let paint = crate::brush::Paint {
+        mode: crate::brush::Mode::Paint,
+        colour: [1.0; 3],
+        material: [0.5; 3],
+        channels: [true; 4],
+        glow: None,
+        alpha: None,
+        coat: None,
+        sheen: None,
+        subsurface: None,
+        aniso: None,
+        transmission: None,
+        hardness: 0.98,
+        fill_opacity: 1.0,
+        texture: None,
+        stamped: false,
+        grain: None,
+        decal: false,
+        square,
+        source: None,
+        smear: false,
+        blur: None,
+        gradient: None,
+        mirror: None,
+    };
+    engine.set_selection(None);
+    let mut shapes = Vec::new();
+    for (i, size, draw) in sets {
+        let scratch = Mask::black(device, queue, size);
+        engine.begin(device, queue, crate::brush::Target::Mask(&scratch));
+        engine.paint(device, queue, &draw, cam, &paint, dabs);
+        engine.end(device, queue);
+        let (_, px) = scratch.read_rgba(device, queue);
+        shapes.push((i, px.chunks_exact(4).map(|c| c[0]).collect()));
+    }
+    shapes
+}
+
+/// [`similar`], contiguous, from the `seeds` that are themselves alike `reference` (the others are
+/// not part of what is being picked, and take nothing with them).
+pub fn similar_from(colours: &[u8], size: usize, seeds: &[usize], reference: [u8; 3], similarity: f32) -> Vec<u8> {
+    let seeds: Vec<usize> = seeds.iter().copied().filter(|&s| alike(&colours[s * 4..s * 4 + 3], reference) >= similarity).collect();
+    similar(colours, size, &seeds, reference, similarity, true)
+}
+
 /// Carry the selection past UV island edges the way the maps are padded: each texel outside
 /// an island takes the value of the nearest one inside (`padding`, packed x | y << 16). Then
 /// the edge of an island never shows as an edge of the selection.

@@ -1699,6 +1699,8 @@ pub struct UmberApp {
 
     palette: help::Palette,
     shortcuts_open: bool,
+    /// The UDIM help topic is showing.
+    udim_help_open: bool,
     /// Space is down: a left drag turns the model.
     space_held: bool,
     /// Ctrl+Z is held down (`Some`), and whether a drag has happened since (then letting go doesn't
@@ -2057,6 +2059,7 @@ impl UmberApp {
             parent: None,
             palette: help::Palette::default(),
             shortcuts_open: false,
+            udim_help_open: false,
             space_held: false,
             undo_held: None,
             undo_key: None,
@@ -2114,26 +2117,30 @@ impl UmberApp {
         }
     }
 
-    /// Join every group of UDIM tiles that opened as separate materials and has the same layers in
-    /// each, and say what couldn't be.
+    /// Join every group of UDIM tiles that opened as separate materials. Tiles whose layers differ
+    /// are joined too: layers the tiles have in common become one layer, and a tile that lacks one
+    /// is given an empty one, so no paint is lost. Says what it did.
     fn join_waiting_tiles(&mut self) {
-        let (mut joined, mut apart) = (Vec::new(), Vec::new());
+        let (mut joined, mut given) = (Vec::new(), Vec::new());
         for g in tiles::joinable(&self.sets) {
             let base = tiles::parts(&self.sets[g[0]].name).map_or_else(String::new, |(b, _)| b.to_owned());
             if tiles::stacks_match(&self.sets, &g) {
                 self.join_tiles(&g);
-                joined.push(base);
             } else {
-                apart.push(base);
+                for (set, names) in tiles::join_gaps(&mut self.sets, &g, &self.rs.device, &self.rs.queue) {
+                    if !names.is_empty() {
+                        given.push(format!("{} got an empty {}", self.sets[set].name, names.join(" and an empty ")));
+                    }
+                }
+                self.layout_changed();
             }
+            joined.push(base);
         }
-        let list = |v: &[String]| v.join(", ");
         self.toast = Some((
-            match (joined.is_empty(), apart.is_empty()) {
-                (false, true) => format!("Joined the tiles of {}: each is one material now, with one stack of layers.", list(&joined)),
-                (false, false) => format!("Joined the tiles of {}. {} have different layers in each tile, so they stay apart: give every tile the same layers (same names, same order), then join them.", list(&joined), list(&apart)),
-                (true, false) => format!("{} have different layers in each tile, so they stay apart: give every tile the same layers (same names, same order), then join them.", list(&apart)),
-                (true, true) => "No UDIM tiles are waiting to be joined.".into(),
+            match (joined.is_empty(), given.is_empty()) {
+                (true, _) => "No UDIM tiles are waiting to be joined.".into(),
+                (false, true) => format!("Joined the tiles of {}: each is one material now, with one stack of layers.", joined.join(", ")),
+                (false, false) => format!("Joined the tiles of {}, one stack of layers each. The tiles had different layers, so {}. Every tile keeps its own paint.", joined.join(", "), given.join("; ")),
             },
             self.now,
         ));
@@ -2146,6 +2153,20 @@ impl UmberApp {
             self.sets[m].joined = true;
         }
         tiles::relink(&mut self.sets, members);
+        self.layout_changed();
+    }
+
+    /// The tiles that share a stack changed, so what is worked out from the layout (where each tile
+    /// lies in it) is made again.
+    fn layout_changed(&mut self) {
+        self.uv_topology = None;
+        self.island_of = None;
+        self.island_outline = None;
+        self.uv_active = None;
+        self.uv_weights = None;
+        self.uv_twins = None;
+        self.picked_islands.clear();
+        self.uv_picked.clear();
     }
 
     /// Make this the open work: a model with its texture sets, nothing to undo, nothing unsaved.
@@ -3997,7 +4018,7 @@ impl UmberApp {
         }
         // Tiles saved as separate materials open as they were; joining them is up to you.
         if !tiles::joinable(&self.sets).is_empty() {
-            self.toast = Some(("This project's UDIM tiles are separate materials, each with its own layers. Join them to share one stack, with strokes that carry on over a tile's border.".into(), self.now));
+            self.toast = Some(("This project's UDIM tiles are separate materials, each with its own layers. Join them to share one stack, with strokes that carry on over a tile's border. Layers a tile lacks are added to it, empty.".into(), self.now));
             self.toast_button = Some(("Join tiles", Cmd::JoinTiles, self.now));
         }
     }
@@ -5374,6 +5395,10 @@ impl UmberApp {
             Cmd::Shortcuts => {
                 self.palette.open = false;
                 self.shortcuts_open = !self.shortcuts_open;
+            }
+            Cmd::HelpUdim => {
+                self.palette.open = false;
+                self.udim_help_open = !self.udim_help_open;
             }
             Cmd::Stats => {
                 self.stats.toggle();
@@ -6845,7 +6870,8 @@ impl UmberApp {
             let picked: std::collections::HashSet<usize> = self.picked_triangles().into_iter().collect();
             let outline = self.island_outline();
             let elements = self.arranging && self.uv_pick != uv_edit::Pick::Islands;
-            let topo = if self.arranging { self.uv_topology() } else { None };
+            let tiled = self.layout_sets().len() > 1;
+            let topo = if self.arranging || tiled { self.uv_topology() } else { None };
             let twins = if self.arranging && self.uv_pick == uv_edit::Pick::Edges && !self.uv_picked.is_empty() { self.uv_twins() } else { None };
             let active = elements.then(|| self.uv_active());
             let weights = (elements && self.uv_soft && !self.uv_picked.is_empty()).then(|| self.uv_weights());
@@ -6853,20 +6879,23 @@ impl UmberApp {
             // While a drag is under way, the points it moves are drawn where it takes them.
             let mut shown: std::collections::HashMap<u32, glam::Vec2> = self.uv_drag.as_ref().map(|d| d.moved.iter().copied().collect()).unwrap_or_default();
             if let Some(s) = &self.uv_brush_stroke {
-                shown.extend(s.at.iter().map(|(p, q)| (*p, *q)));
+                // The brush works in the layout; what is shown is each point in its own tile.
+                shown.extend(s.at.iter().map(|(p, q)| (*p, *q - topo.as_ref().map_or(glam::Vec2::ZERO, |t| t.origin_of(*p)))));
             }
             let (Some(mesh), Some(outline)) = (self.mesh.as_ref(), outline) else { return };
             let flat = |q: glam::Vec2| rect.min + offset + Vec2::new(q.x, q.y) * across;
             let point_uv = |p: u32| -> glam::Vec2 {
                 match (&topo, shown.get(&p)) {
-                    (_, Some(q)) => *q,
-                    (Some(t), None) => t.uv(mesh, p),
+                    (Some(t), Some(q)) => *q + t.origin_of(p),
+                    (None, Some(q)) => *q,
+                    (Some(t), None) => t.layout(mesh, p),
                     (None, None) => glam::Vec2::ZERO,
                 }
             };
             let at = |v: u32| -> Pos2 {
                 match &topo {
                     Some(t) if !shown.is_empty() => flat(point_uv(t.point_of[v as usize])),
+                    Some(t) => flat(t.layout(mesh, t.point_of[v as usize])),
                     _ => flat(glam::Vec2::from(mesh.vertices[v as usize].uv)),
                 }
             };
@@ -7328,7 +7357,7 @@ impl UmberApp {
     /// How many UDIM tiles across and up the active material's tiles reach, to fit in the flat view.
     fn tile_extent(&self) -> (f32, f32) {
         let (mut cols, mut rows) = (1.0f32, 1.0f32);
-        if self.workspace == Workspace::Paint {
+        if matches!(self.workspace, Workspace::Paint | Workspace::Uv) {
             for i in tiles::group(&self.sets, self.active_set) {
                 let o = tiles::origin(&self.sets[i]);
                 (cols, rows) = (cols.max(o[0] + 1.0), rows.max(1.0 - o[1]));
@@ -7338,9 +7367,10 @@ impl UmberApp {
     }
 
     /// Whether the texture laid flat shows the tiles of a material side by side, as they lie
-    /// in UDIM space: while painting. (The UV workspace edits one tile's layout at a time.)
+    /// in UDIM space: while painting, and in the UV workspace, which edits all of a material's tiles
+    /// together in that layout.
     fn flat_tiled(&self) -> bool {
-        self.flat.is_some() && self.workspace == Workspace::Paint
+        self.flat.is_some() && matches!(self.workspace, Workspace::Paint | Workspace::Uv)
     }
 
     /// Where tile `set` lies in the flat view, in UV space: right and down in Umber's v.
@@ -7388,6 +7418,33 @@ impl UmberApp {
         self.flat = Some((egui::vec2((rect.width() - across * cols) * 0.5, (rect.height() - across * rows) * 0.5 + (rows - 1.0) * across), across));
     }
 
+    /// The sets whose layout is edited together: the tiles of a joined material, or the one.
+    fn layout_sets(&self) -> Vec<usize> {
+        tiles::group(&self.sets, self.active_set)
+    }
+
+    /// The triangles of every tile of the active material.
+    fn layout_triangles(&self) -> Vec<usize> {
+        self.layout_sets().into_iter().flat_map(|s| self.renderer.mesh_draw(s).map_or_else(Vec::new, |d| d.ranges.iter().flat_map(|r| (r.start / 3) as usize..(r.end / 3) as usize).collect::<Vec<_>>())).collect()
+    }
+
+    /// Where each vertex's tile starts in the layout (empty when no material has joined tiles): the
+    /// vertices of a tile are in its own square, 0 to 1.
+    fn vertex_origins(&self) -> Vec<glam::Vec2> {
+        let Some(mesh) = self.mesh.as_ref() else { return Vec::new() };
+        if !self.sets.iter().any(|s| s.joined) {
+            return Vec::new();
+        }
+        let mut out = vec![glam::Vec2::ZERO; mesh.vertices.len()];
+        for sub in &mesh.submeshes {
+            let o = self.sets.get(sub.material).map_or([0.0; 2], tiles::origin);
+            for &v in &mesh.indices[sub.index_start as usize..(sub.index_start + sub.index_count) as usize] {
+                out[v as usize] = glam::Vec2::from(o);
+            }
+        }
+        out
+    }
+
     /// Every triangle's UV island, made once per layout.
     fn islands(&mut self) -> Option<Rc<Vec<u32>>> {
         if let Some((generation, i)) = &self.island_of
@@ -7395,12 +7452,12 @@ impl UmberApp {
         {
             return Some(i.clone());
         }
-        let i = Rc::new(self.mesh.as_ref()?.uv_islands());
+        let i = Rc::new(self.mesh.as_ref()?.uv_islands_apart(&self.vertex_origins()));
         self.island_of = Some((self.mesh_generation, i.clone()));
         Some(i)
     }
 
-    /// Every island's outline in the active material: the edges only one triangle uses.
+    /// Every island's outline in the active material (all its tiles): the edges only one triangle uses.
     fn island_outline(&mut self) -> Option<Rc<Vec<(u32, u32, usize)>>> {
         if let Some((generation, set, o)) = &self.island_outline
             && *generation == self.mesh_generation
@@ -7409,14 +7466,11 @@ impl UmberApp {
             return Some(o.clone());
         }
         let mesh = self.mesh.as_ref()?;
-        let draw = self.renderer.mesh_draw(self.active_set)?;
         let mut count: std::collections::HashMap<(u32, u32), (u32, usize)> = std::collections::HashMap::new();
-        for r in &draw.ranges {
-            for t in (r.start / 3) as usize..(r.end / 3) as usize {
-                for c in 0..3 {
-                    let (a, b) = (mesh.indices[t * 3 + c], mesh.indices[t * 3 + (c + 1) % 3]);
-                    count.entry((a.min(b), a.max(b))).or_insert((0, t)).0 += 1;
-                }
+        for t in self.layout_triangles() {
+            for c in 0..3 {
+                let (a, b) = (mesh.indices[t * 3 + c], mesh.indices[t * 3 + (c + 1) % 3]);
+                count.entry((a.min(b), a.max(b))).or_insert((0, t)).0 += 1;
             }
         }
         let o: Rc<Vec<(u32, u32, usize)>> = Rc::new(count.into_iter().filter(|(_, (n, _))| *n == 1).map(|((a, b), (_, t))| (a, b, t)).collect());
@@ -7430,19 +7484,10 @@ impl UmberApp {
         self.islands()?.get(hit.triangle).copied()
     }
 
-    /// Triangles of the picked islands, in the active material.
+    /// Triangles of the picked islands, in the active material (all its tiles).
     fn picked_triangles(&mut self) -> Vec<usize> {
         let Some(islands) = self.islands() else { return Vec::new() };
-        let Some(draw) = self.renderer.mesh_draw(self.active_set) else { return Vec::new() };
-        let mut out = Vec::new();
-        for r in &draw.ranges {
-            for t in (r.start / 3) as usize..(r.end / 3) as usize {
-                if islands.get(t).is_some_and(|i| self.picked_islands.contains(i)) {
-                    out.push(t);
-                }
-            }
-        }
-        out
+        self.layout_triangles().into_iter().filter(|t| islands.get(*t).is_some_and(|i| self.picked_islands.contains(i))).collect()
     }
 
     /// The layout's points, edges and faces, made once per layout.
@@ -7453,7 +7498,7 @@ impl UmberApp {
             return Some(t.clone());
         }
         let islands = self.islands()?;
-        let t = Rc::new(uv_edit::Topology::new(self.mesh.as_ref()?, &islands));
+        let t = Rc::new(uv_edit::Topology::new_tiled(self.mesh.as_ref()?, &islands, &self.vertex_origins()));
         self.uv_topology = Some((self.mesh_generation, t.clone()));
         Some(t)
     }
@@ -7468,7 +7513,7 @@ impl UmberApp {
         }
         let n = self.mesh.as_deref().map_or(0, Mesh::triangle_count);
         let mut a = vec![false; n];
-        for t in self.material_triangles() {
+        for t in self.layout_triangles() {
             if t < n {
                 a[t] = true;
             }
@@ -7552,7 +7597,7 @@ impl UmberApp {
         let w = self.uv_weights();
         let topo = self.uv_topology()?;
         let mesh = self.mesh.as_ref()?;
-        let full: Vec<glam::Vec2> = w.iter().filter(|(_, k)| *k >= 1.0).map(|(p, _)| topo.uv(mesh, *p)).collect();
+        let full: Vec<glam::Vec2> = w.iter().filter(|(_, k)| *k >= 1.0).map(|(p, _)| topo.layout(mesh, *p)).collect();
         if full.is_empty() {
             return None;
         }
@@ -7704,7 +7749,7 @@ impl UmberApp {
         }
         let points: Vec<(u32, glam::Vec2)> = (0..topo.point_count() as u32)
             .filter(|&p| can[p as usize] && !topo.vertices(p).iter().any(|v| self.uv_pins.contains(v)))
-            .map(|p| (p, topo.uv(&mesh, p)))
+            .map(|p| (p, topo.layout(&mesh, p)))
             .collect();
         let reach = self.uv_brush_size / self.flat.map_or(1.0, |f| f.1);
         let k = 0.25 + 0.75 * self.pressure();
@@ -7770,6 +7815,11 @@ impl UmberApp {
         if moved.is_empty() {
             return;
         }
+        // The brush works in the layout; the points are put back as UVs in their own tiles.
+        let moved: Vec<(u32, glam::Vec2)> = match self.uv_topology() {
+            Some(t) => moved.into_iter().map(|(p, q)| (p, q - t.origin_of(p))).collect(),
+            None => moved,
+        };
         let what = match s.kind {
             uv_edit::UvBrush::Grab => "Grab",
             uv_edit::UvBrush::Relax => "Relax",
@@ -7812,12 +7862,14 @@ impl UmberApp {
         let (lo, hi) = (a.min(b), a.max(b));
         if self.uv_pick == uv_edit::Pick::Islands {
             let Some(islands) = self.islands() else { return };
-            let tris = self.material_triangles();
+            let tris = self.layout_triangles();
+            let origins = self.vertex_origins();
             let Some(mesh) = self.mesh.as_ref() else { return };
             let mut whole: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
             for t in tris {
                 let inside = (0..3).all(|k| {
-                    let q = glam::Vec2::from(mesh.vertices[mesh.indices[t * 3 + k] as usize].uv);
+                    let v = mesh.indices[t * 3 + k] as usize;
+                    let q = glam::Vec2::from(mesh.vertices[v].uv) + origins.get(v).copied().unwrap_or(glam::Vec2::ZERO);
                     q.cmpge(lo).all() && q.cmple(hi).all()
                 });
                 *whole.entry(islands[t]).or_insert(true) &= inside;
@@ -9608,11 +9660,13 @@ impl UmberApp {
     /// face (and the triangle that chose it, once it has).
     fn begin_siblings(&mut self, set: usize, mask: bool, paint: &brush::Paint, face: Option<Option<usize>>) -> Vec<Sibling> {
         let mut out = Vec::new();
-        // A selection is a shape on one tile's texture: strokes stay in the tile it is on.
-        if self.sets[set].selection.is_some() {
-            return out;
-        }
         for s in tiles::group(&self.sets, set).into_iter().filter(|&s| s != set) {
+            // A selection has a shape in each tile's texture, and a tile with none of it is out of reach.
+            let selection = match tiles::reach(&self.sets, s) {
+                tiles::Reach::Everywhere => None,
+                tiles::Reach::Only(x) => Some(x.mask.clone()),
+                tiles::Reach::Nothing => continue,
+            };
             let selected = self.sets[set].selected;
             self.sets[s].selected = selected.min(self.sets[s].layers.len().saturating_sub(1));
             let only = match face {
@@ -9632,10 +9686,9 @@ impl UmberApp {
                 (false, _, Some(p)) => brush::Target::Layer(p),
                 _ => continue,
             };
-            let selection = self.sets[s].selection.as_ref().map(|x| x.mask.view());
             let mut slot = self.spare_slots.pop().unwrap_or_else(|| brush::StrokeSlot::new(&self.rs.device));
             self.brush_engine.swap_slot(&mut slot);
-            self.brush_engine.set_selection(selection);
+            self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
             self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
             self.brush_engine.set_live(live);
             self.brush_engine.set_locked(locked);
@@ -10175,10 +10228,8 @@ impl UmberApp {
         let Some((mask, paint)) = self.prepare_layer() else { return };
         self.record_stack_changes();
         let first = self.active_set;
-        // A selection is a shape on one tile's texture: the fill stays in it.
-        let group = if self.sets[first].selection.is_some() { vec![first] } else { tiles::group(&self.sets, first) };
         let mut steps = Vec::new();
-        for set in group {
+        for set in tiles::group(&self.sets, first) {
             steps.extend(self.fill_in_set(set, &members, cam, mask, &paint));
         }
         let label = self.step_label("Fill", first, self.mask_mode);
@@ -10507,46 +10558,13 @@ impl UmberApp {
     /// Select what `dabs` (rectangles or ellipses in view pixels) cover on the model, as every
     /// material's selection, as one undo step.
     fn select_by_dabs(&mut self, dabs: &[Dab], square: bool, combine: Combine, cam: &brush::View) {
-        let paint = brush::Paint {
-            mode: brush::Mode::Paint,
-            colour: [1.0; 3],
-            material: [0.5; 3],
-            channels: [true; 4],
-            glow: None,
-            alpha: None,
-            coat: None,
-            sheen: None,
-            subsurface: None,
-            aniso: None,
-            transmission: None,
-            hardness: 0.98,
-            fill_opacity: 1.0,
-            texture: None,
-            stamped: false,
-            grain: None,
-            decal: false,
-            square,
-            source: None,
-            smear: false,
-            blur: None,
-            gradient: None,
-            mirror: None,
-        };
-        let (device, queue) = (&self.rs.device, &self.rs.queue);
-        self.brush_engine.set_selection(None);
-        let mut shapes = Vec::new();
-        for i in 0..self.sets.len() {
-            let Some(draw) = self.renderer.mesh_draw(i) else { continue };
-            if draw.ranges.is_empty() {
-                continue;
-            }
-            let scratch = Mask::black(device, queue, self.sets[i].size);
-            self.brush_engine.begin(device, queue, brush::Target::Mask(&scratch));
-            self.brush_engine.paint(device, queue, &draw, cam, &paint, dabs);
-            self.brush_engine.end(device, queue);
-            let (_, px) = scratch.read_rgba(device, queue);
-            shapes.push((i, px.chunks_exact(4).map(|c| c[0]).collect()));
-        }
+        let tiles_to_do: Vec<_> = (0..self.sets.len())
+            .filter_map(|i| {
+                let draw = self.renderer.mesh_draw(i)?;
+                (!draw.ranges.is_empty()).then(|| (i, self.sets[i].size, draw))
+            })
+            .collect();
+        let shapes = selection::shapes_under(&mut self.brush_engine, &self.rs.device, &self.rs.queue, cam, dabs, square, tiles_to_do.into_iter());
         self.commit_selection(shapes, combine);
     }
 
@@ -10579,9 +10597,10 @@ impl UmberApp {
                 self.toast = Some(("No colour ID there. Bake again from Mesh maps in the UV workspace.".into(), self.now));
                 return;
             }
-            let shape = selection::from_ids(&bakes.ids, id);
+            // Every tile of the material that has the colour, each from its own bake.
+            let shapes: Vec<(usize, Vec<u8>)> = tiles::group(&self.sets, set).into_iter().filter_map(|t| self.sets[t].bakes.as_ref().map(|b| (t, selection::from_ids(&b.ids, id)))).collect();
             self.active_set = set;
-            self.commit_selection(vec![(set, shape)], combine);
+            self.commit_selection(shapes, combine);
             return;
         }
         let reach = match unit {
@@ -10628,8 +10647,18 @@ impl UmberApp {
         let at = texel(uv.y) * size + texel(uv.x);
         let (_, colours) = texset::read_level(&self.rs.device, &self.rs.queue, set.output_textures()[0], 0, 4);
         let reference = [colours[at * 4], colours[at * 4 + 1], colours[at * 4 + 2]];
-        let shape = selection::similar(&colours, size, &[at], reference, self.brush.similarity, self.brush.contiguous);
-        self.commit_selection(vec![(self.active_set, shape)], combine);
+        let shapes = self.select_like(self.active_set, &[at], reference, self.brush.contiguous);
+        self.commit_selection(shapes, combine);
+    }
+
+    /// What a pick of colour `reference` selects from `seeds` in tile `set`: the texels like it (joined
+    /// up to the seeds, or anywhere with `contiguous` off), in that tile and in every tile of its
+    /// material, where it carries on over the border into the tiles it meets.
+    fn select_like(&self, set: usize, seeds: &[usize], reference: [u8; 3], contiguous: bool) -> Vec<(usize, Vec<u8>)> {
+        let group = tiles::group(&self.sets, set);
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let colours: Vec<Vec<u8>> = (0..self.sets.len()).map(|i| if group.contains(&i) { texset::read_level(device, queue, self.sets[i].output_textures()[0], 0, 4).1 } else { Vec::new() }).collect();
+        tiles::like(self.mesh.as_deref(), &self.sets, &colours, set, seeds, reference, self.brush.similarity, contiguous)
     }
 
     /// Start a quick select stroke: it paints a map of its own, and grows from there once let go.
@@ -10655,7 +10684,7 @@ impl UmberApp {
     /// Grow a finished quick select stroke out over the colours like the ones it covered.
     fn finish_quick(&mut self, set: usize, scratch: &Mask, combine: Combine) {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let (size, px) = scratch.read_rgba(device, queue);
+        let (_, px) = scratch.read_rgba(device, queue);
         let seeds: Vec<usize> = px.chunks_exact(4).enumerate().filter(|(_, c)| c[0] > 20).map(|(i, _)| i).collect();
         let Some(s) = self.sets.get(set) else { return };
         if seeds.is_empty() {
@@ -10663,8 +10692,8 @@ impl UmberApp {
         }
         let (_, colours) = texset::read_level(device, queue, s.output_textures()[0], 0, 4);
         let reference = selection::average(&colours, &seeds);
-        let shape = selection::similar(&colours, size as usize, &seeds, reference, self.brush.similarity, true);
-        self.commit_selection(vec![(set, shape)], combine);
+        let shapes = self.select_like(set, &seeds, reference, true);
+        self.commit_selection(shapes, combine);
     }
 
     /// Lay new shapes (per texture set) onto the selection as one undo step, feathered. Sets
@@ -11310,12 +11339,7 @@ impl UmberApp {
             self.toast = Some(("No colour ID there. Bake again from Mesh maps in the UV workspace.".into(), self.now));
             return;
         }
-        let size = set.size;
-        let Some(layer) = set.layers.get_mut(set.selected) else { return };
-        let rgba: Vec<u8> = bakes.ids.iter().flat_map(|&v| if v == id { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
-        layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
-        layer.mask_invert = false;
-        set.touch();
+        tiles::mask_from_id(&mut self.sets, self.active_set, id, device, queue);
         let [r, g, b] = highpoly::id_colour(id);
         let share = bakes.ids.iter().filter(|&&v| v == id).count() as f32 / bakes.ids.iter().filter(|&&v| v != highpoly::NO_ID).count().max(1) as f32;
         log::info!("mask from colour ID {id} (#{r:02x}{g:02x}{b:02x}), {:.0}% of the material", share * 100.0);
@@ -11631,17 +11655,10 @@ impl UmberApp {
         self.toast = Some(("Added Wet: paint where it's wet, and it goes darker and glossier. The layer's opacity makes it damp rather than soaked.".into(), self.now));
     }
 
-    /// The selected layer gets a mask that shows it only where the selection is.
+    /// The selected layer gets a mask that shows it only where the selection is: in every tile of a
+    /// UDIM material, each with its own part of the selection.
     fn mask_from_selection(&mut self) {
-        let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let Some(set) = self.sets.get_mut(self.active_set) else { return };
-        let Some(sel) = set.selection.clone() else { return };
-        let size = set.size;
-        let Some(layer) = set.layers.get_mut(set.selected) else { return };
-        let rgba: Vec<u8> = sel.bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
-        layer.mask = Some(Rc::new(Mask::upload(device, queue, size, &rgba)));
-        layer.mask_invert = false;
-        set.touch();
+        tiles::mask_from_selection(&mut self.sets, self.active_set, &self.rs.device, &self.rs.queue);
     }
 
     // ---------------------------------------------------------------- copy and paste
@@ -12255,10 +12272,12 @@ impl UmberApp {
     /// order of the tiles.
     fn begin_decal_tiles(&mut self, set: usize, mask: bool, olds: Vec<Option<Rc<texset::PaintPixels>>>) -> Vec<DecalTile> {
         let mut out = Vec::new();
-        if self.sets[set].selection.is_some() {
-            return out;
-        }
         for (k, s) in tiles::group(&self.sets, set).into_iter().filter(|&s| s != set).enumerate() {
+            let selection = match tiles::reach(&self.sets, s) {
+                tiles::Reach::Everywhere => None,
+                tiles::Reach::Only(x) => Some(x.mask.clone()),
+                tiles::Reach::Nothing => continue,
+            };
             let selected = self.sets[set].selected;
             self.sets[s].selected = selected.min(self.sets[s].layers.len().saturating_sub(1));
             let Some(layer) = self.sets[s].selected_layer() else { continue };
@@ -12266,7 +12285,7 @@ impl UmberApp {
             let locked = layer.alpha_lock && !mask;
             let mut slot = self.spare_slots.pop().unwrap_or_else(|| brush::StrokeSlot::new(&self.rs.device));
             self.brush_engine.swap_slot(&mut slot);
-            self.brush_engine.set_selection(None);
+            self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
             self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
             self.brush_engine.set_locked(locked);
             self.brush_engine.swap_slot(&mut slot);
@@ -13911,15 +13930,18 @@ impl UmberApp {
         }
         self.record_stack_changes();
         // Laid on every tile of a UDIM material, so the picture carries on across the borders.
-        let group = if self.sets[set].selection.is_some() { vec![set] } else { tiles::group(&self.sets, set) };
         let mut steps = Vec::new();
-        for tile in group {
+        for tile in tiles::group(&self.sets, set) {
             let Some(pixels) = self.sets[tile].selected_layer().and_then(|l| l.pixels().cloned()) else { continue };
             let boxes = self.tile_boxes(tile);
             let (device, queue) = (&self.rs.device, &self.rs.queue);
             let Some(mut draw) = self.renderer.mesh_draw(tile) else { continue };
             draw.reach = boxes.as_deref();
-            self.brush_engine.set_selection(self.sets[tile].selection.as_ref().map(|x| x.mask.view()));
+            match tiles::reach(&self.sets, tile) {
+                tiles::Reach::Everywhere => self.brush_engine.set_selection(None),
+                tiles::Reach::Only(x) => self.brush_engine.set_selection(Some(x.mask.view())),
+                tiles::Reach::Nothing => continue,
+            }
             self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
             self.brush_engine.paint(device, queue, &draw, &self.cam_for(&cam, tile), &self.paint_for_set(&paint, tile), &[]);
             steps.extend(self.brush_engine.end(device, queue).map(|tiles| Change::Pixels { set: tile, tiles }));
@@ -18425,6 +18447,7 @@ impl eframe::App for UmberApp {
                 self.run(cmd);
             }
         }
+        help::topic_window(&ctx, "UDIM tiles", help::UDIM_TOPIC, &mut self.udim_help_open);
         self.render_out_ui(&ctx);
         self.save_changes_modal(&ctx);
         if let Some(kind) = self.pending_smart_save.take() {
