@@ -2307,7 +2307,7 @@ mod tests {
     fn alpha_lock_paints_inside_what_is_there_and_nothing_else() {
         let (device, queue) = gpu();
         let (vb, ib, view) = quad(&device);
-        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
         let pixels = texset::PaintPixels::new(&device, size());
         let mut brush = BrushEngine::new(&device, &queue);
         let n = size();
