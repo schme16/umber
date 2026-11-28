@@ -12589,7 +12589,8 @@ impl UmberApp {
         // A texture tiled across the UVs, with nothing but colour, roughness, metalness and
         // height, is kept as its settings and laid by the compositor: it takes no video memory
         // until something needs its pixels.
-        if let Some(placed) = placement.clone().filter(|p| p.lays_from_settings())
+        // UMBER_LAZY_OFF makes every fill pixels, to compare.
+        if let Some(placed) = placement.clone().filter(|p| p.lays_from_settings() && std::env::var_os("UMBER_LAZY_OFF").is_none())
             && self.renderer.mesh_draw(set).is_some()
             && let Some(s) = self.sets.get(set)
         {

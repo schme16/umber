@@ -118,7 +118,11 @@ fn placement(texture: &GpuTexture, quad: &Quad, look: Look) -> Placement {
 
 /// The fill as the brush lays it into a new layer (what a fill has always been).
 fn brushed(device: &wgpu::Device, queue: &wgpu::Queue, quad: &Quad, placed: &Placement) -> PaintPixels {
-    let pixels = PaintPixels::new(device, N);
+    brushed_at(device, queue, quad, placed, N)
+}
+
+fn brushed_at(device: &wgpu::Device, queue: &wgpu::Queue, quad: &Quad, placed: &Placement, size: u32) -> PaintPixels {
+    let pixels = PaintPixels::new(device, size);
     let mut brush = BrushEngine::new(device, queue);
     brush.set_texture(&placed.texture);
     let paint = Paint { texture: placed.laid(), ..placed.paint };
@@ -496,4 +500,97 @@ fn lazy_fills_are_live_materials_with_the_coverage_their_pixels_would_have() {
     let live = |set: &TextureSet| read_level(&device, &queue, &set.live.as_ref().expect("live materials").texture, 0, 4).1;
     Gap::of_bytes(&live(&lazy), &live(&pixels), 4).within("which materials show, and how much", 0.0, 0.0);
     assert!(lazy.layers[1..].iter().all(|l| l.raster().is_none()), "the live pass makes no pixels either");
+}
+
+/// Video memory and compositing time with 1, 5 and 10 material fills, as pixels and as settings
+/// (run with --ignored --nocapture): the numbers pixel-free fills are measured by.
+#[test]
+#[ignore]
+fn lazy_fill_video_memory_and_frame_time() {
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let used = |device: &wgpu::Device| device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes) as f64 / (1 << 20) as f64;
+    for size in [2048u32, 4096] {
+        for count in [1usize, 5, 10] {
+            let mut row = Vec::new();
+            for lazy in [false, true] {
+                let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), size);
+                comp.set_islands(&device, &queue, &mut set, &quad.vertices, &quad.ids, &quad.indices, &[0..6]);
+                set.layers = vec![base(Color32::from_rgb(90, 120, 60))];
+                comp.update(&device, &queue, &mut set);
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                let before = used(&device);
+                for k in 0..count {
+                    let placed = placement(&texture, &quad, Look { tile: 0.1 + 0.03 * k as f32, opacity: 0.8, ..PLAIN });
+                    let layer = Layer::fill_lazy("fill", comp.lazy_fill(size), placed);
+                    if !lazy {
+                        layer.pixels();
+                    }
+                    set.layers.push(layer);
+                }
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                let held: u64 = set.layers.iter().filter_map(|l| l.raster()).map(|p| p.bytes()).sum();
+                let mut times = Vec::new();
+                for round in 0..6 {
+                    set.touch();
+                    let started = std::time::Instant::now();
+                    comp.update(&device, &queue, &mut set);
+                    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                    if round > 0 {
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let idle = std::time::Instant::now();
+                let worked = comp.update(&device, &queue, &mut set);
+                let idle = idle.elapsed().as_secs_f64() * 1000.0;
+                times.sort_by(|a, b| a.total_cmp(b));
+                let after = used(&device);
+                row.push((lazy, held as f64 / (1 << 20) as f64, after - before, times[times.len() / 2], worked, idle));
+            }
+            for (lazy, held, grown, ms, worked, idle) in row {
+                eprintln!(
+                    "{size} x {count:>2} fills, {}: layers hold {held:>7.0} MiB, video memory grew {grown:>7.0} MiB, a whole composite takes {ms:>6.2} ms; a frame with nothing changed: worked {worked}, {idle:.2} ms",
+                    if lazy { "settings" } else { "pixels  " }
+                );
+            }
+        }
+    }
+}
+
+/// The same fill as pixels and as settings, written as pictures to look at (run with --ignored; the
+/// folder is $UMBER_LOOK_DIR): the colour map each way, and where they differ, 64 times as strong.
+#[test]
+#[ignore]
+fn write_pictures_of_a_fill_both_ways() {
+    let dir = std::path::PathBuf::from(std::env::var("UMBER_LOOK_DIR").expect("a folder to write to"));
+    let size = 1024u32;
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let mut maps_of = Vec::new();
+    for (name, look, blend, opacity) in [("straight", PLAIN, BlendMode::Normal, 1.0), ("turned", Look { turn: 37.0, offset: [0.13, -0.21], tile: 0.125, opacity: 0.8, ..PLAIN }, BlendMode::Multiply, 0.9)] {
+        for lazy in [false, true] {
+            let placed = placement(&texture, &quad, look);
+            let mut layer = if lazy { Layer::fill_lazy("fill", comp.lazy_fill(size), placed.clone()) } else { Layer::paint_from("fill", brushed_at(&device, &queue, &quad, &placed, size)) };
+            layer.placed = Some(placed);
+            (layer.blend, layer.opacity) = (blend, opacity);
+            let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), size);
+            comp.set_islands(&device, &queue, &mut set, &quad.vertices, &quad.ids, &quad.indices, &[0..6]);
+            set.layers = vec![base(Color32::from_rgb(90, 120, 60)), layer];
+            comp.update(&device, &queue, &mut set);
+            let colour = read_level(&device, &queue, set.output_textures()[0], 0, 4).1;
+            image::save_buffer(dir.join(format!("{name}-{}.png", if lazy { "settings" } else { "pixels" })), &colour, size, size, image::ColorType::Rgba8).expect("written");
+            maps_of.push(colour);
+        }
+        let n = maps_of.len();
+        let loud: Vec<u8> = maps_of[n - 2].chunks_exact(4).zip(maps_of[n - 1].chunks_exact(4)).flat_map(|(a, b)| {
+            let d = (0..3).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs()).max().unwrap_or(0) as u8;
+            let v = d.saturating_mul(64);
+            [v, v, v, 255]
+        }).collect();
+        image::save_buffer(dir.join(format!("{name}-difference.png")), &loud, size, size, image::ColorType::Rgba8).expect("written");
+    }
 }
