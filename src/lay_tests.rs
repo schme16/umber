@@ -1277,3 +1277,118 @@ fn write_pictures_of_surface_fills_both_ways() {
         image::save_buffer(dir.join(format!("{name}-difference.png")), &loud, size, size, image::ColorType::Rgba8).expect("written");
     }
 }
+
+/// What a stack makes composited from the bottom, on a set of its own.
+fn made_afresh(device: &wgpu::Device, queue: &wgpu::Queue, comp: &mut Compositor, quad: &Quad, layers: &[Layer]) -> Maps {
+    let mut set = comp.new_set(device, queue, &crate::mesh::Material::named("t"), N);
+    comp.set_islands(device, queue, &mut set, &quad.vertices, &quad.ids, &quad.indices, &[0..quad.count], quad.long_z);
+    set.layers = layers.to_vec();
+    comp.update(device, queue, &mut set);
+    maps(device, queue, &set)
+}
+
+fn assert_identical(what: &str, a: &Maps, b: &Maps) {
+    assert!(a.colour == b.colour && a.mat == b.mat && a.normal == b.normal, "{what}: not the same maps as compositing the whole stack");
+}
+
+#[test]
+fn a_change_at_the_top_of_the_stack_blends_from_what_was_kept_and_makes_the_same_maps() {
+    changes_at_the_top(false);
+}
+
+#[test]
+fn the_same_with_alpha_effects_and_anisotropy_in_the_stack() {
+    changes_at_the_top(true);
+}
+
+fn changes_at_the_top(effects: bool) {
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    // Another compositor makes the maps to compare with: one keeps what it blended for one set at a time.
+    let mut other = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material_with(&device, &queue, effects, false);
+    let fill = |comp: &Compositor, k: usize| {
+        let mut l = Layer::fill_lazy(format!("fill {k}"), comp.lazy_fill(N, &Default::default()), placement(&texture, &quad, Look { tile: 0.1 + 0.07 * k as f32, opacity: 0.7, fx: if effects { [Some(0.3), Some(0.8), Some(0.4), Some(0.5), Some(0.5), Some(0.6), Some(0.5)] } else { [None; 7] }, ..PLAIN }));
+        l.blend = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Overlay][k % 3];
+        l
+    };
+    let layers = vec![base(Color32::from_rgb(90, 120, 60)), fill(&comp, 1), fill(&comp, 2), fill(&comp, 3)];
+    let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), N);
+    comp.set_islands(&device, &queue, &mut set, &quad.vertices, &quad.ids, &quad.indices, &[0..quad.count], quad.long_z);
+    set.layers = layers;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "the first composite starts from the bottom");
+
+    // A slider on the top layer: no touch at all, the stack differs.
+    set.layers[3].opacity = 0.4;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "the top layer's opacity");
+    assert_identical("opacity of the top layer", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+
+    // Its fill laid again with other settings, as the Placement sliders do.
+    let mut placed = set.layers[3].placed.clone().expect("a fill");
+    placed.turn = 23.0;
+    placed.paint.texture.as_mut().expect("a texture").rotation = 23f32.to_radians();
+    set.layers[3].placed = Some(placed);
+    set.layers[3].laid_again();
+    set.touch_from(3);
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "the top fill laid again");
+    assert_identical("the top fill laid again", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+
+    // A layer put on top, and again, and then hidden.
+    for k in 4..6 {
+        set.layers.push(fill(&comp, k));
+        set.touch_from(set.layers.len() - 1);
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.resumed, "layer {k} put on");
+        assert_identical(&format!("layer {k} put on"), &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    }
+    set.layers[5].visible = false;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "the top layer hidden");
+    assert_identical("the top layer hidden", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+
+    // What the stack under the top two layers was can't be built on: the whole stack again.
+    set.layers[2].opacity = 0.2;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "a layer further down");
+    assert_identical("a layer further down", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+
+    // With a fill laid from its settings under it, the stack under the selected layer is kept: a
+    // change to that layer, or above it, blends from there; to one under it, from the bottom.
+    set.touch();
+    set.selected = 3;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "touched");
+    set.layers[3].opacity = 0.35;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "the selected layer, with others above it");
+    assert_identical("the selected layer, with others above it", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    set.layers[4].opacity = 0.8;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "a layer above the selected one");
+    assert_identical("a layer above the selected one", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    set.layers[3].blend = BlendMode::Screen;
+    set.layers[2].opacity = 0.6;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "a layer under the selected one");
+    assert_identical("a layer under the selected one", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    set.layers[3].opacity = 0.9;
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "the selected layer again, once what was under it is kept anew");
+    assert_identical("the selected layer again", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+
+    // A plain touch says nothing of where the change was, so it starts from the bottom, and so does
+    // one that says it was lower than what is blended.
+    set.layers[4].opacity = 0.9;
+    set.touch();
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "touched");
+    set.layers[4].opacity = 0.5;
+    set.touch_from(1);
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "touched from a lower layer");
+    assert_identical("touched", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+}

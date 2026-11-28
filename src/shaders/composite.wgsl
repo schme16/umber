@@ -307,6 +307,11 @@ fn follow_mask(c: vec2<i32>, dims: vec2<i32>) -> f32 {
     return smoothstep(lo - soft, lo + soft, x);
 }
 
+// Set for the pipeline that blends fills laid from their settings, so what only a layer's own
+// pixels need (a warp reads them from several places) is left out of it and doesn't take its
+// registers.
+override LAZY_ONLY: bool = false;
+
 @compute @workgroup_size(8, 8)
 fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     let gid = vec3<u32>(work_texel(g), 0u);
@@ -363,7 +368,7 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
     var lan = vec4<f32>(0.0, 0.5, 0.5, 0.0);
     // Transmission: amount and coverage.
     var ltr = vec4<f32>(0.0);
-    if (p.kind == 1u) {
+    if (!LAZY_ONLY && p.kind == 1u) {
         var l = load_layer(c);
         if (p.warp != 0u) {
             let di = vec2<i32>(dims);

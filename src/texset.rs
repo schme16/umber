@@ -1741,6 +1741,10 @@ pub struct TextureSet {
     /// Pixels changed under an unchanged stack (an undo of a stroke, say). Set with
     /// [`TextureSet::touch`] or [`TextureSet::paint_touch`].
     dirty: bool,
+    /// While `dirty`: the lowest layer whose pixels or mask may have changed in place since the last
+    /// composite (0 after a plain [`TextureSet::touch`]), so the stack under it is known to be as it
+    /// was. `usize::MAX` when nothing may have.
+    touched_from: usize,
     /// The one layer whose pixels (or mask) are all that changed since the last composite, while
     /// a stroke paints it: the compositor can then blend just that layer over what it kept.
     painted: Option<usize>,
@@ -2073,11 +2077,22 @@ impl TextureSet {
     /// Something changed that the maps must be composited again for.
     pub fn touch(&mut self) {
         self.dirty = true;
+        self.touched_from = 0;
+        self.painted = None;
+    }
+
+    /// Something changed in layer `layer` or above it, and nothing under it did (a fill's settings
+    /// laid again, a layer put on top): the compositor keeps what it made of the stack under it, if
+    /// it can, and blends from there.
+    pub fn touch_from(&mut self, layer: usize) {
+        self.dirty = true;
+        self.touched_from = self.touched_from.min(layer);
         self.painted = None;
     }
 
     /// Layer `layer`'s pixels or mask changed, and only that (a brush stroke).
     pub fn paint_touch(&mut self, layer: usize) {
+        self.touched_from = self.touched_from.min(layer);
         if !self.dirty {
             self.painted = Some(layer);
         } else if self.painted != Some(layer) {
@@ -2170,6 +2185,22 @@ struct Kept {
     /// Whether both accumulators hold their steps everywhere. Not after steps worked on
     /// different rings of tiles (see `update`), until a whole composite.
     whole: bool,
+    /// What each step was and laid, and how many of them went onto the stack on its own (not into a
+    /// folder being built): the stack up to a step that is the same again needs no blending again.
+    sigs: Vec<StepSig>,
+    main: usize,
+    /// The step the stack kept in the compositor's `snaps` ends before, and how many steps before
+    /// it went onto the stack on their own.
+    snap: Option<(usize, usize)>,
+}
+
+/// What a step of a composite was: its settings as the shader had them, and the layer and folder
+/// it took them from (where they lay in the set).
+#[derive(PartialEq)]
+struct StepSig {
+    params: Vec<u8>,
+    layer: Option<usize>,
+    folder: Option<usize>,
 }
 
 type View = wgpu::TextureView;
@@ -2177,7 +2208,8 @@ type View = wgpu::TextureView;
 /// One step of a composite: a layer blended on, or a filter (blurred along rows first, if it
 /// blurs, over the tiles of the step under it) laid over what's there.
 enum Pass<'a> {
-    Blend(wgpu::BindGroup),
+    /// A layer's pixels or fill blended on, or (true) a fill laid from its settings.
+    Blend(wgpu::BindGroup, bool),
     Filter(Option<(wgpu::BindGroup, &'a wgpu::Buffer)>, wgpu::BindGroup),
 }
 
@@ -2185,6 +2217,7 @@ pub struct Compositor {
     /// Writes a fill laid from its settings into pixels, and hands the same to its layers.
     lay: Rc<LayGpu>,
     blend: wgpu::ComputePipeline,
+    blend_lazy: wgpu::ComputePipeline,
     /// Which live material shows at each texel (see [`crate::live`]).
     live_step: wgpu::ComputePipeline,
     live_params: wgpu::Buffer,
@@ -2202,8 +2235,16 @@ pub struct Compositor {
     neutral: [wgpu::Texture; 3],
     /// For each size, what the accumulators hold from the last composite (see `only_top`).
     kept: std::collections::HashMap<u32, Kept>,
+    /// The stack under the selected layer, for each size, while it has fills laid from their
+    /// settings in it and layers above it (see `Kept::snap`): colour and material, and the stack's
+    /// alpha, effects, anisotropy and transmission when it keeps them. A third of the accumulators'
+    /// memory: 16 bytes a texel, 32 with the rest (268 and 537 MB at 4K).
+    snaps: std::collections::HashMap<u32, Vec<wgpu::Texture>>,
     /// Whether the last composite blended only the top layer.
     pub only_top: bool,
+    /// Whether the last composite began from the stack it kept (see `update`): only the steps from
+    /// the first one that changed were blended.
+    pub resumed: bool,
     /// Whether it worked only on the tiles a stroke reached.
     pub only_tiles: bool,
     /// How many tiles round each one a stroke marked the last composite worked on.
@@ -2268,6 +2309,15 @@ impl Compositor {
             })
         };
         let blend = pipeline(&module, "blend_layer");
+        // The same for steps that lay a fill from its settings, with what only a layer's pixels need compiled out.
+        let blend_lazy = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("blend_layer, laid fills"),
+            layout: None,
+            module: &module,
+            entry_point: Some("blend_layer"),
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &[("LAZY_ONLY", 1.0)], ..Default::default() },
+            cache: None,
+        });
         let filter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("filter"),
             source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/warp.wgsl"), include_str!("shaders/filter.wgsl")).into()),
@@ -2425,6 +2475,7 @@ impl Compositor {
             params: Self::params_buffer(device, params_capacity),
             params_capacity,
             blend,
+            blend_lazy,
             resolve,
             mips,
             live_step: {
@@ -2438,7 +2489,9 @@ impl Compositor {
             no_extras_write,
             neutral,
             kept: Default::default(),
+            snaps: Default::default(),
             only_top: false,
+            resumed: false,
             only_tiles: false,
             tile_ring: 1,
             painting: None,
@@ -2536,6 +2589,7 @@ impl Compositor {
             layers,
             selected,
             dirty: true,
+            touched_from: 0,
             painted: None,
             selection: None,
             bakes: None,
@@ -2897,6 +2951,7 @@ impl Compositor {
         self.accum_extras.retain(|k, _| sizes.contains(k));
         self.group_accum.retain(|k, _| sizes.contains(k));
         self.kept.retain(|k, _| sizes.contains(k));
+        self.snaps.retain(|k, _| sizes.contains(k));
     }
 
     /// Flatten the set's stack into its maps if anything changed since last time.
@@ -3205,6 +3260,97 @@ impl Compositor {
             bytes[at..at + p.len()].copy_from_slice(p);
         }
         queue.write_buffer(&self.params, 0, &bytes);
+        // Where this stack first differs from the last one composited, if the stack under that is
+        // still whole in the accumulators: the last step or the one before it can be built on, so a
+        // change to the top of the stack (a slider on its layer, a layer put on) blends from there.
+        // A warp reads the layers under it from where it pushes, which these steps don't tell of.
+        let sigs: Vec<StepSig> = steps
+            .iter()
+            .zip(params)
+            .map(|(st, params)| {
+                let at = |l: &Layer| set.layers.iter().position(|x| std::ptr::eq(x, l));
+                let (layer, folder) = match st {
+                    Step::Clear(_) => (None, None),
+                    Step::Layer(l, f, _) => (at(l), f.and_then(|f| at(f))),
+                    Step::Folder(f) => (at(f), None),
+                };
+                StepSig { params, layer, folder }
+            })
+            .collect();
+        // How many steps before each went onto the stack on their own (not into a folder being built).
+        let mut main_before: Vec<usize> = steps
+            .iter()
+            .scan(0, |n, st| {
+                let before = *n;
+                *n += !matches!(st, Step::Clear(true) | Step::Layer(_, _, true)) as usize;
+                Some(before)
+            })
+            .collect();
+        let main = main_before.last().map_or(0, |&n| n) + steps.last().is_some_and(|st| !matches!(st, Step::Clear(true) | Step::Layer(_, _, true))) as usize;
+        main_before.push(main);
+        // Back to where a layer, or a folder's layers, begin.
+        let begins = |i: usize| i == steps.len() || matches!(steps[i], Step::Clear(_) | Step::Layer(_, _, false));
+        let whole_kept = |k: &Kept| k.set == set as *const TextureSet as usize && k.extras == stack_extras && k.trans == set.transmissive && lowest_warp.iter().all(Option::is_none);
+        // UMBER_RESUME_OFF blends every step each time, to compare.
+        static RESUME_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let resume_off = *RESUME_OFF.get_or_init(|| std::env::var_os("UMBER_RESUME_OFF").is_some());
+        let old = self.kept.get(&set.size).filter(|k| !resume_off && !only_top && marks.is_none() && k.whole && whole_kept(k) && set.composited.is_some());
+        // How many steps from the bottom are as they were: the same settings, from the same layers,
+        // which are the same and whose pixels couldn't have changed in place.
+        let unchanged_steps = old.and_then(|k| {
+            let was = set.composited.as_ref()?;
+            let unchanged = |l: Option<usize>| l.is_none_or(|l| l < set.touched_from && was.get(l).is_some_and(|w| set.layers[l].same(w)));
+            Some(sigs.iter().zip(&k.sigs).take_while(|(a, b)| a == b && unchanged(a.layer) && unchanged(a.folder)).count())
+        });
+        // The stack kept under the selected layer, if what's under it is as it was.
+        let snap_was = old.and_then(|k| k.snap).filter(|&(i, m)| unchanged_steps.is_some_and(|n| i <= n) && i < steps.len() && begins(i) && main_before[i] == m);
+        let resume: Option<(usize, bool)> = old.zip(unchanged_steps).and_then(|(k, n)| {
+            (1..=n).rev().find_map(|i| {
+                let onto = main_before[i];
+                // Only the results of the last two steps are in the accumulators.
+                if !begins(i) {
+                    None
+                } else if onto >= 1 && onto <= k.main && onto + 1 >= k.main {
+                    Some((i, false))
+                } else {
+                    snap_was.filter(|&(s, _)| s == i).map(|_| (i, true))
+                }
+            })
+        });
+        self.resumed = resume.is_some();
+        let start = resume.map_or(0, |(i, _)| i);
+        // The stack under the selected layer is worth keeping when fills laid from their settings
+        // are in it (its steps cost most to blend again) and there is more than one step above.
+        let snap_wanted = (!resume_off && marks.is_none() && !only_top && lowest_warp.iter().all(Option::is_none))
+            .then(|| {
+                let sel = set.layers.get(set.selected)?;
+                let mut i = steps.iter().position(|st| match st {
+                    Step::Layer(l, f, _) => std::ptr::eq(*l, sel) || f.is_some_and(|f| std::ptr::eq(f, sel)),
+                    Step::Folder(f) => std::ptr::eq(*f, sel),
+                    Step::Clear(_) => false,
+                })?;
+                while i > 0 && !begins(i) {
+                    i -= 1;
+                }
+                (i >= 1 && steps.len() - i >= 2 && lay_consts[..i].iter().any(Option::is_some)).then_some(i)
+            })
+            .flatten();
+        // Where it is kept after this composite, and whether this composite is the one to copy it.
+        let (snap_now, snap_take) = if marks.is_none() && !only_top {
+            match (snap_wanted, snap_was) {
+                (Some(w), Some((s, m))) if s == w => (Some((s, m)), None),
+                (Some(w), _) if w >= start => (Some((w, main_before[w])), Some(w)),
+                (Some(_), was) => (was, None),
+                (None, _) => (None, None),
+            }
+        } else {
+            // A stroke on a layer above it leaves it as it was.
+            let carried = self.kept.get(&set.size).filter(|k| k.whole && whole_kept(k)).and_then(|k| k.snap);
+            (carried.filter(|&(i, _)| painted.is_some_and(|p| p >= i) && lowest_warp.iter().all(Option::is_none)), None)
+        };
+        if snap_now.is_none() {
+            self.snaps.remove(&set.size);
+        }
         let near = if marks.is_some() && patchy { near as f32 } else { 0.0 };
         queue.write_buffer(&self.resolve_params, 0, bytemuck::cast_slice(&[normal_strength(set.size), (stack_extras as u32 + 2 * set.transmissive as u32) as f32, near, tl.tiles_a_side as f32]));
         let size = set.size;
@@ -3258,6 +3404,8 @@ impl Compositor {
         let filter_apply = self.filter_apply.get_bind_group_layout(0);
 
         let layout = self.blend.get_bind_group_layout(0);
+        // A pipeline made with no layout of its own has one of its own, which no other's bind groups fit.
+        let layout_laid = self.blend_lazy.get_bind_group_layout(0);
         let (mut main_i, mut group_i) = (0usize, 0usize);
         let mut groups = Vec::with_capacity(steps.len());
         for (i, st) in steps.iter().enumerate() {
@@ -3286,6 +3434,10 @@ impl Compositor {
                 main_i += 1;
                 ((&src.0, &src.1, sx.0, sx.1, sx.2, sx.3), (&dst.0, &dst.1, dx.0, dx.1, dx.2, dx.3), &self.no_cov_read, &self.no_cov_write)
             };
+            // Under where it began again: as it was.
+            if i < start {
+                continue;
+            }
             // What's laid on: a layer's own textures, or the folder just built.
             let (colour, mat, cov, extra, effects, aniso, trans, mask, folder_mask) = match st {
                 Step::Clear(_) => (&self.empty_color, &self.empty_mat, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.empty_color, &self.white, &self.white),
@@ -3381,9 +3533,10 @@ impl Compositor {
                 let (wl, wf, _) = warp_of(w);
                 (wl.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white), wf.and_then(|f| f.mask.as_deref()).map(|m| &m.view).unwrap_or(&self.white))
             });
+            let laid = lay_consts[i].is_some();
             groups.push((Pass::Blend(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blend layer"),
-                layout: &layout,
+                layout: if laid { &layout_laid } else { &layout },
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -3425,7 +3578,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 47, resource: surfaces[i].as_ref().map_or(&self.lay.buffer, |s| &s.vertices).as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 48, resource: surfaces[i].as_ref().map_or(&self.lay.buffer, |s| &s.indices).as_entire_binding() },
                 ],
-            })), args));
+            }), laid), args));
         }
 
         let last = &accum[(main_i - 1) % 2];
@@ -3623,17 +3776,47 @@ impl Compositor {
             }
         }
         let timer = crate::stats::timestamps("Compositing layers");
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("composite"),
-                timestamp_writes: timer.as_ref().map(crate::stats::Slot::compute),
+        // What the accumulators hold after the step before the one that is `onto` steps in: the stack so far.
+        let accum_textures = |onto: usize| -> Vec<&wgpu::Texture> {
+            let p = (onto + 1) % 2;
+            let mut t = vec![accum[p].0.texture(), accum[p].1.texture()];
+            if let Some(x) = accum_extras {
+                t.extend([x[p].0.texture(), x[p].1.texture(), x[p].2.texture(), x[p].3.texture()]);
+            }
+            t
+        };
+        let copy_stack = |enc: &mut wgpu::CommandEncoder, from: &[&wgpu::Texture], to: &[&wgpu::Texture]| {
+            let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
+            for (from, to) in from.iter().zip(to) {
+                enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), extent);
+            }
+        };
+        if snap_take.is_some() || resume.is_some_and(|(_, from_snap)| from_snap) {
+            self.snaps.entry(size).or_insert_with(|| {
+                let mut t = vec![layer_texture(device, "stack kept colour", ACCUM_FORMAT, size), layer_texture(device, "stack kept material", ACCUM_FORMAT, size)];
+                if accum_extras.is_some() {
+                    t.extend(["alpha", "effects", "anisotropy", "transmission"].map(|l| layer_texture(device, &format!("stack kept {l}"), ACCUM_EXTRAS_FORMAT, size)));
+                }
+                t
             });
-            // Painting the top of the stack: everything under it is as it was.
-            let from = if only_top { groups.len() - 1 } else { 0 };
-            for (g, args) in &groups[from..] {
+        }
+        let snap = self.snaps.get(&size).map(|t| t.iter().collect::<Vec<_>>());
+        // The kept stack goes back under the steps blended again, or this composite's own is kept.
+        if let (Some((at, true)), Some(snap)) = (resume, &snap) {
+            copy_stack(&mut enc, snap, &accum_textures(main_before[at]));
+        }
+        if let (Some(at), Some(snap)) = (snap_take.filter(|&at| at == start), &snap) {
+            copy_stack(&mut enc, &accum_textures(main_before[at]), snap);
+        }
+        // The pass is cut in two where the stack is copied.
+        let cut = snap_take.filter(|&at| at > start).map(|at| at - start);
+        // Painting the top of the stack: everything under it is as it was.
+        let from = if only_top { groups.len() - 1 } else { 0 };
+        let blend_steps = |pass: &mut wgpu::ComputePass, range: std::ops::Range<usize>| {
+            for (g, args) in &groups[range] {
                 match g {
-                    Pass::Blend(bg) => {
-                        pass.set_pipeline(&self.blend);
+                    Pass::Blend(bg, laid) => {
+                        pass.set_pipeline(if *laid { &self.blend_lazy } else { &self.blend });
                         pass.set_bind_group(0, bg, &[]);
                     }
                     Pass::Filter(across, apply) => {
@@ -3648,6 +3831,8 @@ impl Compositor {
                 }
                 pass.dispatch_workgroups_indirect(args, 0);
             }
+        };
+        let maps_from_stack = |pass: &mut wgpu::ComputePass| {
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &resolve_group, &[]);
             pass.dispatch_workgroups_indirect(args, 0);
@@ -3661,6 +3846,25 @@ impl Compositor {
                 pass.set_bind_group(0, &bgs[marks.is_some() as usize], &[]);
                 pass.dispatch_workgroups_indirect(args, *level as u64 * 12);
             }
+        };
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("composite"),
+                timestamp_writes: timer.as_ref().map(|t| t.compute_part(true, cut.is_none())),
+            });
+            blend_steps(&mut pass, from..cut.unwrap_or(groups.len()));
+            if cut.is_none() {
+                maps_from_stack(&mut pass);
+            }
+        }
+        if let (Some(cut), Some(at), Some(snap)) = (cut, snap_take, &snap) {
+            copy_stack(&mut enc, &accum_textures(main_before[at]), snap);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("composite, the rest"),
+                timestamp_writes: timer.as_ref().map(|t| t.compute_part(false, true)),
+            });
+            blend_steps(&mut pass, cut..groups.len());
+            maps_from_stack(&mut pass);
         }
         // The marks are read until the maps are made: clear them for next time.
         if let Some(marks) = &marks {
@@ -3669,11 +3873,12 @@ impl Compositor {
         queue.submit([enc.finish()]);
 
         // The stack under the top step is still whole in the other accumulator: note whose.
-        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, trans: set.transmissive, whole: marks.is_none() || !patchy };
+        let kept = Kept { set: set as *const TextureSet as usize, steps: steps.len(), layer: top_layer, extras: stack_extras, trans: set.transmissive, whole: marks.is_none() || !patchy, sigs, main, snap: snap_now };
         drop(steps);
         self.kept.insert(size, kept);
         set.composited = Some(set.layers.clone());
         set.dirty = false;
+        set.touched_from = usize::MAX;
         set.painted = None;
         true
     }
