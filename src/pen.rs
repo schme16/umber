@@ -222,6 +222,10 @@ fn fp(v: Fp3232) -> f64 {
 
 fn run(shared: &Mutex<PenStatus>, ctx: &egui::Context) -> anyhow::Result<()> {
     if std::env::var_os("DISPLAY").is_none() {
+        if cfg!(windows) {
+            // The pen arrives as touches with a force (`feed_touches`), so there's no device to name until it touches.
+            anyhow::bail!("it shows once the pen touches the window");
+        }
         anyhow::bail!("no X11 display; pen pressure needs X11 for now");
     }
     let (conn, screen) = x11rb::connect(None)?;
