@@ -36,7 +36,9 @@ struct Stroke {
     along: vec4<f32>,
     // The brush texture's shift across and up, in repeats; then 1 when the brush paints glow.
     shift: vec4<f32>,
-    // Mirroring: the centre, then which axes as a mask (x 1, y 2, z 4).
+    // Symmetry: the centre, then a number: which axes are mirrored as a mask (x 1, y 2, z 4),
+    // above them the axis a turn goes round plus one (2 bits), then how many copies it makes
+    // (5 bits). See symmetry_mask in brush.rs.
     mirror: vec4<f32>,
     // 1 when the brush paints clear coat, then how much; then the sheen and the subsurface it
     // paints, -1 for none.
@@ -522,6 +524,54 @@ fn visible(world: vec3<f32>, px: vec2<f32>, on_surface: bool) -> bool {
     return false;
 }
 
+fn sym_axes() -> u32 {
+    return u32(s.mirror.w + 0.5) & 7u;
+}
+
+/// The axis the copies turn round, plus one; 0 for none.
+fn sym_turn_axis() -> u32 {
+    return (u32(s.mirror.w + 0.5) >> 3u) & 3u;
+}
+
+fn sym_copies() -> u32 {
+    return (u32(s.mirror.w + 0.5) >> 5u) & 31u;
+}
+
+/// Whether there's any symmetry to look through.
+fn symmetric() -> bool {
+    return (sym_axes() > 0u || (sym_turn_axis() > 0u && sym_copies() > 1u)) && !flat() && !standing_in();
+}
+
+/// How many turns round the axis there are: one when there's no turn.
+fn sym_turns() -> u32 {
+    return select(1u, sym_copies(), sym_turn_axis() > 0u && sym_copies() > 1u);
+}
+
+/// `p` in one image of the symmetry: mirrored across the axes in `k`, then `turn` steps round
+/// the axis, both through the centre; `point` says whether `p` is a place (it moves with the
+/// centre) or a direction.
+fn sym_image(p: vec3<f32>, k: u32, turn: u32, point: bool) -> vec3<f32> {
+    var q = p;
+    let centre = select(vec3<f32>(0.0), s.mirror.xyz, point);
+    for (var a = 0u; a < 3u; a++) {
+        if ((k & (1u << a)) != 0u) {
+            q[a] = 2.0 * centre[a] - q[a];
+        }
+    }
+    if (turn > 0u) {
+        let ang = 6.2831853 * f32(turn) / f32(sym_copies());
+        let sn = sin(ang);
+        let cs = cos(ang);
+        let u = sym_turn_axis() % 3u;
+        let v = (sym_turn_axis() + 1u) % 3u;
+        let du = q[u] - centre[u];
+        let dv = q[v] - centre[v];
+        q[u] = centre[u] + du * cs - dv * sn;
+        q[v] = centre[v] + du * sn + dv * cs;
+    }
+    return q;
+}
+
 /// How much of this frame's dabs reach a texel placed at `at` on screen (its point on the
 /// model, `world`, facing `n`), starting from stroke value `m`: the new value, and 1 if any dab
 /// touched it.
@@ -609,24 +659,27 @@ fn stroke_value(i: UvOut, m: f32, fp: f32) -> f32 {
     let n = normalize(i.normal);
     var r = reach(placed(i), i.world, n, m, fp, false);
     // Symmetry: the texel also takes paint laid on its mirror images, across each chosen
-    // axis through the centre and every combination of them.
-    let axes = u32(s.mirror.w + 0.5);
-    if (axes > 0u && !flat() && !standing_in()) {
-        for (var k = 1u; k < 8u; k++) {
-            if ((k & axes) != k) {
-                continue;
-            }
-            var w = i.world;
-            var nn = n;
-            for (var a = 0u; a < 3u; a++) {
-                if ((k & (1u << a)) != 0u) {
-                    w[a] = 2.0 * s.mirror[a] - w[a];
-                    nn[a] = -nn[a];
+    // axis through the centre and every combination of them, and on each turn of those round
+    // the chosen axis. Each is the texel carried to where the dab would be, so the normal is
+    // carried the same way.
+    if (symmetric()) {
+        let axes = sym_axes();
+        for (var j = 0u; j < sym_turns(); j++) {
+            for (var k = 0u; k < 8u; k++) {
+                if ((k & axes) != k || (j == 0u && k == 0u)) {
+                    continue;
                 }
-            }
-            let r2 = reach(w, w, nn, r.x, fp, true);
-            if (r2.y > 0.5) {
-                r = vec2<f32>(r2.x, 1.0);
+                var nn = n;
+                for (var a = 0u; a < 3u; a++) {
+                    if ((k & (1u << a)) != 0u) {
+                        nn[a] = -nn[a];
+                    }
+                }
+                let w = sym_image(i.world, k, j, true);
+                let r2 = reach(w, w, sym_image(nn, 0u, j, false), r.x, fp, true);
+                if (r2.y > 0.5) {
+                    r = vec2<f32>(r2.x, 1.0);
+                }
             }
         }
     }
@@ -645,21 +698,17 @@ fn near_dabs(i: UvOut) -> bool {
     }
     let p = screen_px(placed(i));
     var hit = near_px(p, max(length(dpdx(p)), length(dpdy(p))));
-    let axes = u32(s.mirror.w + 0.5);
-    if (axes > 0u && !flat() && !standing_in()) {
-        for (var k = 1u; k < 8u; k++) {
-            if ((k & axes) != k) {
-                continue;
-            }
-            var w = i.world;
-            for (var a = 0u; a < 3u; a++) {
-                if ((k & (1u << a)) != 0u) {
-                    w[a] = 2.0 * s.mirror[a] - w[a];
+    if (symmetric()) {
+        let axes = sym_axes();
+        for (var j = 0u; j < sym_turns(); j++) {
+            for (var k = 0u; k < 8u; k++) {
+                if ((k & axes) != k || (j == 0u && k == 0u)) {
+                    continue;
                 }
+                let q = screen_px(sym_image(i.world, k, j, true));
+                let f = max(length(dpdx(q)), length(dpdy(q)));
+                hit = near_px(q, f) || hit;
             }
-            let q = screen_px(w);
-            let f = max(length(dpdx(q)), length(dpdy(q)));
-            hit = near_px(q, f) || hit;
         }
     }
     return hit;

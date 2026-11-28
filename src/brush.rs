@@ -517,13 +517,17 @@ impl TileBoxes {
         // The box, or one of its mirror images.
         let any = |[lo, hi]: [Vec3; 2]| {
             hits([lo, hi])
-                || mirror.is_some_and(|(axes, c)| {
-                    (1u32..8).filter(|k| k & axes == *k).any(|k| {
-                        let (mut l, mut h) = (lo, hi);
-                        for a in 0..3 {
-                            if k & (1 << a) != 0 {
-                                (l[a], h[a]) = (2.0 * c[a] - hi[a], 2.0 * c[a] - lo[a]);
-                            }
+                || mirror.is_some_and(|(mask, c)| {
+                    let (axes, radial) = unpack_symmetry(mask);
+                    let c = Vec3::from(c);
+                    let turns = radial.map_or(1, |(_, n)| n);
+                    // Every image but the box itself: the box's corners carried over, and what they span.
+                    (0..turns).flat_map(|j| (0u32..8).map(move |k| (j, k))).filter(|&(j, k)| k & axes == k && (j > 0 || k > 0)).any(|(j, k)| {
+                        let (mut l, mut h) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                        for corner in 0..8usize {
+                            let p = Vec3::new([lo.x, hi.x][corner & 1], [lo.y, hi.y][(corner >> 1) & 1], [lo.z, hi.z][corner >> 2]);
+                            let q = symmetric_image(p, c, k, radial, j);
+                            (l, h) = (l.min(q), h.max(q));
                         }
                         hits([l, h])
                     })
@@ -687,8 +691,42 @@ pub struct Paint {
     /// place on screen. Lay with one dab as big as the view.
     pub gradient: Option<Gradient>,
     /// Paint the mirror images too: across each axis in the mask (x 1, y 2, z 4) through the
-    /// point given, and every combination of them, so x and z together paint four ways.
+    /// point given, and every combination of them, so x and z together paint four ways. The
+    /// mask also carries a turn round an axis (see [`symmetry_mask`]): that many copies of the
+    /// stroke, evenly round it through the same point, and mirrored too if axes are chosen.
     pub mirror: Option<(u32, [f32; 3])>,
+}
+
+/// The symmetry as one number for [`Paint::mirror`] and the shader: the mirrored axes in the
+/// low three bits (x 1, y 2, z 4), then the axis a turn goes round plus one (0 for no turn) in
+/// two bits, then the number of copies, 2 to 31, in five.
+pub fn symmetry_mask(axes: u32, radial: Option<(usize, u32)>) -> u32 {
+    axes & 7 | radial.filter(|&(a, n)| a < 3 && n >= 2).map_or(0, |(a, n)| ((a as u32 + 1) << 3) | (n.min(31) << 5))
+}
+
+/// The mirrored axes and the turn (axis, copies) a [`symmetry_mask`] holds.
+fn unpack_symmetry(mask: u32) -> (u32, Option<(usize, u32)>) {
+    let axis = (mask >> 3) & 3;
+    (mask & 7, (axis > 0).then(|| (axis as usize - 1, (mask >> 5) & 31)))
+}
+
+/// Where `p` lands in one image of the symmetry: mirrored across the axes of `k` (a mask),
+/// then turned `turn` steps of the way round, both through `centre`.
+pub fn symmetric_image(p: Vec3, centre: Vec3, k: u32, radial: Option<(usize, u32)>, turn: u32) -> Vec3 {
+    let mut q = p;
+    for a in 0..3 {
+        if k & (1 << a) != 0 {
+            q[a] = 2.0 * centre[a] - q[a];
+        }
+    }
+    if let (Some((axis, n)), true) = (radial, turn > 0) {
+        let (s, c) = (std::f32::consts::TAU * turn as f32 / n as f32).sin_cos();
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let (du, dv) = (q[u] - centre[u], q[v] - centre[v]);
+        q[u] = centre[u] + du * c - dv * s;
+        q[v] = centre[v] + du * s + dv * c;
+    }
+    q
 }
 
 /// A gradient laid across the view, from `from` to `to` (viewport pixels): from the paint's
@@ -1960,6 +1998,43 @@ impl BrushEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symmetry_masks_round_trip() {
+        for (axes, radial) in [(0, None), (1, None), (5, Some((1, 6))), (0, Some((2, 12))), (7, Some((0, 31)))] {
+            assert_eq!(unpack_symmetry(symmetry_mask(axes, radial)), (axes, radial));
+        }
+        // One copy is no turn at all.
+        assert_eq!(symmetry_mask(0, Some((1, 1))), 0);
+    }
+
+    #[test]
+    fn radial_copies_go_evenly_round_the_axis_through_the_centre() {
+        let centre = Vec3::new(1.0, 2.0, 3.0);
+        let p = Vec3::new(2.0, 2.5, 3.0);
+        for axis in 0..3 {
+            let radial = Some((axis, 8));
+            let mut seen = Vec::new();
+            for j in 0..8 {
+                let q = symmetric_image(p, centre, 0, radial, j);
+                // The same distance from the axis and the same height along it.
+                assert!(((q - centre).length() - (p - centre).length()).abs() < 1e-5);
+                assert!((q[axis] - p[axis]).abs() < 1e-5);
+                seen.push(q);
+            }
+            // A full turn of eight steps comes back to where it began, and no two copies are on one spot.
+            assert!((symmetric_image(p, centre, 0, radial, 8) - p).length() < 1e-4);
+            for a in 0..8 {
+                for b in a + 1..8 {
+                    assert!((seen[a] - seen[b]).length() > 0.05);
+                }
+            }
+        }
+        // A quarter turn round Y takes +X to -Z, and a mirror across x goes first.
+        let q = symmetric_image(Vec3::X, Vec3::ZERO, 0, Some((1, 4)), 1);
+        assert!((q - Vec3::NEG_Z).length() < 1e-5 || (q - Vec3::Z).length() < 1e-5);
+        assert!((symmetric_image(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, 1, None, 0) - Vec3::NEG_X).length() < 1e-6);
+    }
     use crate::mesh::Vertex;
     use crate::texset::tests::{gpu, read_texel};
     use crate::texset::size;
@@ -2146,6 +2221,35 @@ mod tests {
         assert!(undo.bytes() > 0);
         undo.restore(&device, &queue);
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], 0, "undo clears the dab");
+    }
+
+    /// One dab off the middle of the quad, with four copies turned round the axis the quad faces
+    /// along: the other three land a quarter turn apart, and nowhere else.
+    #[test]
+    fn radial_symmetry_paints_the_copies_round_the_axis() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let n = size() as f32;
+        // Where a point of the quad lands on the texture.
+        let at = |x: f32, y: f32| (((x + 1.0) * 0.5 * n) as u32, ((1.0 - y) * 0.5 * n) as u32);
+        // Half a unit right of the middle: 100.9 px a unit at this distance.
+        let dab = Dab { center: [128.0 + 50.0, 128.0], axis: [1.0, 0.0], radius: 14.0, squash: 1.0, strength: 1.0, flow: 1.0, ..Default::default() };
+        for (radial, painted) in [(None, [true, false, false, false]), (Some((2usize, 4u32)), [true, true, true, true])] {
+            let pixels = texset::PaintPixels::new(&device, size());
+            let mut brush = BrushEngine::new(&device, &queue);
+            brush.begin(&device, &queue, Target::Layer(&pixels));
+            let p = Paint { mirror: radial.map(|r| (symmetry_mask(0, Some(r)), [0.0; 3])), ..paint() };
+            brush.paint(&device, &queue, &mesh, &view, &p, &[dab]);
+            for ((x, y), want) in [(0.5, 0.0), (0.0, 0.5), (-0.5, 0.0), (0.0, -0.5)].map(|(x, y)| at(x, y)).into_iter().zip(painted) {
+                let px = read_texel(&device, &queue, &pixels.color, x, y, 4);
+                assert_eq!(px[3] == 255, want, "({x}, {y}) with {radial:?}: {px:?}");
+            }
+            // A corner between two copies stays clean.
+            let (x, y) = at(0.55, 0.55);
+            assert_eq!(read_texel(&device, &queue, &pixels.color, x, y, 4)[3], 0);
+            brush.end(&device, &queue);
+        }
     }
 
     /// A layer has no alpha, effects or anisotropy textures until a stroke paints one; the
@@ -2714,6 +2818,10 @@ mod tests {
         let mirrored = Paint { mirror: Some((1, [0.0; 3])), ..paint() };
         let (copied, of) = same_with_boxes(&verts, &idx, None, &view, &mirrored, &frames);
         assert!(copied > 0 && copied < of, "copied {copied} of {of} tiles");
+        // Turned round the up axis in six, with a mirror across x as well: the copies' tiles are found too.
+        let radial = Paint { mirror: Some((symmetry_mask(1, Some((1, 6))), [0.0; 3])), ..paint() };
+        let (copied, of) = same_with_boxes(&verts, &idx, None, &view, &radial, &frames);
+        assert!(copied > 0 && copied <= of, "copied {copied} of {of} tiles");
         // A short stroke copies a few tiles.
         let (copied, of) = same_with_boxes(&verts, &idx, None, &view, &paint(), &frames[..1]);
         assert!(copied > 0 && copied <= of / 4, "copied {copied} of {of} tiles");

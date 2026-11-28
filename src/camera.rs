@@ -54,6 +54,55 @@ impl Default for CameraPrefs {
     }
 }
 
+/// The six ways to look straight along an axis. Front is the side a glTF model faces (the camera
+/// on +Z); Right is the camera round on +X, as it would be if you stepped to your right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Snap {
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Snap {
+    pub const ALL: [Snap; 6] = [Snap::Front, Snap::Back, Snap::Left, Snap::Right, Snap::Top, Snap::Bottom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Snap::Front => "Front",
+            Snap::Back => "Back",
+            Snap::Left => "Left",
+            Snap::Right => "Right",
+            Snap::Top => "Top",
+            Snap::Bottom => "Bottom",
+        }
+    }
+
+    /// The way the camera turns: camera to world.
+    pub fn rotation(self) -> Quat {
+        use std::f32::consts::FRAC_PI_2;
+        match self {
+            Snap::Front => Quat::IDENTITY,
+            Snap::Back => Quat::from_rotation_y(std::f32::consts::PI),
+            Snap::Right => Quat::from_rotation_y(FRAC_PI_2),
+            Snap::Left => Quat::from_rotation_y(-FRAC_PI_2),
+            Snap::Top => Quat::from_rotation_x(-FRAC_PI_2),
+            Snap::Bottom => Quat::from_rotation_x(FRAC_PI_2),
+        }
+    }
+
+    /// The direction from the model to the camera.
+    pub fn towards_camera(self) -> Vec3 {
+        self.rotation() * Vec3::Z
+    }
+}
+
+/// How long the camera takes to swing round to a snapped view, in seconds.
+const SNAP_SECONDS: f64 = 0.28;
+
+#[derive(Clone)]
 pub struct OrbitCamera {
     /// The point the camera looks at, `distance` in front of it.
     pub target: Vec3,
@@ -61,11 +110,16 @@ pub struct OrbitCamera {
     /// Camera to world: the camera looks down its -Z with +Y up.
     pub rot: Quat,
     pub fov_y: f32,
+    /// Orthographic: no perspective, so parallel lines stay parallel and a straight stripe
+    /// paints straight. The zoom is the same as the perspective view's at the target.
+    pub ortho: bool,
+    /// Swinging round to a snapped view: where from, where to, and when it began.
+    snapping: Option<(Quat, Quat, f64)>,
 }
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        Self { target: Vec3::ZERO, distance: 4.0, rot: Self::level(0.65, 0.38), fov_y: 35f32.to_radians() }
+        Self { target: Vec3::ZERO, distance: 4.0, rot: Self::level(0.65, 0.38), fov_y: 35f32.to_radians(), ortho: false, snapping: None }
     }
 }
 
@@ -102,9 +156,76 @@ impl OrbitCamera {
     }
 
     pub fn projection(&self, aspect: f32) -> Mat4 {
+        let aspect = aspect.max(1e-3);
+        if self.ortho {
+            // As wide as the perspective view is at the target. What's behind the camera shows
+            // too, since there's no eye to be inside a model.
+            let half_h = self.distance * (self.fov_y * 0.5).tan();
+            let reach = self.distance * 50.0 + 5.0;
+            return Mat4::orthographic_rh(-half_h * aspect, half_h * aspect, -half_h, half_h, -reach, reach);
+        }
         let near = (self.distance * 0.01).max(1e-4);
         let far = self.distance * 100.0 + 10.0;
-        Mat4::perspective_rh(self.fov_y, aspect.max(1e-3), near, far)
+        Mat4::perspective_rh(self.fov_y, aspect, near, far)
+    }
+
+    /// How far a point of the screen is in the world at `depth` in front of the camera: the
+    /// same everywhere when orthographic.
+    pub fn world_per_point(&self, depth: f32, viewport_h: f32) -> f32 {
+        let depth = if self.ortho { self.distance } else { depth.max(1e-4) };
+        2.0 * depth * (self.fov_y * 0.5).tan() / viewport_h.max(1.0)
+    }
+
+    /// The direction from `point` to the camera: along the view when orthographic.
+    pub fn towards_eye(&self, point: Vec3) -> Vec3 {
+        if self.ortho { -self.forward() } else { (self.eye() - point).normalize_or_zero() }
+    }
+
+    /// A ray that sees `point`: where it starts, its direction and how far it goes to reach it.
+    pub fn sight(&self, point: Vec3) -> (Vec3, Vec3, f32) {
+        if self.ortho {
+            let reach = self.distance * 50.0 + 5.0;
+            let back = (point - self.eye()).dot(self.forward());
+            (point - self.forward() * (back + reach), self.forward(), back + reach)
+        } else {
+            let d = point - self.eye();
+            let len = d.length();
+            (self.eye(), d / len.max(1e-12), len)
+        }
+    }
+
+    /// Start swinging round to look along `snap`'s axis, from wherever the camera is.
+    pub fn snap_to(&mut self, snap: Snap, now: f64) {
+        self.snapping = Some((self.rot, snap.rotation(), now));
+    }
+
+    /// Whether a snap is still swinging round.
+    pub fn snapping(&self) -> bool {
+        self.snapping.is_some()
+    }
+
+    /// Carry on a snap to `now`; true while it's still moving.
+    pub fn tick(&mut self, now: f64) -> bool {
+        let Some((from, to, began)) = self.snapping else { return false };
+        let t = ((now - began) / SNAP_SECONDS).clamp(0.0, 1.0) as f32;
+        // Slows into the stop.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.rot = from.slerp(to, eased).normalize();
+        if t >= 1.0 {
+            self.rot = to;
+            self.snapping = None;
+        }
+        self.snapping.is_some()
+    }
+
+    /// Stop a snap that's swinging, where it is (the user took hold of the view).
+    pub fn cancel_snap(&mut self) {
+        self.snapping = None;
+    }
+
+    /// The snapped view the camera is looking along, if it is exactly (or nearly).
+    pub fn snapped(&self) -> Option<Snap> {
+        Snap::ALL.into_iter().find(|s| self.rot.dot(s.rotation()).abs() > 0.99995)
     }
 
     /// Frame a bounding sphere so it fills most of the view, facing the way it faces now.
@@ -152,7 +273,7 @@ impl OrbitCamera {
     /// Pan so a point `depth` in front of the camera follows the cursor exactly.
     /// `viewport_h` in points.
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_h: f32, depth: f32) {
-        let world_per_point = 2.0 * depth.max(1e-4) * (self.fov_y * 0.5).tan() / viewport_h.max(1.0);
+        let world_per_point = self.world_per_point(depth, viewport_h);
         let (right, up) = (self.rot * Vec3::X, self.rot * Vec3::Y);
         self.target += (-right * dx + up * dy) * world_per_point;
     }
@@ -169,9 +290,16 @@ impl OrbitCamera {
         let distance = (self.distance * factor).clamp(1e-3, 1e5);
         let factor = distance / self.distance;
         if let Some(p) = towards {
-            // Slide the eye along its line to `p`, so `p` stays under the cursor.
-            let eye = p + (self.eye() - p) * factor;
-            self.target = eye + self.forward() * distance;
+            if self.ortho {
+                // No eye to slide: move the target across the view so `p` keeps its place.
+                let off = p - self.target;
+                let across = off - self.forward() * off.dot(self.forward());
+                self.target += across * (1.0 - factor);
+            } else {
+                // Slide the eye along its line to `p`, so `p` stays under the cursor.
+                let eye = p + (self.eye() - p) * factor;
+                self.target = eye + self.forward() * distance;
+            }
         }
         self.distance = distance;
     }
@@ -183,6 +311,66 @@ mod tests {
 
     fn screen(cam: &OrbitCamera, p: Vec3) -> Vec3 {
         (cam.projection(1.5) * cam.view()).project_point3(p)
+    }
+
+    #[test]
+    fn snaps_look_along_their_axis_with_the_model_upright() {
+        for (snap, from, up) in [
+            (Snap::Front, Vec3::Z, Vec3::Y),
+            (Snap::Back, Vec3::NEG_Z, Vec3::Y),
+            (Snap::Right, Vec3::X, Vec3::Y),
+            (Snap::Left, Vec3::NEG_X, Vec3::Y),
+            (Snap::Top, Vec3::Y, Vec3::NEG_Z),
+            (Snap::Bottom, Vec3::NEG_Y, Vec3::Z),
+        ] {
+            let mut cam = OrbitCamera::default();
+            cam.rot = snap.rotation();
+            assert!((cam.eye() - from * cam.distance).length() < 1e-5, "{snap:?}");
+            assert!((cam.rot * Vec3::Y - up).length() < 1e-5, "{snap:?}");
+            assert_eq!(cam.snapped(), Some(snap));
+        }
+        assert_eq!(OrbitCamera::default().snapped(), None);
+    }
+
+    #[test]
+    fn a_snap_arrives_exactly() {
+        let mut cam = OrbitCamera::default();
+        cam.snap_to(Snap::Top, 10.0);
+        assert!(cam.tick(10.1));
+        assert!(!cam.tick(11.0));
+        assert!(cam.rot.abs_diff_eq(Snap::Top.rotation(), 1e-6));
+        assert!(!cam.snapping());
+    }
+
+    #[test]
+    fn orthographic_keeps_parallel_lines_parallel_and_the_target_where_it_was() {
+        let mut cam = OrbitCamera::default();
+        cam.ortho = true;
+        cam.rot = Snap::Front.rotation();
+        let vp = cam.projection(1.5) * cam.view();
+        // Two points the same height at different depths land the same height on screen.
+        let near = vp.project_point3(Vec3::new(0.3, 0.2, 1.0));
+        let far = vp.project_point3(Vec3::new(0.3, 0.2, -2.0));
+        assert!((near.x - far.x).abs() < 1e-5 && (near.y - far.y).abs() < 1e-5);
+        assert!(vp.project_point3(cam.target).truncate().length() < 1e-5);
+        // As big at the target as perspective draws it.
+        let persp = OrbitCamera { ortho: false, rot: Snap::Front.rotation(), ..OrbitCamera::default() };
+        let p = (persp.projection(1.5) * persp.view()).project_point3(Vec3::new(0.3, 0.2, 0.0));
+        let o = vp.project_point3(Vec3::new(0.3, 0.2, 0.0));
+        assert!((p.x - o.x).abs() < 1e-4 && (p.y - o.y).abs() < 1e-4);
+        // Anything in front of or behind the camera is still inside the depth range.
+        assert!(near.z > 0.0 && near.z < 1.0 && vp.project_point3(Vec3::new(0.0, 0.0, 400.0)).z < 1.0);
+    }
+
+    #[test]
+    fn orthographic_zoom_keeps_the_point_under_the_cursor() {
+        let mut cam = OrbitCamera::default();
+        cam.ortho = true;
+        let p = Vec3::new(0.7, -0.4, 0.3);
+        let before = screen(&cam, p);
+        cam.zoom(3.0, Some(p));
+        let after = screen(&cam, p);
+        assert!((before.x - after.x).abs() < 1e-4 && (before.y - after.y).abs() < 1e-4);
     }
 
     #[test]

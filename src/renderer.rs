@@ -1072,7 +1072,8 @@ impl ViewportRenderer {
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
-            cam_pos: p.eye.extend(1.0).to_array(),
+            // w is 0 for an orthographic view, where every pixel looks the same way.
+            cam_pos: p.eye.extend(if p.proj.w_axis.w > 0.5 { 0.0 } else { 1.0 }).to_array(),
             key_dir: key.extend(0.0).to_array(),
             fill_dir: fill.extend(0.0).to_array(),
             params: [p.overlay as u32 as f32, self.overlay_inverted as u32 as f32, p.view_mode.shader_mode() as f32, (self.source_pass || self.clean_pass) as u32 as f32],

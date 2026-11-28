@@ -6,7 +6,7 @@
 use egui::Key;
 
 use crate::app::{Axis, Tool, UnwrapMethod, Workspace};
-use crate::camera::{Pivot, Turning};
+use crate::camera::{Pivot, Snap, Turning};
 use crate::renderer::{LightPreset, ViewMode};
 use crate::selection::Shape;
 
@@ -100,6 +100,10 @@ pub enum Cmd {
     LeaveFolder,
     Frame,
     CameraSettings,
+    /// Swing the camera to look straight along an axis (and go orthographic).
+    Snap(Snap),
+    /// Orthographic or perspective.
+    Ortho,
     TurnAbout(Pivot),
     Turning(Turning),
     ZoomToCursor,
@@ -162,6 +166,11 @@ pub enum Cmd {
     ExportGraphShader,
     MirrorCentre,
     MirrorMiddle,
+    /// Paint copies of the stroke turned round the model's middle (or the mirror centre) about
+    /// this axis; choosing the one in use puts it away.
+    Radial(Axis),
+    /// How many copies of a stroke radial symmetry makes, turning it on if it's off.
+    RadialCount(u8),
     SaveMaterial,
     ImportMaterial,
     PhotoMaterial,
@@ -474,6 +483,17 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Mirror(Axis::X), "Mirror across X", G::Brush, &[], "symmetry symmetric mirror both sides left right", "Paint the other side too, mirrored left to right; with Y or Z as well it paints four or eight ways"),
     c(Cmd::Mirror(Axis::Y), "Mirror across Y", G::Brush, &[], "symmetry symmetric mirror top bottom up down", "Paint the other side too, mirrored top to bottom"),
     c(Cmd::MirrorCentre, "Pick the mirror centre", G::Brush, &[], "symmetry mirror centre center point origin pivot plane custom offset", "Tap the model where the mirrors should cross, for a part that isn't in the model's middle"),
+    c(Cmd::Radial(Axis::X), "Radial round X", G::Brush, &[], "symmetry symmetric radial rotational round copies wheel gear rim barrel dome circular spin turn n-fold", "Paint copies of every stroke turned round the left to right axis, like spokes: pick how many with Radial copies"),
+    c(Cmd::Radial(Axis::Y), "Radial round Y", G::Brush, &[], "symmetry symmetric radial rotational round copies wheel gear rim barrel dome circular spin turn n-fold up vertical", "Paint copies of every stroke turned round the up and down axis: a barrel's hoops, a dome, a shield seen from above"),
+    c(Cmd::Radial(Axis::Z), "Radial round Z", G::Brush, &[], "symmetry symmetric radial rotational round copies wheel gear rim barrel dome circular spin turn n-fold", "Paint copies of every stroke turned round the front to back axis, like a wheel seen from the front"),
+    c(Cmd::RadialCount(3), "Radial copies: 3", G::Brush, &[], "symmetry radial rotational three triangle n-fold", "Make 3 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(4), "Radial copies: 4", G::Brush, &[], "symmetry radial rotational four square n-fold", "Make 4 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(5), "Radial copies: 5", G::Brush, &[], "symmetry radial rotational five pentagon star n-fold", "Make 5 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(6), "Radial copies: 6", G::Brush, &[], "symmetry radial rotational six hexagon n-fold", "Make 6 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(8), "Radial copies: 8", G::Brush, &[], "symmetry radial rotational eight octagon n-fold", "Make 8 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(10), "Radial copies: 10", G::Brush, &[], "symmetry radial rotational ten n-fold", "Make 10 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(12), "Radial copies: 12", G::Brush, &[], "symmetry radial rotational twelve dozen clock n-fold", "Make 12 copies of each stroke round the axis"),
+    c(Cmd::RadialCount(16), "Radial copies: 16", G::Brush, &[], "symmetry radial rotational sixteen n-fold", "Make 16 copies of each stroke round the axis"),
     c(Cmd::MirrorMiddle, "Mirror centre back to the middle", G::Brush, &[], "symmetry mirror centre center reset middle default", "Put the mirrors back through the model's middle"),
     c(Cmd::Mirror(Axis::Z), "Mirror across Z", G::Brush, &[], "symmetry symmetric mirror front back", "Paint the other side too, mirrored front to back"),
     c(Cmd::RadialMenu, "Tool wheel", G::Tools, &[key(Key::Q)], "radial pie menu wheel pen express key quick tools ring", "Tools in a ring round the pointer, to pick one without reaching for the rail: good on an express key or pen button"),
@@ -502,6 +522,13 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::View(ViewMode::UvCheck), "UV checker view", G::View, &[], "checker grid stretch distortion", "Cover the model in a checker to show how its UVs stretch"),
     c(Cmd::View(ViewMode::Stretch), "Stretch view", G::View, &[], "uv stretch distortion heat map heatmap squash", "Colour the model by how much its UVs stretch the texture: blue none, red badly"),
     c(Cmd::View(ViewMode::Normals), "Normals view", G::View, &[], "normal bumps", "Show which way each part of the surface faces"),
+    c(Cmd::Snap(Snap::Front), "Front view", G::View, &[key(Key::Num1)], "camera snap straight axis orthographic numpad blender", "Look at the model straight from the front, drawn without perspective"),
+    c(Cmd::Snap(Snap::Back), "Back view", G::View, &[ctrl(Key::Num1)], "camera snap straight axis orthographic numpad blender behind rear", "Look at the model straight from behind, drawn without perspective"),
+    c(Cmd::Snap(Snap::Right), "Right view", G::View, &[key(Key::Num3)], "camera snap straight axis orthographic numpad blender side", "Look at the model straight from its right, drawn without perspective"),
+    c(Cmd::Snap(Snap::Left), "Left view", G::View, &[ctrl(Key::Num3)], "camera snap straight axis orthographic numpad blender side", "Look at the model straight from its left, drawn without perspective"),
+    c(Cmd::Snap(Snap::Top), "Top view", G::View, &[key(Key::Num7)], "camera snap straight axis orthographic numpad blender above plan", "Look straight down on the model, drawn without perspective"),
+    c(Cmd::Snap(Snap::Bottom), "Bottom view", G::View, &[ctrl(Key::Num7)], "camera snap straight axis orthographic numpad blender below underneath", "Look straight up at the model from below, drawn without perspective"),
+    c(Cmd::Ortho, "Orthographic view", G::View, &[key(Key::Num5)], "perspective ortho orthographic projection flat parallel camera toggle numpad blender", "Draw the model without perspective, so straight stripes and decals paint straight; again for perspective"),
     c(Cmd::CycleView(false), "Next view", G::View, &[key(Key::V)], "cycle channel solo maps step switch c key substance", "Step through the views: lit, colour, then roughness, metal, height and the other maps on their own"),
     c(Cmd::CycleView(true), "Previous view", G::View, &[shift(Key::V)], "cycle channel solo maps step back switch", "Step back through the views"),
     c(Cmd::View(ViewMode::Roughness), "Roughness view", G::View, &[], "rough smooth gloss glossy matte solo channel grey", "See only how rough or glossy each part is: black is polished, white is rough"),
@@ -970,6 +997,12 @@ mod tests {
         ("cycle channels", Cmd::CycleView(false)),
         ("topology lines", Cmd::Wireframe),
         ("wireframe", Cmd::Wireframe),
+        ("top view", Cmd::Snap(Snap::Top)),
+        ("side view", Cmd::Snap(Snap::Right)),
+        ("orthographic", Cmd::Ortho),
+        ("perspective", Cmd::Ortho),
+        ("radial symmetry", Cmd::Radial(Axis::Y)),
+        ("gear", Cmd::Radial(Axis::X)),
         ("unwrap", Cmd::Unwrap(UnwrapMethod::Auto)),
         ("how do i unwrap it", Cmd::Unwrap(UnwrapMethod::Auto)),
         ("uv", Cmd::Workspace(Workspace::Uv)),

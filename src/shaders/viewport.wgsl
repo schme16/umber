@@ -131,6 +131,17 @@ fn vs_main(v: VsIn) -> VsOut {
 
 const PI: f32 = 3.14159265;
 
+/// The direction from `world` to the eye; an orthographic view (cam_pos.w of 0) looks one way
+/// everywhere, along the line between the near and far plane at any pixel.
+fn to_eye(world: vec3<f32>) -> vec3<f32> {
+    if (g.cam_pos.w < 0.5) {
+        let a = g.inv_view_proj * vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        let b = g.inv_view_proj * vec4<f32>(0.0, 0.0, 1.0, 1.0);
+        return normalize(a.xyz / a.w - b.xyz / b.w);
+    }
+    return normalize(g.cam_pos.xyz - world);
+}
+
 fn d_ggx(nh: f32, a: f32) -> f32 {
     let a2 = a * a;
     let d = nh * nh * (a2 - 1.0) + 1.0;
@@ -452,7 +463,7 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     // Normal map: +X along the tangent (+u), +Y towards the top of the image (-v).
     let t = normalize(i.tangent.xyz - ng * dot(ng, i.tangent.xyz));
     let b_up = -cross(ng, t) * i.tangent.w;
-    let v = normalize(g.cam_pos.xyz - i.world);
+    let v = to_eye(i.world);
 
     // Derivatives first, while every pixel of the quad is still here.
     let duv_dx = dpdx(i.uv);
