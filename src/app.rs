@@ -16075,6 +16075,7 @@ impl UmberApp {
         let mut shader = false;
         let mut tidy = false;
         let (mut save_open, mut save_now, mut save_cancel) = (false, false, false);
+        let mut pick_image = None;
         let mut connect = None;
         let mut unplug = None;
         egui::Area::new(egui::Id::unique("graph editor")).order(Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
@@ -16369,6 +16370,49 @@ impl UmberApp {
                                         *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453) >> 8;
                                     }
                                 }
+                                graph::Node::Image(b) => {
+                                    let label = if b.is_empty() { "Open a picture…" } else { "Change picture…" };
+                                    if widgets::button(ui, label, b.is_empty(), 22.0)
+                                        .on_hover_text("A picture file (PNG, JPEG, TGA or WebP), kept inside the graph so it travels with the project. It's stretched over the square and tiles with everything else")
+                                        .clicked()
+                                    {
+                                        pick_image = Some(i);
+                                    }
+                                }
+                                graph::Node::Transform2D { tile, offset, rotate } => {
+                                    ui.add(egui::Slider::new(&mut tile[0], 1..=16).text("across"));
+                                    ui.add(egui::Slider::new(&mut tile[1], 1..=16).text("down"));
+                                    ui.add(egui::Slider::new(&mut offset[0], -0.5..=0.5).text("slide x"));
+                                    ui.add(egui::Slider::new(&mut offset[1], -0.5..=0.5).text("slide y"));
+                                    ui.add(egui::Slider::new(rotate, -180.0..=180.0).text("turn")).on_hover_text("Only quarter turns (90, 180) keep it tiling");
+                                }
+                                graph::Node::GradientMap { stops } => {
+                                    let mut drop = None;
+                                    let many = stops.len() > 2;
+                                    for (k, s) in stops.iter_mut().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            let mut col = Color32::from_rgb(s.colour[0], s.colour[1], s.colour[2]);
+                                            if widgets::colour_button(ui, &mut col) {
+                                                s.colour = [col.r(), col.g(), col.b()];
+                                            }
+                                            ui.add(egui::Slider::new(&mut s.at, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                                            if many && widgets::icon_button(ui, icons::X, false, 18.0, "Take this stop away").clicked() {
+                                                drop = Some(k);
+                                            }
+                                        });
+                                    }
+                                    if let Some(k) = drop {
+                                        stops.remove(k);
+                                    }
+                                    if stops.len() < 8 && widgets::button(ui, "Add stop", false, 22.0).on_hover_text("Another colour along the way, between the last two").clicked() {
+                                        let mut sorted = stops.clone();
+                                        sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
+                                        let n = sorted.len();
+                                        let (a, b) = (sorted[n.saturating_sub(2)], sorted[n - 1]);
+                                        let mid = graph::gradient_at(&sorted, (a.at + b.at) * 0.5);
+                                        stops.push(graph::Stop { at: (a.at + b.at) * 0.5, colour: mid.map(|v| (v * 255.0).round() as u8) });
+                                    }
+                                }
                             }
                         });
                     });
@@ -16474,7 +16518,15 @@ impl UmberApp {
         if let Some(k) = add {
             let n = graph::Node::palette().swap_remove(k);
             let count = self.graph.nodes.len() as f32;
+            let is_image = matches!(n, graph::Node::Image(_));
             self.graph.nodes.push(graph::Placed { node: n, at: [40.0 + 24.0 * (count % 6.0), 340.0 + 10.0 * (count % 4.0)] });
+            // An image node with no picture is no use: ask for one straight away.
+            if is_image {
+                pick_image = Some(self.graph.nodes.len() - 1);
+            }
+        }
+        if let Some(i) = pick_image {
+            self.pick_graph_image(i);
         }
         if let Some(i) = remove {
             self.graph.remove(i);
@@ -17589,6 +17641,22 @@ impl raw_window_handle::HasDisplayHandle for Parent {
 
 impl UmberApp {
     /// A file dialog that opens over Umber's window.
+    /// Choose the picture the Image node `i` shows: a file, kept inside the graph.
+    /// `UMBER_GRAPH_IMAGE` (a picture file) presets the choice, which would otherwise open a
+    /// dialog on the real desktop during captures and tests.
+    fn pick_graph_image(&mut self, i: usize) {
+        let path = std::env::var_os("UMBER_GRAPH_IMAGE").map(PathBuf::from).or_else(|| self.dialog().set_title("Use a picture in the graph").add_filter("Pictures", &["png", "jpg", "jpeg", "tga", "webp"]).pick_file());
+        let Some(path) = path else { return };
+        match graph::Bitmap::from_file(&path) {
+            Ok(b) => {
+                if let Some(graph::Placed { node: graph::Node::Image(slot), .. }) = self.graph.nodes.get_mut(i) {
+                    *slot = b;
+                }
+            }
+            Err(e) => self.toast = Some((format!("Couldn't use that picture: {e}"), self.now)),
+        }
+    }
+
     fn dialog(&self) -> rfd::FileDialog {
         let dialog = rfd::FileDialog::new();
         match &self.parent {

@@ -5,6 +5,8 @@
 
 use glam::Vec2;
 
+pub use bitmap::Bitmap;
+
 use crate::brush_texture::{Pixels, fbm, to8};
 use crate::mesh::Image;
 
@@ -47,6 +49,16 @@ pub enum Node {
     Blur { radius: f32 },
     /// A value turned into colour between two (a gradient map).
     Colourise { dark: [u8; 3], light: [u8; 3] },
+    /// A picture from a file, kept in the graph: its colour, its brightness and its see-through
+    /// part (alpha). Drawn across the square, so it tiles with everything else.
+    Image(Bitmap),
+    /// In moved about: repeated `tile` times across and down, slid by `offset` (a share of the
+    /// square), and turned by `rotate` degrees about its middle. Only whole turns of a quarter
+    /// keep it tiling when it's turned.
+    Transform2D { tile: [u32; 2], offset: [f32; 2], rotate: f32 },
+    /// A value turned into colour along any number of colour stops (a gradient map): each
+    /// stop is where it sits (0 to 1) and its colour.
+    GradientMap { stops: Vec<Stop> },
     /// Copies of In dotted over the square, `count` across, each moved, turned and sized a little.
     Scatter { count: u32, size: f32, jitter: f32, seed: u32 },
     /// Noise stretched one way, for grain, brushing and streaks. `angle` in degrees.
@@ -101,6 +113,41 @@ pub enum Node {
     /// The last touches on a surface: broad drift in colour and roughness, fine grain, a tint of
     /// occlusion in the cracks, and albedo kept in the range real things have.
     Finish { seed: u32 },
+}
+
+/// One colour of a gradient map, and where it sits along the way from 0 to 1.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Stop {
+    pub at: f32,
+    pub colour: [u8; 3],
+}
+
+/// The colour a gradient map gives value `t`: the stops sorted by place, the colour held flat
+/// before the first and past the last, and mixed between neighbours.
+pub fn gradient_at(stops: &[Stop], t: f32) -> [f32; 3] {
+    let c = |s: &Stop| s.colour.map(|v| v as f32 / 255.0);
+    let mut sorted: Vec<Stop> = stops.to_vec();
+    sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let Some(first) = sorted.first() else { return [t; 3] };
+    let mut out = c(first);
+    for pair in sorted.windows(2) {
+        let (a, b) = (c(&pair[0]), c(&pair[1]));
+        let k = ((t - pair[0].at) / (pair[1].at - pair[0].at).max(1e-5)).clamp(0.0, 1.0);
+        out = [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k);
+        if t < pair[1].at {
+            return out;
+        }
+    }
+    out
+}
+
+/// Where Transform 2D reads its input for the point `p`: slid, turned and repeated. The
+/// shaders do the same sums.
+pub fn transform_point(p: Vec2, tile: [u32; 2], offset: [f32; 2], rotate: f32) -> Vec2 {
+    let q = p - Vec2::splat(0.5) - Vec2::from(offset);
+    let (s, c) = rotate.to_radians().sin_cos();
+    let r = Vec2::new(c * q.x - s * q.y, s * q.x + c * q.y);
+    Vec2::new(r.x * tile[0].max(1) as f32, r.y * tile[1].max(1) as f32) + Vec2::splat(0.5)
 }
 
 /// What Maths does with A and B.
@@ -249,6 +296,9 @@ impl Node {
             Node::Warp { amount: 0.1 },
             Node::Blur { radius: 0.01 },
             Node::Colourise { dark: [40, 30, 24], light: [220, 190, 140] },
+            Node::GradientMap { stops: vec![Stop { at: 0.0, colour: [30, 24, 22] }, Stop { at: 0.5, colour: [150, 70, 40] }, Stop { at: 1.0, colour: [240, 210, 150] }] },
+            Node::Transform2D { tile: [2, 2], offset: [0.0, 0.0], rotate: 0.0 },
+            Node::Image(Bitmap::default()),
             Node::Scatter { count: 6, size: 0.6, jitter: 0.5, seed: 1 },
             Node::Streaks { scale: 6, stretch: 8.0, angle: 0.0, seed: 1 },
             Node::Scratches { count: 60, length: 0.15, seed: 1 },
@@ -276,7 +326,7 @@ impl Node {
     /// Which part of the Add node menu it's under.
     pub fn group(&self) -> &'static str {
         match self {
-            Node::Colour(_) | Node::Value(_) | Node::Output => "Inputs",
+            Node::Colour(_) | Node::Value(_) | Node::Image(_) | Node::Output => "Inputs",
             Node::Noise { .. }
             | Node::Voronoi { .. }
             | Node::Streaks { .. }
@@ -293,6 +343,8 @@ impl Node {
             Node::Levels { .. }
             | Node::Invert
             | Node::Colourise { .. }
+            | Node::GradientMap { .. }
+            | Node::Transform2D { .. }
             | Node::Blur { .. }
             | Node::Warp { .. }
             | Node::SlopeBlur { .. }
@@ -321,6 +373,9 @@ impl Node {
             Node::Warp { .. } => "Warp".into(),
             Node::Blur { .. } => "Blur".into(),
             Node::Colourise { .. } => "Colourise".into(),
+            Node::GradientMap { .. } => "Gradient map".into(),
+            Node::Transform2D { .. } => "Transform 2D".into(),
+            Node::Image(b) => if b.is_empty() { "Image".to_owned() } else { format!("Image: {}", b.name) },
             Node::Scatter { .. } => "Scatter".into(),
             Node::Streaks { .. } => "Streaks".into(),
             Node::Scratches { .. } => "Scratches".into(),
@@ -359,11 +414,11 @@ impl Node {
                 ("Cut-out", Kind::Value),
             ],
             Node::Mix => &[("A", Kind::Colour), ("B", Kind::Colour), ("Factor", Kind::Value)],
-            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::Edges { .. } => &[("In", Kind::Value)],
+            Node::Levels { .. } | Node::Invert | Node::Colourise { .. } | Node::GradientMap { .. } | Node::Edges { .. } => &[("In", Kind::Value)],
             Node::SlopeBlur { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
             Node::Blend(_) => &[("A", Kind::Colour), ("B", Kind::Colour), ("Amount", Kind::Value)],
             Node::Warp { .. } => &[("In", Kind::Colour), ("By", Kind::Value)],
-            Node::Blur { .. } | Node::Scatter { .. } => &[("In", Kind::Colour)],
+            Node::Blur { .. } | Node::Scatter { .. } | Node::Transform2D { .. } => &[("In", Kind::Colour)],
             Node::Emboss { .. } | Node::NormalMap { .. } => &[("Height", Kind::Value)],
             Node::HeightBlend { .. } => &[("A", Kind::Colour), ("A height", Kind::Value), ("B", Kind::Colour), ("B height", Kind::Value)],
             Node::Maths { .. } => &[("A", Kind::Value), ("B", Kind::Value)],
@@ -379,7 +434,8 @@ impl Node {
     pub fn outputs(&self) -> &'static [(&'static str, Kind)] {
         match self {
             Node::Output => &[],
-            Node::Colour(_) | Node::Mix | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Colourise { .. } | Node::Scatter { .. } => &[("Colour", Kind::Colour)],
+            Node::Colour(_) | Node::Mix | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Colourise { .. } | Node::GradientMap { .. } | Node::Transform2D { .. } | Node::Scatter { .. } => &[("Colour", Kind::Colour)],
+            Node::Image(_) => &[("Colour", Kind::Colour), ("Brightness", Kind::Value), ("Alpha", Kind::Value)],
             Node::Weave { .. } => &[("Height", Kind::Value), ("Threads", Kind::Value)],
             Node::Truchet { .. } | Node::Fibres { .. } | Node::Edges { .. } => &[("Value", Kind::Value)],
             Node::Voronoi { .. } => &[("Distance", Kind::Value), ("Edges", Kind::Value), ("Cells", Kind::Value)],
@@ -412,11 +468,11 @@ impl Node {
             Node::Output => 4.0,
             Node::Mix | Node::Invert => 0.0,
             Node::Value(_) | Node::Material(_) | Node::Blend(_) | Node::Warp { .. } | Node::Blur { .. } | Node::Emboss { .. } | Node::NormalMap { .. } | Node::HeightBlend { .. } | Node::SlopeBlur { .. } | Node::Edges { .. } | Node::Soften { .. } | Node::Finish { .. } => 1.3,
-            Node::Colour(_) | Node::Colourise { .. } | Node::Smoothstep { .. } | Node::Pattern(_) | Node::Voronoi { .. } | Node::Weave { .. } | Node::Maths { .. } | Node::Cells { .. } => 2.0,
+            Node::Colour(_) | Node::Colourise { .. } | Node::Image(_) | Node::Smoothstep { .. } | Node::Pattern(_) | Node::Voronoi { .. } | Node::Weave { .. } | Node::Maths { .. } | Node::Cells { .. } => 2.0,
             Node::Weather { .. } | Node::Waves { .. } | Node::Noise { .. } | Node::Levels { .. } | Node::Scratches { .. } | Node::Truchet { .. } | Node::Fibres { .. } => 3.3,
             Node::Streaks { .. } | Node::Scatter { .. } => 4.6,
             Node::Sum { .. } => 8.0,
-            Node::Lines { .. } | Node::Twill { .. } => 5.6,
+            Node::Lines { .. } | Node::Twill { .. } | Node::Transform2D { .. } | Node::GradientMap { .. } => 5.6,
         };
         40.0 + rows + settings * 30.0
     }
@@ -435,7 +491,7 @@ impl Node {
             (Node::Mix, 0) => Val::C([0.0; 3]),
             (Node::Mix, 1) => Val::C([1.0; 3]),
             (Node::Blend(_), 2) => Val::V(1.0),
-            (Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Scatter { .. }, 0) => Val::C([0.5; 3]),
+            (Node::Warp { .. } | Node::Blur { .. } | Node::SlopeBlur { .. } | Node::Scatter { .. } | Node::Transform2D { .. }, 0) => Val::C([0.5; 3]),
             (Node::HeightBlend { .. }, 0) => Val::C([0.2; 3]),
             (Node::HeightBlend { .. }, 2) => Val::C([0.8; 3]),
             (Node::Maths { b, .. }, 1) => Val::V(*b),
@@ -630,6 +686,7 @@ impl Graph {
             .map(|n| match &n.node {
                 Node::Pattern(g) => Some(crate::generators::pixels(g)),
                 Node::Material(m) => Some(crate::materials::pixels(*m)),
+                Node::Image(b) => Some(Pixels::from_image(Image::clone(&b.at_size(size)))),
                 _ => None,
             })
             .collect();
@@ -817,6 +874,19 @@ impl Graph {
                     (false, _) => Val::V(at(&px.height, 0)),
                 }
             }
+            Node::Image(_) => {
+                let Some(px) = &cx.sh.sources[node] else { return Val::V(0.0) };
+                let n = px.colour.width as usize;
+                let (x, y) = (((p.x * n as f32) as usize).min(n - 1), ((p.y * n as f32) as usize).min(n - 1));
+                let at = |k: usize| px.colour.rgba[(y * n + x) * 4 + k] as f32 / 255.0;
+                match out {
+                    0 => Val::C([at(0), at(1), at(2)]),
+                    1 => Val::V(0.2126 * at(0) + 0.7152 * at(1) + 0.0722 * at(2)),
+                    _ => Val::V(at(3)),
+                }
+            }
+            Node::Transform2D { tile, offset, rotate } => input_at(0, transform_point(p, *tile, *offset, *rotate)),
+            Node::GradientMap { stops } => Val::C(gradient_at(stops, input(0).value().clamp(0.0, 1.0))),
             Node::Mix => {
                 let (a, b, f) = (input(0).colour(), input(1).colour(), input(2).value().clamp(0.0, 1.0));
                 Val::C([0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f))
@@ -1184,6 +1254,137 @@ mod tests {
 }
 
 mod gdshader;
+mod bitmap;
+
+#[cfg(test)]
+pub(crate) mod picture_node_tests {
+    use super::*;
+
+    /// A graph that shows a small picture (left half red, a green stripe, a blue corner) through
+    /// `through` (if any node), as the material's colour.
+    pub(crate) fn picture_graph(through: Option<Node>) -> Graph {
+        let img = image::RgbaImage::from_fn(8, 8, |x, y| {
+            if x == 7 && y == 7 {
+                image::Rgba([0, 0, 255, 255])
+            } else if y == 3 {
+                image::Rgba([0, 255, 0, 255])
+            } else if x < 4 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([20, 20, 20, 128])
+            }
+        });
+        let mut g = Graph::default();
+        let out = g.output().unwrap();
+        let image = g.nodes.len();
+        g.nodes.push(Placed { node: Node::Image(Bitmap::from_rgba("test.png", img).unwrap()), at: [0.0; 2] });
+        match through {
+            Some(node) => {
+                let t = g.nodes.len();
+                g.nodes.push(Placed { node, at: [0.0; 2] });
+                assert!(g.connect((image, 0), (t, 0)));
+                assert!(g.connect((t, 0), (out, 0)));
+            }
+            None => assert!(g.connect((image, 0), (out, 0))),
+        }
+        g
+    }
+
+    fn texel(px: &Pixels, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * px.colour.width as usize + x) * 4;
+        [px.colour.rgba[i], px.colour.rgba[i + 1], px.colour.rgba[i + 2]]
+    }
+
+    // Drawn at the picture's own size, so every texel is one of its own.
+    #[test]
+    fn an_image_node_shows_its_picture_and_its_alpha() {
+        let px = picture_graph(None).render(8);
+        assert_eq!(texel(&px, 2, 0), [255, 0, 0]);
+        assert_eq!(texel(&px, 6, 0), [20, 20, 20]);
+        assert_eq!(texel(&px, 1, 3), [0, 255, 0], "the stripe");
+        assert_eq!(texel(&px, 7, 7), [0, 0, 255]);
+        // Its alpha, as a value, into the height.
+        let mut g = picture_graph(None);
+        let out = g.output().unwrap();
+        g.links.clear();
+        let image = g.nodes.iter().position(|p| matches!(p.node, Node::Image(_))).unwrap();
+        assert!(g.connect((image, 2), (out, 3)));
+        let px = g.render(8);
+        let height = |x: usize, y: usize| px.height.rgba[(y * 8 + x) * 4];
+        assert_eq!(height(2, 0), 255, "solid where red");
+        assert!((height(6, 0) as i32 - 128).abs() <= 2, "half see-through on the right");
+        // And at any other size it's drawn stretched over the square.
+        let big = picture_graph(None).render(32);
+        assert_eq!(texel(&big, 4, 0), [255, 0, 0]);
+        assert_eq!(texel(&big, 28, 0), [20, 20, 20]);
+    }
+
+    #[test]
+    fn transform_2d_repeats_slides_and_turns_what_it_is_given() {
+        let plain = picture_graph(None).render(8);
+        let same = picture_graph(Some(Node::Transform2D { tile: [1, 1], offset: [0.0, 0.0], rotate: 0.0 })).render(8);
+        assert_eq!(plain.colour.rgba, same.colour.rgba, "no change asked for, none made");
+        // Twice across: it repeats at half the width.
+        let twice = picture_graph(Some(Node::Transform2D { tile: [2, 1], offset: [0.0, 0.0], rotate: 0.0 })).render(8);
+        for y in 0..8 {
+            for x in 0..4 {
+                assert_eq!(texel(&twice, x, y), texel(&twice, x + 4, y), "repeats at ({x}, {y})");
+            }
+        }
+        // Slid by half: the red half is where the dark was.
+        let slid = picture_graph(Some(Node::Transform2D { tile: [1, 1], offset: [0.5, 0.0], rotate: 0.0 })).render(8);
+        assert_eq!(texel(&slid, 6, 0), [255, 0, 0]);
+        assert_eq!(texel(&slid, 2, 0), [20, 20, 20]);
+        // Turned a half turn: the blue corner is at the other corner.
+        let turned = picture_graph(Some(Node::Transform2D { tile: [1, 1], offset: [0.0, 0.0], rotate: 180.0 })).render(8);
+        assert_eq!(texel(&turned, 0, 0), [0, 0, 255]);
+        assert_eq!(texel(&turned, 7, 0), [255, 0, 0]);
+    }
+
+    #[test]
+    fn a_gradient_map_mixes_between_any_number_of_stops() {
+        let stops = [
+            Stop { at: 0.5, colour: [0, 255, 0] },
+            Stop { at: 0.0, colour: [255, 0, 0] },
+            Stop { at: 1.0, colour: [0, 0, 255] },
+        ];
+        let at = |t: f32| gradient_at(&stops, t).map(|v| (v * 255.0).round() as u8);
+        assert_eq!(at(0.0), [255, 0, 0]);
+        assert_eq!(at(0.25), [128, 128, 0], "halfway from red to green, though listed out of order");
+        assert_eq!(at(0.5), [0, 255, 0]);
+        assert_eq!(at(0.75), [0, 128, 128]);
+        assert_eq!(at(1.0), [0, 0, 255]);
+        assert_eq!(gradient_at(&[Stop { at: 0.3, colour: [10, 20, 30] }], 0.9).map(|v| (v * 255.0).round() as u8), [10, 20, 30], "one stop is one colour");
+        // Held flat past the ends.
+        let ends = [Stop { at: 0.4, colour: [255, 0, 0] }, Stop { at: 0.6, colour: [0, 0, 255] }];
+        assert_eq!(gradient_at(&ends, 0.0).map(|v| (v * 255.0).round() as u8), [255, 0, 0]);
+        assert_eq!(gradient_at(&ends, 1.0).map(|v| (v * 255.0).round() as u8), [0, 0, 255]);
+        // In a graph: a value of 0.25 through them.
+        let mut g = Graph::default();
+        let out = g.output().unwrap();
+        let (v, m) = (g.nodes.len(), g.nodes.len() + 1);
+        g.nodes.push(Placed { node: Node::Value(0.25), at: [0.0; 2] });
+        g.nodes.push(Placed { node: Node::GradientMap { stops: stops.to_vec() }, at: [0.0; 2] });
+        assert!(g.connect((v, 0), (m, 0)) && g.connect((m, 0), (out, 0)));
+        let px = g.render(4);
+        assert_eq!(texel(&px, 1, 1), [128, 128, 0]);
+    }
+
+    #[test]
+    fn the_new_nodes_are_in_the_menu_and_a_graph_with_a_picture_saves_whole() {
+        let palette = Node::palette();
+        for want in ["Image", "Transform 2D", "Gradient map"] {
+            assert!(palette.iter().any(|n| n.name() == want), "{want} is on the Add node menu");
+        }
+        assert_eq!(palette.iter().find(|n| matches!(n, Node::Image(_))).map(Node::group), Some("Inputs"));
+        let g = picture_graph(Some(Node::GradientMap { stops: vec![Stop { at: 0.0, colour: [1, 2, 3] }, Stop { at: 1.0, colour: [4, 5, 6] }] }));
+        let back: Graph = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert_eq!(back, g, "the picture and the stops came back");
+        assert_eq!(back.render(8).colour.rgba, g.render(8).colour.rgba);
+        let named = back.nodes.iter().find_map(|p| if let Node::Image(b) = &p.node { Some(b.name.clone()) } else { None });
+        assert_eq!(named.as_deref(), Some("test.png"));
+    }
+}
 pub use gdshader::ShaderOptions;
 
 /// Scattered cells that tile, `n` across: distance to the nearest centre and to the next (as

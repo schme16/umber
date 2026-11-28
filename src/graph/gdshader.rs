@@ -58,7 +58,7 @@ fn ident(name: &str) -> String {
 fn is_light(node: &Node) -> bool {
     matches!(
         node,
-        Node::Output | Node::Colour(_) | Node::Value(_) | Node::Mix | Node::Levels { .. } | Node::Invert | Node::Blend(_) | Node::Colourise { .. } | Node::HeightBlend { .. } | Node::Maths { .. } | Node::Smoothstep { .. } | Node::Sum { .. }
+        Node::Output | Node::Colour(_) | Node::Value(_) | Node::Mix | Node::Levels { .. } | Node::Invert | Node::Blend(_) | Node::Colourise { .. } | Node::GradientMap { .. } | Node::Image(_) | Node::HeightBlend { .. } | Node::Maths { .. } | Node::Smoothstep { .. } | Node::Sum { .. }
     )
 }
 
@@ -102,6 +102,16 @@ const PARALLAX: &str = "\t// Parallax: slide the texture's coordinates along the
 const RELIEF_UNIFORMS: &str = "uniform sampler2D normal_tex : hint_normal, repeat_enable, filter_linear_mipmap_anisotropic;\nuniform float normal_depth : hint_range(0.0, 4.0) = 1.0;\n";
 
 impl Graph {
+    /// Whether the shader can redo node `n` itself: [`is_light`], and a Transform 2D only when
+    /// what it moves is a picture, which the shader can sample at another point (it can't
+    /// work out any other node somewhere else, so those are drawn into a picture first).
+    fn is_light_at(&self, n: usize) -> bool {
+        match &self.nodes[n].node {
+            Node::Transform2D { .. } => self.links.iter().any(|l| l.to == (n, 0) && l.from.1 == 0 && matches!(self.nodes[l.from.0].node, Node::Image(_))),
+            node => is_light(node),
+        }
+    }
+
     /// Every node feeding the output, inputs first.
     fn shader_order(&self, out: usize) -> Vec<usize> {
         fn visit(g: &Graph, n: usize, done: &mut Vec<bool>, order: &mut Vec<usize>) {
@@ -123,7 +133,7 @@ impl Graph {
     /// as pictures and only some settings can stay live.
     pub fn shader_is_big(&self) -> bool {
         let Some(out) = self.output() else { return false };
-        self.shader_order(out).iter().filter(|&&n| !is_light(&self.nodes[n].node)).count() > MAX_REDONE
+        self.shader_order(out).iter().filter(|&&n| !self.is_light_at(n)).count() > MAX_REDONE
     }
 
     /// The nodes whose settings can stay live on a graph too big for a shader to redo, with what
@@ -148,7 +158,7 @@ impl Graph {
                 let mut stack = vec![n];
                 while let Some(m) = stack.pop() {
                     for l in self.links.iter().filter(|l| l.from.0 == m && fed[l.to.0]) {
-                        if !is_light(&self.nodes[l.to.0].node) {
+                        if !self.is_light_at(l.to.0) {
                             return None;
                         }
                         if !std::mem::replace(&mut seen[l.to.0], true) {
@@ -174,7 +184,7 @@ impl Graph {
             while let Some(m) = stack.pop() {
                 for l in self.links.iter().filter(|l| l.to.0 == m) {
                     let s = l.from.0;
-                    if !live[s] && is_light(&self.nodes[s].node) {
+                    if !live[s] && self.is_light_at(s) {
                         live[s] = true;
                         exposed[s] = true;
                         stack.push(s);
@@ -318,6 +328,43 @@ impl Graph {
                     let b = if self.links.iter().any(|l| l.to == (n, 1)) { input(n, 1, Kind::Value) } else { number(&mut doc, "b", "", *b) };
                     let glsl = op.wgsl(&input(n, 0, Kind::Value), &b).replace("hash(i32(floor(", "hash_(int(floor(").replace("u32(max(", "uint(max(").replace("select(0.0, 1.0, ", "step_(");
                     let _ = writeln!(doc.body, "\tfloat n{n}_0 = {glsl};");
+                }
+                Node::Image(b) => {
+                    // The picture goes beside the shader and is sampled as it is stored.
+                    let file = format!("{base}_image_{n}.png");
+                    std::fs::write(dir.join(&file), b.png()).with_context(|| format!("Couldn't write {file}"))?;
+                    files.push(dir.join(&file));
+                    let _ = writeln!(doc.uniforms, "uniform sampler2D image_{n} : repeat_enable, filter_linear_mipmap;");
+                    doc.textures.push((format!("image_{n}"), file));
+                    let _ = writeln!(doc.body, "\tvec4 n{n}_t = texture(image_{n}, uv);\n\tvec3 n{n}_0 = n{n}_t.rgb;\n\tfloat n{n}_1 = dot(n{n}_t.rgb, vec3(0.2126, 0.7152, 0.0722));\n\tfloat n{n}_2 = n{n}_t.a;");
+                }
+                Node::Transform2D { tile, offset, rotate } => {
+                    // The picture it moves, sampled where the point lands: slid, turned about the middle, repeated.
+                    let Some(from) = self.links.iter().find(|l| l.to == (n, 0)).map(|l| l.from.0) else { continue };
+                    let (s, c) = rotate.to_radians().sin_cos();
+                    let _ = writeln!(doc.body, "\tvec2 n{n}_q = uv - vec2(0.5) - vec2({:.4}, {:.4});", offset[0], offset[1]);
+                    let _ = writeln!(doc.body, "\tvec2 n{n}_r = vec2({c:.6} * n{n}_q.x - {s:.6} * n{n}_q.y, {s:.6} * n{n}_q.x + {c:.6} * n{n}_q.y) * vec2({:.1}, {:.1}) + vec2(0.5);", tile[0].max(1) as f32, tile[1].max(1) as f32);
+                    let _ = writeln!(doc.body, "\tvec3 n{n}_0 = texture(image_{from}, n{n}_r).rgb;");
+                }
+                Node::GradientMap { stops } => {
+                    // The stops written in, sorted: a mix to each in turn, held flat before the first and past the last.
+                    let mut sorted = stops.clone();
+                    sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
+                    let lit = |c: &[u8; 3]| format!("vec3({:.4}, {:.4}, {:.4})", c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+                    let t = input(n, 0, Kind::Value);
+                    match sorted.split_first() {
+                        None => {
+                            let _ = writeln!(doc.body, "\tvec3 n{n}_0 = vec3(clamp({t}, 0.0, 1.0));");
+                        }
+                        Some((first, rest)) => {
+                            let _ = writeln!(doc.body, "\tfloat n{n}_t = clamp({t}, 0.0, 1.0);\n\tvec3 n{n}_0 = {};", lit(&first.colour));
+                            let mut before = *first;
+                            for s in rest {
+                                let _ = writeln!(doc.body, "\tn{n}_0 = mix(n{n}_0, {}, clamp((n{n}_t - {:.4}) / {:.4}, 0.0, 1.0));", lit(&s.colour), before.at, (s.at - before.at).max(1e-5));
+                                before = *s;
+                            }
+                        }
+                    }
                 }
                 Node::Smoothstep { from, to } => {
                     let (from, to) = (number(&mut doc, "from", "", *from), number(&mut doc, "to", "", *to));
@@ -755,6 +802,36 @@ mod shader_tests {
 
     /// Height rising down the image tilts the normal up the image (green over half), and rising to
     /// the right tilts it left (red under half), as the viewport's own normals do.
+    /// A picture goes out as a texture the shader samples (the picture itself written beside it),
+    /// a Transform 2D over it as the sums on the coordinates, and a gradient map as a chain of
+    /// mixes between its stops.
+    #[test]
+    fn an_image_a_transform_and_a_gradient_map_are_written_into_the_shader() {
+        let dir = std::env::temp_dir().join(format!("umber-picture-nodes-{}", std::process::id()));
+        let g = crate::graph::picture_node_tests::picture_graph(Some(Node::Transform2D { tile: [3, 2], offset: [0.1, 0.0], rotate: 90.0 }));
+        let files = g.write_godot_shader(&dir, "Bricks photo", &ShaderOptions::new(32)).unwrap();
+        let text = std::fs::read_to_string(files.iter().find(|f| f.extension().is_some_and(|e| e == "gdshader")).unwrap()).unwrap();
+        assert!(text.contains("uniform sampler2D image_"), "the picture is a texture uniform: {text}");
+        assert!(text.contains("_r = vec2(") && text.contains("vec2(3.0, 2.0)"), "the transform is inline maths: {text}");
+        assert!(text.contains("texture(image_") && text.contains("_r).rgb"), "sampled where the transform lands: {text}");
+        let picture = files.iter().find(|f| f.file_name().is_some_and(|n| n.to_string_lossy().contains("_image_"))).expect("the picture is written beside the shader");
+        assert_eq!(image::open(picture).unwrap().to_rgba8().width(), 8);
+        let material = std::fs::read_to_string(files.last().unwrap()).unwrap();
+        assert!(material.contains("image_"), "the material wires it: {material}");
+
+        let mut g = Graph::default();
+        let out = g.output().unwrap();
+        let n = g.nodes.len();
+        g.nodes.push(Placed { node: Node::Value(0.3), at: [0.0; 2] });
+        g.nodes.push(Placed { node: Node::GradientMap { stops: vec![Stop { at: 1.0, colour: [0, 0, 255] }, Stop { at: 0.0, colour: [255, 0, 0] }, Stop { at: 0.5, colour: [0, 255, 0] }] }, at: [0.0; 2] });
+        assert!(g.connect((n, 0), (n + 1, 0)) && g.connect((n + 1, 0), (out, 0)));
+        let files = g.write_godot_shader(&dir, "Ramp", &ShaderOptions::new(32)).unwrap();
+        let text = std::fs::read_to_string(files.iter().find(|f| f.extension().is_some_and(|e| e == "gdshader")).unwrap()).unwrap();
+        assert_eq!(text.matches("= mix(n").count(), 2, "a mix to each stop after the first: {text}");
+        assert!(text.contains("vec3(1.0000, 0.0000, 0.0000)"), "the first stop by place is red: {text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn normals_lean_away_from_rising_height() {
         let size = 64u32;
