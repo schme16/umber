@@ -86,7 +86,7 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(8) var aniso_tex: texture_2d<f32>;
 // How this material's see-through parts bend and hold light: index of refraction, then how
 // thick it is as a fraction of the model's size.
-@group(1) @binding(9) var<uniform> glass: vec4<f32>;
+@group(1) @binding(9) var<storage, read> glass: vec4<f32>;
 // What's behind the see-through surfaces: the scene without them, blurred a level a mip.
 @group(3) @binding(0) var behind_tex: texture_2d<f32>;
 // Occlusion from the view, at half resolution: ambient occlusion in red, the main light's
@@ -496,7 +496,7 @@ fn shade_frag(i: VsOut, front: bool, stage: u32) -> vec4<f32> {
     // makes the texels' height (texset.rs's normal_strength: 20 per texel at 2048).
     let lh_dx = dpdxFine(ld.height);
     let lh_dy = dpdyFine(ld.height);
-    let lid = f32(ld.id + ld.id2 * 8u);
+    let lid = f32(ld.id + ld.id2 * 16u);
     let same_id = dpdxFine(lid) == 0.0 && dpdyFine(lid) == 0.0;
     if (any(ld.colour != vec3<f32>(0.0)) || any(ld.surface != vec3<f32>(0.0)) || any(ld.ws != ld.bs)) {
         albedo = from_srgb(clamp(live_relay(to_srgb(albedo), ld.coarse, ld.coarse2, ld) + ld.colour, vec3<f32>(0.0), vec3<f32>(1.0)));
