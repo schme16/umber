@@ -485,3 +485,47 @@ fn editing_a_decal_over_a_tile_border_moves_it_in_both_tiles() {
     assert!(alpha(&device, &queue, &sets[0].layers[1], 0.85, 0.5) > 200 && alpha(&device, &queue, &sets[1].layers[1], 0.2, 0.5) > 200);
     assert_eq!(alpha(&device, &queue, &sets[1].layers[1], 0.7, 0.5), 0);
 }
+
+/// The UV workspace lays a material's tiles side by side: each point is where its tile lies, a move
+/// or scale in that layout carries islands across tiles together, and every point lands back as UVs
+/// in its own tile.
+#[test]
+fn the_uv_layout_of_joined_tiles_is_edited_together() {
+    use crate::uv_edit::{Element, Topology, Xform};
+    use glam::Vec2;
+    let (device, _) = gpu();
+    let strip = Strip::new(&device);
+    let mesh = &strip.mesh;
+    // The right tile starts one square on, as 1002 does; the left is 1001.
+    let origins: Vec<Vec2> = (0..8).map(|v| if v < 4 { Vec2::ZERO } else { Vec2::X }).collect();
+    let topo = Topology::new_tiled(mesh, &mesh.uv_islands(), &origins);
+    let alone = Topology::new(mesh, &mesh.uv_islands());
+    let far = topo.point_of[6]; // the right tile's far top corner: u 1, v 0 in its own square
+    assert_eq!(topo.uv(mesh, far), Vec2::new(1.0, 0.0));
+    assert_eq!(topo.layout(mesh, far), Vec2::new(2.0, 0.0), "laid out where tile 1002 is");
+    assert_eq!(alone.layout(mesh, alone.point_of[6]), Vec2::new(1.0, 0.0), "with no tiles it is where it was");
+    // A point by the layout: near (2, 0) it is the right tile's corner, not anything in the left.
+    let active = vec![true; 4];
+    assert_eq!(topo.point_near(mesh, &active, Vec2::new(1.98, 0.02), 0.05), Some(Element::Point(6)));
+    assert!(matches!(topo.point_near(mesh, &active, Vec2::new(0.0, 0.0), 0.05), Some(Element::Point(v)) if v < 4));
+    // Everything picked, moved over and scaled about the middle of the layout.
+    let everything: std::collections::BTreeSet<u32> = (0..topo.point_count() as u32).collect();
+    let weights = topo.weights(mesh, &everything, 0.0);
+    let (lo, hi) = crate::uv_edit::bounds(&everything.iter().map(|&p| topo.layout(mesh, p)).collect::<Vec<_>>());
+    assert_eq!((lo, hi), (Vec2::new(0.0, 0.0), Vec2::new(2.0, 1.0)), "one box round both tiles");
+    let shift = Xform { shift: Vec2::new(0.25, 0.0), ..Xform::default() };
+    for (p, to) in topo.moved(mesh, &weights, &shift, None) {
+        assert!((to - topo.uv(mesh, p) - Vec2::new(0.25, 0.0)).length() < 1e-6, "each tile's UVs move by the same");
+    }
+    let grow = Xform { pivot: Vec2::new(1.0, 0.0), scale: Vec2::splat(2.0), ..Xform::default() };
+    let moved: std::collections::HashMap<u32, Vec2> = topo.moved(mesh, &weights, &grow, None).into_iter().collect();
+    // The left tile's left edge (layout 0) goes to -1, the shared line stays at 1, the far edge (2) goes to 3, which is 2 in its own square.
+    assert!((moved[&topo.point_of[0]].x + 1.0).abs() < 1e-6, "{:?}", moved[&topo.point_of[0]]);
+    assert!((moved[&topo.point_of[1]].x - 1.0).abs() < 1e-6, "the left tile's right edge stays on the line");
+    assert!(moved[&topo.point_of[4]].x.abs() < 1e-6, "and the right tile's left edge, in its own square, stays at 0");
+    assert!((moved[&far].x - 2.0).abs() < 1e-6, "{:?}", moved[&far]);
+    // Written, the UVs are in each tile again.
+    let mut uvs: Vec<Vec2> = mesh.vertices.iter().map(|v| Vec2::from(v.uv)).collect();
+    topo.write(&mut uvs, &moved.into_iter().collect::<Vec<_>>());
+    assert!((uvs[6].x - 2.0).abs() < 1e-6 && (uvs[0].x + 1.0).abs() < 1e-6);
+}
