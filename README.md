@@ -169,10 +169,14 @@ Press **?** in the app for the full sheet; click any key there to change it.
   Wine, and Windows Ink pen pressure hasn't been tried on a real Windows PC. There's no macOS build.
 - **FBX:** an FBX opens as the rigged model it describes, with its skeleton, skin weights (up to eight a vertex),
   shape keys, vertex colours, second UVs and takes, and they go out again through **Export to Godot** and Umber's
-  `.fbx`. Takes are baked to keys 30 times a second on the way in. Vertex colours go through as the file has them, and
-  Godot only shows them with a material that reads them. A shape key with in-between shapes keeps its last shape.
-  Umber's `.fbx` keeps step and cubic curves as they are, except rotations, which are sampled (FBX holds angles, glTF
-  holds a spin) and so go out as many short straight keys.
+  `.fbx`. Takes are baked to keys 30 times a second on the way in. Vertex colours are sRGB in an FBX and linear in a
+  glTF, and are converted both ways (Blender reads them so; Godot reads an FBX's raw, so open a glTF or **Export to
+  Godot** for the true colours there, and note it only shows them with a material that reads them). A shape key with
+  in-between shapes comes in as a key for each, and the channel's weight is mixed over them, so the in-between shows at
+  its own weight; every node that draws a morphing mesh is weighed, and each goes out with channels of its own. A bone that
+  is also a mesh goes out as the bone with its mesh hung from it. Glow goes out as the material's emission colour (or the
+  emission map, when the maps are exported). Umber's `.fbx` keeps step and cubic curves as they are, except rotations,
+  which are sampled (FBX holds angles, glTF holds a spin) and so go out as many short straight keys.
 - **Other rig cases:** a glTF mesh used by two nodes, or a model you replaced with **Update model…**, exports as one
   plain mesh, with no on-screen note yet.
 - **UDIMs:** Godot has no UDIMs, so **Export to Godot** writes each tile as a material of its own. Texture maps,

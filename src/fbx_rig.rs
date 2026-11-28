@@ -19,6 +19,8 @@ use anyhow::{Result, bail};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 
+use crate::fbx::srgb_to_linear;
+
 /// Which FBX material a glTF material stands for (`None` for faces that have none, named for
 /// the first node that used them), so the caller can read the real material back out.
 pub struct MaterialSlot {
@@ -109,23 +111,80 @@ struct Prim {
     material: usize,
 }
 
-/// A shape key of a mesh: the channel that weighs it, and the offsets it has by vertex.
+/// A shape key of a mesh: the offsets it has by vertex, and what it is called. A channel with
+/// in-between shapes has one of these for each (a glTF has no in-betweens, so each is a key of its own).
 struct Shape<'a> {
-    channel: &'a ufbx::BlendChannel,
     shape: &'a ufbx::BlendShape,
     /// The shape's offset for each vertex of the mesh, where it has one.
     at: HashMap<u32, usize>,
+    name: String,
 }
 
-/// The shape keys of a mesh, in the order its blend deformers list them.
-fn shapes_of(mesh: &ufbx::Mesh) -> Vec<Shape<'_>> {
-    let mut out = Vec::new();
+/// A blend channel of a mesh as the glTF weighs it: which one it is, where it rests, and the
+/// weights at which its shapes are at full strength (one for most, more with in-between shapes).
+#[derive(Clone)]
+struct Channel {
+    element_id: u32,
+    full: Vec<f32>,
+    rest: f32,
+}
+
+/// The shape keys of a mesh, in the order its blend deformers list them, and the channels they belong to.
+fn shapes_of(mesh: &ufbx::Mesh) -> (Vec<Shape<'_>>, Vec<Channel>) {
+    let (mut out, mut channels) = (Vec::new(), Vec::new());
     for deformer in mesh.blend_deformers.iter() {
         for channel in deformer.channels.iter() {
-            let Some(shape) = channel.target_shape.as_ref() else { continue };
-            let at = shape.offset_vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-            out.push(Shape { channel, shape, at });
+            // The keyframes run from the weakest shape to the full one; a channel with none has its one shape.
+            let mut keys: Vec<(f32, &ufbx::BlendShape)> = channel.keyframes.iter().map(|k| (k.target_weight as f32, &*k.shape)).collect();
+            if keys.is_empty() {
+                let Some(shape) = channel.target_shape.as_ref() else { continue };
+                keys.push((1.0, &**shape));
+            }
+            keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let name = channel.element.name.to_string();
+            let strongest = keys.iter().map(|k| k.0.abs()).fold(0.0, f32::max);
+            let mut full = Vec::new();
+            for (at_weight, shape) in keys {
+                let at = shape.offset_vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+                let label = if at_weight.abs() >= strongest { name.clone() } else { format!("{name}_{}", (at_weight * 100.0).round() as i32) };
+                out.push(Shape { shape, at, name: label });
+                full.push(at_weight);
+            }
+            channels.push(Channel { element_id: channel.element.element_id, rest: channel.weight as f32, full });
         }
+    }
+    (out, channels)
+}
+
+/// How much of each of a channel's shapes a weight of the channel asks for: between two in-between
+/// shapes a mix of the two (of nothing and the first, below that), and past the last it goes on
+/// the same way, as FBX has it.
+fn blend(full: &[f32], at_weight: f32) -> Vec<f32> {
+    let mut out = vec![0.0; full.len()];
+    let sign = if at_weight < 0.0 { -1.0 } else { 1.0 };
+    let mut side: Vec<usize> = (0..full.len()).filter(|&i| full[i] * sign > 0.0).collect();
+    side.sort_by(|&a, &b| (full[a] * sign).total_cmp(&(full[b] * sign)));
+    if side.is_empty() {
+        // Nothing lies this way: the shape nearest nothing goes on through it, as FBX has it.
+        if let Some(i) = (0..full.len()).filter(|&i| full[i] != 0.0).min_by(|&a, &b| full[a].abs().total_cmp(&full[b].abs())) {
+            out[i] = at_weight / full[i];
+        }
+        return out;
+    }
+    let mag = at_weight * sign;
+    let mut prev: Option<usize> = None;
+    for (n, &i) in side.iter().enumerate() {
+        let to = full[i] * sign;
+        if mag <= to || n + 1 == side.len() {
+            let from = prev.map_or(0.0, |p| full[p] * sign);
+            let f = if to > from { (mag - from) / (to - from) } else { 0.0 };
+            out[i] = f;
+            if let Some(p) = prev {
+                out[p] = 1.0 - f;
+            }
+            break;
+        }
+        prev = Some(i);
     }
     out
 }
@@ -229,7 +288,8 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
     let mut shared: HashMap<Vec<u32>, usize> = HashMap::new();
     let mut tri = Vec::new();
     // The nodes with shape keys, and the blend channels (by element) behind each key.
-    let mut morph_nodes: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
+    let mut morph_nodes: Vec<(usize, Vec<Channel>)> = Vec::new();
+    let mut morphs_of_mesh: HashMap<usize, Vec<Channel>> = HashMap::new();
     for node in nodes.iter().filter(|n| n.visible) {
         let Some(fmesh) = &node.mesh else { continue };
         if fmesh.num_triangles == 0 {
@@ -253,6 +313,10 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
         if deformer.is_none() {
             if let Some(&mi) = shared.get(&key) {
                 out_nodes[gi(node.element.typed_id)]["mesh"] = json!(mi);
+                // Every node drawing a mesh with shape keys is weighed by the file's channels, not just the first.
+                if let Some(channels) = morphs_of_mesh.get(&mi) {
+                    morph_nodes.push((gi(node.element.typed_id), channels.clone()));
+                }
                 continue;
             }
         }
@@ -270,7 +334,7 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
         let has_uvs = fmesh.vertex_uv.exists;
         let has_uv1 = fmesh.uv_sets.len() > 1 && fmesh.uv_sets[1].vertex_uv.exists;
         let has_colour = fmesh.vertex_color.exists;
-        let shapes = shapes_of(fmesh);
+        let (shapes, channels) = shapes_of(fmesh);
         let linear = Mat3::from_mat4(xf);
         let mut prims: Vec<Prim> = Vec::new();
         for part in fmesh.material_parts.iter() {
@@ -314,10 +378,10 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
                         } else {
                             [0.0; 2]
                         };
-                        // Colours go through as the file has them (as Godot reads an FBX's).
+                        // An FBX holds colours sRGB-encoded (Blender writes and reads them so), glTF linear.
                         let colour = if has_colour {
                             let k = fmesh.vertex_color[c];
-                            [k.x as f32, k.y as f32, k.z as f32, k.w as f32]
+                            [srgb_to_linear(k.x as f32), srgb_to_linear(k.y as f32), srgb_to_linear(k.z as f32), k.w as f32]
                         } else {
                             [1.0; 4]
                         };
@@ -437,12 +501,15 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
         let mut jmesh = json!({ "name": fmesh.element.name.to_string(), "primitives": jprims });
         if !shapes.is_empty() {
             // The shape keys' names and where they rest, as Godot and Blender read them.
-            jmesh["weights"] = json!(shapes.iter().map(|s| s.channel.weight as f32).collect::<Vec<f32>>());
-            jmesh["extras"] = json!({ "targetNames": shapes.iter().map(|s| s.channel.element.name.to_string()).collect::<Vec<String>>() });
-            morph_nodes.push((gi(node.element.typed_id), shapes.iter().map(|s| (s.channel.element.element_id, s.channel.weight as f32)).collect()));
+            jmesh["weights"] = json!(channels.iter().flat_map(|c| blend(&c.full, c.rest)).collect::<Vec<f32>>());
+            jmesh["extras"] = json!({ "targetNames": shapes.iter().map(|s| s.name.clone()).collect::<Vec<String>>() });
+            morph_nodes.push((gi(node.element.typed_id), channels.clone()));
         }
         meshes.push(jmesh);
         let mi = meshes.len() - 1;
+        if !shapes.is_empty() && deformer.is_none() {
+            morphs_of_mesh.insert(mi, channels);
+        }
         if deformer.is_some() {
             // Skinned: the node moves to the top, in the world's space (the skin does the moving).
             let me = gi(node.element.typed_id);
@@ -536,15 +603,28 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
             }
         }
         // Shape keys: each blend channel's weight (FBX counts it in percent) as the mesh node's weights.
-        for (node, elements) in &morph_nodes {
-            let curves: Vec<Option<&ufbx::BakedProp>> = elements
+        for (node, morphs) in &morph_nodes {
+            let curves: Vec<Option<&ufbx::BakedProp>> = morphs
                 .iter()
-                .map(|(id, _)| baked.elements.iter().find(|e| e.element_id == *id).and_then(|e| e.props.iter().find(|p| p.name.as_ref() as &str == "DeformPercent")).filter(|p| !p.keys.is_empty()))
+                .map(|m| baked.elements.iter().find(|e| e.element_id == m.element_id).and_then(|e| e.props.iter().find(|p| p.name.as_ref() as &str == "DeformPercent")).filter(|p| !p.keys.is_empty()))
                 .collect();
             if curves.iter().flatten().all(|c| c.constant_value) {
                 continue;
             }
             let mut times: Vec<f64> = curves.iter().flatten().flat_map(|c| c.keys.iter().map(|k| k.time)).collect();
+            // A channel with in-between shapes changes which two it mixes where it passes each, so
+            // those moments are keys too, or the straight line between two keys would cut the corner.
+            for (curve, m) in curves.iter().zip(morphs) {
+                let Some(curve) = curve else { continue };
+                for pair in curve.keys.windows(2) {
+                    let (va, vb) = (pair[0].value.x as f32 / 100.0, pair[1].value.x as f32 / 100.0);
+                    for &full in m.full.iter().filter(|_| m.full.len() > 1) {
+                        if (va < full && full < vb) || (vb < full && full < va) {
+                            times.push(pair[0].time + (pair[1].time - pair[0].time) * ((full - va) / (vb - va)) as f64);
+                        }
+                    }
+                }
+            }
             times.sort_by(f64::total_cmp);
             times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             let at = |curve: &ufbx::BakedProp, t: f64| -> f32 {
@@ -560,10 +640,10 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
                 };
                 v as f32 / 100.0
             };
-            let mut values = Vec::with_capacity(times.len() * elements.len());
+            let mut values = Vec::new();
             for &t in &times {
-                for (curve, (_, rest)) in curves.iter().zip(elements) {
-                    values.push(curve.map_or(*rest, |c| at(c, t)));
+                for (curve, m) in curves.iter().zip(morphs) {
+                    values.extend(blend(&m.full, curve.map_or(m.rest, |c| at(c, t))));
                 }
             }
             let times: Vec<f32> = times.iter().map(|&t| t as f32).collect();
@@ -917,5 +997,254 @@ mod tests {
         let weights = json["animations"][0]["channels"].as_array().unwrap().iter().filter(|c| c["target"]["path"] == "weights").count();
         assert_eq!(weights, 1, "a weights channel comes back");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An ASCII FBX (Y up, metres) of `objects` and `connections`, for what Blender can't make.
+    fn ascii_fbx(objects: &str, connections: &str) -> String {
+        format!(
+            "; FBX 7.4.0 project file\nFBXHeaderExtension:  {{\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}}\nGlobalSettings:  {{\n\tVersion: 1000\n\tProperties70:  {{\n\t\tP: \"UpAxis\", \"int\", \"Integer\", \"\",1\n\t\tP: \"UpAxisSign\", \"int\", \"Integer\", \"\",1\n\t\tP: \"FrontAxis\", \"int\", \"Integer\", \"\",2\n\t\tP: \"FrontAxisSign\", \"int\", \"Integer\", \"\",1\n\t\tP: \"CoordAxis\", \"int\", \"Integer\", \"\",0\n\t\tP: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1\n\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100\n\t}}\n}}\nObjects:  {{\n{objects}}}\nConnections:  {{\n{connections}}}\n"
+        )
+    }
+
+    fn numbers(v: &[f32]) -> String {
+        v.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+    }
+
+    /// A polygon geometry from corner positions and a face list (the last corner of a face is -(index + 1)).
+    fn ascii_geometry(id: i64, name: &str, positions: &[[f32; 3]], polygon: &[i32], extra: &str) -> String {
+        let flat: Vec<f32> = positions.iter().flatten().copied().collect();
+        let faces: Vec<String> = polygon.iter().map(|i| i.to_string()).collect();
+        format!("\tGeometry: {id}, \"Geometry::{name}\", \"Mesh\" {{\n\t\tVertices: *{} {{\n\t\t\ta: {}\n\t\t}}\n\t\tPolygonVertexIndex: *{} {{\n\t\t\ta: {}\n\t\t}}\n{extra}\t}}\n", flat.len(), numbers(&flat), faces.len(), faces.join(","))
+    }
+
+    /// A node (`kind` is its subtype: Mesh, LimbNode or Null), where it sits under its parent.
+    fn ascii_model(id: i64, name: &str, kind: &str, at: [f32; 3]) -> String {
+        format!("\tModel: {id}, \"Model::{name}\", \"{kind}\" {{\n\t\tVersion: 232\n\t\tProperties70:  {{\n\t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",{},{},{}\n\t\t}}\n\t}}\n", at[0], at[1], at[2])
+    }
+
+    /// A skin cluster of the vertices `indexes` at `weights`, the bone bound at `at` in the world.
+    fn ascii_cluster(id: i64, name: &str, indexes: &[i32], weights: &[f32], at: [f32; 3]) -> String {
+        let ids: Vec<String> = indexes.iter().map(|v| v.to_string()).collect();
+        let matrix = |at: [f32; 3]| numbers(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, at[0], at[1], at[2], 1.0]);
+        format!(
+            "\tDeformer: {id}, \"SubDeformer::{name}\", \"Cluster\" {{\n\t\tVersion: 100\n\t\tIndexes: *{} {{\n\t\t\ta: {}\n\t\t}}\n\t\tWeights: *{} {{\n\t\t\ta: {}\n\t\t}}\n\t\tTransform: *16 {{\n\t\t\ta: {}\n\t\t}}\n\t\tTransformLink: *16 {{\n\t\t\ta: {}\n\t\t}}\n\t}}\n",
+            ids.len(),
+            ids.join(","),
+            weights.len(),
+            numbers(weights),
+            matrix([0.0; 3]),
+            matrix(at)
+        )
+    }
+
+    /// A rig whose Hip is itself a mesh (a little cube of a pelvis) with a Knee limb under it, and a
+    /// Skin quad that follows the two.
+    fn bone_mesh_fbx() -> String {
+        let tri = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]];
+        let quad = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 2.0, 0.0]];
+        let objects = [
+            ascii_geometry(100, "HipShape", &tri, &[0, 1, -3], ""),
+            ascii_geometry(101, "SkinShape", &quad, &[0, 1, 2, -4], ""),
+            ascii_model(200, "Hip", "Mesh", [0.0, 0.0, 0.0]),
+            ascii_model(201, "Knee", "LimbNode", [0.0, 1.0, 0.0]),
+            "\tNodeAttribute: 300, \"NodeAttribute::Knee\", \"LimbNode\" {\n\t\tTypeFlags: \"Skeleton\"\n\t}\n".to_owned(),
+            ascii_model(202, "Skin", "Mesh", [0.0, 0.0, 0.0]),
+            "\tDeformer: 400, \"Deformer::Skin\", \"Skin\" {\n\t\tVersion: 101\n\t}\n".to_owned(),
+            ascii_cluster(401, "Hip", &[0, 1], &[1.0, 1.0], [0.0, 0.0, 0.0]),
+            ascii_cluster(402, "Knee", &[2, 3], &[1.0, 1.0], [0.0, 1.0, 0.0]),
+        ]
+        .concat();
+        let connections = "\tC: \"OO\",200,0\n\tC: \"OO\",201,200\n\tC: \"OO\",202,0\n\tC: \"OO\",100,200\n\tC: \"OO\",101,202\n\tC: \"OO\",300,201\n\tC: \"OO\",400,101\n\tC: \"OO\",401,400\n\tC: \"OO\",402,400\n\tC: \"OO\",200,401\n\tC: \"OO\",201,402\n";
+        ascii_fbx(&objects, connections)
+    }
+
+    /// A triangle with one blend channel, Smile, whose shapes sit at 50 % and 100 % (the 50 % one an
+    /// in-between that is not half the full one), drawn by `nodes` models that share its geometry. Its
+    /// weight rises from 0 to 100 over a second on the channel (which is the geometry's, so every
+    /// model that shares it follows).
+    fn blend_fbx(nodes: usize) -> String {
+        let tri = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let shape = |id: i64, name: &str, up: f32| format!("\tGeometry: {id}, \"Geometry::{name}\", \"Shape\" {{\n\t\tVersion: 100\n\t\tIndexes: *1 {{\n\t\t\ta: 2\n\t\t}}\n\t\tVertices: *3 {{\n\t\t\ta: 0,{up},0\n\t\t}}\n\t}}\n");
+        let mut objects = vec![
+            ascii_geometry(100, "Tri", &tri, &[0, 1, -3], ""),
+            shape(600, "Half", 0.2),
+            shape(601, "Full", 1.0),
+            "\tDeformer: 500, \"Deformer::Shapes\", \"BlendShape\" {\n\t\tVersion: 100\n\t}\n".to_owned(),
+            "\tDeformer: 501, \"SubDeformer::Smile\", \"BlendShapeChannel\" {\n\t\tVersion: 100\n\t\tDeformPercent: 0\n\t\tProperties70:  {\n\t\t\tP: \"DeformPercent\", \"Number\", \"\", \"A\",0\n\t\t}\n\t\tFullWeights: *2 {\n\t\t\ta: 50,100\n\t\t}\n\t}\n".to_owned(),
+            "\tAnimationStack: 700, \"AnimStack::Smiling\", \"\" {\n\t}\n\tAnimationLayer: 701, \"AnimLayer::BaseLayer\", \"\" {\n\t}\n\tAnimationCurveNode: 702, \"AnimCurveNode::DeformPercent\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"d|DeformPercent\", \"Number\", \"\", \"A\",0\n\t\t}\n\t}\n\tAnimationCurve: 703, \"AnimCurve::\", \"\" {\n\t\tDefault: 0\n\t\tKeyVer: 4008\n\t\tKeyTime: *2 {\n\t\t\ta: 0,46186158000\n\t\t}\n\t\tKeyValueFloat: *2 {\n\t\t\ta: 0,100\n\t\t}\n\t\tKeyAttrFlags: *1 {\n\t\t\ta: 24836\n\t\t}\n\t\tKeyAttrDataFloat: *4 {\n\t\t\ta: 0,0,0,0\n\t\t}\n\t\tKeyAttrRefCount: *1 {\n\t\t\ta: 2\n\t\t}\n\t}\n".to_owned(),
+        ];
+        let mut connections = String::from("\tC: \"OO\",600,501\n\tC: \"OO\",601,501\n\tC: \"OO\",501,500\n\tC: \"OO\",500,100\n\tC: \"OO\",701,700\n\tC: \"OP\",702,501,\"DeformPercent\"\n\tC: \"OP\",703,702,\"d|DeformPercent\"\n\tC: \"OO\",702,701\n");
+        for n in 0..nodes {
+            objects.push(ascii_model(200 + n as i64, &format!("Copy{n}"), "Mesh", [n as f32 * 2.0, 0.0, 0.0]));
+            connections += &format!("\tC: \"OO\",{},0\n\tC: \"OO\",100,{}\n", 200 + n, 200 + n);
+        }
+        ascii_fbx(&objects.concat(), &connections)
+    }
+
+    /// The glTF weights channels of a loaded FBX, by node name: each key's time and its weights.
+    fn weight_keys(json: &serde_json::Value, bin: &[u8]) -> Vec<(String, Vec<(f32, Vec<f32>)>)> {
+        let read = |accessor: usize| -> Vec<f32> {
+            let a = &json["accessors"][accessor];
+            let v = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+            let at = v["byteOffset"].as_u64().unwrap() as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let n = a["count"].as_u64().unwrap() as usize;
+            let width = match a["type"].as_str().unwrap() {
+                "SCALAR" => 1,
+                "VEC3" => 3,
+                _ => 4,
+            };
+            (0..n * width).map(|k| f32::from_le_bytes(bin[at + k * 4..at + k * 4 + 4].try_into().unwrap())).collect()
+        };
+        let mut out = Vec::new();
+        for anim in json["animations"].as_array().into_iter().flatten() {
+            for c in anim["channels"].as_array().unwrap() {
+                if c["target"]["path"] != "weights" {
+                    continue;
+                }
+                let sampler = &anim["samplers"][c["sampler"].as_u64().unwrap() as usize];
+                let times = read(sampler["input"].as_u64().unwrap() as usize);
+                let values = read(sampler["output"].as_u64().unwrap() as usize);
+                let per = values.len() / times.len();
+                let node = json["nodes"][c["target"]["node"].as_u64().unwrap() as usize]["name"].as_str().unwrap().to_owned();
+                out.push((node, times.iter().enumerate().map(|(k, &t)| (t, values[k * per..(k + 1) * per].to_vec())).collect()));
+            }
+        }
+        out
+    }
+
+    /// A bone that is itself a mesh comes in as the bone with its mesh, goes out as an FBX where the
+    /// mesh hangs from the limb (an FBX limb is no mesh), and reads again the same, and on to Godot.
+    #[test]
+    fn a_bone_that_is_a_mesh_keeps_both() {
+        let dir = temp("fbx-bone-mesh");
+        let path = dir.join("bones.fbx");
+        std::fs::write(&path, bone_mesh_fbx()).unwrap();
+        let mesh = load(&path).unwrap();
+        assert_eq!(mesh.triangle_count(), 3, "the pelvis and the skin");
+        let json = &mesh.source.as_ref().unwrap().json;
+        let hip = json["nodes"].as_array().unwrap().iter().position(|n| n["name"] == "Hip").unwrap();
+        assert!(json["nodes"][hip]["mesh"].is_u64(), "Hip still draws its mesh");
+        assert!(json["skins"][0]["joints"].as_array().unwrap().iter().any(|j| j.as_u64() == Some(hip as u64)), "and is still a joint of the skin");
+        // Out to an FBX: Hip is a limb, its mesh a model of its own under it.
+        let out = dir.join("again.fbx");
+        assert_eq!(crate::fbx::write(&out, &mesh, "bones", &vec![MaterialMaps::default(); mesh.materials.len()]).unwrap(), None);
+        let scene = ufbx::load_file(&out.to_string_lossy(), crate::mesh::fbx_options(true)).unwrap();
+        let find = |name: &str| scene.nodes.iter().find(|n| n.element.name.to_string() == name).unwrap_or_else(|| panic!("{name} in the FBX"));
+        let (limb, drawn) = (find("Hip"), find("Hip mesh"));
+        assert!(limb.bone.is_some() && limb.mesh.is_none(), "the limb is a bone only");
+        assert!(drawn.mesh.is_some() && drawn.parent.as_ref().is_some_and(|p| p.element.name.to_string() == "Hip"), "its mesh hangs from it");
+        let skinned = find("Skin");
+        let bones: Vec<String> = skinned.mesh.as_ref().unwrap().skin_deformers[0].clusters.iter().filter_map(|c| c.bone_node.as_ref().map(|b| b.element.name.to_string())).collect();
+        assert!(bones.contains(&"Hip".to_owned()) && bones.contains(&"Knee".to_owned()), "{bones:?}");
+        // And back in: the same two meshes and the same two bones.
+        let again = load(&out).unwrap();
+        assert_eq!(again.triangle_count(), 3);
+        assert_eq!(again.source.as_ref().unwrap().json["skins"][0]["joints"].as_array().unwrap().len(), 2);
+        // And on to Godot, where the pelvis is still a mesh on a bone.
+        let maps = crate::gltf_keep::tests::flat_maps(&mesh);
+        let (glb, note) = crate::export::write_glb_noted(&dir.join("glb"), "bones", &mesh, &maps).unwrap();
+        assert_eq!(note, None);
+        let (doc, _, _) = gltf::import(&glb).unwrap();
+        let joints: Vec<usize> = doc.skins().next().unwrap().joints().map(|j| j.index()).collect();
+        assert!(doc.nodes().any(|n| n.name() == Some("Hip") && n.mesh().is_some() && joints.contains(&n.index())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Vertex colours are sRGB in an FBX (as Blender writes and reads them) and linear in a glTF, so a
+    /// colour keeps its look through both.
+    #[test]
+    fn vertex_colours_change_space_between_gltf_and_fbx() {
+        let dir = temp("fbx-colour-space");
+        write_rigged_quad(&dir);
+        // Mid colours in linear light: 0.214 is half in sRGB; the last corner is half grey at half alpha.
+        add_accessor(&dir, &f32s(&[0.214041, 0.0, 0.0, 1.0, 0.0, 0.214041, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5]), 5126, 4, "VEC4", |doc, a| doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = serde_json::json!(a));
+        let mesh = load(&dir.join("rig.gltf")).unwrap();
+        let path = dir.join("rig.fbx");
+        assert_eq!(crate::fbx::write(&path, &mesh, "rig", &vec![MaterialMaps::default(); mesh.materials.len()]).unwrap(), None);
+        // What the file holds, as the format has it: sRGB, the alpha as it is.
+        let scene = ufbx::load_file(&path.to_string_lossy(), crate::mesh::fbx_options(true)).unwrap();
+        let held: Vec<[f32; 4]> = scene.meshes[0].vertex_color.values.iter().map(|c| [c.x as f32, c.y as f32, c.z as f32, c.w as f32]).collect();
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 2e-3);
+        assert!(held.iter().any(|&c| near(c, [0.5, 0.0, 0.0, 1.0])), "red at half, sRGB: {held:?}");
+        assert!(held.iter().any(|&c| near(c, [0.7354, 0.7354, 0.7354, 0.5])), "half grey in linear is 0.735 sRGB, alpha untouched: {held:?}");
+        // Read back, they are the linear colours again.
+        let again = load(&path).unwrap();
+        let source = again.source.as_ref().unwrap();
+        let doc = gltf::Gltf::from_slice_without_validation(&source.to_glb()).unwrap().document;
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let colours: Vec<[f32; 4]> = prim.reader(|_| Some(&source.bin[..])).read_colors(0).unwrap().into_rgba_f32().collect();
+        assert!(colours.iter().any(|&c| near(c, [0.214041, 0.0, 0.0, 1.0])), "{colours:?}");
+        assert!(colours.iter().any(|&c| near(c, [0.5, 0.5, 0.5, 0.5])), "{colours:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every model that draws a morphing mesh follows the file's weights, not just the first, and goes
+    /// out as an FBX with blend channels of its own to animate.
+    #[test]
+    fn every_copy_of_a_morphing_mesh_gets_its_weights() {
+        let dir = temp("fbx-morph-copies");
+        let path = dir.join("copies.fbx");
+        std::fs::write(&path, blend_fbx(3)).unwrap();
+        let mesh = load(&path).unwrap();
+        let source = mesh.source.as_ref().unwrap();
+        assert_eq!(source.json["meshes"].as_array().unwrap().len(), 1, "one mesh shared by the three");
+        let weighed = weight_keys(&source.json, &source.bin);
+        let mut names: Vec<&str> = weighed.iter().map(|w| w.0.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Copy0", "Copy1", "Copy2"], "each is weighed");
+        // Out to an FBX, where each has its own geometry and channels, and in again with all three moving.
+        let out = dir.join("again.fbx");
+        assert_eq!(crate::fbx::write(&out, &mesh, "copies", &vec![MaterialMaps::default(); mesh.materials.len()]).unwrap(), None);
+        let scene = ufbx::load_file(&out.to_string_lossy(), crate::mesh::fbx_options(true)).unwrap();
+        assert_eq!(scene.blend_channels.len(), 6, "two keys on each of three");
+        let again = load(&out).unwrap();
+        let source = again.source.as_ref().unwrap();
+        assert_eq!(weight_keys(&source.json, &source.bin).len(), 3, "all three move after the round trip");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A channel with an in-between shape keeps it as a key of its own, and the channel's weight is
+    /// mixed over the two, so the shape at 50 % is the file's in-between and not half of the full one.
+    #[test]
+    fn an_in_between_shape_is_kept() {
+        let dir = temp("fbx-in-between");
+        let path = dir.join("smile.fbx");
+        std::fs::write(&path, blend_fbx(1)).unwrap();
+        let mesh = load(&path).unwrap();
+        let source = mesh.source.as_ref().unwrap();
+        assert_eq!(source.json["meshes"][0]["extras"]["targetNames"], serde_json::json!(["Smile_50", "Smile"]), "the in-between and the full shape");
+        assert_eq!(source.json["meshes"][0]["weights"], serde_json::json!([0.0, 0.0]));
+        // Each key's own offsets: the in-between lifts the corner 0.2, the full shape 1.
+        let doc = gltf::Gltf::from_slice_without_validation(&source.to_glb()).unwrap().document;
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|_| Some(&source.bin[..]));
+        let positions: Vec<[f32; 3]> = r.read_positions().unwrap().collect();
+        let corner = positions.iter().position(|p| *p == [0.0, 1.0, 0.0]).unwrap();
+        let lift: Vec<f32> = r.read_morph_targets().map(|(p, _, _)| p.unwrap().nth(corner).unwrap()[1]).collect();
+        assert_eq!(lift, [0.2, 1.0]);
+        // The weights over the take: the in-between at full strength half way (where the channel is at its 50 %), the full shape at the end.
+        let keys = &weight_keys(&source.json, &source.bin)[0].1;
+        let at = |t: f32| keys.iter().find(|k| (k.0 - t).abs() < 1e-4).unwrap_or_else(|| panic!("a key at {t}: {keys:?}")).1.clone();
+        assert_eq!(at(0.0), [0.0, 0.0]);
+        assert_eq!(at(0.5), [1.0, 0.0]);
+        assert_eq!(at(1.0), [0.0, 1.0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// How a channel's weight splits over its shapes: nothing to the first, then the two it sits between.
+    #[test]
+    fn a_blend_channel_mixes_the_two_shapes_it_sits_between() {
+        let full = [0.5, 1.0];
+        assert_eq!(super::blend(&full, 0.0), [0.0, 0.0]);
+        assert_eq!(super::blend(&full, 0.25), [0.5, 0.0]);
+        assert_eq!(super::blend(&full, 0.5), [1.0, 0.0]);
+        assert_eq!(super::blend(&full, 0.75), [0.5, 0.5]);
+        assert_eq!(super::blend(&full, 1.0), [0.0, 1.0]);
+        // A channel of one shape is the weight itself, past either end as well.
+        assert_eq!(super::blend(&[1.0], 0.3), [0.3]);
+        assert_eq!(super::blend(&[1.0], 2.0), [2.0]);
+        assert_eq!(super::blend(&[1.0], -0.5), [-0.5]);
+        // Shapes on the other side of nothing are the negative weights'.
+        assert_eq!(super::blend(&[-1.0, 1.0], -1.0), [1.0, 0.0]);
     }
 }

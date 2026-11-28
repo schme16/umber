@@ -93,7 +93,8 @@ struct Geometry {
 
 /// One glTF mesh as FBX geometry: its primitives one after another, every vertex a point of its own
 /// (a skin's weights belong to the vertex, which a seam may have copied).
-fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data], target_names: &[String]) -> Geometry {
+/// `resting` is where a node holds the shape keys when it says so itself (that beats its mesh's).
+fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data], target_names: &[String], resting: Option<&[f32]>) -> Geometry {
     let mut g = Geometry { points: Vec::new(), normals: Vec::new(), uvs: Vec::new(), uvs1: None, colours: None, polygon: Vec::new(), uv_index: Vec::new(), tri_material: Vec::new(), joints: Vec::new(), weights: Vec::new(), shapes: Vec::new() };
     let prims: Vec<gltf::Primitive> = mesh.primitives().filter(|p| p.mode() == gltf::mesh::Mode::Triangles).collect();
     let readers: Vec<_> = prims.iter().map(|p| p.reader(|b| Some(&buffers[b.index()]))).collect();
@@ -101,7 +102,7 @@ fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data], target_names: 
     let any_uv1 = readers.iter().any(|r| r.read_tex_coords(1).is_some());
     let any_colour = readers.iter().any(|r| r.read_colors(0).is_some());
     let morphs = prims.iter().map(|p| p.morph_targets().len()).max().unwrap_or(0);
-    let weights = mesh.weights().unwrap_or(&[]);
+    let weights = resting.or(mesh.weights()).unwrap_or(&[]);
     for k in 0..morphs {
         g.shapes.push(Shape { name: target_names.get(k).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Key {}", k + 1)), offsets: Vec::new(), normals: None, weight: weights.get(k).copied().unwrap_or(0.0) });
     }
@@ -153,7 +154,8 @@ fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data], target_names: 
         }
         if let Some(out) = &mut g.colours {
             match reader.read_colors(0) {
-                Some(c) => out.extend(c.into_rgba_f32().flatten().map(f64::from)),
+                // glTF colours are linear; an FBX holds them sRGB-encoded (as Blender writes and reads them). Alpha is no colour.
+                Some(c) => out.extend(c.into_rgba_f32().flat_map(|c| [super::linear_to_srgb(c[0]), super::linear_to_srgb(c[1]), super::linear_to_srgb(c[2]), c[3]]).map(f64::from)),
                 None => out.extend(std::iter::repeat_n(1.0, n * 4)),
             }
         }
@@ -528,6 +530,7 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
     let mut objects: Vec<Node> = Vec::new();
     let mut connections: Vec<Node> = Vec::new();
     let mut mesh_models: Vec<i64> = Vec::new();
+    let mut split = 0;
     let several = mesh.materials.len() > 1;
     let mut geometries = 0;
     let mut attributes = 0;
@@ -540,7 +543,7 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
     for n in &nodes {
         let model = model_of[&n.index()];
         let is_joint = joint_nodes.contains(&n.index());
-        let kind = if n.mesh().is_some() { "Mesh" } else if is_joint { "LimbNode" } else { "Null" };
+        let kind = if is_joint { "LimbNode" } else if n.mesh().is_some() { "Mesh" } else { "Null" };
         let (sc, r, t) = Mat4::from_cols_array_2d(&n.transform().matrix()).to_scale_rotation_translation();
         let mut props = vec![p("InheritType", "enum", "", "", vec![Prop::I32(1)]), p("DefaultAttributeIndex", "int", "Integer", "", vec![Prop::I32(0)])];
         props.push(vector_prop("Lcl Translation", t));
@@ -571,12 +574,26 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
             attributes += 1;
         }
         let Some(gmesh) = n.mesh() else { continue };
+        // A bone that is itself a mesh: a limb is no mesh in FBX, so the mesh hangs from it as a
+        // model of its own (which is how Blender and Godot attach a mesh to a bone too).
+        let model = if is_joint {
+            let own = id();
+            objects.push(node("Model", vec![Prop::I64(own), named(&format!("{} mesh", name_of(n)), "Model"), s("Mesh")], vec![node("Version", vec![Prop::I32(232)], vec![]), node("Properties70", vec![], vec![p("InheritType", "enum", "", "", vec![Prop::I32(1)])])]));
+            connections.push(node("C", vec![s("OO"), Prop::I64(own), Prop::I64(model)], vec![]));
+            split += 1;
+            own
+        } else {
+            model
+        };
         mesh_models.push(model);
-        // A rigid mesh is one geometry however many nodes use it; a skinned one is its own.
-        let geometry_id = match (n.skin().is_some(), shared.get(&gmesh.index())) {
+        // A rigid mesh is one geometry however many nodes use it; a skinned one is its own, and so is
+        // one with shape keys, since each node weighs its keys by itself (a blend channel is the geometry's).
+        let morphs = gmesh.primitives().any(|p| p.morph_targets().len() > 0);
+        let own = n.skin().is_some() || morphs;
+        let geometry_id = match (own, shared.get(&gmesh.index())) {
             (false, Some(&g)) => g,
             _ => {
-                let g = geometry_of(&gmesh, buffers, target_names.get(&gmesh.index()).map_or(&[][..], |v| &v[..]));
+                let g = geometry_of(&gmesh, buffers, target_names.get(&gmesh.index()).map_or(&[][..], |v| &v[..]), n.weights());
                 let gid = id();
                 objects.push(geometry_node(gid, gmesh.name().unwrap_or(&name_of(n)), &g, several));
                 geometries += 1;
@@ -616,7 +633,7 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
                     }
                     channels_of_mesh.insert(gid, channels);
                 }
-                if n.skin().is_none() {
+                if !own {
                     shared.insert(gmesh.index(), gid);
                 }
                 if let Some(skin) = n.skin() {
@@ -701,7 +718,7 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
     let _ = model_name;
 
     let kinds: Vec<(&'static str, i32)> = [
-        ("Model", nodes.len() as i32),
+        ("Model", nodes.len() as i32 + split),
         ("NodeAttribute", attributes),
         ("Geometry", geometries),
         ("Material", mesh.materials.len() as i32),

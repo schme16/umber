@@ -605,8 +605,16 @@ fn scene_nodes(json: &Value, surfaces: &HashMap<usize, Vec<Option<usize>>>) -> V
         let Some(materials) = surfaces.get(&(mesh as usize)) else { continue };
         let (parent_path, name) = match n["skin"].as_u64() {
             None => {
-                // A bone that is itself a mesh is made into a node in a way not worth guessing.
+                // A bone that is itself a mesh: Godot hangs it off the attachment named for the bone,
+                // under the skeleton, and gives it the bone's own name.
                 if joints.contains(&i) {
+                    let owner = json["skins"].as_array().into_iter().flatten().position(|s| s["joints"].as_array().into_iter().flatten().any(|j| j.as_u64() == Some(i as u64)));
+                    let Some(mut path) = owner.and_then(skeleton_path) else { continue };
+                    if !godot_safe(&name(i)) {
+                        continue;
+                    }
+                    path.push(name(i));
+                    out.push(SceneNode { parent: path.join("/"), name: name(i), materials: materials.clone() });
                     continue;
                 }
                 // Under a bone Godot hangs the node off an attachment named for the bone (shared by
@@ -1337,6 +1345,28 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A bone that is itself a mesh: Godot hangs the mesh off the bone's attachment, and the scene gives it its material there.
+    #[test]
+    fn a_bone_that_is_a_mesh_gets_its_material_in_the_scene() {
+        let dir = temp("bone-mesh");
+        let path = write_rigged_quad(&dir);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let attributes = json!({ "POSITION": doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"], "TEXCOORD_0": doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] });
+        let indices = doc["meshes"][0]["primitives"][0]["indices"].clone();
+        doc["meshes"].as_array_mut().unwrap().push(json!({ "name": "PelvisMesh", "primitives": [{ "attributes": attributes, "indices": indices, "material": 0 }] }));
+        // Hip is a bone of the skin and draws a mesh itself.
+        doc["nodes"][1]["mesh"] = json!(1);
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let mesh = load(&path).unwrap();
+        assert_eq!(mesh.parts.len(), 2, "the bone's mesh is painted with the rest");
+        let plan = crate::export::Plan::new(&dir.join("out"), "rig", &["Skin"]);
+        crate::export::write(&plan, &mesh, &flat_maps(&mesh), &std::sync::atomic::AtomicU32::new(0)).unwrap();
+        let scene = std::fs::read_to_string(dir.join("out").join(&plan.scene)).unwrap();
+        assert!(scene.contains("[node name=\"Hip\" parent=\"Skeleton3D/Hip\" index=\"0\"]"), "{scene}");
+        assert!(scene.contains("[node name=\"Body\" parent=\"Skeleton3D\" index=\"0\"]"), "{scene}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A file Umber couldn't keep still tells its export why, after the project is saved and opened again.
     #[test]
     fn a_file_that_could_not_be_kept_remembers_why_in_a_project() {
@@ -1393,7 +1423,7 @@ pub(crate) mod tests {
         let plan = crate::export::Plan::new(std::path::Path::new(&out), "sample", &names);
         crate::export::write(&plan, &mesh, &maps, &std::sync::atomic::AtomicU32::new(0)).unwrap();
         // And the FBX, which points at the maps beside it.
-        let fbx_maps: Vec<crate::fbx::MaterialMaps> = plan.materials.iter().map(|m| crate::fbx::MaterialMaps { colour: Some(m.maps[0].clone()), normal: Some(m.maps[2].clone()) }).collect();
+        let fbx_maps: Vec<crate::fbx::MaterialMaps> = plan.materials.iter().map(|m| crate::fbx::MaterialMaps { colour: Some(m.maps[0].clone()), normal: Some(m.maps[2].clone()), emission: None }).collect();
         let note = crate::fbx::write(&std::path::Path::new(&out).join("sample.fbx"), &mesh, "sample", &fbx_maps).unwrap();
         eprintln!("wrote {} (fbx note: {note:?})", out.to_string_lossy());
     }
