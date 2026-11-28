@@ -98,10 +98,36 @@ struct Prim {
     pos: Vec<[f32; 3]>,
     nrm: Vec<[f32; 3]>,
     uv: Option<Vec<[f32; 2]>>,
-    joints: Option<Vec<[u16; 4]>>,
-    weights: Option<Vec<[f32; 4]>>,
+    uv1: Option<Vec<[f32; 2]>>,
+    colour: Option<Vec<[f32; 4]>>,
+    /// Up to eight a vertex: glTF holds them four to a set (JOINTS_0 and JOINTS_1).
+    joints: Option<Vec<[u16; 8]>>,
+    weights: Option<Vec<[f32; 8]>>,
+    /// Per shape key, where each vertex moves to (position, then normal when the file has one).
+    morphs: Vec<(Vec<[f32; 3]>, Option<Vec<[f32; 3]>>)>,
     idx: Vec<u32>,
     material: usize,
+}
+
+/// A shape key of a mesh: the channel that weighs it, and the offsets it has by vertex.
+struct Shape<'a> {
+    channel: &'a ufbx::BlendChannel,
+    shape: &'a ufbx::BlendShape,
+    /// The shape's offset for each vertex of the mesh, where it has one.
+    at: HashMap<u32, usize>,
+}
+
+/// The shape keys of a mesh, in the order its blend deformers list them.
+fn shapes_of(mesh: &ufbx::Mesh) -> Vec<Shape<'_>> {
+    let mut out = Vec::new();
+    for deformer in mesh.blend_deformers.iter() {
+        for channel in deformer.channels.iter() {
+            let Some(shape) = channel.target_shape.as_ref() else { continue };
+            let at = shape.offset_vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+            out.push(Shape { channel, shape, at });
+        }
+    }
+    out
 }
 
 /// A skin shared by every mesh whose bones overlap: one skeleton, so Godot builds one `Skeleton3D`.
@@ -202,6 +228,8 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
     let mut meshes: Vec<Value> = Vec::new();
     let mut shared: HashMap<Vec<u32>, usize> = HashMap::new();
     let mut tri = Vec::new();
+    // The nodes with shape keys, and the blend channels (by element) behind each key.
+    let mut morph_nodes: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
     for node in nodes.iter().filter(|n| n.visible) {
         let Some(fmesh) = &node.mesh else { continue };
         if fmesh.num_triangles == 0 {
@@ -240,14 +268,29 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
         let normal_mat = Mat3::from_mat4(xf).inverse().transpose();
         let flip = Mat3::from_mat4(xf).determinant() < 0.0;
         let has_uvs = fmesh.vertex_uv.exists;
+        let has_uv1 = fmesh.uv_sets.len() > 1 && fmesh.uv_sets[1].vertex_uv.exists;
+        let has_colour = fmesh.vertex_color.exists;
+        let shapes = shapes_of(fmesh);
+        let linear = Mat3::from_mat4(xf);
         let mut prims: Vec<Prim> = Vec::new();
         for part in fmesh.material_parts.iter() {
             if part.num_triangles == 0 {
                 continue;
             }
             let material = slot_for(material_of(part.index), node);
-            let mut welded: HashMap<[u32; 9], u32> = HashMap::new();
-            let mut p = Prim { pos: Vec::new(), nrm: Vec::new(), uv: has_uvs.then(Vec::new), joints: deformer.as_ref().map(|_| Vec::new()), weights: deformer.as_ref().map(|_| Vec::new()), idx: Vec::new(), material };
+            let mut welded: HashMap<[u32; 15], u32> = HashMap::new();
+            let mut p = Prim {
+                pos: Vec::new(),
+                nrm: Vec::new(),
+                uv: has_uvs.then(Vec::new),
+                uv1: has_uv1.then(Vec::new),
+                colour: has_colour.then(Vec::new),
+                joints: deformer.as_ref().map(|_| Vec::new()),
+                weights: deformer.as_ref().map(|_| Vec::new()),
+                morphs: shapes.iter().map(|s| (Vec::new(), (!s.shape.normal_offsets.is_empty()).then(Vec::new))).collect(),
+                idx: Vec::new(),
+                material,
+            };
             for &face in part.face_indices.iter() {
                 let face = fmesh.faces[face as usize];
                 let n = ufbx::triangulate_face_vec(&mut tri, fmesh, face);
@@ -265,8 +308,21 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
                         } else {
                             [0.0; 2]
                         };
+                        let uv1 = if has_uv1 {
+                            let t = fmesh.uv_sets[1].vertex_uv[c];
+                            [t.x as f32, 1.0 - t.y as f32]
+                        } else {
+                            [0.0; 2]
+                        };
+                        // Colours go through as the file has them (as Godot reads an FBX's).
+                        let colour = if has_colour {
+                            let k = fmesh.vertex_color[c];
+                            [k.x as f32, k.y as f32, k.z as f32, k.w as f32]
+                        } else {
+                            [1.0; 4]
+                        };
                         let vertex = fmesh.vertex_indices[c];
-                        let welded_key = [pos.x, pos.y, pos.z, nrm.x, nrm.y, nrm.z, uv[0], uv[1], f32::from_bits(vertex)].map(f32::to_bits);
+                        let welded_key = [pos.x, pos.y, pos.z, nrm.x, nrm.y, nrm.z, uv[0], uv[1], uv1[0], uv1[1], colour[0], colour[1], colour[2], colour[3], f32::from_bits(vertex)].map(f32::to_bits);
                         let next = p.pos.len() as u32;
                         let local = *welded.entry(welded_key).or_insert_with(|| {
                             p.pos.push(pos.to_array());
@@ -274,14 +330,29 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
                             if let Some(u) = &mut p.uv {
                                 u.push(uv);
                             }
+                            if let Some(u) = &mut p.uv1 {
+                                u.push(uv1);
+                            }
+                            if let Some(k) = &mut p.colour {
+                                k.push(colour);
+                            }
+                            for (shape, (offsets, normals)) in shapes.iter().zip(&mut p.morphs) {
+                                let at = shape.at.get(&vertex).copied();
+                                let moved = |list: &ufbx::List<ufbx::Vec3>, by: Mat3| at.map_or(Vec3::ZERO, |i| by * vec3(&list[i]));
+                                offsets.push(moved(&shape.shape.position_offsets, linear).to_array());
+                                if let Some(n) = normals {
+                                    n.push(moved(&shape.shape.normal_offsets, normal_mat).to_array());
+                                }
+                            }
                             if let (Some(d), Some(joint_of), Some(js), Some(ws)) = (&deformer, &joint_of, &mut p.joints, &mut p.weights) {
                                 let sv = d.vertices[vertex as usize];
                                 let list: Vec<&ufbx::SkinWeight> = d.weights.iter().skip(sv.weight_begin as usize).take(sv.num_weights as usize).collect();
                                 let mut top: Vec<(u16, f32)> = list.iter().map(|w| (joint_of[w.cluster_index as usize], w.weight as f32)).collect();
                                 top.sort_by(|a, b| b.1.total_cmp(&a.1));
-                                top.truncate(4);
+                                // glTF holds eight a vertex (JOINTS_0 and JOINTS_1); Godot reads all eight.
+                                top.truncate(8);
                                 let sum: f32 = top.iter().map(|w| w.1).sum();
-                                let (mut j, mut w) = ([0u16; 4], [0.0f32; 4]);
+                                let (mut j, mut w) = ([0u16; 8], [0.0f32; 8]);
                                 for (k, (joint, weight)) in top.iter().enumerate() {
                                     j[k] = *joint;
                                     w[k] = if sum > 0.0 { weight / sum } else { 0.0 };
@@ -323,16 +394,54 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
                 let flat: Vec<f32> = uv.iter().flatten().copied().collect();
                 attributes["TEXCOORD_0"] = json!(data.floats(&flat, uv.len(), "VEC2", Some(ARRAY_BUFFER)));
             }
+            if let Some(uv) = &p.uv1 {
+                let flat: Vec<f32> = uv.iter().flatten().copied().collect();
+                attributes["TEXCOORD_1"] = json!(data.floats(&flat, uv.len(), "VEC2", Some(ARRAY_BUFFER)));
+            }
+            if let Some(colour) = &p.colour {
+                let flat: Vec<f32> = colour.iter().flatten().copied().collect();
+                attributes["COLOR_0"] = json!(data.floats(&flat, colour.len(), "VEC4", Some(ARRAY_BUFFER)));
+            }
             if let (Some(j), Some(w)) = (&p.joints, &p.weights) {
-                let flat: Vec<u16> = j.iter().flatten().copied().collect();
-                attributes["JOINTS_0"] = json!(data.add(bytemuck::cast_slice(&flat), UNSIGNED_SHORT, j.len(), "VEC4", Some(ARRAY_BUFFER), None, None));
-                let flat: Vec<f32> = w.iter().flatten().copied().collect();
-                attributes["WEIGHTS_0"] = json!(data.floats(&flat, w.len(), "VEC4", Some(ARRAY_BUFFER)));
+                // The first four of each vertex's weights are the biggest; a second set only where one has more.
+                let sets = if w.iter().any(|w| w[4..].iter().any(|&x| x > 0.0)) { 2 } else { 1 };
+                for set in 0..sets {
+                    let flat: Vec<u16> = j.iter().flat_map(|j| j[set * 4..set * 4 + 4].to_vec()).collect();
+                    attributes[format!("JOINTS_{set}")] = json!(data.add(bytemuck::cast_slice(&flat), UNSIGNED_SHORT, j.len(), "VEC4", Some(ARRAY_BUFFER), None, None));
+                    let flat: Vec<f32> = w.iter().flat_map(|w| w[set * 4..set * 4 + 4].to_vec()).collect();
+                    attributes[format!("WEIGHTS_{set}")] = json!(data.floats(&flat, w.len(), "VEC4", Some(ARRAY_BUFFER)));
+                }
             }
             let indices = data.add(bytemuck::cast_slice(&p.idx), UNSIGNED_INT, p.idx.len(), "SCALAR", Some(ELEMENT_ARRAY_BUFFER), None, None);
-            jprims.push(json!({ "attributes": attributes, "indices": indices, "material": p.material, "mode": 4 }));
+            let mut prim = json!({ "attributes": attributes, "indices": indices, "material": p.material, "mode": 4 });
+            if !p.morphs.is_empty() {
+                let mut targets = Vec::new();
+                for (offsets, normals) in &p.morphs {
+                    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                    for v in offsets {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(v[k]);
+                            hi[k] = hi[k].max(v[k]);
+                        }
+                    }
+                    let mut target = json!({ "POSITION": data.add(bytemuck::cast_slice(&flat(offsets)), FLOAT, offsets.len(), "VEC3", Some(ARRAY_BUFFER), Some((lo, hi)), None) });
+                    if let Some(n) = normals {
+                        target["NORMAL"] = json!(data.floats(&flat(n), n.len(), "VEC3", Some(ARRAY_BUFFER)));
+                    }
+                    targets.push(target);
+                }
+                prim["targets"] = Value::Array(targets);
+            }
+            jprims.push(prim);
         }
-        meshes.push(json!({ "name": fmesh.element.name.to_string(), "primitives": jprims }));
+        let mut jmesh = json!({ "name": fmesh.element.name.to_string(), "primitives": jprims });
+        if !shapes.is_empty() {
+            // The shape keys' names and where they rest, as Godot and Blender read them.
+            jmesh["weights"] = json!(shapes.iter().map(|s| s.channel.weight as f32).collect::<Vec<f32>>());
+            jmesh["extras"] = json!({ "targetNames": shapes.iter().map(|s| s.channel.element.name.to_string()).collect::<Vec<String>>() });
+            morph_nodes.push((gi(node.element.typed_id), shapes.iter().map(|s| (s.channel.element.element_id, s.channel.weight as f32)).collect()));
+        }
+        meshes.push(jmesh);
         let mi = meshes.len() - 1;
         if deformer.is_some() {
             // Skinned: the node moves to the top, in the world's space (the skin does the moving).
@@ -393,7 +502,12 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
                 }
                 let range = (times[0], times[times.len() - 1]);
                 let input = data.add(bytemuck::cast_slice(&times), FLOAT, times.len(), "SCALAR", None, None, Some(range));
-                let output = data.floats(&values, times.len(), kind, None);
+                let per = match kind {
+                    "VEC3" => 3,
+                    "VEC4" => 4,
+                    _ => 1,
+                };
+                let output = data.floats(&values, values.len() / per, kind, None);
                 samplers.push(json!({ "input": input, "output": output, "interpolation": "LINEAR" }));
                 channels.push(json!({ "sampler": samplers.len() - 1, "target": { "node": target, "path": path } }));
             };
@@ -420,6 +534,44 @@ pub fn convert(scene: &ufbx::Scene) -> Result<Converted> {
             if !b.constant_scale {
                 channel("scale", b.scale_keys.iter().map(|k| k.time as f32).collect(), b.scale_keys.iter().flat_map(|k| vec3(&k.value).to_array()).collect(), "VEC3");
             }
+        }
+        // Shape keys: each blend channel's weight (FBX counts it in percent) as the mesh node's weights.
+        for (node, elements) in &morph_nodes {
+            let curves: Vec<Option<&ufbx::BakedProp>> = elements
+                .iter()
+                .map(|(id, _)| baked.elements.iter().find(|e| e.element_id == *id).and_then(|e| e.props.iter().find(|p| p.name.as_ref() as &str == "DeformPercent")).filter(|p| !p.keys.is_empty()))
+                .collect();
+            if curves.iter().flatten().all(|c| c.constant_value) {
+                continue;
+            }
+            let mut times: Vec<f64> = curves.iter().flatten().flat_map(|c| c.keys.iter().map(|k| k.time)).collect();
+            times.sort_by(f64::total_cmp);
+            times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            let at = |curve: &ufbx::BakedProp, t: f64| -> f32 {
+                let keys: &[ufbx::BakedVec3] = &curve.keys;
+                let next = keys.partition_point(|k| k.time <= t);
+                let v = if next == 0 {
+                    keys[0].value.x
+                } else if next == keys.len() {
+                    keys[next - 1].value.x
+                } else {
+                    let (a, b) = (&keys[next - 1], &keys[next]);
+                    a.value.x + (b.value.x - a.value.x) * ((t - a.time) / (b.time - a.time).max(1e-9))
+                };
+                v as f32 / 100.0
+            };
+            let mut values = Vec::with_capacity(times.len() * elements.len());
+            for &t in &times {
+                for (curve, (_, rest)) in curves.iter().zip(elements) {
+                    values.push(curve.map_or(*rest, |c| at(c, t)));
+                }
+            }
+            let times: Vec<f32> = times.iter().map(|&t| t as f32).collect();
+            let range = (times[0], times[times.len() - 1]);
+            let input = data.add(bytemuck::cast_slice(&times), FLOAT, times.len(), "SCALAR", None, None, Some(range));
+            let output = data.floats(&values, values.len(), "SCALAR", None);
+            samplers.push(json!({ "input": input, "output": output, "interpolation": "LINEAR" }));
+            channels.push(json!({ "sampler": samplers.len() - 1, "target": { "node": node, "path": "weights" } }));
         }
         if !channels.is_empty() {
             animations.push(json!({ "name": stack.element.name.to_string(), "samplers": samplers, "channels": channels }));
@@ -591,6 +743,179 @@ mod tests {
         assert!(note.contains("static mesh") && note.contains("skeleton"), "{note}");
         let again = load(&path).unwrap();
         assert!(again.source.as_ref().is_none_or(|s| s.lost.is_none()), "and the file is a plain mesh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Adds an accessor holding `bytes` to the glTF written in `dir` (the quad's), and says which.
+    fn add_accessor(dir: &std::path::Path, bytes: &[u8], ctype: u32, count: usize, kind: &str, edit: impl FnOnce(&mut serde_json::Value, usize)) {
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("rig.gltf")).unwrap()).unwrap();
+        let mut bin = std::fs::read(dir.join("rig.bin")).unwrap();
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let view = doc["bufferViews"].as_array().unwrap().len();
+        doc["bufferViews"].as_array_mut().unwrap().push(serde_json::json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len() }));
+        bin.extend_from_slice(bytes);
+        let accessor = doc["accessors"].as_array().unwrap().len();
+        doc["accessors"].as_array_mut().unwrap().push(serde_json::json!({ "bufferView": view, "componentType": ctype, "count": count, "type": kind }));
+        edit(&mut doc, accessor);
+        doc["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+        std::fs::write(dir.join("rig.bin"), bin).unwrap();
+        std::fs::write(dir.join("rig.gltf"), doc.to_string()).unwrap();
+    }
+
+    fn f32s(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    /// Shape keys, vertex colours and a second UV set go out to an FBX and come back as the glTF
+    /// a model of that kind holds, and from there out to Godot.
+    #[test]
+    fn shape_keys_colours_and_a_second_uv_set_survive_an_fbx() {
+        let dir = temp("fbx-extras");
+        write_rigged_quad(&dir);
+        // A second key (named), and the first named, with the mesh's keys resting half way.
+        add_accessor(&dir, &f32s(&[0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0]), 5126, 4, "VEC3", |doc, a| {
+            doc["meshes"][0]["primitives"][0]["targets"].as_array_mut().unwrap().push(serde_json::json!({ "POSITION": a }));
+            doc["meshes"][0]["weights"] = serde_json::json!([0.0, 0.5]);
+            doc["meshes"][0]["extras"] = serde_json::json!({ "targetNames": ["Smile", "Squash"] });
+        });
+        let (again, doc, bin) = reread_written(&dir);
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|_| Some(&bin[..]));
+        let positions: Vec<[f32; 3]> = r.read_positions().unwrap().collect();
+        assert_eq!(positions.len(), 4);
+        let at = |p: [f32; 3]| positions.iter().position(|q| (0..3).all(|k| (q[k] - p[k]).abs() < 1e-5)).expect("the corner");
+        // The second UV set.
+        let uv1: Vec<[f32; 2]> = r.read_tex_coords(1).expect("TEXCOORD_1").into_f32().collect();
+        assert_eq!(uv1[at([1.0, 0.0, 0.0])], [0.75, 0.25]);
+        assert_eq!(uv1[at([0.0, 1.0, 0.0])], [0.25, 0.75]);
+        // Vertex colours: red, green and blue corners as the file gave them.
+        let colours: Vec<[f32; 4]> = r.read_colors(0).expect("COLOR_0").into_rgba_f32().collect();
+        assert!((colours[at([0.0, 0.0, 0.0])][0] - 1.0).abs() < 1e-3 && colours[at([0.0, 0.0, 0.0])][1] < 1e-3, "red at the origin: {colours:?}");
+        assert!((colours[at([1.0, 0.0, 0.0])][1] - 1.0).abs() < 1e-3, "green next to it");
+        assert!((colours[at([1.0, 1.0, 0.0])][2] - 1.0).abs() < 1e-3, "blue after that");
+        // The shape keys, with their names and where they rest.
+        let moves: Vec<Vec<[f32; 3]>> = r.read_morph_targets().map(|(p, _, _)| p.unwrap().collect()).collect();
+        assert_eq!(moves.len(), 2, "both keys");
+        assert_eq!(moves[0][at([0.0, 1.0, 0.0])], [0.0, 0.0, 1.0], "Smile moves the corner a metre out");
+        assert_eq!(moves[1][at([1.0, 1.0, 0.0])], [0.0, 0.5, 0.0], "Squash lifts it");
+        assert_eq!(doc.meshes().next().unwrap().weights(), Some(&[0.0f32, 0.5][..]));
+        let json = again.source.as_ref().unwrap().json.clone();
+        assert_eq!(json["meshes"][0]["extras"]["targetNames"], serde_json::json!(["Smile", "Squash"]));
+        // And on to Godot, where the keys and colours are still there.
+        let maps = crate::gltf_keep::tests::flat_maps(&again);
+        let (path, note) = crate::export::write_glb_noted(&dir.join("out"), "rig", &again, &maps).unwrap();
+        assert_eq!(note, None);
+        let (doc, buffers, _) = gltf::import(&path).unwrap();
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        assert_eq!(r.read_morph_targets().count(), 2);
+        assert!(r.read_colors(0).is_some() && r.read_tex_coords(1).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A vertex with six bones keeps all six (JOINTS_1 and WEIGHTS_1) through the FBX, not the top four.
+    #[test]
+    fn six_weights_a_vertex_are_kept_through_an_fbx() {
+        let dir = temp("fbx-six");
+        write_rigged_quad(&dir);
+        // Four more joints under Hip; the skin names six, all at rest.
+        let ident: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0].repeat(6);
+        add_accessor(&dir, &f32s(&ident), 5126, 6, "MAT4", |doc, a| {
+            for name in ["Hip2", "Hip3", "Hip4", "Hip5"] {
+                doc["nodes"].as_array_mut().unwrap().push(serde_json::json!({ "name": name }));
+            }
+            doc["nodes"][1]["children"] = serde_json::json!([2, 3, 4, 5, 6]);
+            doc["skins"][0] = serde_json::json!({ "joints": [1, 2, 3, 4, 5, 6], "inverseBindMatrices": a });
+        });
+        // Vertex 1 is shared by all six, a bit different each; the others hold to one or two.
+        let first = [[0u8, 0, 0, 0], [0, 1, 2, 3], [0, 0, 0, 0], [1, 1, 0, 0]].concat();
+        add_accessor(&dir, &first, 5121, 4, "VEC4", |doc, a| doc["meshes"][0]["primitives"][0]["attributes"]["JOINTS_0"] = serde_json::json!(a));
+        let w0 = [1.0, 0.0, 0.0, 0.0, 0.3, 0.2, 0.1, 0.05, 1.0, 0.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0];
+        add_accessor(&dir, &f32s(&w0), 5126, 4, "VEC4", |doc, a| doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"] = serde_json::json!(a));
+        let second = [[0u8, 0, 0, 0], [4, 5, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]].concat();
+        add_accessor(&dir, &second, 5121, 4, "VEC4", |doc, a| doc["meshes"][0]["primitives"][0]["attributes"]["JOINTS_1"] = serde_json::json!(a));
+        let w1 = [0.0, 0.0, 0.0, 0.0, 0.25, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        add_accessor(&dir, &f32s(&w1), 5126, 4, "VEC4", |doc, a| doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_1"] = serde_json::json!(a));
+        let (again, doc, bin) = reread_written(&dir);
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|_| Some(&bin[..]));
+        let positions: Vec<[f32; 3]> = r.read_positions().unwrap().collect();
+        let v = positions.iter().position(|p| *p == [1.0, 0.0, 0.0]).unwrap();
+        let (j0, j1): (Vec<[u16; 4]>, Vec<[u16; 4]>) = (r.read_joints(0).unwrap().into_u16().collect(), r.read_joints(1).expect("JOINTS_1").into_u16().collect());
+        let (w0, w1): (Vec<[f32; 4]>, Vec<[f32; 4]>) = (r.read_weights(0).unwrap().into_f32().collect(), r.read_weights(1).expect("WEIGHTS_1").into_f32().collect());
+        // Each joint with its weight, by the FBX's own order of the six joints (matched by name below).
+        let skin = doc.skins().next().unwrap();
+        let names: Vec<String> = skin.joints().map(|j| j.name().unwrap_or("").to_owned()).collect();
+        let mut got: Vec<(String, f32)> = (0..4).map(|k| (names[j0[v][k] as usize].clone(), w0[v][k])).chain((0..4).map(|k| (names[j1[v][k] as usize].clone(), w1[v][k]))).filter(|g| g.1 > 0.0).collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let want = [("Hip", 0.25), ("Hip2", 0.2), ("Hip3", 0.1), ("Hip4", 0.05), ("Hip5", 0.2), ("Knee", 0.2)];
+        // The weights (1.0 in all, as written: .25 .2 .3 .2 .1 .05 is 1.1 before it is divided by its sum).
+        let total: f32 = 0.3 + 0.2 + 0.1 + 0.05 + 0.25 + 0.2;
+        let _ = want;
+        assert_eq!(got.len(), 6, "all six bones: {got:?}");
+        let by = |n: &str| got.iter().find(|g| g.0 == n).unwrap().1;
+        // File order of the skin was Hip, Knee, Hip2 .. Hip5, so slots 0 to 5 are those.
+        assert!((by("Hip") - 0.3 / total).abs() < 1e-3 && (by("Knee") - 0.2 / total).abs() < 1e-3 && (by("Hip2") - 0.1 / total).abs() < 1e-3);
+        assert!((by("Hip3") - 0.05 / total).abs() < 1e-3 && (by("Hip4") - 0.25 / total).abs() < 1e-3 && (by("Hip5") - 0.2 / total).abs() < 1e-3);
+        // And out to Godot with both sets.
+        let maps = crate::gltf_keep::tests::flat_maps(&again);
+        let (path, _) = crate::export::write_glb_noted(&dir.join("out"), "rig", &again, &maps).unwrap();
+        let (doc, buffers, _) = gltf::import(&path).unwrap();
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        assert!(r.read_joints(1).is_some() && r.read_weights(1).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Step and cubic curves keep how they go from key to key in the FBX (the keys' own flags and
+    /// slopes), and a shape key's weight is animated as a blend channel.
+    #[test]
+    fn step_and_cubic_curves_keep_their_interpolation_in_an_fbx() {
+        let dir = temp("fbx-curves");
+        write_rigged_quad(&dir);
+        // Body (node 0) steps up at the second key; Hip (node 1) eases with a cubic spline whose first
+        // key leaves at 3 a second; the shape key rises from 0 to 1.
+        add_accessor(&dir, &f32s(&[0.0, 0.0, 0.0, 0.0, 2.0, 0.0]), 5126, 2, "VEC3", |doc, a| {
+            let times = doc["animations"][0]["samplers"][0]["input"].clone();
+            doc["animations"][0]["samplers"].as_array_mut().unwrap().push(serde_json::json!({ "input": times, "output": a, "interpolation": "STEP" }));
+        });
+        let cubic = [0.0, 0.0, 0.0, /**/ 0.0, 0.0, 0.0, /**/ 0.0, 3.0, 0.0, /**/ 0.0, 3.0, 0.0, /**/ 0.0, 1.0, 0.0, /**/ 0.0, 0.0, 0.0];
+        add_accessor(&dir, &f32s(&cubic), 5126, 6, "VEC3", |doc, a| {
+            let times = doc["animations"][0]["samplers"][0]["input"].clone();
+            doc["animations"][0]["samplers"].as_array_mut().unwrap().push(serde_json::json!({ "input": times, "output": a, "interpolation": "CUBICSPLINE" }));
+        });
+        add_accessor(&dir, &f32s(&[0.0, 1.0]), 5126, 2, "SCALAR", |doc, a| {
+            let times = doc["animations"][0]["samplers"][0]["input"].clone();
+            doc["animations"][0]["samplers"].as_array_mut().unwrap().push(serde_json::json!({ "input": times, "output": a, "interpolation": "LINEAR" }));
+            let channels = doc["animations"][0]["channels"].as_array_mut().unwrap();
+            channels.push(serde_json::json!({ "sampler": 1, "target": { "node": 0, "path": "translation" } }));
+            channels.push(serde_json::json!({ "sampler": 2, "target": { "node": 1, "path": "translation" } }));
+            channels.push(serde_json::json!({ "sampler": 3, "target": { "node": 0, "path": "weights" } }));
+        });
+        let mesh = load(&dir.join("rig.gltf")).unwrap();
+        let path = dir.join("rig.fbx");
+        assert_eq!(crate::fbx::write(&path, &mesh, "rig", &vec![MaterialMaps::default(); mesh.materials.len()]).unwrap(), None);
+        // What the file says, read with ufbx as it is (no baking): each curve's first key's way on, its values, and its slope.
+        let scene = ufbx::load_file(&path.to_string_lossy(), crate::mesh::fbx_options(true)).unwrap();
+        let curves: Vec<(ufbx::Interpolation, Vec<f32>, f32)> = scene
+            .anim_curves
+            .iter()
+            .map(|c| (c.keyframes[0].interpolation, c.keyframes.iter().map(|k| k.value as f32).collect(), c.keyframes[0].right.dy / c.keyframes[0].right.dx.max(1e-9)))
+            .collect();
+        let find = |way: ufbx::Interpolation, values: &[f32]| curves.iter().find(|c| c.0 == way && c.1.iter().zip(values).all(|(a, b)| (a - b).abs() < 1e-4) && c.1.len() == values.len());
+        assert!(find(ufbx::Interpolation::ConstantPrev, &[0.0, 2.0]).is_some(), "Body's step holds: {curves:?}");
+        let cubic = find(ufbx::Interpolation::Cubic, &[0.0, 1.0]).unwrap_or_else(|| panic!("Hip's cubic spline: {curves:?}"));
+        assert!((cubic.2 - 3.0).abs() < 1e-3, "and leaves at 3 a second: {}", cubic.2);
+        assert!(find(ufbx::Interpolation::Linear, &[0.0, 1.0]).is_some(), "Knee's stays linear");
+        assert!(find(ufbx::Interpolation::Linear, &[0.0, 100.0]).is_some(), "the shape key's weight, in percent");
+        // The shape key's channel exists and the file opens with it moving.
+        assert_eq!(scene.blend_channels.len(), 1);
+        let again = load(&path).unwrap();
+        let json = &again.source.as_ref().unwrap().json;
+        let weights = json["animations"][0]["channels"].as_array().unwrap().iter().filter(|c| c["target"]["path"] == "weights").count();
+        assert_eq!(weights, 1, "a weights channel comes back");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

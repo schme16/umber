@@ -4,6 +4,7 @@
 #   RIG_SCENE=res://drop/sample.tscn RIG_ANIM=Run RIG_OUT=/abs/frame.png \
 #     godot --path target/godot-test --script ../../scripts/godot-rig-play.gd
 # As a video: add `--write-movie /abs/out.avi --fixed-fps 30` and RIG_SECONDS=3 (it quits itself).
+# RIG_VCOL=1 shows the vertex colours (COLOR_0) as the surface's colour, as a game would with a material that reads them.
 # RIG_SHOT_AT is the frame of the still (default 20); RIG_ORBIT=1 turns the camera round the model.
 extends SceneTree
 
@@ -44,6 +45,12 @@ func _init() -> void:
 			if mat == null:
 				mat = mi.mesh.surface_get_material(s)
 			print("  surface ", mi.name, "/", s, ": ", mat.get_class() if mat else "none", " ", mat.resource_path if mat else "")
+	if OS.get_environment("RIG_VCOL") != "":
+		var shown := StandardMaterial3D.new()
+		shown.vertex_color_use_as_albedo = true
+		shown.roughness = 0.7
+		for node in meshes:
+			(node as MeshInstance3D).material_override = shown
 	var players := model.find_children("*", "AnimationPlayer", true, false)
 	if players.size() > 0:
 		player = players[0]
