@@ -219,6 +219,16 @@ pub enum Source {
     },
 }
 
+impl Source {
+    /// The font file lettering is set in, if it's set in one.
+    pub fn font_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Source::Text { font: crate::fonts::Font::File(p), .. } => Some(p),
+            _ => None,
+        }
+    }
+}
+
 /// How lettering is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TextStyle {

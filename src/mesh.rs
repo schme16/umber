@@ -50,6 +50,8 @@ pub struct Material {
     pub emissive_texture: Option<Arc<Image>>,
     /// Linear RGB, times its strength.
     pub emissive: [f32; 3],
+    /// The file gave a glow colour with no map: the whole surface gives off `emissive`.
+    pub emissive_flat: bool,
 }
 
 impl Material {
@@ -69,14 +71,16 @@ impl Material {
             alpha_cutoff: None,
             emissive_texture: None,
             emissive: [1.0; 3],
+            emissive_flat: false,
         }
     }
 
-    /// Whether the file brought any texture, so its texture set gets a layer of them.
+    /// Whether the file brought any texture (or a glow colour), so its texture set gets a layer of them.
     pub fn has_textures(&self) -> bool {
         self.base_color_texture.is_some()
             || self.normal_texture.is_some()
             || self.emissive_texture.is_some()
+            || self.emissive_flat
             || [&self.roughness_texture, &self.metallic_texture, &self.occlusion_texture, &self.height_texture, &self.opacity_texture]
                 .into_iter()
                 .any(Option::is_some)
@@ -232,13 +236,22 @@ impl Mesh {
     /// An island number for every triangle: triangles joined by corners with the same position
     /// and UV belong to one UV island.
     pub fn uv_islands(&self) -> Vec<u32> {
+        self.uv_islands_apart(&[])
+    }
+
+    /// [`Self::uv_islands`] for a layout whose UDIM tiles lie side by side: `tiles` gives where each
+    /// vertex's tile starts (empty for none), and corners in different tiles are never one corner,
+    /// however alike (the pole of a sphere has the same place and UV in two tiles' squares).
+    pub fn uv_islands_apart(&self, tiles: &[glam::Vec2]) -> Vec<u32> {
         use std::collections::HashMap;
-        let mut welded: HashMap<[u32; 5], u32> = HashMap::new();
+        let mut welded: HashMap<[u32; 7], u32> = HashMap::new();
         let corner: Vec<u32> = self
             .vertices
             .iter()
-            .map(|v| {
-                let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.uv[0].to_bits(), v.uv[1].to_bits()];
+            .enumerate()
+            .map(|(i, v)| {
+                let o = tiles.get(i).copied().unwrap_or(glam::Vec2::ZERO);
+                let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.uv[0].to_bits(), v.uv[1].to_bits(), o.x.to_bits(), o.y.to_bits()];
                 let next = welded.len() as u32;
                 *welded.entry(key).or_insert(next)
             })
@@ -578,6 +591,23 @@ pub fn split_udim_tiles(mesh: &mut Mesh) -> usize {
 
 fn load_gltf(path: &Path) -> Result<Mesh> {
     let (doc, buffers, images) = gltf::import(path)?;
+    let (mut out, instances) = gltf_mesh(&doc, &buffers, &images, None);
+    out.source = match gltf_source(path, &buffers, instances) {
+        Ok(source) => Some(Arc::new(source)),
+        Err(e) => {
+            log::warn!("{} will export as one static mesh: {e:#}", path.display());
+            // Said again when it's exported, if there's anything in the file that costs.
+            let lost = std::fs::read(path).ok().and_then(|f| crate::gltf_keep::raw_json(&f).ok()).and_then(|j| crate::gltf_keep::loss_of(&j));
+            lost.map(|lost| Arc::new(crate::gltf_keep::ModelSource::unusable(format!("{e:#}"), Some(lost))))
+        }
+    };
+    Ok(out)
+}
+
+/// The glTF's default scene as one flat triangle list, with the uses of each mesh it was made
+/// from. `fixed` has the materials ready made (an FBX's, whose own readers know them better) in
+/// the order of the document's.
+fn gltf_mesh(doc: &gltf::Document, buffers: &[gltf::buffer::Data], images: &[gltf::image::Data], fixed: Option<&[Material]>) -> (Mesh, Vec<crate::gltf_keep::Instance>) {
     let mut out = Mesh {
         name: String::new(),
         vertices: Vec::new(),
@@ -597,7 +627,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     let mut picture = |i: usize| pictures.entry(i).or_insert_with(|| gltf_image_to_rgba(&images[i]).map(Arc::new)).clone();
 
     // Each node's mesh, primitive by primitive, in the order the export will look for them.
-    let instances = crate::gltf_keep::instances_of(&doc);
+    let instances = crate::gltf_keep::instances_of(doc);
     let mut parent_of: std::collections::HashMap<usize, usize> = Default::default();
     for n in doc.nodes() {
         for c in n.children() {
@@ -650,7 +680,10 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
             let material = prim.material();
             let slot = *material_slots.entry(material.index()).or_insert_with(|| {
                 let n = out.materials.len();
-                out.materials.push(gltf_material(&material, n, &mut picture));
+                out.materials.push(match (fixed, material.index()) {
+                    (Some(fixed), Some(i)) if i < fixed.len() => fixed[i].clone(),
+                    _ => gltf_material(&material, n, &mut picture),
+                });
                 n
             });
             let mut parents = Vec::new();
@@ -675,14 +708,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         }
     }
     out.has_uvs = !any_missing_uvs && !out.vertices.is_empty();
-    out.source = match gltf_source(path, &buffers, instances) {
-        Ok(source) => Some(Arc::new(source)),
-        Err(e) => {
-            log::warn!("{} will export as one static mesh: {e:#}", path.display());
-            None
-        }
-    };
-    Ok(out)
+    (out, instances)
 }
 
 /// The glTF's own structure and data, kept for the export (see [`crate::gltf_keep`]).
@@ -722,6 +748,8 @@ fn gltf_material(material: &gltf::Material, n: usize, picture: &mut dyn FnMut(us
         if let Some(info) = material.emissive_texture() {
             out.emissive_texture = picture(info.texture().source().index());
         }
+        // A glow colour with no picture lights the whole surface.
+        out.emissive_flat = out.emissive_texture.is_none();
     }
     // Only a material that says it blends or cuts out reads its colour's alpha as opacity.
     if material.alpha_mode() != AlphaMode::Opaque {
@@ -926,20 +954,61 @@ fn obj_material(out: &mut Material, mat: &tobj::Material, pictures: &mut Picture
     }
 }
 
-fn load_fbx(path: &Path) -> Result<Mesh> {
-    let opts = ufbx::LoadOpts {
-        // Y up, metres, geometry baked into the target space: what glTF and Godot use.
+/// How an FBX is read: Y up, metres, geometry baked into the target space (what glTF and Godot
+/// use), and the things glTF has no word for (pivots, geometry transforms, scale-ignoring
+/// parents) folded into plain transforms.
+pub(crate) fn fbx_options(with_animation: bool) -> ufbx::LoadOpts<'static> {
+    ufbx::LoadOpts {
         target_axes: ufbx::CoordinateAxes::right_handed_y_up(),
         target_unit_meters: 1.0,
         space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+        geometry_transform_handling: ufbx::GeometryTransformHandling::ModifyGeometry,
+        inherit_mode_handling: ufbx::InheritModeHandling::Compensate,
+        pivot_handling: ufbx::PivotHandling::AdjustToPivot,
         generate_missing_normals: true,
         // Blender writes its PBR materials as Phong in a fixed way; this reads them back as PBR.
         use_blender_pbr_material: true,
-        ignore_animation: true,
+        ignore_animation: !with_animation,
         load_external_files: false,
         ..Default::default()
-    };
-    let scene = ufbx::load_file(&path.to_string_lossy(), opts).map_err(|e| anyhow::anyhow!("{}", e.description.as_ref() as &str))?;
+    }
+}
+
+/// An FBX with its rig: read as the glTF it describes (see [`crate::fbx_rig`]), so the node
+/// tree, skin weights and animations are kept for the export the way a glTF's are. A file that
+/// can't be described that way is opened as a static mesh.
+fn load_fbx(path: &Path) -> Result<Mesh> {
+    let scene = ufbx::load_file(&path.to_string_lossy(), fbx_options(true)).map_err(|e| anyhow::anyhow!("{}", e.description.as_ref() as &str))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let described = crate::fbx_rig::convert(&scene).and_then(|conv| {
+        let mut pictures = Default::default();
+        let materials: Vec<Material> = conv
+            .materials
+            .iter()
+            .map(|slot| match slot.element_id.and_then(|id| scene.materials.iter().find(|m| m.element.element_id == id)) {
+                Some(m) => fbx_material(m, dir, &mut pictures),
+                None => Material::named(slot.name.clone()),
+            })
+            .collect();
+        let glb = crate::gltf_keep::glb_bytes(&conv.json, &conv.bin);
+        let (doc, buffers, images) = gltf::import_slice(&glb)?;
+        let (mut out, instances) = gltf_mesh(&doc, &buffers, &images, Some(&materials));
+        out.source = Some(Arc::new(crate::gltf_keep::ModelSource::from_import(conv.json, &[&conv.bin[..]], instances)?));
+        Ok(out)
+    });
+    match described {
+        Ok(out) if !out.indices.is_empty() => Ok(out),
+        Ok(_) => load_fbx_flat(path),
+        Err(e) => {
+            log::warn!("{} opens as one static mesh: {e:#}", path.display());
+            load_fbx_flat(path)
+        }
+    }
+}
+
+/// An FBX as one flat triangle list, with no rig.
+fn load_fbx_flat(path: &Path) -> Result<Mesh> {
+    let scene = ufbx::load_file(&path.to_string_lossy(), fbx_options(false)).map_err(|e| anyhow::anyhow!("{}", e.description.as_ref() as &str))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut out = Mesh {
         name: String::new(),
@@ -1090,6 +1159,17 @@ fn fbx_material(m: &ufbx::Material, dir: &Path, pictures: &mut std::collections:
         let factor = if pbr.emission_factor.has_value { pbr.emission_factor.value_vec4.x as f32 } else { 1.0 };
         out.emissive = [factor.max(0.0); 3];
         out.emissive_texture = Some(img);
+    } else {
+        // A glow colour with no picture: the whole surface gives off that light.
+        let colour = [&pbr.emission_color, &fbx.emission_color].into_iter().find(|c| c.has_value).map(|c| c.value_vec4);
+        let factor = [&pbr.emission_factor, &fbx.emission_factor].into_iter().find(|c| c.has_value).map_or(1.0, |c| c.value_vec4.x as f32);
+        if let Some(c) = colour {
+            let light = [c.x as f32, c.y as f32, c.z as f32].map(|v| v.max(0.0) * factor.max(0.0));
+            if light.iter().any(|&v| v > 0.004) {
+                out.emissive = light;
+                out.emissive_flat = true;
+            }
+        }
     }
     if let Some(img) = picture(&pbr.opacity) {
         // The colour's own alpha when it's the same file, a grey map otherwise.
@@ -1546,6 +1626,44 @@ Connections:  {
         assert_eq!(mesh.vertices.len(), 4);
         // The FBX corner at uv (0, 0) is at the bottom of the image, which is v = 1 here.
         assert!(mesh.vertices.iter().any(|v| v.uv == [0.0, 1.0]));
+    }
+
+    /// A glow colour with no map is the light of the whole surface, from an FBX and from a glTF.
+    #[test]
+    fn a_glow_colour_with_no_map_comes_in_as_glow() {
+        let diffuse = r#"P: "DiffuseColor", "Color", "", "A",0.8,0.6,0.2"#;
+        let lit = QUAD_FBX.replace(diffuse, &format!("{diffuse}\n\t\t\tP: \"EmissiveColor\", \"Color\", \"\", \"A\",1.0,0.5,0.0\n\t\t\tP: \"EmissiveFactor\", \"Number\", \"\", \"A\",0.5"));
+        let path = std::env::temp_dir().join(format!("umber-lit-quad-{}.fbx", std::process::id()));
+        std::fs::write(&path, lit).unwrap();
+        let mesh = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let m = &mesh.materials[0];
+        assert!(m.emissive_flat && m.emissive_texture.is_none());
+        assert!((m.emissive[0] - 0.5).abs() < 1e-4 && (m.emissive[1] - 0.25).abs() < 1e-4 && m.emissive[2] == 0.0, "{:?}", m.emissive);
+        // A plain material (black emission) isn't a glow.
+        let path = std::env::temp_dir().join(format!("umber-dark-quad-{}.fbx", std::process::id()));
+        std::fs::write(&path, QUAD_FBX).unwrap();
+        let plain = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!plain.materials[0].emissive_flat);
+        // A glTF's emissive factor with no texture.
+        let dir = crate::gltf_keep::tests::temp("gltf-flat-glow");
+        let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(dir.join("tri.bin"), &bin).unwrap();
+        let json = r#"{
+          "asset": {"version": "2.0"},
+          "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+          "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+          "materials": [{"name": "Lamp", "emissiveFactor": [0.2, 0.4, 1.0]}],
+          "buffers": [{"uri": "tri.bin", "byteLength": 36}],
+          "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+          "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}]
+        }"#;
+        std::fs::write(dir.join("tri.gltf"), json).unwrap();
+        let mesh = load(&dir.join("tri.gltf")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let m = &mesh.materials[0];
+        assert!(m.emissive_flat && m.emissive == [0.2, 0.4, 1.0], "{:?}", m.emissive);
     }
 
     /// Opens every model in $UMBER_TEST_MODELS (skipped when it isn't set).

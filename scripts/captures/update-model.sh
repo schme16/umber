@@ -6,7 +6,7 @@
 # Stills: um-1-before, um-2-colour-before, um-3-flat-before, um-4-after, um-5-colour-after,
 # um-6-flat-after, um-7-undone, um-8-turned.
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.5
 turn() {
     move "$1" "$2"; xdotool mousedown 3

@@ -83,9 +83,12 @@ impl Bitmap {
                 let rgba = img.to_rgba8();
                 let fitted = if rgba.width() == size && rgba.height() == size {
                     rgba
+                } else if size > rgba.width() && size > rgba.height() {
+                    // Made bigger the way a Godot shader samples it (linear, wrapping at the edges), so
+                    // the two draw the same picture; a sharper filter would ring at hard edges.
+                    magnified(&rgba, size)
                 } else {
-                    let filter = if size < rgba.width() { image::imageops::FilterType::Lanczos3 } else { image::imageops::FilterType::CatmullRom };
-                    image::imageops::resize(&rgba, size, size, filter)
+                    image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Lanczos3)
                 };
                 Image { width: size, height: size, rgba: fitted.into_raw() }
             }
@@ -158,6 +161,31 @@ impl<'de> serde::Deserialize<'de> for Bitmap {
     }
 }
 
+/// `img` drawn `size` square by linear sampling between texel middles, wrapping at the edges, each
+/// channel on its own (as a GPU samples a repeating texture).
+fn magnified(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    // The two texels either side of a point and how far along between them.
+    let axis = |i: u32, n: i64| {
+        let at = (i as f32 + 0.5) * n as f32 / size as f32 - 0.5;
+        let lo = at.floor();
+        ((lo as i64).rem_euclid(n) as u32, ((lo as i64) + 1).rem_euclid(n) as u32, at - lo)
+    };
+    let xs: Vec<_> = (0..size).map(|x| axis(x, w)).collect();
+    image::RgbaImage::from_fn(size, size, |x, y| {
+        let (x0, x1, fx) = xs[x as usize];
+        let (y0, y1, fy) = axis(y, h);
+        let mut out = [0u8; 4];
+        for (k, o) in out.iter_mut().enumerate() {
+            let at = |tx: u32, ty: u32| img.get_pixel(tx, ty).0[k] as f32;
+            let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+            let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+            *o = (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8;
+        }
+        image::Rgba(out)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +213,20 @@ mod tests {
         let img = back.at_size(6);
         assert_eq!(&img.rgba[..4], &[0, 0, 90, 255], "the first texel as it was");
         assert_eq!(img.rgba[(5 + 6 * 0) * 4 + 3], 0, "and its see-through column");
+    }
+
+    /// Made bigger, a picture blends linearly between its texels (no overshoot past them) and wraps at
+    /// its edges, as a shader's sampler does.
+    #[test]
+    fn a_small_picture_is_magnified_the_way_a_shader_samples_it() {
+        let img = image::RgbaImage::from_fn(2, 1, |x, _| if x == 0 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([200, 100, 0, 128]) });
+        let big = magnified(&img, 8);
+        let at = |x: u32| big.get_pixel(x, 0).0;
+        // The texels' middles fall 1.5 and 5.5 along the eight, so a quarter step is a quarter of 200.
+        assert_eq!((at(2)[0], at(3)[0], at(5)[0]), (25, 75, 175));
+        assert!(big.pixels().all(|p| p.0[0] <= 200 && p.0[3] >= 128), "nothing rings past the texels");
+        // Wrapping: past the last texel's middle it blends back towards the first, and so does the left edge.
+        assert_eq!((at(6)[0], at(0)[0]), (175, 75));
     }
 
     #[test]

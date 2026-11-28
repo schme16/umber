@@ -112,20 +112,10 @@ impl UmberApp {
         self.sync_decal_picture();
 
         // The same layer in the other tiles of the material is cleared for it too.
-        let mut olds = Vec::new();
-        for s in tiles::group(&self.sets, set_index).into_iter().filter(|&s| s != set_index) {
-            let layer = self.sets[s].layers.get_mut(sel);
-            olds.push(layer.and_then(|l| {
-                let old = l.pixels().cloned()?;
-                l.set_pixels(Some(Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()))));
-                if !in_place {
-                    l.alpha_lock = false;
-                }
-                l.placed = None;
-                Some(old)
-            }));
-        }
-        self.brush_engine.set_selection(self.sets[set_index].selection.as_ref().map(|s| s.mask.view()));
+        let uid = self.sets[set_index].layers.get(sel).map_or(0, |l| l.uid);
+        let olds: Vec<Option<Rc<texset::PaintPixels>>> = tiles::clear_twins(&mut self.sets, set_index, uid, &self.rs.device, !in_place, false).into_iter().map(|(_, old)| old).collect();
+        let selection = self.paint_selection(set_index);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&fresh));
         let is_text = object.is_text();
         let siblings = self.begin_decal_tiles(set_index, false, olds);

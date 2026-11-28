@@ -26,7 +26,7 @@ key w
 pause 0.3
 drag 640 300 940 560 30
 pause 0.6
-click 41 490
+rail_colour
 pause 0.8
 click 260 236
 pause 0.6

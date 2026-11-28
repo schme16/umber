@@ -53,6 +53,63 @@ pub fn group(sets: &[TextureSet], of: usize) -> Vec<usize> {
     all.into_iter().map(|(_, i)| i).collect()
 }
 
+/// What a stroke, fill or decal may reach in a tile.
+pub enum Reach<'a> {
+    /// Anywhere: nothing is selected.
+    Everywhere,
+    /// Where the tile's part of the selection says.
+    Only(&'a crate::selection::Selection),
+    /// Nowhere: something is selected in the material, but none of it is in this tile.
+    Nothing,
+}
+
+/// What painting can reach in tile `tile`. A selection is made over all of a material's tiles
+/// (each holds its own part of it), so a stroke that crosses a tile border stays in it in both.
+pub fn reach(sets: &[TextureSet], tile: usize) -> Reach<'_> {
+    match &sets[tile].selection {
+        Some(s) => Reach::Only(s),
+        None if group(sets, tile).iter().any(|&m| sets[m].selection.is_some()) => Reach::Nothing,
+        None => Reach::Everywhere,
+    }
+}
+
+/// Clear layer `uid` in every other tile of `active`'s group, so a path or decal being edited can
+/// be laid on it afresh in each (no alpha lock, no placement, and with `forget_path` no path):
+/// gives, for each other tile in tile order, the paint its layer held, to put back with
+/// [`restore_twins`] if the edit is given up.
+pub fn clear_twins(sets: &mut [TextureSet], active: usize, uid: u64, device: &wgpu::Device, alpha_lock_off: bool, forget_path: bool) -> Vec<(usize, Option<Rc<PaintPixels>>)> {
+    let mut olds = Vec::new();
+    for s in group(sets, active).into_iter().filter(|&s| s != active) {
+        let old = sets[s].layers.iter_mut().find(|l| l.uid == uid).and_then(|l| {
+            let old = l.pixels().cloned()?;
+            l.set_pixels(Some(Rc::new(PaintPixels::new(device, old.size()))));
+            l.alpha_lock &= !alpha_lock_off;
+            l.placed = None;
+            if forget_path {
+                l.path = None;
+            }
+            Some(old)
+        });
+        sets[s].touch();
+        olds.push((s, old));
+    }
+    olds
+}
+
+/// Put back what [`clear_twins`] took from layer `uid`, and the `path` it had.
+pub fn restore_twins(sets: &mut [TextureSet], olds: Vec<(usize, Option<Rc<PaintPixels>>)>, uid: u64, path: Option<&crate::path_tool::PathObject>) {
+    for (s, old) in olds {
+        let (Some(old), Some(set)) = (old, sets.get_mut(s)) else { continue };
+        if let Some(l) = set.layers.iter_mut().find(|l| l.uid == uid) {
+            l.set_pixels(Some(old));
+            if let Some(p) = path {
+                l.path = Some(p.clone());
+            }
+        }
+        set.touch();
+    }
+}
+
 /// Every group of joined tiles, each in tile order.
 pub fn groups(sets: &[TextureSet]) -> Vec<Vec<usize>> {
     let mut seen = vec![false; sets.len()];
@@ -113,6 +170,76 @@ pub fn relink(sets: &mut [TextureSet], members: &[usize]) {
             sets[m].layers[k].uid = uid;
         }
     }
+}
+
+/// Whether two layers of different tiles are the same layer: the same name, kind and place in a folder.
+fn alike(a: &Layer, b: &Layer) -> bool {
+    a.name == b.name && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) && a.in_folder == b.in_folder && a.is_paint() == b.is_paint()
+}
+
+/// Make tiles whose stacks differ one stack, the way old projects have them: layers that are the
+/// same in several tiles (by name and kind, in order) become twins, and a layer a tile lacks is
+/// made empty there (a fill laid as it is elsewhere), after the layer that came before it. Each
+/// tile keeps all its own paint. Marks the tiles joined. Gives back, for each tile, the names of
+/// the layers it was given.
+pub fn join_gaps(sets: &mut [TextureSet], members: &[usize], device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<(usize, Vec<String>)> {
+    let Some(&first) = members.first() else { return Vec::new() };
+    // The stack all the tiles will have: each layer's name for it, and a tile and place that has one.
+    let mut merged: Vec<(u64, usize, usize)> = (0..sets[first].layers.len()).map(|k| (texset::fresh_uid(), first, k)).collect();
+    let mut owned: Vec<(usize, Vec<u64>)> = vec![(first, merged.iter().map(|m| m.0).collect())];
+    for &m in &members[1..] {
+        let mut mine: Vec<u64> = Vec::new();
+        let mut anchor: Option<usize> = None;
+        for (k, l) in sets[m].layers.iter().enumerate() {
+            let from = anchor.map_or(0, |a| a + 1);
+            let hit = (from..merged.len()).chain(0..from).find(|&p| !mine.contains(&merged[p].0) && alike(&sets[merged[p].1].layers[merged[p].2], l));
+            let at = hit.unwrap_or_else(|| {
+                merged.insert(from, (texset::fresh_uid(), m, k));
+                from
+            });
+            mine.push(merged[at].0);
+            anchor = Some(at);
+        }
+        owned.push((m, mine));
+    }
+    let kept = sets[first].layers.get(sets[first].selected).map(|l| l.uid);
+    // Every tile's layers take their new names.
+    let before: Vec<Vec<Layer>> = members.iter().map(|&m| sets[m].layers.clone()).collect();
+    for (m, uids) in &owned {
+        for (l, &u) in sets[*m].layers.iter_mut().zip(uids) {
+            l.uid = u;
+            l.from = None;
+        }
+    }
+    // The first tile gets the whole stack, laying blank layers where it has none; the rest follow it.
+    let (size, here) = (sets[first].size, origin(&sets[first]));
+    let mine = std::mem::take(&mut sets[first].layers);
+    let mut out = Vec::with_capacity(merged.len());
+    for &(uid, tile, at) in &merged {
+        match mine.iter().find(|l| l.uid == uid) {
+            Some(l) => out.push(l.clone()),
+            None => {
+                let mut rep = before[members.iter().position(|&x| x == tile).unwrap_or(0)][at].clone();
+                rep.uid = uid;
+                rep.from = None;
+                out.push(blank_twin(&rep, &mine, size, here, device, queue).0);
+            }
+        }
+    }
+    sets[first].layers = out;
+    sets[first].selected = kept.and_then(|u| sets[first].layers.iter().position(|l| l.uid == u)).unwrap_or(0);
+    for &m in members {
+        sets[m].joined = true;
+    }
+    mirror(sets, first, device, queue);
+    for &m in members {
+        sets[m].committed = sets[m].layers.clone();
+        sets[m].touch();
+    }
+    owned
+        .into_iter()
+        .map(|(m, uids)| (m, merged.iter().filter(|(u, ..)| !uids.contains(u)).filter_map(|(u, ..)| sets[m].layers.iter().find(|l| l.uid == *u).map(|l| l.name.clone())).collect()))
+        .collect()
 }
 
 /// Settings of `a` laid on `twin`, which keeps its own pixels (and mask pixels).
@@ -201,18 +328,30 @@ pub fn mirror(sets: &mut [TextureSet], from: usize, device: &wgpu::Device, queue
     let (layers, selected) = (sets[from].layers.clone(), sets[from].selected);
     for &m in members.iter().filter(|&&m| m != from) {
         let (size, origin) = (sets[m].size, origin(&sets[m]));
+        let bakes = sets[m].bakes.clone();
         let old = std::mem::take(&mut sets[m].layers);
         let mut taken = vec![false; old.len()];
         let mut out = Vec::with_capacity(layers.len());
         for a in &layers {
             let at = old.iter().enumerate().position(|(i, l)| !taken[i] && l.uid == a.uid);
-            let (layer, remake) = match at {
+            let had_smart = at.is_some_and(|i| old[i].smart.is_some());
+            let (mut layer, mut remake) = match at {
                 Some(i) => {
                     taken[i] = true;
                     follow(&old[i], a, size, origin, device, queue)
                 }
                 None => blank_twin(a, &old, size, origin, device, queue),
             };
+            // A smart mask this tile did not have starts as the recipe makes it from the tile's own
+            // bakes (white, as a new mask is, would be nothing like what the other tiles show).
+            if let (false, Some(bakes), Some(sm)) = (had_smart, &bakes, layer.smart.as_mut()) {
+                let made = sm.recipe.evaluate(&bakes.inputs());
+                layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
+                sm.last = Some(Rc::new(made));
+                remake = false;
+            } else if let (false, None, Some(sm)) = (had_smart, &bakes, layer.smart.as_mut()) {
+                sm.last = None;
+            }
             if remake && layer.smart.is_some() {
                 stale.push((m, out.len()));
             }
@@ -225,6 +364,170 @@ pub fn mirror(sets: &mut [TextureSet], from: usize, device: &wgpu::Device, queue
         set.touch();
     }
     stale
+}
+
+/// Where two tiles of a material meet on the model: texels of tile `a` and of tile `b` that are the
+/// same point of the surface (along an edge that triangles of both use), `(texel in a, texel in b)`
+/// as row * size + column.
+pub struct Meeting {
+    pub a: usize,
+    pub b: usize,
+    pub at: Vec<(usize, usize)>,
+}
+
+/// Every place the tiles `members` meet each other on `mesh`.
+pub fn meetings(mesh: &crate::mesh::Mesh, sets: &[TextureSet], members: &[usize]) -> Vec<Meeting> {
+    type Corner = [i32; 3];
+    let key = |v: u32| -> Corner { mesh.vertices[v as usize].pos.map(|c| (c * 1e4).round() as i32) };
+    // Each edge by its two ends (in a fixed order), with the tile and UVs of each triangle that has it.
+    let mut edges: std::collections::HashMap<(Corner, Corner), Vec<(usize, [f32; 2], [f32; 2])>> = std::collections::HashMap::new();
+    for sub in &mesh.submeshes {
+        if !members.contains(&sub.material) {
+            continue;
+        }
+        for t in (sub.index_start / 3)..((sub.index_start + sub.index_count) / 3) {
+            let tri = &mesh.indices[t as usize * 3..t as usize * 3 + 3];
+            for c in 0..3 {
+                let (p, q) = (tri[c], tri[(c + 1) % 3]);
+                let (kp, kq) = (key(p), key(q));
+                if kp == kq {
+                    continue;
+                }
+                let (up, uq) = (mesh.vertices[p as usize].uv, mesh.vertices[q as usize].uv);
+                let entry = if kp < kq { ((kp, kq), (sub.material, up, uq)) } else { ((kq, kp), (sub.material, uq, up)) };
+                edges.entry(entry.0).or_default().push(entry.1);
+            }
+        }
+    }
+    let mut out: Vec<Meeting> = Vec::new();
+    for list in edges.values() {
+        for (i, &(sa, a0, a1)) in list.iter().enumerate() {
+            for &(sb, b0, b1) in &list[i + 1..] {
+                if sa == sb {
+                    continue;
+                }
+                let (na, nb) = (sets[sa].size as usize, sets[sb].size as usize);
+                let texels = |n: usize, u0: [f32; 2], u1: [f32; 2], t: f32| -> usize {
+                    let at = |c: usize| ((u0[c] + (u1[c] - u0[c]) * t) * n as f32).floor().clamp(0.0, n as f32 - 1.0) as usize;
+                    at(1) * n + at(0)
+                };
+                let reach = ((a1[0] - a0[0]).abs().max((a1[1] - a0[1]).abs()) * na as f32).max((b1[0] - b0[0]).abs().max((b1[1] - b0[1]).abs()) * nb as f32);
+                let steps = (reach.ceil() as usize).clamp(1, 4096);
+                let m = match out.iter().position(|m| m.a == sa && m.b == sb) {
+                    Some(m) => m,
+                    None => {
+                        out.push(Meeting { a: sa, b: sb, at: Vec::new() });
+                        out.len() - 1
+                    }
+                };
+                for k in 0..=steps {
+                    let t = k as f32 / steps as f32;
+                    out[m].at.push((texels(na, a0, a1, t), texels(nb, b0, b1, t)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A selection made in some tiles, carried over into the tiles they meet. `shapes` has a map for each
+/// set (empty for those not in play); `grow(set, seeds)` gives the map of what joins up from texels
+/// `seeds` of `set`, which is laid onto that set's. Goes on until nothing more is reached.
+pub fn spread(meetings: &[Meeting], shapes: &mut [Vec<u8>], mut grow: impl FnMut(usize, &[usize]) -> Vec<u8>) {
+    let on = |shape: &Vec<u8>, i: usize| -> bool {
+        let n = (shape.len() as f64).sqrt() as usize;
+        let (x, y) = (i % n, i / n);
+        let near = [Some(i), (x > 0).then(|| i - 1), (x + 1 < n).then(|| i + 1), (y > 0).then(|| i - n), (y + 1 < n).then(|| i + n)];
+        near.into_iter().flatten().any(|j| shape[j] >= 128)
+    };
+    for _ in 0..16 {
+        let mut changed = false;
+        for m in meetings {
+            for (from, to, flip) in [(m.a, m.b, false), (m.b, m.a, true)] {
+                if shapes[from].is_empty() || shapes[to].is_empty() {
+                    continue;
+                }
+                let mut seeds: Vec<usize> = m.at.iter().map(|&(x, y)| if flip { (y, x) } else { (x, y) }).filter(|&(f, t)| shapes[to][t] < 128 && on(&shapes[from], f)).map(|(_, t)| t).collect();
+                seeds.sort_unstable();
+                seeds.dedup();
+                if seeds.is_empty() {
+                    continue;
+                }
+                let grown = grow(to, &seeds);
+                for (o, g) in shapes[to].iter_mut().zip(grown) {
+                    if g > *o {
+                        changed |= g >= 128 && *o < 128;
+                        *o = g;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// What picking colour `reference` in tile `set` selects, as a map for each set it reaches:
+/// the texels like it (joined up to `seeds`, or with `contiguous` off anywhere), in that tile and in
+/// every other tile of its material, into which it carries on over a border that the tiles share on
+/// the model. `colours` holds each tile's output colours (RGBA8; empty for sets not in play).
+#[allow(clippy::too_many_arguments)]
+pub fn like(mesh: Option<&crate::mesh::Mesh>, sets: &[TextureSet], colours: &[Vec<u8>], set: usize, seeds: &[usize], reference: [u8; 3], similarity: f32, contiguous: bool) -> Vec<(usize, Vec<u8>)> {
+    use crate::selection::{similar, similar_from};
+    let members = group(sets, set);
+    let mut shapes: Vec<Vec<u8>> = vec![Vec::new(); sets.len()];
+    for &i in &members {
+        let size = sets[i].size as usize;
+        // Joined up to the click in its own tile; in the others, only what it spreads to (below).
+        shapes[i] = match (i == set, contiguous) {
+            (true, _) => similar(&colours[i], size, seeds, reference, similarity, contiguous),
+            (false, true) => vec![0; size * size],
+            (false, false) => similar(&colours[i], size, &[], reference, similarity, false),
+        };
+    }
+    if let (true, true, Some(mesh)) = (members.len() > 1, contiguous, mesh) {
+        let meetings = meetings(mesh, sets, &members);
+        spread(&meetings, &mut shapes, |to, seeds| similar_from(&colours[to], sets[to].size as usize, seeds, reference, similarity));
+    }
+    shapes.into_iter().enumerate().filter(|(_, s)| !s.is_empty()).collect()
+}
+
+/// Give layer `active`'s selected layer a mask from the selection, in every tile of its material: each
+/// tile's mask is the part of the selection that lies in that tile. Says whether there was a selection.
+pub fn mask_from_selection(sets: &mut [TextureSet], active: usize, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+    let Some(uid) = sets.get(active).and_then(|s| s.selected_layer()).map(|l| l.uid) else { return false };
+    if sets[active].selection.is_none() {
+        return false;
+    }
+    for t in group(sets, active) {
+        let set = &mut sets[t];
+        let size = set.size;
+        // Nothing of the selection is in a tile that holds none of it.
+        let grey: Vec<u8> = set.selection.as_ref().map_or_else(|| vec![0; (size * size) as usize], |s| s.bytes.to_vec());
+        if let Some(layer) = set.layers.iter_mut().find(|l| l.uid == uid) {
+            layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &grey)));
+            layer.mask_invert = false;
+        }
+        set.touch();
+    }
+    true
+}
+
+/// Mask the selected layer to the parts the bakes gave colour `id`, in every tile of the material
+/// that has bakes (a tile with none keeps whatever it had).
+pub fn mask_from_id(sets: &mut [TextureSet], active: usize, id: u16, device: &wgpu::Device, queue: &wgpu::Queue) {
+    let Some(uid) = sets.get(active).and_then(|s| s.selected_layer()).map(|l| l.uid) else { return };
+    for t in group(sets, active) {
+        let set = &mut sets[t];
+        let (size, Some(bakes)) = (set.size, set.bakes.clone()) else { continue };
+        let grey: Vec<u8> = bakes.ids.iter().map(|&v| if v == id { 255 } else { 0 }).collect();
+        if let Some(layer) = set.layers.iter_mut().find(|l| l.uid == uid) {
+            layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &grey)));
+            layer.mask_invert = false;
+        }
+        set.touch();
+    }
 }
 
 /// The model as UDIM models are exchanged: each joined tile's UVs back where its tile lies (1001

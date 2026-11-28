@@ -1,9 +1,9 @@
 # Text as a tool of its own, kept live: place lettering, smudge it, then retype it and the smudge
 # is still there. Also paint over it, and Flatten text.
 #   BIN=target/release/umber scripts/capture.sh scripts/captures/text.sh
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 key shift+t          # the Text tool
 pause 0.8
@@ -30,7 +30,7 @@ drag 690 540 740 480 15    # smudged up through the first letters
 drag 880 500 930 560 15    # and down through the last
 pause 0.8
 shot text-4-smudged
-click 1316 379       # Edit text
+click_text "Edit text" 1316 379       # Edit text
 pause 0.8
 click 240 92         # retype it
 key ctrl+a
@@ -47,7 +47,7 @@ pause 0.6
 shot text-7-painted-over
 click 1380 201       # the text layer, under the paint
 pause 0.5
-click 1316 435       # Edit text again: the paint over it stays
+click_text "Edit text" 1316 435       # Edit text again: the paint over it stays
 pause 0.8
 drag 800 520 800 460 15    # move it up
 pause 0.6

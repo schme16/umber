@@ -271,6 +271,11 @@ fn with_mask(c: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     if (how == 0u || o.a < 0.5) {
         return vec4<f32>(c, 1.0);
     }
+    if (how == 6u) {
+        // A map in colours of its own (a world normal, a colour ID), linear so the colour on
+        // screen is the colour in the map.
+        return vec4<f32>(pow(o.rgb, vec3<f32>(2.2)), 1.0);
+    }
     let shown = select(o.r, 1.0 - o.r, g.params.y > 0.5);
     if (how == 2u) {
         // Linear, so the grey on screen is the grey painted.

@@ -1,9 +1,9 @@
 # Clear coat on a sphere: a dark fill, then Colour and Rough off and Coat on, a wide stroke
 # over the top half; the coated half shows the studio's softboxes sharp, the rest stays matte.
 # Still: coat-sphere.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 20 "$1"; pause 0.6; key Return; pause 1; }
 cmd "New fill layer"

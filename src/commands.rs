@@ -248,6 +248,8 @@ pub enum Cmd {
     History,
     Shortcuts,
     ResetTips,
+    /// How UDIM tiles work: the topic that explains joined tiles.
+    HelpUdim,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -628,6 +630,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::View(ViewMode::Curvature), "Curvature view", G::View, &[], "bake baked convex edges cavity solo channel grey", "See the baked curvature: lighter on edges that stick out, darker in creases"),
     c(Cmd::View(ViewMode::Thickness), "Thickness view", G::View, &[], "bake baked thin wall solo channel grey", "See the baked thickness: white where the model is thin"),
     c(Cmd::View(ViewMode::BakedOcclusion), "Baked AO view", G::View, &[], "bake baked occlusion solo channel grey", "See the occlusion baked from the model's shape"),
+    c(Cmd::View(ViewMode::BakedNormal), "Baked normal view", G::View, &[], "bake baked world normal direction facing colour rgb solo channel", "See the world-space normal baked from the model, in the colours the exported map has: which way each point faces"),
+    c(Cmd::View(ViewMode::ColourId), "Colour ID view", G::View, &[], "bake baked colour id ids parts objects mask random solo channel", "See the colour ID the bake gave each part of the model, the colours Object select by colour ID picks by; black where no part was found"),
     c(Cmd::Wireframe, "Wireframe", G::View, &[key(Key::Z)], "triangles edges topology mesh lines polygons overlay opacity", "Draw the model's triangle edges over it, to paint panel lines and trim along the topology"),
     c(Cmd::Occlusion, "Contact shading", G::View, &[], "ambient occlusion ssao contact shadows creases crevices darken touching depth", "Creases, corners and where parts touch darken, and the main light's shadow falls where shapes meet, worked out from the view each frame"),
     c(Cmd::Parallax, "Show height as depth", G::View, &[], "parallax occlusion pom relief depth height bumps displacement 3d", "Bricks, rivets and planks stand up and hide what's behind them as the view turns, not just catch the light"),
@@ -643,7 +647,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::MatchDensity, "Match texel density", G::Uv, &[], "texel density same equal resolution scale islands even consistent", "Scale the picked islands to the density of the one picked first, or with one picked, to the rest of the model's"),
     c(Cmd::HideSeams, "Hide seams when unwrapping", G::Uv, &[], "hide hidden seams seam cuts cut invisible unseen back underside underneath crease creases auto unwrap visible place where", "Auto unwrap cuts in creases, underneath and round the back (away from where you're looking), so a player won't see the seams"),
     c(Cmd::MoveToNewTile, "Move islands to a new UDIM tile", G::Uv, &[], "udim tile tiles new move send picked islands texture set material 1002 resolution texels", "The picked islands, and their paint on every layer, go to a new UDIM tile: a texture set of its own (Body 1002), packed to fill it"),
-    c(Cmd::JoinTiles, "Join UDIM tiles into one material", G::Layers, &[], "udim tile tiles join one material share stack layers combine together merge separate split 1001 1002 old project", "Make the tiles of a material (Body 1001, Body 1002) share one stack of layers, so a layer, fill or adjustment reaches every tile and a stroke carries on over a tile's border. Each tile keeps its own paint"),
+    c(Cmd::JoinTiles, "Join UDIM tiles into one material", G::Layers, &[], "udim tile tiles join one material share stack layers combine together merge separate split 1001 1002 old project different missing empty add", "Make the tiles of a material (Body 1001, Body 1002) share one stack of layers, so a layer, fill or adjustment reaches every tile and a stroke carries on over a tile's border. Tiles with different layers join too: a tile that lacks a layer gets an empty one, and every tile keeps its own paint"),
     c(Cmd::PackOverTiles, "Pack over several UDIM tiles", G::Uv, &[], "udim tile tiles pack spread share over across several many more resolution texture sets materials repack split", "Share this material's islands out over 2, 3 or 4 UDIM tiles, about the same surface on each, and pack each tile to fill its own texture set. The paint goes with them"),
     c(Cmd::PackIntoSpace, "Pack islands into empty space", G::Uv, &[], "pack place fit picked islands empty space gap room without moving rest repack", "Lay the picked islands out again in the room the others leave, and leave the others where they are"),
     c(Cmd::ArrangeIslands, "Arrange UV islands", G::Uv, &[], "uv island move pick select edit layout rearrange straighten pin flip rotate", "Pick UV islands in the texture view to move, straighten, turn, flip or pin them; the paint moves with them"),
@@ -680,6 +684,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Preferences, "Preferences…", G::Help, &[ctrl(Key::Comma)], "settings options preferences configure config setup theme appearance interface size scale gear", "Light or dark, how big the interface is, the pen, the camera, keys and tips, in one place"),
     c(Cmd::Palette, "Search commands", G::Help, &[ctrl(Key::K)], "find command palette actions everything menu", "Find any command by typing what you want"),
     c(Cmd::Shortcuts, "Keyboard shortcuts", G::Help, &[key(Key::Questionmark), key(Key::F1)], "keys hotkeys keybindings help cheat sheet rotate orbit turn pan navigate mouse pen", "Every key Umber knows, on one sheet"),
+    c(Cmd::HelpUdim, "Help: UDIM tiles", G::Help, &[], "help udim tile tiles 1001 1002 join one material selection mask uv workspace layout explain how", "How a model with UDIM tiles paints: one stack of layers across the tiles, strokes and selections over their borders, and joining an old project"),
     c(Cmd::ResetTips, "Show tips again", G::Help, &[], "hints help tutorial onboarding reset first", "Bring back the tips that show the first time you use something"),
 ];
 
@@ -993,6 +998,12 @@ mod tests {
         ("spread over udim tiles", Cmd::PackOverTiles),
         ("join udim tiles", Cmd::JoinTiles),
         ("one material for the tiles", Cmd::JoinTiles),
+        ("join tiles", Cmd::JoinTiles),
+        ("old project tiles apart", Cmd::JoinTiles),
+        ("tiles have different layers", Cmd::JoinTiles),
+        ("share layers between tiles", Cmd::JoinTiles),
+        ("udim help", Cmd::HelpUdim),
+        ("how do udims work", Cmd::HelpUdim),
         ("snap to edges", Cmd::SelectShape(Shape::Magnetic)),
         ("magnetic lasso", Cmd::SelectShape(Shape::Magnetic)),
         ("symmetry centre", Cmd::MirrorCentre),

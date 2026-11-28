@@ -2,9 +2,9 @@
 # what faces up, a dark "dirt" fill low down. Make the model first (make-highpoly-test.py).
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/masks-up-down.sh
 # Stills: updown-1-snow, updown-2-dirt.
-click 842 574        # Cube on the welcome card
+click_text "Cube" 842 574        # Cube on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 turn() {
     move "$1" "$2"; xdotool mousedown 3

@@ -85,6 +85,32 @@ drag() {
 # No window manager runs under Xvfb, so give the window keyboard focus first.
 key() { xdotool windowfocus --sync "$WIN" 2>/dev/null || true; xdotool key "$@"; sleep 0.3; }
 pause() { sleep "$1"; }
+# Find buttons by what they say or where the rail puts them, not by pixels that move whenever a
+# panel or a tool is added (see capture_find.py). If the words can't be read, the pixels the
+# script gave are the way in, so a script that still has the right ones keeps working.
+FIND="$PWD/scripts/capture_find.py"
+#   click_text WORDS [X Y]   click the middle of those words on screen; X Y is the fallback
+click_text() {
+    local at=""
+    for _ in 1 2 3; do
+        import -window root "$OUT/.find.png"
+        at=$(python3 -I "$FIND" text "$OUT/.find.png" "$1") && break
+        at=""; sleep 0.5
+    done
+    if [ -z "$at" ]; then
+        [ $# -ge 3 ] || { echo "couldn't find '$1' on screen" >&2; return 1; }
+        echo "couldn't read '$1' on screen; clicking $2 $3 instead" >&2
+        at="$2 $3"
+    fi
+    # shellcheck disable=SC2086
+    click $at
+}
+#   rail_tool NAME           click a tool on the rail: Brush, Eraser, Smudge, Blur, Fill, Gradient, Clone,
+#                            Decal, Text, Path, Select or Picker (a window about 800 px tall or more)
+rail_tool() { click $(python3 -I "$FIND" rail "$1"); }
+#   rail_colour / rail_swap  the colour dots on the rail, and the swap button under them
+rail_colour() { click $(python3 -I "$FIND" rail colour); }
+rail_swap() { click $(python3 -I "$FIND" rail swap); }
 shot() {
     import -window root "$OUT/$1.png"
     if black; then echo "warning: $1 is all black" >&2; fi

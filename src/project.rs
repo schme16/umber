@@ -6,6 +6,9 @@
 //!   the model came from and where it exports to.
 //! - `mesh.bin`: the model as Umber holds it (after any unwrap), so a project opens without its
 //!   source file. Vertices then indices, little-endian, counts in `project.json`.
+//! - `fonts/<hash>`: a font file the text uses, as it was, once however many pieces of text use
+//!   it; `project.json` says which path each stands for. Without it, text would stop being
+//!   editable when the file moved or the project went to another computer.
 //! - per paint layer `sets/<set>/<layer>/`: `colour.png` (8-bit, sRGB, coverage in alpha),
 //!   `material.rgba16f` (raw half floats: roughness, metalness, height; kept exact) and
 //!   `coverage.png`, `alpha.png` (alpha and clear coat, each with its coverage) and
@@ -47,6 +50,8 @@ const MESH: &str = "mesh.bin";
 /// A glTF model's own structure and data (see [`crate::gltf_keep`]), kept so an export can
 /// write its rig and animations back.
 const SOURCE: &str = "source.glb";
+/// Font files the text uses, as `fonts/<hash of the file>`.
+const FONTS: &str = "fonts";
 
 // ---------------------------------------------------------------- manifest
 
@@ -60,6 +65,16 @@ struct Manifest {
     mesh: MeshInfo,
     sets: Vec<SetInfo>,
     settings: Settings,
+    /// The font files the text uses: the path each was chosen from, and the hash that names its
+    /// bytes in `fonts/`. Left out when no text uses a font file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fonts: Vec<FontInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FontInfo {
+    path: PathBuf,
+    hash: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -230,6 +245,10 @@ pub struct PlacedInfo {
     size: [u32; 2],
     along: Option<[f32; 3]>,
     flat: bool,
+    /// What else the fill laid: glow, alpha, coat, sheen, subsurface, anisotropy, transmission
+    /// (older projects: none).
+    #[serde(default)]
+    effects: [Option<f32>; 7],
 }
 
 impl PlacedInfo {
@@ -255,6 +274,7 @@ impl PlacedInfo {
             size: p.view.size,
             along: p.view.along.map(|a| a.to_array()),
             flat: p.view.flat,
+            effects: [p.paint.glow, p.paint.alpha, p.paint.coat, p.paint.sheen, p.paint.subsurface, p.paint.aniso, p.paint.transmission],
         })
     }
 
@@ -269,13 +289,13 @@ impl PlacedInfo {
                 colour: self.colour,
                 material: self.material,
                 channels: self.channels,
-                glow: None,
-                alpha: None,
-                coat: None,
-                sheen: None,
-                subsurface: None,
-                aniso: None,
-                transmission: None,
+                glow: self.effects[0],
+                alpha: self.effects[1],
+                coat: self.effects[2],
+                sheen: self.effects[3],
+                subsurface: self.effects[4],
+                aniso: self.effects[5],
+                transmission: self.effects[6],
                 hardness: self.hardness,
                 fill_opacity: self.fill_opacity,
                 texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2], break_up: self.break_up }),
@@ -635,6 +655,8 @@ pub struct Snapshot {
     manifest: Manifest,
     mesh: Vec<u8>,
     source: Option<Arc<crate::gltf_keep::ModelSource>>,
+    /// The font files the text uses, each once, by hash.
+    fonts: Vec<(String, Arc<Vec<u8>>)>,
     textures: Vec<Readback>,
     /// The normal and occlusion maps models came with, by set: written as PNGs, which is slow
     /// enough to leave to the worker.
@@ -662,7 +684,7 @@ impl Snapshot {
         let mut bytes = Vec::with_capacity(mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4);
         bytes.extend_from_slice(bytemuck::cast_slice(&mesh.vertices));
         bytes.extend_from_slice(bytemuck::cast_slice(&mesh.indices));
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             format: FORMAT,
             written_by: format!("Umber {}", env!("CARGO_PKG_VERSION")),
             size: size(),
@@ -684,10 +706,13 @@ impl Snapshot {
                 parts: mesh.parts.iter().map(|p| SubmeshInfoNamed { name: p.name.clone(), parents: p.parents.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
             },
             sets: set_infos,
+            fonts: Vec::new(),
             settings,
         };
+        let (kept, fonts) = crate::fonts::keep(&font_paths(sets, &manifest.settings));
+        manifest.fonts = kept.into_iter().map(|k| FontInfo { path: k.path, hash: k.hash }).collect();
         let imported = sets.iter().enumerate().filter_map(|(s, set)| set.imported.as_ref().map(|i| (s, Arc::new(i.snapshot())))).collect();
-        Snapshot { device: device.clone(), manifest, mesh: bytes, source: mesh.source.clone(), textures, imported }
+        Snapshot { device: device.clone(), manifest, mesh: bytes, source: mesh.source.clone(), fonts, textures, imported }
     }
 
     /// Steps [`Snapshot::write`] counts through: one per texture, plus the mesh and the rename.
@@ -726,6 +751,10 @@ impl Snapshot {
         if let Some(source) = &self.source {
             zip.start_file(SOURCE, deflated)?;
             zip.write_all(&source.to_glb())?;
+        }
+        for (hash, bytes) in &self.fonts {
+            zip.start_file(format!("{FONTS}/{hash}"), deflated)?;
+            zip.write_all(bytes)?;
         }
         done.fetch_add(1, Ordering::Relaxed);
         for (s, maps) in &self.imported {
@@ -832,6 +861,30 @@ fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     path.with_file_name(name)
+}
+
+/// The font files the text on any layer, and the brush's text, is set in.
+fn font_paths(sets: &[TextureSet], settings: &Settings) -> std::collections::BTreeSet<PathBuf> {
+    let mut paths = std::collections::BTreeSet::new();
+    for layer in sets.iter().flat_map(|s| &s.layers) {
+        let decals = layer.decal.iter().chain(layer.path.iter().filter_map(|p| p.decal.as_ref()));
+        paths.extend(decals.filter_map(|d| d.source.font_path()).map(Path::to_owned));
+    }
+    // The brush settings are the app's own, so the font is found by its name in them.
+    fn walk(v: &serde_json::Value, out: &mut std::collections::BTreeSet<PathBuf>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let Some(path) = o.get("font").and_then(|f| f.get("File")).and_then(|p| p.as_str()) {
+                    out.insert(PathBuf::from(path));
+                }
+                o.values().for_each(|v| walk(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    walk(&settings.brush, &mut paths);
+    paths
 }
 
 fn layer_info(layer: &Layer) -> LayerInfo {
@@ -966,6 +1019,9 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
         source: entry_bytes(&mut zip, SOURCE).ok().and_then(|b| crate::gltf_keep::ModelSource::from_glb(&b).ok()).map(Arc::new),
     };
     ensure!(manifest.sets.len() == mesh.materials.len(), "{} has a texture set missing", display_name(path));
+    // The fonts the text was set in, which stand in for the files they came from.
+    let fonts = manifest.fonts.iter().filter_map(|f| Some((crate::fonts::Kept { path: f.path.clone(), hash: f.hash.clone() }, entry_bytes(&mut zip, &format!("{FONTS}/{}", f.hash)).ok()?))).collect();
+    crate::fonts::restore(fonts);
 
     // Every layer, as (set, layer, its size), for the workers to share out.
     let mut jobs = Vec::new();
@@ -1229,8 +1285,10 @@ impl Loaded {
                         placed.push((si, li, p.clone()));
                     }
                 }
-                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
+                let surface = std::rc::Rc::new(crate::texset::SurfaceSlot::default());
+                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size, &surface)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
+                made.surface = surface;
                 made.glass = set.glass;
                 made.joined = set.joined;
                 if set.imported.0.is_some() || set.imported.1.is_some() {
@@ -1243,7 +1301,7 @@ impl Loaded {
     }
 }
 
-fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32) -> Layer {
+fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32, surface: &std::rc::Rc<crate::texset::SurfaceSlot>) -> Layer {
     let info = l.info;
     let mut layer = match (info.fill, made) {
         _ if info.folder => Layer::folder(info.name),
@@ -1260,7 +1318,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compos
         ),
         (None, Some(pixels)) => Layer::paint_from(info.name, pixels),
         // Laid from its settings again once the app has drawn its texture (it sets `placed`).
-        (None, None) if info.lazy => Layer::paint_lazy(info.name, compositor.lazy_fill(size)),
+        (None, None) if info.lazy => Layer::paint_lazy(info.name, compositor.lazy_fill(size, surface)),
         (None, None) => Layer::paint(device, info.name, size),
     };
     layer.blend = BlendMode::ALL.into_iter().find(|b| format!("{b:?}") == info.blend).unwrap_or(BlendMode::Normal);
@@ -1619,5 +1677,88 @@ mod tests {
         let err = read(&path, &AtomicU32::new(0)).err().unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(format!("{err:#}").contains("isn't an Umber project"), "{err:#}");
+    }
+
+    /// Text set in a font file stays editable after the file moves: the project keeps the font,
+    /// once however many pieces of text use it, and an older project's font is kept on its next save.
+    #[test]
+    fn a_font_file_is_kept_in_the_project() {
+        use crate::decal::{Object, Source, TextStyle};
+        let (device, queue) = gpu();
+        let compositor = Compositor::new(&device, &queue);
+        let mesh = crate::mesh::cube();
+        let n = 512;
+        let dir = std::env::temp_dir().join(format!("umber-test-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let font_file = dir.join("Lettering Face.woff2");
+        let woff2 = ttf2woff2::encode(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"), ttf2woff2::BrotliQuality::default()).unwrap();
+        std::fs::write(&font_file, &woff2).unwrap();
+        let font = crate::fonts::Font::File(font_file.clone());
+        let text = |font: &crate::fonts::Font, words: &str| Object {
+            source: Source::Text { text: words.into(), style: TextStyle::Plain, colour: [200, 40, 30], font: font.clone() },
+            at: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            size: 0.1,
+            turn: 0.0,
+            opacity: 1.0,
+            channels: [true, false, false, false],
+            depth: 1.0,
+            count: 1,
+            gap: 0.0,
+            from_view: false,
+            wrap: false,
+            edits: Vec::new(),
+        };
+        // Three layers, with lettering on none, one or all of them.
+        let save = |lettered: usize, name: &str| -> PathBuf {
+            let mut set = compositor.new_set(&device, &queue, &mesh.materials[0], n);
+            set.layers.clear();
+            for i in 0..3 {
+                let mut layer = Layer::paint(&device, format!("Layer {i}"), n);
+                if i < lettered {
+                    layer.decal = Some(text(&font, &format!("A-{i}")));
+                }
+                set.layers.push(layer);
+            }
+            let path = dir.join(name);
+            let snapshot = Snapshot::take(&device, &queue, &mesh, std::slice::from_ref(&set), Settings::default(), None);
+            assert_eq!(crate::texset::copy_deferred(&device, &queue, u64::MAX), 0);
+            snapshot.write(&path, &AtomicU32::new(0)).unwrap();
+            path
+        };
+        let (none, one, three) = (save(0, "none.umber"), save(1, "one.umber"), save(3, "three.umber"));
+        let size = |p: &PathBuf| std::fs::metadata(p).unwrap().len() as i64;
+        let (grew, then) = (size(&one) - size(&none), size(&three) - size(&one));
+        assert!(grew >= woff2.len() as i64 * 9 / 10, "the first piece of text brings the font in: {grew} for {} bytes", woff2.len());
+        assert!(then < 3000, "two more pieces of text with the same font add no more of it: {then}");
+        let entries = |p: &PathBuf| {
+            let zip = zip::ZipArchive::new(BufReader::new(File::open(p).unwrap())).unwrap();
+            zip.file_names().filter(|n| n.as_ref().is_ok_and(|n| n.starts_with("fonts/"))).count()
+        };
+        assert_eq!((entries(&none), entries(&one), entries(&three)), (0, 1, 1));
+
+        // The file moves away; the project still draws the letters.
+        crate::fonts::forget_all();
+        std::fs::remove_file(&font_file).unwrap();
+        assert!(crate::fonts::render("Gg", &font, 96.0).is_err(), "nothing but the project has the font now");
+        let back = read(&three, &AtomicU32::new(0)).unwrap().into_sets(&device, &queue, &compositor).2;
+        let kept = back[0].layers.iter().filter_map(|l| l.decal.as_ref()).filter_map(|d| d.source.font_path()).count();
+        assert_eq!(kept, 3);
+        let letters = crate::fonts::render("Gg", &font, 96.0).unwrap();
+        assert!(letters.cover.iter().filter(|&&a| a > 128).count() > 100, "the letters draw from the project's copy");
+        assert!(crate::fonts::kept_without_file(&font_file));
+
+        // An older project has only the path. Saved again while the file is there, it keeps the
+        // font; saved after the file has gone, there's nothing to keep and it still saves.
+        std::fs::write(&font_file, &woff2).unwrap();
+        crate::fonts::forget_all();
+        let again = save(1, "again.umber");
+        assert_eq!(entries(&again), 1, "the font was read from its file and kept");
+        crate::fonts::forget_all();
+        std::fs::remove_file(&font_file).unwrap();
+        let gone = save(1, "gone.umber");
+        assert_eq!(entries(&gone), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

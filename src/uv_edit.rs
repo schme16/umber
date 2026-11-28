@@ -67,17 +67,29 @@ pub struct Topology {
     pub border: Vec<bool>,
     /// The triangle each one makes a four-sided face with, or `u32::MAX`.
     partner: Vec<u32>,
+    /// Where each point's UDIM tile starts in the layout, when the tiles of a material are laid out
+    /// side by side (the points' own UVs are in their tile, 0 to 1); empty when there is one tile.
+    origin: Vec<Vec2>,
 }
 
 impl Topology {
     /// `islands` gives each triangle's island, as [`Mesh::uv_islands`] works them out.
+    #[cfg(test)]
     pub fn new(mesh: &Mesh, islands: &[u32]) -> Self {
-        let mut welded: HashMap<[u32; 5], u32> = HashMap::with_capacity(mesh.vertices.len());
+        Self::new_tiled(mesh, islands, &[])
+    }
+
+    /// [`Self::new`] for a model whose UDIM tiles are laid out side by side: `origins` gives where each
+    /// vertex's tile starts (empty for none). Points of different tiles are never welded.
+    pub fn new_tiled(mesh: &Mesh, islands: &[u32], origins: &[Vec2]) -> Self {
+        let mut welded: HashMap<[u32; 7], u32> = HashMap::with_capacity(mesh.vertices.len());
         let point_of: Vec<u32> = mesh
             .vertices
             .iter()
-            .map(|v| {
-                let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.uv[0].to_bits(), v.uv[1].to_bits()];
+            .enumerate()
+            .map(|(i, v)| {
+                let o = origins.get(i).copied().unwrap_or(Vec2::ZERO);
+                let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.uv[0].to_bits(), v.uv[1].to_bits(), o.x.to_bits(), o.y.to_bits()];
                 let next = welded.len() as u32;
                 *welded.entry(key).or_insert(next)
             })
@@ -137,7 +149,8 @@ impl Topology {
             list.push((key, [key.0, key.1, t0], count == 1));
         }
         list.sort_unstable_by_key(|e| e.0);
-        Topology { point_of, start, members, island, edges: list.iter().map(|e| e.1).collect(), border: list.iter().map(|e| e.2).collect(), partner }
+        let origin = if origins.is_empty() { Vec::new() } else { (0..n).map(|p| origins.get(members[start[p] as usize] as usize).copied().unwrap_or(Vec2::ZERO)).collect() };
+        Topology { point_of, start, members, island, edges: list.iter().map(|e| e.1).collect(), border: list.iter().map(|e| e.2).collect(), partner, origin }
     }
 
     /// Carry this over to `mesh`, a new layout of the same model, when every point's corners
@@ -197,8 +210,19 @@ impl Topology {
         self.members[self.start[p as usize] as usize]
     }
 
+    /// Point `p`'s UVs, in its own tile.
     pub fn uv(&self, mesh: &Mesh, p: u32) -> Vec2 {
         Vec2::from(mesh.vertices[self.name(p) as usize].uv)
+    }
+
+    /// Where point `p`'s tile starts in the layout.
+    pub fn origin_of(&self, p: u32) -> Vec2 {
+        self.origin.get(p as usize).copied().unwrap_or(Vec2::ZERO)
+    }
+
+    /// Point `p` where it lies in the layout: its UVs moved on by its tile's place in it.
+    pub fn layout(&self, mesh: &Mesh, p: u32) -> Vec2 {
+        self.uv(mesh, p) + self.origin_of(p)
     }
 
     /// The triangle `t` makes a four-sided face with, if it does.
@@ -283,7 +307,7 @@ impl Topology {
                 continue;
             }
             for p in [e[0], e[1]] {
-                let d = self.uv(mesh, p).distance_squared(uv);
+                let d = self.layout(mesh, p).distance_squared(uv);
                 if d < best.0 {
                     best = (d, Some(p));
                 }
@@ -299,7 +323,7 @@ impl Topology {
             if !active.get(e[2] as usize).copied().unwrap_or(false) {
                 continue;
             }
-            let d = to_segment(uv, self.uv(mesh, e[0]), self.uv(mesh, e[1]));
+            let d = to_segment(uv, self.layout(mesh, e[0]), self.layout(mesh, e[1]));
             if d < best.0 {
                 best = (d, Some((e[0], e[1])));
             }
@@ -310,7 +334,7 @@ impl Topology {
     /// Everything of kind `pick` wholly inside the box from `lo` to `hi`.
     pub fn inside(&self, mesh: &Mesh, active: &[bool], pick: Pick, lo: Vec2, hi: Vec2) -> Vec<Element> {
         let within = |p: u32| {
-            let q = self.uv(mesh, p);
+            let q = self.layout(mesh, p);
             q.cmpge(lo).all() && q.cmple(hi).all()
         };
         let mut out = BTreeSet::new();
@@ -347,7 +371,7 @@ impl Topology {
         if soft <= 0.0 || picked.is_empty() {
             return out;
         }
-        let at: Vec<Vec2> = picked.iter().map(|p| self.uv(mesh, *p)).collect();
+        let at: Vec<Vec2> = picked.iter().map(|p| self.layout(mesh, *p)).collect();
         let (lo, hi) = bounds(&at);
         let (lo, hi) = (lo - Vec2::splat(soft), hi + Vec2::splat(soft));
         let islands: HashSet<u32> = picked.iter().map(|p| self.island[*p as usize]).collect();
@@ -355,7 +379,7 @@ impl Topology {
             if picked.contains(&p) || !islands.contains(&self.island[p as usize]) {
                 continue;
             }
-            let q = self.uv(mesh, p);
+            let q = self.layout(mesh, p);
             if q.cmplt(lo).any() || q.cmpgt(hi).any() {
                 continue;
             }
@@ -368,18 +392,19 @@ impl Topology {
         out
     }
 
-    /// Where each point goes under `xf`, each moved by its weight. With `snap` (the texture's
-    /// size), the points that move all the way land on texel corners.
+    /// Where each point goes under `xf` (a move in the layout), each moved by its weight, as its UVs
+    /// in its own tile. With `snap` (the texture's size), the points that move all the way land on
+    /// texel corners.
     pub fn moved(&self, mesh: &Mesh, weights: &[(u32, f32)], xf: &Xform, snap: Option<f32>) -> Vec<(u32, Vec2)> {
         weights
             .iter()
             .map(|&(p, w)| {
-                let from = self.uv(mesh, p);
+                let from = self.layout(mesh, p);
                 let mut to = xf.apply(from);
                 if let Some(size) = snap.filter(|_| w >= 1.0) {
                     to = (to * size).round() / size;
                 }
-                (p, from + (to - from) * w)
+                (p, from + (to - from) * w - self.origin_of(p))
             })
             .collect()
     }

@@ -54,7 +54,13 @@ impl PenInput {
         let thread_shared = shared.clone();
         let spawned = std::thread::Builder::new().name("pen-xi2".into()).spawn(move || {
             if let Err(e) = run(&thread_shared, &ctx) {
-                log::warn!("pen input stopped: {e:#}");
+                // On Wayland the pen comes through the compositor instead (see `status`), so
+                // there being no X11 display is nothing to warn about.
+                if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    log::debug!("no X11 pen input on Wayland: {e:#}");
+                } else {
+                    log::warn!("pen input stopped: {e:#}");
+                }
                 thread_shared.lock().unwrap().problem = Some(format!("{e:#}"));
             }
         });
@@ -222,6 +228,10 @@ fn fp(v: Fp3232) -> f64 {
 
 fn run(shared: &Mutex<PenStatus>, ctx: &egui::Context) -> anyhow::Result<()> {
     if std::env::var_os("DISPLAY").is_none() {
+        if cfg!(windows) {
+            // The pen arrives as touches with a force (`feed_touches`), so there's no device to name until it touches.
+            anyhow::bail!("it shows once the pen touches the window");
+        }
         anyhow::bail!("no X11 display; pen pressure needs X11 for now");
     }
     let (conn, screen) = x11rb::connect(None)?;

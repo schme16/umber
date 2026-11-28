@@ -167,8 +167,16 @@ Press **?** in the app for the full sheet; click any key there to change it.
 - **Platforms:** Linux on X11 is the main target, and the only one pen pressure is checked on (a Huion pen). Pen
   support on Wayland is written but not checked on a real Wayland session. A Windows `.exe` builds and opens under
   Wine, and Windows Ink pen pressure hasn't been tried on a real Windows PC. There's no macOS build.
-- **FBX:** rigs and animations survive export only from glTF. An FBX opens as a static mesh, and Umber's own `.fbx`
-  export writes the mesh, UVs, normals and materials with their colour and normal maps, nothing more.
+- **FBX:** an FBX opens as the rigged model it describes, with its skeleton, skin weights (up to eight a vertex),
+  shape keys, vertex colours, second UVs and takes, and they go out again through **Export to Godot** and Umber's
+  `.fbx`. Takes are baked to keys 30 times a second on the way in. Vertex colours are sRGB in an FBX and linear in a
+  glTF, and are converted both ways (Blender reads them so; Godot reads an FBX's raw, so open a glTF or **Export to
+  Godot** for the true colours there, and note it only shows them with a material that reads them). A shape key with
+  in-between shapes comes in as a key for each, and the channel's weight is mixed over them, so the in-between shows at
+  its own weight; every node that draws a morphing mesh is weighed, and each goes out with channels of its own. A bone that
+  is also a mesh goes out as the bone with its mesh hung from it. Glow goes out as the material's emission colour (or the
+  emission map, when the maps are exported). Umber's `.fbx` keeps step and cubic curves as they are, except rotations,
+  which are sampled (FBX holds angles, glTF holds a spin) and so go out as many short straight keys.
 - **Other rig cases:** a glTF mesh used by two nodes, or a model you replaced with **Update model…**, exports as one
   plain mesh, with no on-screen note yet.
 - **UDIMs:** Godot has no UDIMs, so **Export to Godot** writes each tile as a material of its own. Texture maps,
@@ -179,12 +187,14 @@ Press **?** in the app for the full sheet; click any key there to change it.
 - **No window:** `umber --export` still needs a display to draw on. On a server, run it under `xvfb-run`.
 - **Grain:** wood and other grained textures carry their grain over an edge, but an end face takes the top's streaks
   down over it, so it isn't real end grain.
-- **Video memory:** fills with a UV layout and nothing painted on them take none, but Surface and View projection
-  fills, fills that set glow, alpha or the other effect channels, see-through or cut-out textures, and selection
-  fills still hold their pixels. Too many 4K paint layers can run a card out.
+- **Video memory:** a material fill nothing has painted on takes none, whatever its projection (Surface, UV or View),
+  effect channels or selection; the first stroke, filter, merge or export makes its pixels once (256 MiB at 4K). The
+  model's triangles take 64 MiB a texture set at 4K while any such fill is there, shared by all of them. A texture with
+  see-through (cut-out) colour, or a fill laid while the texture is shown flat, still makes its pixels, and a fill
+  inside a selection is saved as pixels. Whole recomposites of Surface fills take about a third longer than
+  the same fills as pixels at 4K; strokes and idle frames don't. Too many 4K paint layers can run a card out.
 - **Live materials:** one texture set holds 15 live materials, and 4 on a GPU that can't bind arrays of textures.
   Past that, a material falls back to its texels.
-- **Hidden parts:** a selection made before you hide a part can still hold the hidden triangles.
 - **Unmatched areas:** **Update model…** says how much of the model the paint followed onto, but it doesn't mark the
   unmatched areas on the model.
 - **Missed tiles:** a stroke now and then misses a tile it reaches, leaving a patch unpainted. It's rare, only seen

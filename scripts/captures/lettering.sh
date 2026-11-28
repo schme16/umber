@@ -1,9 +1,9 @@
 # Lettering decals: a font from the list, a font file, and emoji in the text.
 #   UMBER_FONT_FILE=some.woff2 BIN=target/release/umber scripts/capture.sh scripts/captures/lettering.sh
 # Stills: lettering-0-panel, lettering-1-fonts, lettering-2-placed.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.8; }
 cmd "Decal picture"

@@ -12,11 +12,34 @@ use anyhow::Result;
 
 use crate::mesh::Mesh;
 
+mod rig;
+
 /// The maps a material points at, as file names beside the FBX.
 #[derive(Clone, Debug, Default)]
 pub struct MaterialMaps {
     pub colour: Option<String>,
     pub normal: Option<String>,
+    /// Where it glows (the colour times its glow, sRGB); the material then glows by [`crate::export::GLOW_STRENGTH`].
+    pub emission: Option<String>,
+}
+
+/// An sRGB-encoded channel as linear light. FBX files hold vertex colours the first way (as
+/// Blender writes them, and reads them back by default) and glTF the second.
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light as an sRGB-encoded channel.
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 enum Prop {
@@ -28,6 +51,8 @@ enum Prop {
     Raw(Vec<u8>),
     I32s(Vec<i32>),
     F64s(Vec<f64>),
+    I64s(Vec<i64>),
+    F32s(Vec<f32>),
 }
 
 struct Node {
@@ -88,6 +113,8 @@ fn write_prop(out: &mut Vec<u8>, prop: &Prop) {
         }
         Prop::I32s(v) => array(out, b'i', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
         Prop::F64s(v) => array(out, b'd', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
+        Prop::I64s(v) => array(out, b'l', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
+        Prop::F32s(v) => array(out, b'f', v.len(), &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()),
     }
 }
 
@@ -245,10 +272,47 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
         node("C", vec![s("OO"), Prop::I64(model_id), Prop::I64(0)], vec![]),
         node("C", vec![s("OO"), Prop::I64(geometry_id), Prop::I64(model_id)], vec![]),
     ];
+    let made = material_objects(mesh, maps, &[model_id], &mut id);
+    objects.extend(made.objects);
+    connections.extend(made.connections);
+    let materials = mesh.materials.len() as i32;
+    file_bytes(objects, connections, &[("Model", 1), ("Geometry", 1), ("Material", materials), ("Texture", made.textures), ("Video", made.videos)], &mut id)
+}
+
+/// The materials and the pictures they point at, as objects, and the connections that put each
+/// material on every model in `models` (a model numbers its materials in the order they connect).
+struct MaterialObjects {
+    objects: Vec<Node>,
+    connections: Vec<Node>,
+    textures: i32,
+    videos: i32,
+}
+
+fn material_objects(mesh: &Mesh, maps: &[MaterialMaps], models: &[i64], id: &mut dyn FnMut() -> i64) -> MaterialObjects {
+    let mut objects = Vec::new();
+    let mut connections = Vec::new();
     let (mut textures, mut videos) = (0, 0);
     for (i, material) in mesh.materials.iter().enumerate() {
         let material_id = id();
         let c = material.base_color;
+        let mut properties = vec![
+            p("DiffuseColor", "Color", "", "A", vec![Prop::F64(c[0] as f64), Prop::F64(c[1] as f64), Prop::F64(c[2] as f64)]),
+            p("DiffuseFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
+            p("SpecularColor", "Color", "", "A", vec![Prop::F64(0.2), Prop::F64(0.2), Prop::F64(0.2)]),
+            p("ShininessExponent", "Number", "", "A", vec![Prop::F64(((1.0 - material.roughness as f64) * 100.0).max(2.0))]),
+        ];
+        // Glow: a map is the colour and the engines' strength goes in the factor (as the glTF has it);
+        // a file's flat glow is its colour, its strength beyond 1 in the factor, as Blender reads them.
+        let mapped = maps.get(i).is_some_and(|m| m.emission.is_some());
+        if mapped {
+            properties.push(p("EmissiveColor", "Color", "", "A", vec![Prop::F64(1.0), Prop::F64(1.0), Prop::F64(1.0)]));
+            properties.push(p("EmissiveFactor", "Number", "", "A", vec![Prop::F64(crate::export::GLOW_STRENGTH as f64)]));
+        } else if material.emissive_flat {
+            let strength = material.emissive.iter().copied().fold(1.0f32, f32::max);
+            let e = material.emissive.map(|v| (v / strength) as f64);
+            properties.push(p("EmissiveColor", "Color", "", "A", vec![Prop::F64(e[0]), Prop::F64(e[1]), Prop::F64(e[2])]));
+            properties.push(p("EmissiveFactor", "Number", "", "A", vec![Prop::F64(strength as f64)]));
+        }
         objects.push(node(
             "Material",
             vec![Prop::I64(material_id), named(&material.name, "Material"), s("")],
@@ -256,24 +320,21 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
                 node("Version", vec![Prop::I32(102)], vec![]),
                 node("ShadingModel", vec![s("phong")], vec![]),
                 node("MultiLayer", vec![Prop::I32(0)], vec![]),
-                node(
-                    "Properties70",
-                    vec![],
-                    vec![
-                        p("DiffuseColor", "Color", "", "A", vec![Prop::F64(c[0] as f64), Prop::F64(c[1] as f64), Prop::F64(c[2] as f64)]),
-                        p("DiffuseFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
-                        p("SpecularColor", "Color", "", "A", vec![Prop::F64(0.2), Prop::F64(0.2), Prop::F64(0.2)]),
-                        p("ShininessExponent", "Number", "", "A", vec![Prop::F64(((1.0 - material.roughness as f64) * 100.0).max(2.0))]),
-                    ],
-                ),
+                node("Properties70", vec![], properties),
             ],
         ));
-        connections.push(node("C", vec![s("OO"), Prop::I64(material_id), Prop::I64(model_id)], vec![]));
+        for &model_id in models {
+            connections.push(node("C", vec![s("OO"), Prop::I64(material_id), Prop::I64(model_id)], vec![]));
+        }
         let Some(m) = maps.get(i) else { continue };
-        for (file, slot) in [(&m.colour, "DiffuseColor"), (&m.normal, "NormalMap")] {
+        for (file, slot) in [(&m.colour, "DiffuseColor"), (&m.normal, "NormalMap"), (&m.emission, "EmissiveColor")] {
             let Some(file) = file else { continue };
             let (texture_id, video_id) = (id(), id());
-            let label = format!("{}_{}", material.name, if slot == "NormalMap" { "normal" } else { "colour" });
+            let label = format!("{}_{}", material.name, match slot {
+                "NormalMap" => "normal",
+                "EmissiveColor" => "emission",
+                _ => "colour",
+            });
             objects.push(node(
                 "Video",
                 vec![Prop::I64(video_id), named(&label, "Video"), s("Clip")],
@@ -308,9 +369,15 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
             videos += 1;
         }
     }
+    MaterialObjects { objects, connections, textures, videos }
+}
 
-    let count = |kind: &str, n: i32| node("ObjectType", vec![s(kind)], vec![node("Count", vec![Prop::I32(n)], vec![])]);
-    let materials = mesh.materials.len() as i32;
+/// The whole file around its objects and connections: header, global settings (metres, Y up), the
+/// document, the definitions (a count for each kind of object) and the footer.
+fn file_bytes(objects: Vec<Node>, connections: Vec<Node>, kinds: &[(&'static str, i32)], id: &mut dyn FnMut() -> i64) -> Vec<u8> {
+    let count = |kind: &'static str, n: i32| node("ObjectType", vec![s(kind)], vec![node("Count", vec![Prop::I32(n)], vec![])]);
+    let total: i32 = 1 + kinds.iter().map(|k| k.1).sum::<i32>();
+    let kind_nodes: Vec<Node> = kinds.iter().map(|&(k, n)| count(k, n)).collect();
     let document_id = id();
     let top = vec![
         node(
@@ -382,16 +449,7 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
         node(
             "Definitions",
             vec![],
-            vec![
-                node("Version", vec![Prop::I32(100)], vec![]),
-                node("Count", vec![Prop::I32(4 + materials + textures + videos)], vec![]),
-                count("GlobalSettings", 1),
-                count("Model", 1),
-                count("Geometry", 1),
-                count("Material", materials),
-                count("Texture", textures),
-                count("Video", videos),
-            ],
+            [node("Version", vec![Prop::I32(100)], vec![]), node("Count", vec![Prop::I32(total)], vec![]), count("GlobalSettings", 1)].into_iter().chain(kind_nodes).collect(),
         ),
         node("Objects", vec![], objects),
         node("Connections", vec![], connections),
@@ -416,12 +474,20 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
     out
 }
 
-pub fn write(path: &Path, mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Result<()> {
-    let bytes = encode(mesh, model_name, maps);
+pub fn write(path: &Path, mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Result<Option<String>> {
+    // A model that came from a file with a rig leaves with it; any other as the mesh alone.
+    let (bytes, note) = match rig::encode(mesh, model_name, maps) {
+        Ok(Ok(bytes)) => (bytes, None),
+        Ok(Err(note)) => (encode(mesh, model_name, maps), note),
+        Err(e) => {
+            log::warn!("Couldn't write the rig of {} to the FBX: {e:#}", mesh.name);
+            (encode(mesh, model_name, maps), Some(format!("{} went out as a static mesh: Umber couldn't copy its rig ({e:#}).", if mesh.name.is_empty() { "The model" } else { &mesh.name })))
+        }
+    };
     let tmp = path.with_extension("fbx.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(note)
 }
 
 #[cfg(test)]
@@ -441,8 +507,8 @@ mod tests {
             crate::mesh::Submesh { material: 1, index_start: 18, index_count: 18 },
         ];
         let maps = vec![
-            MaterialMaps { colour: Some("crate_wood_albedo.png".into()), normal: Some("crate_wood_normal.png".into()) },
-            MaterialMaps { colour: Some("crate_metal_albedo.png".into()), normal: None },
+            MaterialMaps { colour: Some("crate_wood_albedo.png".into()), normal: Some("crate_wood_normal.png".into()), emission: Some("crate_wood_emission.png".into()) },
+            MaterialMaps { colour: Some("crate_metal_albedo.png".into()), normal: None, emission: None },
         ];
         let bytes = encode(&mesh, "crate", &maps);
         let dir = std::env::temp_dir().join(format!("umber-fbx-test-{}", std::process::id()));
@@ -463,7 +529,53 @@ mod tests {
         let scene = ufbx::load_file(path.to_str().unwrap(), ufbx::LoadOpts::default()).expect("ufbx reads it");
         let names: Vec<String> = scene.textures.iter().map(|t| t.relative_filename.to_string()).collect();
         assert!(names.contains(&"crate_wood_normal.png".to_string()), "{names:?}");
-        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"crate_wood_emission.png".to_string()), "{names:?}");
+        assert_eq!(names.len(), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Glow goes out as Blender writes it (the colour, the strength in the factor) and a glow map as
+    /// the emission texture, so Blender, Godot and Umber itself read it back as glow.
+    #[test]
+    fn glow_goes_out_with_the_material() {
+        let dir = std::env::temp_dir().join(format!("umber-fbx-glow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut mesh = crate::mesh::cube();
+        mesh.name = "lamp".into();
+        let mut flat = crate::mesh::Material::named("flat");
+        flat.emissive = [3.0, 1.5, 0.0];
+        flat.emissive_flat = true;
+        let mut dim = crate::mesh::Material::named("dim");
+        dim.emissive = [0.5, 0.25, 0.0];
+        dim.emissive_flat = true;
+        mesh.materials = vec![flat, dim, crate::mesh::Material::named("mapped"), crate::mesh::Material::named("dark")];
+        mesh.submeshes = (0..4).map(|k| crate::mesh::Submesh { material: k, index_start: k as u32 * 9, index_count: 9 }).collect();
+        // The glow map is a real picture, so Umber reads it back too.
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 120, 0, 255])).save(dir.join("lamp_mapped_emission.png")).unwrap();
+        let maps = vec![MaterialMaps::default(), MaterialMaps::default(), MaterialMaps { emission: Some("lamp_mapped_emission.png".into()), ..Default::default() }, MaterialMaps::default()];
+        let path = dir.join("lamp.fbx");
+        std::fs::write(&path, encode(&mesh, "lamp", &maps)).unwrap();
+        let scene = ufbx::load_file(path.to_str().unwrap(), ufbx::LoadOpts::default()).expect("ufbx reads it");
+        let by = |name: &str| scene.materials.iter().find(|m| m.element.name.to_string() == name).unwrap();
+        let glow = |name: &str| {
+            let m = by(name);
+            let (c, f) = (&m.fbx.emission_color, &m.fbx.emission_factor);
+            (c.has_value.then(|| [c.value_vec4.x as f32, c.value_vec4.y as f32, c.value_vec4.z as f32]), f.has_value.then(|| f.value_vec4.x as f32), c.texture.is_some())
+        };
+        let (c, f, t) = glow("flat");
+        assert_eq!((c, f, t), (Some([1.0, 0.5, 0.0]), Some(3.0), false), "strength beyond 1 goes in the factor");
+        let (c, f, t) = glow("dim");
+        assert_eq!((c, f, t), (Some([0.5, 0.25, 0.0]), Some(1.0), false));
+        let (c, f, t) = glow("mapped");
+        assert_eq!((c, f, t), (Some([1.0; 3]), Some(crate::export::GLOW_STRENGTH), true), "a map carries the colour");
+        let (c, _, t) = glow("dark");
+        assert!(c.is_none_or(|c| c == [0.0; 3]) && !t, "no glow stays dark");
+        // Umber reads it back as it would a glow from Blender: flat where it has no map, a map where it has.
+        let back = crate::mesh::load(&path).expect("the FBX reads back");
+        let find = |name: &str| back.materials.iter().find(|m| m.name == name).unwrap();
+        assert!(find("flat").emissive_flat && (find("flat").emissive[0] - 3.0).abs() < 1e-3, "{:?}", find("flat").emissive);
+        assert!(find("mapped").emissive_texture.is_some() && !find("mapped").emissive_flat);
+        assert!(!find("dark").emissive_flat && find("dark").emissive_texture.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

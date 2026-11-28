@@ -11,7 +11,7 @@ views() {
     move 1500 900; pause 0.5; shot theme-$1-uv
     key question; pause 0.6; shot theme-$1-sheet; key Escape; pause 0.4
     key ctrl+k; pause 0.4; xdotool type --delay 30 "Paint workspace"; pause 0.5; key Return; pause 0.8
-    click 41 490; pause 0.6; shot theme-$1-colour; key Escape; click 1100 800; pause 0.4
+    rail_colour; pause 0.6; shot theme-$1-colour; key Escape; click 1100 800; pause 0.4
     click 1495 318; pause 0.6; shot theme-$1-blend; key Escape; pause 0.4
     move 47 146; pause 1.5; shot theme-$1-tooltip
     move 800 600; key q; pause 0.6; shot theme-$1-wheel; key Escape; pause 0.4

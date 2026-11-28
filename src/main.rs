@@ -18,6 +18,7 @@ mod decal_library;
 mod disk_cache;
 mod export;
 mod fbx;
+mod fbx_rig;
 mod fonts;
 mod formats;
 mod generators;
@@ -36,6 +37,8 @@ mod library;
 mod live;
 #[cfg(test)]
 mod lay_tests;
+#[cfg(test)]
+mod udim_tests;
 #[cfg(test)]
 mod grain_tests;
 mod material_maker;

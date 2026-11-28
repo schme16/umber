@@ -433,6 +433,5 @@ Open notes from finished tasks:
 - **Grain.** Grain carries over an edge, but an end face isn't real end grain.
 - **Video memory.** Surface and View projection fills, effect-channel fills, see-through and cut-out textures and
   selection fills still hold their pixels.
-- **Hidden parts.** A selection made before you hide a part can still hold the hidden triangles.
 - **Update model.** It says how much of the model the paint followed onto, but doesn't mark the unmatched areas.
 - **Unwrap.** Health runs on the UI thread, which is fine to about 100,000 triangles and may hitch on a million.
