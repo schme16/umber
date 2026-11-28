@@ -1,9 +1,11 @@
 //! Umber: GPU-accelerated UV unwrapping and texture/material painting.
 
+mod abr;
 mod app;
 mod bake;
 mod brush;
 mod brush_texture;
+mod brush_preset;
 mod brush_tip;
 mod camera;
 mod cc0;
@@ -14,6 +16,7 @@ mod decal_library;
 mod disk_cache;
 mod export;
 mod fbx;
+mod fonts;
 mod formats;
 mod generators;
 mod gltf_keep;
@@ -26,6 +29,7 @@ mod remodel;
 mod history;
 mod maps;
 mod catalogue;
+mod layer_merge;
 mod library;
 mod live;
 mod material_maker;
@@ -50,6 +54,7 @@ mod smart_mask;
 mod smart_recipe;
 mod ssao;
 mod starters;
+mod stencil;
 #[cfg(test)]
 mod starter_build;
 mod stats;

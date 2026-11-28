@@ -17,8 +17,11 @@ use crate::mesh::Image;
 
 /// Pixels across the decal's own view, for working out which surfaces it can reach.
 pub const RES: u32 = 1024;
-/// Built-in decals are drawn at this size.
-const BUILT_IN: u32 = 256;
+/// Built-in decals are drawn at this size across their longer side when they're placed, so
+/// they stay sharp on a 2K or 4K texture (the picker's small pictures use [`PREVIEW`]).
+const BUILT_IN: u32 = 1024;
+/// And at this size for the small pictures in the picker.
+const PREVIEW: u32 = 128;
 /// How close to a corner or the turn knob a press grabs it, in points.
 const GRAB: f32 = 14.0;
 /// How far the turn knob sits beyond the top edge, in points.
@@ -206,8 +209,14 @@ pub enum Source {
     File(PathBuf),
     /// What was last copied or cut from a layer; the number tells one copy from the next.
     Pasted(u32),
-    /// Words or numbers, in a style and a colour (sRGB).
-    Text { text: String, style: TextStyle, colour: [u8; 3] },
+    /// Words or numbers, in a style, a colour (sRGB) and a font. Emoji keep their own colours.
+    Text {
+        text: String,
+        style: TextStyle,
+        colour: [u8; 3],
+        #[serde(default)]
+        font: crate::fonts::Font,
+    },
 }
 
 /// How lettering is drawn.
@@ -253,10 +262,10 @@ impl Source {
 /// texture does.
 pub fn pixels(source: &Source) -> anyhow::Result<Pixels> {
     match source {
-        Source::BuiltIn(k) => Ok(built_in(*k)),
+        Source::BuiltIn(k) => Ok(built_in(*k, BUILT_IN)),
         // Decals are painted through a 1024 px view, so a 4K set only costs time.
         Source::File(p) => crate::brush_texture::load_file_within(p, Some(2048)),
-        Source::Text { text, style, colour } => text_pixels(text, *style, *colour),
+        Source::Text { text, style, colour, font } => text_pixels(text, *style, *colour, font),
         Source::Pasted(n) => {
             let clip = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             match &*clip {
@@ -264,6 +273,14 @@ pub fn pixels(source: &Source) -> anyhow::Result<Pixels> {
                 _ => Err(anyhow::anyhow!("it was copied in an earlier session")),
             }
         }
+    }
+}
+
+/// The picture for a small preview: a built-in drawn small (and quickly), anything else as it is.
+pub fn preview_pixels(source: &Source) -> anyhow::Result<Pixels> {
+    match source {
+        Source::BuiltIn(k) => Ok(built_in(*k, PREVIEW)),
+        other => pixels(other),
     }
 }
 
@@ -328,7 +345,7 @@ struct Texel {
 
 /// Coverage of a shape whose edge is `d` away (negative inside), smoothed over about a texel.
 fn edge(d: f32) -> f32 {
-    let texel = 2.0 / BUILT_IN as f32;
+    let texel = DRAWING.with(|r| r.get());
     (0.5 - d / texel).clamp(0.0, 1.0)
 }
 
@@ -1076,14 +1093,23 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     crate::brush_texture::smoothstep(e0, e1, x)
 }
 
-/// A built-in decal. Each is drawn once and kept, so the picker and the decal share it.
-fn built_in(kind: Kind) -> Pixels {
-    static DRAWN: std::sync::Mutex<Vec<(Kind, Pixels)>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// How wide a texel of the built-in being drawn is, in its own units (the picture is two
+    /// tall), for the softness of its edges.
+    static DRAWING: std::cell::Cell<f32> = const { std::cell::Cell::new(2.0 / BUILT_IN as f32) };
+}
+
+/// A built-in decal drawn `res` texels across its longer side. Each size is drawn once and
+/// kept, so the picker and the decal share it.
+fn built_in(kind: Kind, res: u32) -> Pixels {
+    static DRAWN: std::sync::Mutex<Vec<(Kind, u32, Pixels)>> = std::sync::Mutex::new(Vec::new());
     let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, px)) = drawn.iter().find(|(k, _)| *k == kind) {
+    if let Some((.., px)) = drawn.iter().find(|(k, r, _)| *k == kind && *r == res) {
         return px.clone();
     }
-    let (w, n) = ((BUILT_IN as f32 * kind.aspect()).round() as u32, BUILT_IN);
+    DRAWING.with(|r| r.set(2.0 * kind.aspect().max(1.0) / res as f32));
+    // The longer side is `res`: the wide ones (a stripe, a plate) are wider than they are tall.
+    let (w, n) = if kind.aspect() >= 1.0 { (res, ((res as f32 / kind.aspect()).round() as u32).max(1)) } else { (((res as f32 * kind.aspect()).round() as u32).max(1), res) };
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut colour = Vec::with_capacity((w * n * 4) as usize);
     let mut surface = Vec::with_capacity((w * n * 4) as usize);
@@ -1104,8 +1130,69 @@ fn built_in(kind: Kind) -> Pixels {
         metal_map: true,
         found: vec!["colour", "height", "roughness", "metal"],
     };
-    drawn.push((kind, px.clone()));
+    drawn.push((kind, res, px.clone()));
     px
+}
+
+// ---------------------------------------------------------------- smart objects
+
+/// What a layer holding `source` is called.
+pub fn layer_name_of(source: &Source) -> String {
+    match source {
+        Source::Text { text, .. } => {
+            let first = text.lines().next().unwrap_or("").trim();
+            let short: String = first.chars().take(24).collect();
+            if short.is_empty() { "Text".to_owned() } else { format!("Text: {short}") }
+        }
+        other => format!("Decal: {}", other.name()),
+    }
+}
+
+/// A decal kept on its own layer, with everything it was laid with, so it can be moved,
+/// turned, sized, retyped or changed to another picture or font later, until it's flattened
+/// into plain paint. Saved with the layer.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Object {
+    pub source: Source,
+    /// Where it sits on the model: the point, the way out of the surface there, and which way
+    /// its top points.
+    pub at: [f32; 3],
+    pub normal: [f32; 3],
+    pub up: [f32; 3],
+    /// Across its longer side, as a share of the model's size.
+    pub size: f32,
+    /// Radians about the normal.
+    pub turn: f32,
+    pub opacity: f32,
+    /// Colour, roughness, metalness, height.
+    pub channels: [bool; 4],
+    pub depth: f32,
+    /// Copies side by side, and the gap between them as a share of one's width.
+    pub count: u32,
+    pub gap: f32,
+    pub from_view: bool,
+    pub wrap: bool,
+}
+
+impl Object {
+    /// Where it sits, as [`Placed`] at size 1 and no turn (size and turn come from the settings).
+    pub fn placed(&self) -> Placed {
+        Placed::new(Vec3::from(self.at), Vec3::from(self.normal), Vec3::from(self.up), 1.0, 0.0, 1.0)
+    }
+
+    /// What a layer is called for it: the lettering, or the picture's name.
+    pub fn layer_name(&self) -> String {
+        layer_name_of(&self.source)
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.source, Source::Text { .. })
+    }
+
+    /// Whether it can be laid again after the work is opened (a piece copied this session can't).
+    pub fn keeps(&self) -> bool {
+        !matches!(self.source, Source::Pasted(_))
+    }
 }
 
 // ---------------------------------------------------------------- placing
@@ -1449,7 +1536,7 @@ mod tests {
     #[test]
     fn wide_built_ins_keep_their_shape() {
         for k in Kind::ALL {
-            let px = built_in(k);
+            let px = built_in(k, BUILT_IN);
             let aspect = px.colour.width as f32 / px.colour.height as f32;
             assert!((aspect - k.aspect()).abs() < 0.01, "{} is {aspect} wide", k.name());
         }
@@ -1467,7 +1554,7 @@ mod tests {
     #[test]
     fn built_ins_are_see_through_round_the_outside() {
         for k in Kind::ALL {
-            let px = built_in(k);
+            let px = built_in(k, BUILT_IN);
             assert_eq!(px.colour.rgba[3], 0, "{} has a see-through corner", k.name());
             let solid = px.colour.rgba.chunks_exact(4).filter(|c| c[3] > 200).count();
             assert!(solid * 50 > px.colour.rgba.len() / 4, "{} paints something", k.name());
@@ -1484,13 +1571,13 @@ fn decal_sheet() {
     let Ok(out) = std::env::var("UMBER_DECAL_SHEET") else { return };
     let only: Option<Vec<String>> = std::env::var("UMBER_DECAL_ONLY").ok().map(|s| s.split(',').map(str::to_owned).collect());
     let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| only.as_ref().is_none_or(|o| o.iter().any(|n| n == k.name()))).collect();
-    let (cell, cols) = (BUILT_IN * 2 + 16, 4u32);
+    let (cell, cols) = (512 + 16, 4u32);
     let rows = (kinds.len() as u32).div_ceil(cols);
     let mut sheet = image::RgbImage::from_pixel(cell * cols, cell * rows, image::Rgb([96, 92, 88]));
     for (i, k) in kinds.iter().enumerate() {
-        let px = built_in(*k);
+        let px = built_in(*k, 256);
         let (w, h) = (px.colour.width, px.colour.height);
-        let scale = (BUILT_IN * 2) as f32 / w.max(h) as f32;
+        let scale = 512.0 / w.max(h) as f32;
         let (ox, oy) = ((i as u32 % cols) * cell + 8, (i as u32 / cols) * cell + 8);
         let at = |x: u32, y: u32| ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
         for y in 0..(h as f32 * scale) as u32 {
@@ -1515,20 +1602,34 @@ fn decal_sheet() {
 // ---------------------------------------------------------------- lettering
 
 /// Pixels tall a line of lettering is drawn.
-const TEXT_HEIGHT: u32 = 256;
+const TEXT_HEIGHT: u32 = 512;
 
 /// Words drawn as a decal: coverage from the font (or segments), in `colour`, a touch raised.
-fn text_pixels(text: &str, style: TextStyle, colour: [u8; 3]) -> anyhow::Result<Pixels> {
+/// What the font draws in colours of its own (an emoji) keeps them.
+fn text_pixels(text: &str, style: TextStyle, colour: [u8; 3], font: &crate::fonts::Font) -> anyhow::Result<Pixels> {
     let text = text.trim();
     anyhow::ensure!(!text.is_empty(), "there's no text to place");
-    let (w, h, mut cover) = match style {
-        TextStyle::Digital => segments(text),
-        _ => glyphs(text)?,
+    let (w, h, mut cover, own) = match style {
+        TextStyle::Digital => {
+            let (w, h, cover) = segments(text);
+            (w, h, cover, None)
+        }
+        _ => {
+            let l = crate::fonts::render(text, font, TEXT_HEIGHT as f32 * 0.8)?;
+            (l.width, l.height, l.cover, Some((l.rgb, l.own)))
+        }
     };
     if style == TextStyle::Stencil {
         bridge_holes(&mut cover, w, h);
     }
-    let colour_rgba: Vec<u8> = cover.iter().flat_map(|&a| [colour[0], colour[1], colour[2], a]).collect();
+    let colour_rgba: Vec<u8> = cover
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &a)| match &own {
+            Some((rgb, own)) if own[i] => [rgb[i][0], rgb[i][1], rgb[i][2], a],
+            _ => [colour[0], colour[1], colour[2], a],
+        })
+        .collect();
     // A thin coat of paint: a little proud of the surface, satin.
     let surface: Vec<u8> = cover.iter().flat_map(|&a| [128 + a / 24, 150, 0, 255]).collect();
     Ok(Pixels {
@@ -1539,44 +1640,6 @@ fn text_pixels(text: &str, style: TextStyle, colour: [u8; 3]) -> anyhow::Result<
         metal_map: true,
         found: vec!["colour", "height"],
     })
-}
-
-/// Coverage of `text` in Inter SemiBold, one line, with a margin.
-fn glyphs(text: &str) -> anyhow::Result<(u32, u32, Vec<u8>)> {
-    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-    let font = FontRef::try_from_slice(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))?;
-    let scale = PxScale::from(TEXT_HEIGHT as f32 * 0.8);
-    let scaled = font.as_scaled(scale);
-    let margin = (TEXT_HEIGHT / 10) as f32;
-    // Lay the glyphs out along the line, kerned.
-    let mut x = margin;
-    let mut placed = Vec::new();
-    let mut prev = None;
-    for c in text.chars() {
-        let id = font.glyph_id(c);
-        if let Some(p) = prev {
-            x += scaled.kern(p, id);
-        }
-        placed.push(id.with_scale_and_position(scale, ab_glyph::point(x, margin + scaled.ascent())));
-        x += scaled.h_advance(id);
-        prev = Some(id);
-    }
-    let w = (x + margin).ceil().max(1.0) as u32;
-    let h = (scaled.ascent() - scaled.descent() + 2.0 * margin).ceil() as u32;
-    let mut cover = vec![0u8; (w * h) as usize];
-    for g in placed {
-        if let Some(outlined) = font.outline_glyph(g) {
-            let b = outlined.px_bounds();
-            outlined.draw(|gx, gy, v| {
-                let (px, py) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
-                if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                    let i = (py as u32 * w + px as u32) as usize;
-                    cover[i] = cover[i].max((v * 255.0).round() as u8);
-                }
-            });
-        }
-    }
-    Ok((w, h, cover))
 }
 
 /// Cut a bridge through the ink above and below every hole (the inside of an O, A or 8), so
@@ -1698,15 +1761,47 @@ fn segments(text: &str) -> (u32, u32, Vec<u8>) {
 mod text_tests {
     use super::*;
 
+    /// A decal kept on its layer comes back from a saved project as it was, lettering, font and
+    /// all, and lettering saved before fonts reads as the built-in one.
+    #[test]
+    fn a_kept_decal_survives_saving_and_older_lettering_reads() {
+        let object = Object {
+            source: Source::Text { text: "A-113\nB".into(), style: TextStyle::Plain, colour: [10, 20, 30], font: crate::fonts::Font::File("/fonts/x.woff2".into()) },
+            at: [1.0, 2.0, 3.0],
+            normal: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            size: 0.07,
+            turn: 0.5,
+            opacity: 0.8,
+            channels: [true, false, true, false],
+            depth: 1.5,
+            count: 3,
+            gap: 0.25,
+            from_view: true,
+            wrap: false,
+        };
+        let json = serde_json::to_string(&object).unwrap();
+        assert_eq!(serde_json::from_str::<Object>(&json).unwrap(), object);
+        assert_eq!(object.layer_name(), "Text: A-113");
+        assert!(object.keeps() && object.is_text());
+        let old = r#"{"Text":{"text":"Hi","style":"Stencil","colour":[1,2,3]}}"#;
+        let Source::Text { font, .. } = serde_json::from_str::<Source>(old).unwrap() else { panic!("lettering") };
+        assert_eq!(font, crate::fonts::Font::Default);
+        let placed = object.placed();
+        assert!((placed.at - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6 && placed.normal == Vec3::Y);
+        assert!(!Object { source: Source::Pasted(3), ..object }.keeps(), "a piece copied this session can't be laid again after");
+    }
+
     /// A stencilled O loses ink where its hole is bridged; digital lettering lies along a line.
     #[test]
     fn stencil_opens_holes() {
-        let (w, h, plain) = glyphs("O").unwrap();
+        let l = crate::fonts::render("O", &crate::fonts::Font::Default, TEXT_HEIGHT as f32 * 0.8).unwrap();
+        let (w, h, plain) = (l.width, l.height, l.cover);
         let mut stencil = plain.clone();
         bridge_holes(&mut stencil, w, h);
         let ink = |c: &[u8]| c.iter().filter(|&&v| v > 110).count();
         assert!(ink(&stencil) < ink(&plain), "something was cut");
-        let px = text_pixels("A-12", TextStyle::Digital, [255, 200, 0]).unwrap();
+        let px = text_pixels("A-12", TextStyle::Digital, [255, 200, 0], &crate::fonts::Font::Default).unwrap();
         assert!(px.colour.width > px.colour.height);
     }
 }

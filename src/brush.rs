@@ -1013,6 +1013,8 @@ pub struct BrushEngine {
     layer3_ids_pipeline: wgpu::RenderPipeline,
     /// The live material this stroke lays (see [`BrushEngine::set_live`]).
     live_id: u32,
+    /// This stroke only paints where the layer already has paint (see [`BrushEngine::set_locked`]).
+    locked: bool,
     /// Stands in for the live materials' copy while a layer has none.
     no_ids: wgpu::TextureView,
     mask_pipeline: wgpu::RenderPipeline,
@@ -1289,6 +1291,7 @@ impl BrushEngine {
             layer_ids_pipeline,
             layer3_ids_pipeline,
             live_id: 0,
+            locked: false,
             no_ids: texture("no live materials", crate::live::IDS_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default()),
             mask_pipeline,
             dist_pipeline,
@@ -1386,6 +1389,12 @@ impl BrushEngine {
         self.live_id = id;
     }
 
+    /// Alpha lock: the stroke paints only where the layer already has paint, and leaves how
+    /// solid that is as it was. Set after [`Self::begin`], which sets it back to off.
+    pub fn set_locked(&mut self, on: bool) {
+        self.locked = on;
+    }
+
     fn pipeline_for(&self, active: &Active) -> &wgpu::RenderPipeline {
         match (active.mask, active.targets.len() - active.ids as usize > 3, active.ids) {
             (true, ..) => &self.mask_pipeline,
@@ -1416,6 +1425,7 @@ impl BrushEngine {
         let ids = live.is_some();
         targets.extend(live.map(|t| (t, 1)));
         self.live_id = 0;
+        self.locked = false;
         texset::before_write(device, queue, &targets.iter().map(|(t, _)| t).collect::<Vec<_>>());
         let size = targets[0].0.width();
         if self.sized.size != size {
@@ -1618,7 +1628,7 @@ impl BrushEngine {
             copy: [self.sized.across() as f32, self.sized.copy.cols as f32, tile_count(self.sized.size) as f32, paint.texture.is_some_and(|t| t.break_up) as u32 as f32],
             gradient: paint.gradient.map_or([0.0; 4], |g| [g.from[0], g.from[1], g.to[0], g.to[1]]),
             gradient_to: paint.gradient.map_or([0.0; 4], |g| [g.colour_to[0], g.colour_to[1], g.colour_to[2], 0.0]),
-            live: [self.live_id, 0, 0, 0],
+            live: [self.live_id, self.locked as u32, 0, 0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         if !whole && !view.flat {
@@ -2289,6 +2299,53 @@ mod tests {
         undo.restore(&device, &queue);
         assert_eq!(read_texel(&device, &queue, &extras.extra, mid, mid, 4)[1], 0, "undo takes the alpha away");
         assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4), vec![255, 0, 0, 255], "and leaves the colour from before");
+    }
+
+    /// Alpha lock: a stroke across a shape recolours what's there and leaves how solid it is,
+    /// and what's beyond the shape, alone; erasing does nothing.
+    #[test]
+    fn alpha_lock_paints_inside_what_is_there_and_nothing_else() {
+        let (device, queue) = gpu();
+        let (vb, ib, view) = quad(&device);
+        let mesh = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![0..6], only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: false };
+        let pixels = texset::PaintPixels::new(&device, size());
+        let mut brush = BrushEngine::new(&device, &queue);
+        let n = size();
+        // A shape: a small blue disc, half solid, in the middle of the layer.
+        let small = Dab { center: [128.0, 128.0], axis: [1.0, 0.0], radius: 12.0, squash: 1.0, strength: 0.5, flow: 1.0, ..Default::default() };
+        let big = Dab { radius: 60.0, strength: 1.0, ..small };
+        let blue = Paint { colour: [0.0, 0.0, 1.0], channels: [true, false, false, false], hardness: 1.0, ..paint() };
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &blue, &[small]);
+        brush.end(&device, &queue).expect("painted");
+        let mid = n / 2;
+        let before = read_texel(&device, &queue, &pixels.color, mid, mid, 4);
+        assert_eq!(before[2], 255);
+        assert!(before[3] > 100 && before[3] < 160, "half solid: {before:?}");
+        let outside = n / 2 + n / 6;
+        assert_eq!(read_texel(&device, &queue, &pixels.color, outside, mid, 4)[3], 0);
+
+        // A big red stroke, locked: red inside the disc, with the same coverage, nothing outside.
+        let red = Paint { colour: [1.0, 0.0, 0.0], channels: [true, false, false, false], hardness: 1.0, ..paint() };
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.set_locked(true);
+        brush.paint(&device, &queue, &mesh, &view, &red, &[big]);
+        brush.end(&device, &queue).expect("painted");
+        let inside = read_texel(&device, &queue, &pixels.color, mid, mid, 4);
+        assert_eq!((inside[0], inside[2]), (255, 0), "recoloured: {inside:?}");
+        assert_eq!(inside[3], before[3], "how solid it was is left alone");
+        assert_eq!(read_texel(&device, &queue, &pixels.color, outside, mid, 4)[3], 0, "nothing lands outside the shape");
+
+        // Erasing is blocked too, and unlocked the stroke spreads again.
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.set_locked(true);
+        brush.paint(&device, &queue, &mesh, &view, &Paint { mode: Mode::Erase, ..red }, &[big]);
+        brush.end(&device, &queue);
+        assert_eq!(read_texel(&device, &queue, &pixels.color, mid, mid, 4)[3], before[3], "the eraser can't thin it");
+        brush.begin(&device, &queue, Target::Layer(&pixels));
+        brush.paint(&device, &queue, &mesh, &view, &red, &[big]);
+        brush.end(&device, &queue).expect("painted");
+        assert_eq!(read_texel(&device, &queue, &pixels.color, outside, mid, 4), vec![255, 0, 0, 255], "unlocked, it paints wherever it reaches");
     }
 
     /// Transmission is its own texture: a stroke lays its amount and coverage, leaves alpha and

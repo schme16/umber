@@ -152,6 +152,12 @@ struct LayerInfo {
     /// A folder that blends as one, with its own blend mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blends_alone: bool,
+    /// Paint lands only where the layer already has some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alpha_lock: bool,
+    /// A decal or lettering kept on the layer to change later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decal: Option<crate::decal::Object>,
     /// A filter layer's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filter: Option<crate::texset::Filter>,
@@ -828,6 +834,8 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         collapsed: layer.collapsed,
         in_folder: layer.in_folder,
         blends_alone: layer.blends_alone,
+        alpha_lock: layer.alpha_lock,
+        decal: layer.decal.clone().filter(|d| d.keeps()),
         filter: layer.filter_settings().copied(),
         live: layer.pixels.as_ref().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
     }
@@ -1233,6 +1241,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;
     layer.blends_alone = info.blends_alone;
+    layer.alpha_lock = info.alpha_lock;
+    layer.decal = info.decal.clone();
     // The live materials' textures are drawn again by the app (see crate::live::LayerIds::
     // redraw); a plain one stands in until then, which adds no detail.
     if let (Some(ids), Some(px)) = (l.live, &layer.pixels) {
@@ -1402,6 +1412,24 @@ mod tests {
         paint.blend = BlendMode::Overlay;
         paint.opacity = 0.4;
         paint.swatch = Some(Color32::from_rgb(1, 2, 3));
+        // Kept as a decal, with alpha lock on.
+        let object = crate::decal::Object {
+            source: crate::decal::Source::Text { text: "A-113".into(), style: crate::decal::TextStyle::Plain, colour: [9, 8, 7], font: crate::fonts::Font::Default },
+            at: [0.1, 0.2, 0.3],
+            normal: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            size: 0.06,
+            turn: 1.0,
+            opacity: 0.9,
+            channels: [true, true, false, false],
+            depth: 1.0,
+            count: 2,
+            gap: 0.5,
+            from_view: false,
+            wrap: true,
+        };
+        paint.decal = Some(object.clone());
+        paint.alpha_lock = true;
         // Strokes of two materials, live in the view.
         let ids: Vec<u8> = (0..texels).map(|i| (i % 3) as u8).collect();
         {
@@ -1471,6 +1499,8 @@ mod tests {
         assert_eq!(set2.layers[0].kind, set.layers[0].kind);
         let l = &set2.layers[1];
         assert_eq!((l.name.as_str(), l.blend, l.opacity, l.mask_invert, l.swatch), ("Rust", BlendMode::Overlay, 0.4, true, Some(Color32::from_rgb(1, 2, 3))));
+        assert_eq!(l.decal.as_ref(), Some(&object), "the decal kept on the layer came back");
+        assert!(l.alpha_lock, "and its alpha lock");
         let px = l.pixels.as_ref().unwrap();
         assert!(read_level(&device, &queue, &px.color, 0, 4).1 == colour, "colour changed");
         let mat_back = read_level(&device, &queue, &px.mat, 0, 8).1;
