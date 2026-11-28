@@ -179,9 +179,12 @@ Press **?** in the app for the full sheet; click any key there to change it.
 - **No window:** `umber --export` still needs a display to draw on. On a server, run it under `xvfb-run`.
 - **Grain:** wood and other grained textures carry their grain over an edge, but an end face takes the top's streaks
   down over it, so it isn't real end grain.
-- **Video memory:** fills with a UV layout and nothing painted on them take none, but Surface and View projection
-  fills, fills that set glow, alpha or the other effect channels, see-through or cut-out textures, and selection
-  fills still hold their pixels. Too many 4K paint layers can run a card out.
+- **Video memory:** a material fill nothing has painted on takes none, whatever its projection (Surface, UV or View),
+  effect channels or selection; the first stroke, filter, merge or export makes its pixels once (256 MiB at 4K). The
+  model's triangles take 64 MiB a texture set at 4K while any such fill is there, shared by all of them. A texture with
+  see-through (cut-out) colour, or a fill laid while the texture is shown flat, still makes its pixels, and a fill
+  inside a selection is saved as pixels. Whole recomposites of Surface fills take about a third longer than
+  the same fills as pixels at 4K; strokes and idle frames don't. Too many 4K paint layers can run a card out.
 - **Live materials:** one texture set holds 15 live materials, and 4 on a GPU that can't bind arrays of textures.
   Past that, a material falls back to its texels.
 - **Hidden parts:** a selection made before you hide a part can still hold the hidden triangles.

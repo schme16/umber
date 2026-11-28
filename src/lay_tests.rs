@@ -1220,3 +1220,60 @@ fn a_surface_fill_with_effects_is_saved_as_its_settings_and_opens_as_one() {
     // Something needs its pixels: made from the model the set holds.
     assert!(set2.layers[1].pixels().is_some_and(|p| p.extras().is_some()), "its pixels have the further maps");
 }
+
+/// A shelf material filled round the model, and a smart material's parts, as pixels and as
+/// settings, written as pictures to look at (run with --ignored; the folder is $UMBER_LOOK_DIR): the
+/// colour map each way, and where they differ, 80 times as strong.
+#[test]
+#[ignore]
+fn write_pictures_of_surface_fills_both_ways() {
+    use crate::materials::{Material, Starter};
+    let dir = std::path::PathBuf::from(std::env::var("UMBER_LOOK_DIR").expect("a folder to write to"));
+    let size = 1024u32;
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let mut mesh = crate::mesh::sphere(64, 48);
+    for v in &mut mesh.vertices {
+        v.uv = [0.5 + (v.uv[0] - 0.5) * 0.94, 0.5 + (v.uv[1] - 0.5) * 0.94];
+    }
+    let model = Quad::of(&device, &mesh);
+    let upload = |m: Material| GpuTexture::upload(&device, &queue, &crate::materials::pixels(Starter::new(m)));
+    // A soft mask standing in for the bakes a smart material's parts are masked by.
+    let stripes = |k: f32| -> Vec<u8> { (0..size * size).map(|i| (((((i % size) as f32 * k).sin() * ((i / size) as f32 * k * 0.7).cos()) * 0.5 + 0.5).powf(2.0) * 255.0) as u8).collect() };
+    let cases: Vec<(&str, Vec<(Material, f32, bool, Option<Vec<u8>>)>)> = vec![
+        ("shelf", vec![(Material::Brass, 1.0, false, None)]),
+        ("smart", vec![(Material::Iron, 1.0, true, None), (Material::Rust, 1.0, true, Some(stripes(0.021))), (Material::Dirt, 0.8, true, Some(stripes(0.013)))]),
+    ];
+    for (name, parts) in cases {
+        let mut made = Vec::new();
+        for lazy in [false, true] {
+            let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), size);
+            comp.set_islands(&device, &queue, &mut set, &model.vertices, &model.ids, &model.indices, &[0..model.count], model.long_z);
+            set.layers = vec![base(Color32::from_rgb(90, 120, 60))];
+            for (k, (m, opacity, broken, mask)) in parts.iter().enumerate() {
+                let look = Look { projection: Projection::Surface, tile: 0.3 + 0.04 * k as f32, break_up: *broken, ..PLAIN };
+                let placed = placement(&upload(*m), &model, look);
+                let mut layer = if lazy { Layer::fill_lazy("fill", comp.lazy_fill(size, &set.surface), placed) } else { Layer::paint_from("fill", brushed_at(&device, &queue, &model, &placed, size)) };
+                layer.opacity = *opacity;
+                if let Some(bytes) = mask {
+                    let rgba: Vec<u8> = bytes.iter().flat_map(|&v| [v, v, v, 255]).collect();
+                    layer.mask = Some(std::rc::Rc::new(crate::texset::Mask::upload(&device, &queue, size, &rgba)));
+                }
+                set.layers.push(layer);
+            }
+            comp.update(&device, &queue, &mut set);
+            let colour = read_level(&device, &queue, set.output_textures()[0], 0, 4).1;
+            image::save_buffer(dir.join(format!("{name}-{}.png", if lazy { "settings" } else { "pixels" })), &colour, size, size, image::ColorType::Rgba8).expect("written");
+            made.push(colour);
+        }
+        let loud: Vec<u8> = made[0]
+            .chunks_exact(4)
+            .zip(made[1].chunks_exact(4))
+            .flat_map(|(a, b)| {
+                let v = (0..3).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs()).max().unwrap_or(0).min(3) as u8 * 80;
+                [v, v, v, 255]
+            })
+            .collect();
+        image::save_buffer(dir.join(format!("{name}-difference.png")), &loud, size, size, image::ColorType::Rgba8).expect("written");
+    }
+}
