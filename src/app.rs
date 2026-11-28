@@ -2,6 +2,7 @@
 
 mod bench;
 mod layers;
+mod smart_decal;
 mod lettering;
 mod presets;
 mod stencil;
@@ -312,6 +313,9 @@ struct BrushSettings {
     /// straight through (which stretches it down the far side).
     #[serde(default)]
     decal_wrap: bool,
+    /// A decal placed goes on a layer of its own, which keeps it to change later (see
+    /// [`decal::Object`]); off, it's set down as paint on the selected layer.
+    decal_own_layer: bool,
     /// In the texture view, a stroke that runs off an island's edge carries on into the island
     /// that edge joins on the model.
     across_seams: bool,
@@ -492,6 +496,7 @@ impl Default for BrushSettings {
             decal_gap: 1.0,
             decal_from_view: false,
             decal_wrap: false,
+            decal_own_layer: true,
             across_seams: true,
             mirror: None,
             mirror_axes: 0,
@@ -675,6 +680,10 @@ struct DecalState {
     /// A drag on it in progress: what was grabbed, where the press was, how it sat then, and
     /// whether it's still a tap inside it (one that lets go without moving stamps another).
     grip: Option<(decal::Grip, Pos2, decal::Placed, bool)>,
+    /// It's on a layer of its own that keeps it to change (see `smart_decal`).
+    smart: bool,
+    /// Being edited: what it was, and the paint the layer held, to put back on Remove.
+    edit: Option<(decal::Object, Rc<texset::PaintPixels>)>,
 }
 
 /// An unwrap or repack running on a worker thread.
@@ -1286,6 +1295,8 @@ pub struct UmberApp {
     /// The font lettering is set in, whether its list is open, what's typed to search it, and
     /// the installed families (read when the list first opens).
     decal_font: crate::fonts::Font,
+    /// Set while a copied piece is being placed: it goes on the selected layer, not its own.
+    decal_classic: bool,
     font_open: bool,
     font_filter: String,
     font_families: Option<Vec<String>>,
@@ -1708,6 +1719,7 @@ impl UmberApp {
             decal_text: String::new(),
             decal_text_style: decal::TextStyle::Stencil,
             decal_font: crate::fonts::Font::Default,
+            decal_classic: false,
             font_open: false,
             font_filter: String::new(),
             font_families: None,
@@ -3926,6 +3938,9 @@ impl UmberApp {
             Cmd::FlattenFolder => set.and_then(|s| layer_merge::flatten_blocker(&s.layers, s.selected)).map(str::to_owned),
             Cmd::AlphaLock if !layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint)) => Some("Alpha lock is for paint layers: a fill covers everything already".into()),
             Cmd::StencilAdjust | Cmd::StencilShow if self.stencil_unavailable().is_some() => self.stencil_unavailable(),
+            Cmd::EditDecal | Cmd::FlattenDecal if set.is_none() => no_model(),
+            Cmd::EditDecal | Cmd::FlattenDecal if !layer.is_some_and(|l| l.decal.is_some()) => Some("The selected layer isn't a decal layer: place one with the Decal tool, with Own layer on".into()),
+            Cmd::EditDecal if self.flat.is_some() => Some("Works on the model: stand it back up first (Texture view off)".into()),
             Cmd::PasteLayer if self.layer_clip.is_none() => Some("Nothing copied yet. Copy layer keeps the selected one".into()),
             Cmd::SelectAll | Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if set.is_none() => no_model(),
             Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if !self.sets.iter().any(|s| s.selection.is_some()) => {
@@ -4397,6 +4412,8 @@ impl UmberApp {
             Cmd::MaskMode => self.layer_action(LayerAction::AddMask),
             Cmd::DuplicateLayer => self.layer_action(LayerAction::Duplicate),
             Cmd::MergeDown => self.merge_down(),
+            Cmd::EditDecal => self.edit_decal(),
+            Cmd::FlattenDecal => self.flatten_decal(),
             Cmd::FlattenFolder => self.flatten_folder(),
             Cmd::AlphaLock => self.toggle_alpha_lock(),
             Cmd::CopyLayer => self.copy_layer(),
@@ -8479,6 +8496,10 @@ impl UmberApp {
             && let Some(layer) = set.layers.get_mut(set.selected)
         {
             layer.unplace(device, queue);
+            // A decal kept on it becomes plain paint, so the two never disagree about what's there.
+            if layer.decal.take().is_some() {
+                self.toast = Some((format!("{} is plain paint now, since you painted on it. Undo brings the decal back.", layer.name), now));
+            }
         }
         match self.tool {
             // A fill layer or a folder has no paint of its own: say so and offer a paint layer,
@@ -9949,11 +9970,13 @@ impl UmberApp {
         b.decal_channels = channels;
         self.sync_decal_picture();
         let (rect, _) = self.view;
+        self.decal_classic = true;
         self.place_decal(at, rect, false);
         if self.decal.is_none() {
             // Where it came from has turned out of view: put it in the middle instead.
             self.place_decal(rect.center(), rect, false);
         }
+        self.decal_classic = false;
         self.pasting = self.decal.is_some().then_some(back);
         let set_down = commands::key_label(Cmd::SetDownDecal).unwrap_or_default();
         self.toast = Some((format!("Drag it where you want it, a corner to size it, the knob to turn it. {set_down} sets it down, Esc takes it away."), self.now));
@@ -10216,6 +10239,12 @@ impl UmberApp {
         let Some((point, normal, _)) = self.surface_at(pos, rect) else { return };
         self.sync_decal_picture();
         self.history.record_stack_changes(&mut self.sets);
+        // Its own layer, which keeps it to change later; not for a piece pasted, which goes on the
+        // layer it's pasted into, nor when painting a mask.
+        let own = self.brush.decal_own_layer && !self.decal_classic && !self.mask_mode;
+        if own {
+            self.add_decal_layer();
+        }
         let Some((mask, _)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
         let set = self.active_set;
@@ -10234,7 +10263,7 @@ impl UmberApp {
         let turn_j = b.decal_turn_varies.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
         let normal = self.decal_facing(pos, rect, normal);
         let at = decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, 1.0, 0.0, 1.0);
-        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None };
+        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None, smart: own, edit: None };
         if follow {
             st.grip = Some((decal::Grip::Move, pos, self.decal_placed(&st), false));
         }
@@ -10384,9 +10413,19 @@ impl UmberApp {
     /// the tool that was in use before.
     fn set_down_decal(&mut self) {
         let Some(st) = self.decal.take() else { return };
-        if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
-            let label = self.step_label("Decal", st.set, self.mask_mode);
-            self.history.push_as(label, Change::Pixels { set: st.set, tiles });
+        let laid = self.brush_engine.end(&self.rs.device, &self.rs.queue);
+        let painted = laid.is_some();
+        let from = self.history.undo_len();
+        let label = self.step_label("Decal", st.set, self.mask_mode);
+        if let Some(tiles) = laid {
+            self.history.push_as(label.clone(), Change::Pixels { set: st.set, tiles });
+        }
+        // On a layer of its own it's kept to change, if it painted anything (or was being
+        // edited, and so is still that decal). The paint and the keeping are one undo step.
+        if st.smart && (painted || st.edit.is_some()) {
+            self.keep_decal_object(&st);
+            self.history.record_stack_changes(&mut self.sets);
+            self.history.merge_since(from, label);
         }
         if let Some(tool) = self.pasting.take() {
             self.tool = tool;
@@ -10400,7 +10439,10 @@ impl UmberApp {
             self.tool = tool;
         }
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
-        if let Some(set) = self.sets.get_mut(st.set) {
+        let set = st.set;
+        // The layer made for it goes too; one being edited gets its decal back.
+        self.drop_decal_layer(st);
+        if let Some(set) = self.sets.get_mut(set) {
             set.touch();
         }
     }
@@ -11171,6 +11213,7 @@ impl UmberApp {
                     "Lies flat on the surface where you click, whichever way you're looking"
                 });
                 ui.add_space(2.0);
+                widgets::chip(ui, "Own layer", &mut b.decal_own_layer).on_hover_text("Each decal goes on a layer of its own, which keeps it to move, turn, size, retype or change later (Edit decal) until you flatten it. Off sets it down as paint on the selected layer");
                 widgets::chip(ui, "Wrap round edges", &mut b.decal_wrap)
                     .on_hover_text("Bend it over edges where the faces meet smoothly, like a sticker on a rounded corner, instead of stretching it down the far side. It stops at sharp edges");
                 ui.add_space(4.0);
@@ -12159,7 +12202,7 @@ impl UmberApp {
         }
         // What the right-click menu offers, with why not: it works on the layer clicked, which
         // the click selects.
-        let menu: Vec<(Cmd, Option<String>)> = [Cmd::MergeDown, Cmd::FlattenFolder, Cmd::AlphaLock, Cmd::DuplicateLayer, Cmd::CopyLayer, Cmd::PasteLayer, Cmd::RenameLayer, Cmd::DeleteLayer]
+        let menu: Vec<(Cmd, Option<String>)> = [Cmd::EditDecal, Cmd::FlattenDecal, Cmd::MergeDown, Cmd::FlattenFolder, Cmd::AlphaLock, Cmd::DuplicateLayer, Cmd::CopyLayer, Cmd::PasteLayer, Cmd::RenameLayer, Cmd::DeleteLayer]
             .into_iter()
             .map(|c| (c, self.unavailable(c)))
             .collect();
@@ -12225,6 +12268,9 @@ impl UmberApp {
                     for (cmd, why) in &menu {
                         // Merge belongs to layers and flatten to folders: the other is no use here.
                         if (*cmd == Cmd::FlattenFolder) != is_folder && matches!(cmd, Cmd::FlattenFolder | Cmd::MergeDown | Cmd::AlphaLock) {
+                            continue;
+                        }
+                        if matches!(cmd, Cmd::EditDecal | Cmd::FlattenDecal) && set.layers[i].decal.is_none() {
                             continue;
                         }
                         let on = why.is_none();
@@ -12348,10 +12394,22 @@ impl UmberApp {
         let is_paint = layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint));
         let is_folder = layer.is_some_and(|l| l.is_folder());
         let locked = layer.is_some_and(|l| l.alpha_lock);
+        let is_decal = layer.is_some_and(|l| l.decal.is_some());
         if is_paint || is_folder || layer.is_some_and(|l| matches!(l.kind, LayerKind::Fill(_))) {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                if is_paint {
+                if is_decal {
+                    // A decal or lettering on its own layer: still in hand until flattened.
+                    for (label, cmd) in [("Edit decal", Cmd::EditDecal), ("Flatten", Cmd::FlattenDecal)] {
+                        let why = self.unavailable(cmd);
+                        let resp = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, label, cmd == Cmd::EditDecal, 28.0)).inner;
+                        if why.is_some() {
+                            resp.on_disabled_hover_text(self.tip(cmd));
+                        } else if resp.on_hover_text(commands::tip(cmd)).clicked() {
+                            action = Some(cmd);
+                        }
+                    }
+                } else if is_paint {
                     let mut on = locked;
                     if widgets::chip(ui, "Alpha lock", &mut on).on_hover_text(self.tip(Cmd::AlphaLock)).clicked() {
                         action = Some(Cmd::AlphaLock);
@@ -16508,7 +16566,11 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         p.rect_filled(badge, CornerRadius::same(4), pal().panel);
         p.text(badge.center(), Align2::CENTER_CENTER, icons::FILL, theme::icon_font(10.0), pal().icon);
     }
-    if layer.alpha_lock {
+    if let Some(d) = &layer.decal {
+        let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
+        p.rect_filled(badge, CornerRadius::same(4), pal().panel);
+        p.text(badge.center(), Align2::CENTER_CENTER, if d.is_text() { icons::TYPE } else { icons::DECAL }, theme::icon_font(10.0), pal().icon);
+    } else if layer.alpha_lock {
         let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
         p.rect_filled(badge, CornerRadius::same(4), pal().panel);
         p.text(badge.center(), Align2::CENTER_CENTER, icons::LOCK, theme::icon_font(10.0), pal().accent);

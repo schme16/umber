@@ -319,6 +319,10 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("Opacity of {n}")
     } else if b.blend != a.blend || b.blends_alone != a.blends_alone {
         format!("Blend of {n}")
+    } else if b.decal.is_some() != a.decal.is_some() {
+        format!("{} {n}", if a.decal.is_some() { "Made a decal of" } else { "Flattened" })
+    } else if b.decal != a.decal {
+        format!("Edited the decal {n}")
     } else if b.alpha_lock != a.alpha_lock {
         format!("{} alpha lock on {n}", if a.alpha_lock { "Turned on" } else { "Turned off" })
     } else if b.mask.is_some() != a.mask.is_some() {

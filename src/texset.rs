@@ -570,6 +570,9 @@ pub struct Layer {
     /// Paint lands only where the layer already has paint, and leaves how solid it is alone, so
     /// a shape can be shaded or recoloured without spilling over its edge.
     pub alpha_lock: bool,
+    /// A decal or lettering kept on this layer to change later (see [`crate::decal::Object`]),
+    /// until it's flattened. Painting on the layer flattens it.
+    pub decal: Option<crate::decal::Object>,
 }
 
 /// A mask worked out from what's painted under a layer (in its folder, if the folder blends as
@@ -743,6 +746,7 @@ impl Layer {
             collapsed: false,
             blends_alone: false,
             alpha_lock: false,
+            decal: None,
         }
     }
 
@@ -785,6 +789,7 @@ impl Layer {
             collapsed: false,
             blends_alone: false,
             alpha_lock: false,
+            decal: None,
         }
     }
 
@@ -808,6 +813,7 @@ impl Layer {
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone
             && self.alpha_lock == o.alpha_lock
+            && self.decal == o.decal
             && same_rc(&self.pixels, &o.pixels)
             && same_rc(&self.mask, &o.mask)
     }
@@ -815,6 +821,8 @@ impl Layer {
     /// "Paint · Multiply", shown under the layer name.
     pub fn kind_label(&self) -> String {
         let kind = match self.kind {
+            LayerKind::Paint if self.decal.as_ref().is_some_and(|d| d.is_text()) => "Text",
+            LayerKind::Paint if self.decal.is_some() => "Decal",
             LayerKind::Paint => "Paint",
             LayerKind::Fill(_) => "Fill",
             LayerKind::Folder => return "Folder".into(),

@@ -1134,6 +1134,67 @@ fn built_in(kind: Kind, res: u32) -> Pixels {
     px
 }
 
+// ---------------------------------------------------------------- smart objects
+
+/// What a layer holding `source` is called.
+pub fn layer_name_of(source: &Source) -> String {
+    match source {
+        Source::Text { text, .. } => {
+            let first = text.lines().next().unwrap_or("").trim();
+            let short: String = first.chars().take(24).collect();
+            if short.is_empty() { "Text".to_owned() } else { format!("Text: {short}") }
+        }
+        other => format!("Decal: {}", other.name()),
+    }
+}
+
+/// A decal kept on its own layer, with everything it was laid with, so it can be moved,
+/// turned, sized, retyped or changed to another picture or font later, until it's flattened
+/// into plain paint. Saved with the layer.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Object {
+    pub source: Source,
+    /// Where it sits on the model: the point, the way out of the surface there, and which way
+    /// its top points.
+    pub at: [f32; 3],
+    pub normal: [f32; 3],
+    pub up: [f32; 3],
+    /// Across its longer side, as a share of the model's size.
+    pub size: f32,
+    /// Radians about the normal.
+    pub turn: f32,
+    pub opacity: f32,
+    /// Colour, roughness, metalness, height.
+    pub channels: [bool; 4],
+    pub depth: f32,
+    /// Copies side by side, and the gap between them as a share of one's width.
+    pub count: u32,
+    pub gap: f32,
+    pub from_view: bool,
+    pub wrap: bool,
+}
+
+impl Object {
+    /// Where it sits, as [`Placed`] at size 1 and no turn (size and turn come from the settings).
+    pub fn placed(&self) -> Placed {
+        Placed::new(Vec3::from(self.at), Vec3::from(self.normal), Vec3::from(self.up), 1.0, 0.0, 1.0)
+    }
+
+    /// What a layer is called for it: the lettering, or the picture's name.
+    pub fn layer_name(&self) -> String {
+        layer_name_of(&self.source)
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.source, Source::Text { .. })
+    }
+
+    /// Whether it can be laid again after the work is opened (a piece copied this session can't).
+    pub fn keeps(&self) -> bool {
+        !matches!(self.source, Source::Pasted(_))
+    }
+}
+
 // ---------------------------------------------------------------- placing
 
 /// A decal on the model.
@@ -1699,6 +1760,37 @@ fn segments(text: &str) -> (u32, u32, Vec<u8>) {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    /// A decal kept on its layer comes back from a saved project as it was, lettering, font and
+    /// all, and lettering saved before fonts reads as the built-in one.
+    #[test]
+    fn a_kept_decal_survives_saving_and_older_lettering_reads() {
+        let object = Object {
+            source: Source::Text { text: "A-113\nB".into(), style: TextStyle::Plain, colour: [10, 20, 30], font: crate::fonts::Font::File("/fonts/x.woff2".into()) },
+            at: [1.0, 2.0, 3.0],
+            normal: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            size: 0.07,
+            turn: 0.5,
+            opacity: 0.8,
+            channels: [true, false, true, false],
+            depth: 1.5,
+            count: 3,
+            gap: 0.25,
+            from_view: true,
+            wrap: false,
+        };
+        let json = serde_json::to_string(&object).unwrap();
+        assert_eq!(serde_json::from_str::<Object>(&json).unwrap(), object);
+        assert_eq!(object.layer_name(), "Text: A-113");
+        assert!(object.keeps() && object.is_text());
+        let old = r#"{"Text":{"text":"Hi","style":"Stencil","colour":[1,2,3]}}"#;
+        let Source::Text { font, .. } = serde_json::from_str::<Source>(old).unwrap() else { panic!("lettering") };
+        assert_eq!(font, crate::fonts::Font::Default);
+        let placed = object.placed();
+        assert!((placed.at - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6 && placed.normal == Vec3::Y);
+        assert!(!Object { source: Source::Pasted(3), ..object }.keeps(), "a piece copied this session can't be laid again after");
+    }
 
     /// A stencilled O loses ink where its hole is bridged; digital lettering lies along a line.
     #[test]

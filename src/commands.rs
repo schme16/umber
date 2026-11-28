@@ -52,6 +52,10 @@ pub enum Cmd {
     BrushPresets,
     /// Move, scale and turn the stencil of the View projection by dragging the view.
     StencilAdjust,
+    /// Put the selected decal layer's decal back in the Decal tool's hands.
+    EditDecal,
+    /// Make the selected decal layer plain paint.
+    FlattenDecal,
     StencilShow,
     ImportBrushes,
     DecalPicture,
@@ -419,6 +423,8 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::SetDownDecal, "Set down the decal", G::Brush, &[key(Key::Enter)], "apply place stamp commit done finish confirm accept", "Paint the decal you're placing onto the layer, as it looks now. Clicking somewhere else, or another tool, does this too"),
     c(Cmd::RemoveDecal, "Remove the decal", G::Brush, &[key(Key::Escape)], "cancel discard drop delete throw away", "Take away the decal you're placing, leaving the layer as it was"),
     c(Cmd::OpenBrushTip, "Open tip image…", G::Brush, &[], "load png jpg jpeg stamp shape alpha brush custom image", "Use any image as the brush tip: the mark paints, its background doesn't"),
+    c(Cmd::EditDecal, "Edit decal", G::Layers, &[], "decal text lettering label logo sticker retype change move turn size resize font picture smart object edit again", "Take the selected decal layer's decal back in hand: drag it, size it, turn it, retype it or change its picture or font, until you set it down again"),
+    c(Cmd::FlattenDecal, "Flatten decal", G::Layers, &[], "decal text lettering label logo sticker rasterise rasterize bake smart object flatten plain paint", "Make the selected decal layer plain paint: it can't be moved or retyped after, and you can paint on it"),
     c(Cmd::StencilAdjust, "Move the stencil", G::Brush, &[key(Key::N)], "stencil project projection view picture image photo logo decal position place move scale resize turn rotate overlay see through hold drag", "While a picture is laid on from the View: drag the view to place it (Shift scales, Ctrl turns, the wheel scales) instead of painting. Hold it while you drag, or tap it to stay in this mode and tap again to paint"),
     c(Cmd::StencilShow, "Show the stencil", G::Brush, &[], "stencil overlay see through translucent picture view projection hide show opacity", "Draw the picture see-through over the view while it's laid on from the View, so you see where it will land"),
     c(Cmd::BrushPresets, "Brush presets…", G::Brush, &[], "saved brushes favourite favorite keep save store preset presets library collection tool", "Pick a saved brush, or keep the one you've set up (tip, size, spacing, flow, hardness, grain and what it paints) to use again"),
@@ -963,6 +969,9 @@ mod tests {
         ("custom brush", Cmd::OpenBrushTip),
         ("save my brush", Cmd::BrushPresets),
         ("move the stencil", Cmd::StencilAdjust),
+        ("change the text on my decal", Cmd::EditDecal),
+        ("edit text", Cmd::EditDecal),
+        ("rasterize text", Cmd::FlattenDecal),
         ("place a photo on the model", Cmd::StencilAdjust),
         ("brush presets", Cmd::BrushPresets),
         ("photoshop brushes", Cmd::ImportBrushes),
