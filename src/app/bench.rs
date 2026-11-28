@@ -14,6 +14,8 @@ use serde_json::{json, Map, Value};
 
 use super::*;
 
+mod features;
+
 /// When the process began, set first thing in `main`, for the start-up time.
 pub static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
@@ -61,6 +63,9 @@ enum Step {
     /// The set being painted baked for export at this many times its size, live materials
     /// drawn in (with UMBER_BENCH_SHOT, its maps and the set's own as pictures).
     BakeLive(u32),
+    /// A feature timed by `f`, called every frame until it says it has finished (see
+    /// [`features::Gesture`]); its numbers go in the report with the frames' own.
+    Feature { name: &'static str, f: fn(&mut features::Gesture) -> bool },
 }
 
 impl Step {
@@ -81,6 +86,7 @@ impl Step {
             Step::BrushMaterial(_) => "brush_material",
             Step::Hover { name, .. } => name,
             Step::BakeLive(_) => "bake_live",
+            Step::Feature { name, .. } => name,
         }
     }
 }
@@ -97,6 +103,9 @@ pub(super) struct Bench {
     scratch: PathBuf,
     /// Time spent rendering each ball, and the balls still to come.
     previews: (Vec<f32>, Vec<Source>),
+    /// What a feature step has found so far, and the frame it finished on (0 while it hasn't).
+    extra: Map<String, Value>,
+    feature_done: u32,
     first_frame: bool,
     /// When the last frame began, and the longest gap between frames in this step: a freeze.
     last_tick: Instant,
@@ -120,17 +129,22 @@ impl Bench {
         // Run again with UMBER_LIVE_OFF=1 for the same without it.
         // UMBER_BENCH_STROKE=n: the stroke's material, the nth starter (6 gold, as without it).
         let stroke = std::env::var("UMBER_BENCH_STROKE").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        // UMBER_BENCH_LIVE=quick: the same without the shelf's balls and the hovering, a minute
+        // or two less, for trying a change to how live materials are drawn.
+        let quick = std::env::var("UMBER_BENCH_LIVE").is_ok_and(|v| v == "quick");
         let live: Vec<Step> = vec![
             Previews,
             Starters,
             Open(model.clone()),
             Wait(10),
+            // UMBER_BENCH_LIVE_TEXTURE=3: the texture at 4K (1 is 1K, 2 is 2K).
+            Run { name: "texture_size_live", cmd: Cmd::TextureSize(std::env::var("UMBER_BENCH_LIVE_TEXTURE").ok().and_then(|v| v.parse().ok()).unwrap_or(2)) },
             // Hovering first: the shelf's balls are drawn while the pointer rests, not under it.
             Hover { name: "hover_before_fill", span: 0.3 },
             View { name: "still_before_fill", orbit: false },
             Run { name: "fill_material_layer", cmd: Cmd::FillNewLayer },
             View { name: "still_after_fill", orbit: false },
-            Zoom(14.0),
+            Zoom(std::env::var("UMBER_BENCH_ZOOM").ok().and_then(|v| v.parse().ok()).unwrap_or(14.0)),
             Wait(10),
             GpuView("gpu_view_live_close"),
             Hover { name: "hover_live_close", span: 0.3 },
@@ -145,7 +159,7 @@ impl Bench {
         let steps = [
             Previews,
             Starters,
-            Open(model),
+            Open(model.clone()),
             Wait(10),
             View { name: "view_still", orbit: false },
             View { name: "view_turning", orbit: true },
@@ -203,11 +217,65 @@ impl Bench {
             v.extend(std::env::var("UMBER_BENCH_HOLD").ok().and_then(|h| h.parse().ok()).map(Wait));
             v
         });
+        // UMBER_BENCH_FEATURES=1: what the second round of features costs, each with a plain
+        // one beside it (radial strokes against a stroke, merging two 4K layers). UMBER_BENCH_UDIM
+        // =<model> (scripts/make-udim-test.py writes one): strokes across the border of two tiles.
+        // Lazy fills have their own run, UMBER_BENCH_FILLS above.
+        let features: Vec<Step> = vec![
+            Starters,
+            Open(model.clone()),
+            Wait(10),
+            Paint { name: "paint_2k", size: 64.0, under: false, span: 0.22 },
+            Run { name: "radial_6_on", cmd: Cmd::RadialCount(6) },
+            Paint { name: "paint_2k_radial_6", size: 64.0, under: false, span: 0.22 },
+            Run { name: "radial_off", cmd: Cmd::Radial(Axis::Y) },
+            Feature { name: "lasso_big", f: features::big_lasso },
+            Feature { name: "lasso_cleared", f: features::clear_selection },
+            Feature { name: "smart_mask_slider", f: features::smart_slider },
+            Feature { name: "path_commit", f: features::path_commit },
+            Feature { name: "text_relayout_after_smudge", f: features::text_relayout },
+            Feature { name: "material_tab_ball", f: features::material_ball },
+            Run { name: "texture_size_4k", cmd: Cmd::TextureSize(3) },
+            PaintLayers(2),
+            Paint { name: "paint_4k_short", size: 64.0, under: false, span: 0.03 },
+            Run { name: "merge_down_4k", cmd: Cmd::MergeDown },
+        ];
+        let udim: Vec<Step> = std::env::var_os("UMBER_BENCH_UDIM").map_or_else(Vec::new, |m| {
+            vec![
+                Starters,
+                Open(PathBuf::from(m)),
+                Wait(10),
+                Paint { name: "paint_udim_border", size: 64.0, under: false, span: 0.3 },
+                Paint { name: "paint_udim_border_big_brush", size: 400.0, under: false, span: 0.3 },
+            ]
+        });
         // UMBER_BENCH_UI=1: only the start and the panels, up to the GPU view.
         let steps = if !fills.is_empty() {
             fills.into_iter().collect()
+        } else if !udim.is_empty() {
+            udim.into_iter().collect()
+        } else if std::env::var_os("UMBER_BENCH_FEATURES").is_some() {
+            // UMBER_BENCH_ONLY=smart_mask_slider,path_commit: just these (the opening stays).
+            let only = std::env::var("UMBER_BENCH_ONLY").ok();
+            features.into_iter().filter(|s| only.as_ref().is_none_or(|o| matches!(s, Starters | Open(_) | Wait(_)) || o.split(',').any(|n| n == s.name()))).collect()
         } else if std::env::var_os("UMBER_BENCH_LIVE").is_some() {
-            live.into_iter().collect()
+            live.into_iter().filter(|s| !quick || !matches!(s, Previews | Hover { .. } | View { .. } | BakeLive(_))).collect()
+        } else if std::env::var_os("UMBER_BENCH_VIEW").is_some() {
+            // UMBER_BENCH_VIEW=1: as UI, plus the GPU view step, for timing the view alone.
+            // UMBER_BENCH_VIEW=2: up to the second GPU view step (4K, ten layers), and so on.
+            let mut left: u32 = std::env::var("UMBER_BENCH_VIEW").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            let mut v = Vec::new();
+            for s in steps {
+                let done = matches!(s, GpuView(_)) && {
+                    left -= 1;
+                    left == 0
+                };
+                v.push(s);
+                if done {
+                    break;
+                }
+            }
+            v.into_iter().collect()
         } else if std::env::var_os("UMBER_BENCH_UI").is_some() {
             steps.into_iter().take_while(|s| !matches!(s, GpuView(_))).collect()
         } else {
@@ -222,6 +290,8 @@ impl Bench {
             events: Vec::new(),
             scratch,
             previews: (Vec::new(), Vec::new()),
+            extra: Map::new(),
+            feature_done: 0,
             first_frame: true,
             last_tick: Instant::now(),
             longest: 0.0,
@@ -467,6 +537,28 @@ impl Bench {
                     self.next(app);
                 }
             }
+            Step::Feature { name, f } => {
+                let (name, f) = (*name, *f);
+                let (rect, _) = app.view;
+                if self.feature_done == 0 {
+                    if f(&mut features::Gesture { app, events: &mut self.events, frame: self.frames, rect, out: &mut self.extra }) {
+                        self.feature_done = self.frames;
+                    }
+                    return true;
+                }
+                // Finished: a few frames more for whatever it started to settle.
+                let busy = app.weathering.is_some() || app.baking.is_some() || app.smart_job.is_some() || app.resizing.is_some();
+                if !busy && self.frames > self.feature_done + 3 {
+                    let mut s = app.stats.summary();
+                    features::finish(&mut self.extra);
+                    if let Value::Object(o) = &mut s {
+                        o.extend(std::mem::take(&mut self.extra));
+                    }
+                    self.report.insert(name.into(), s);
+                    self.feature_done = 0;
+                    self.next(app);
+                }
+            }
             Step::Run { name, cmd } => {
                 let (name, cmd) = (*name, *cmd);
                 // A material layer needs the brush's material on the GPU first, as picking it
@@ -510,23 +602,45 @@ impl Bench {
                 let name = *name;
                 if let Some((params, size)) = app.bench_frame.clone() {
                     let mut out = Map::new();
-                    let variants: [(&str, fn(&mut FrameParams)); 5] = [
+                    let variants: [(&str, fn(&mut FrameParams)); 8] = [
                         ("everything", |_| {}),
                         ("no_contact_shading", |p| p.occlusion = false),
                         ("no_parallax", |p| p.relief = 0.0),
                         ("light_rig_not_hdri", |p| p.light.env = false),
+                        ("wireframe", |p| p.wireframe = 0.6),
+                        ("solo_roughness", |p| p.view_mode = ViewMode::Roughness),
+                        ("normals_view", |p| p.view_mode = ViewMode::Normals),
                         ("bare", |p| {
                             p.occlusion = false;
                             p.relief = 0.0;
                             p.light.env = false;
                         }),
                     ];
+                    // UMBER_BENCH_VARIANTS=everything,no_parallax: only these, to save time.
+                    let only = std::env::var("UMBER_BENCH_VARIANTS").ok();
                     for (label, change) in variants {
+                        if only.as_ref().is_some_and(|o| !o.split(',').any(|n| n == label)) {
+                            continue;
+                        }
                         let mut p = params.clone();
                         change(&mut p);
                         out.insert(label.into(), json!(gpu_ms(app, 40, |app| {
                             app.renderer.render(&app.rs, size, &p);
                         })));
+                        // Where it goes: each timed pass's GPU time in one frame (a few, the median kept).
+                        let mut runs: Vec<Vec<(&'static str, f64)>> = Vec::new();
+                        for _ in 0..5 {
+                            crate::stats::pass_times(&app.rs.device, &app.rs.queue);
+                            app.renderer.render(&app.rs, size, &p);
+                            runs.push(crate::stats::pass_times(&app.rs.device, &app.rs.queue));
+                        }
+                        let mut parts = Map::new();
+                        for (pass, _) in runs.last().cloned().unwrap_or_default() {
+                            let mut ms: Vec<f64> = runs.iter().filter_map(|r| r.iter().find(|(l, _)| *l == pass).map(|(_, t)| *t)).collect();
+                            ms.sort_by(f64::total_cmp);
+                            parts.insert(pass.into(), json!(round(ms[ms.len() / 2] as f32)));
+                        }
+                        out.insert(format!("{label}_passes"), Value::Object(parts));
                     }
                     // UMBER_BENCH_SHOT=dir: the view as timed, as dir/<step>.png, to compare by eye.
                     if let Some(dir) = std::env::var_os("UMBER_BENCH_SHOT") {
@@ -657,17 +771,35 @@ fn gpu_ms(app: &mut UmberApp, n: u32, mut f: impl FnMut(&mut UmberApp)) -> f64 {
     let wait = |app: &UmberApp| {
         let _ = app.rs.device.poll(wgpu::PollType::wait_indefinitely());
     };
-    // A few unmeasured, so the clocks are up and anything made on first use is made.
-    for _ in 0..5 {
-        f(app);
+    // Unmeasured first, until it takes the same time twice running: a card that has been idle
+    // sits at a low clock and takes a second or so of work to come up, and what is measured
+    // first would be that, not the work (a view that takes 0.45 ms read 2 to 4 ms).
+    let warm = Instant::now();
+    let mut last = f32::MAX;
+    while warm.elapsed().as_millis() < 4000 {
+        let t = Instant::now();
+        for _ in 0..n.min(10) {
+            f(app);
+        }
+        wait(app);
+        let ms = t.elapsed().as_secs_f32();
+        if warm.elapsed().as_millis() > 300 && ms > last * 0.85 {
+            break;
+        }
+        last = ms;
     }
-    wait(app);
-    let t = Instant::now();
-    for _ in 0..n {
-        f(app);
+    // Then three runs of `n`, the middle one kept, so one stall (another program on the card) doesn't show.
+    let mut runs = [0.0f32; 3];
+    for run in &mut runs {
+        let t = Instant::now();
+        for _ in 0..n {
+            f(app);
+        }
+        wait(app);
+        *run = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
     }
-    wait(app);
-    round(t.elapsed().as_secs_f32() * 1000.0 / n as f32)
+    runs.sort_by(f32::total_cmp);
+    round(runs[1])
 }
 
 /// Video memory wgpu has allocated, in MB, and the biggest users by label.

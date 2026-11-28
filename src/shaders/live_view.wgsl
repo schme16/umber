@@ -315,6 +315,13 @@ fn live_row(c: vec2<i32>, n: i32) -> vec4<u32> {
     );
 }
 
+/// How much of material `id` the eight candidates show together: their shares added up in order.
+fn live_share(ids0: vec4<u32>, ids1: vec4<u32>, ws0: vec4<f32>, ws1: vec4<f32>, id: u32) -> f32 {
+    let a = select(vec4<f32>(0.0), ws0, ids0 == vec4<u32>(id));
+    let b = select(vec4<f32>(0.0), ws1, ids1 == vec4<u32>(id));
+    return ((((((a.x + a.y) + a.z) + a.w) + b.x) + b.y) + b.z) + b.w;
+}
+
 fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f32>, dw_dy: vec3<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> LiveDetail {
     var d: LiveDetail;
     d.colour = vec3<f32>(0.0);
@@ -351,49 +358,50 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     let bl = array<f32, 4>((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
     // Up to eight (material, share) pairs: two a texel, four texels. A material in more than one
     // adds up. The two with most are kept; the second only where it shows a little at least.
-    var cand_id: array<u32, 8>;
-    var cand_w: array<f32, 8>;
-    for (var k = 0; k < 4; k++) {
-        let at = (c0 + vec2<i32>(k & 1, k >> 1) + vec2<i32>(n)) % vec2<i32>(n);
-        let packed = textureLoad(live_at, at, 0).r;
-        cand_id[k * 2] = (packed >> 12u) & 15u;
-        cand_w[k * 2] = f32(packed & 0xfffu) / 4095.0 * bl[k];
-        cand_id[k * 2 + 1] = packed >> 28u;
-        cand_w[k * 2 + 1] = f32((packed >> 16u) & 0xfffu) / 4095.0 * bl[k];
+    let p0 = textureLoad(live_at, (c0 + vec2<i32>(0, 0) + vec2<i32>(n)) % vec2<i32>(n), 0).r;
+    let p1 = textureLoad(live_at, (c0 + vec2<i32>(1, 0) + vec2<i32>(n)) % vec2<i32>(n), 0).r;
+    let p2 = textureLoad(live_at, (c0 + vec2<i32>(0, 1) + vec2<i32>(n)) % vec2<i32>(n), 0).r;
+    let p3 = textureLoad(live_at, (c0 + vec2<i32>(1, 1) + vec2<i32>(n)) % vec2<i32>(n), 0).r;
+    let ids0 = vec4<u32>((p0 >> 12u) & 15u, p0 >> 28u, (p1 >> 12u) & 15u, p1 >> 28u);
+    let ids1 = vec4<u32>((p2 >> 12u) & 15u, p2 >> 28u, (p3 >> 12u) & 15u, p3 >> 28u);
+    // Nothing live under any of the four texels: the common case, left before any sums.
+    if ((ids0.x | ids0.y | ids0.z | ids0.w | ids1.x | ids1.y | ids1.z | ids1.w) == 0u) {
+        return d;
     }
+    let ws0 = vec4<f32>(f32(p0 & 0xfffu) / 4095.0 * bl[0], f32((p0 >> 16u) & 0xfffu) / 4095.0 * bl[0], f32(p1 & 0xfffu) / 4095.0 * bl[1], f32((p1 >> 16u) & 0xfffu) / 4095.0 * bl[1]);
+    let ws1 = vec4<f32>(f32(p2 & 0xfffu) / 4095.0 * bl[2], f32((p2 >> 16u) & 0xfffu) / 4095.0 * bl[2], f32(p3 & 0xfffu) / 4095.0 * bl[3], f32((p3 >> 16u) & 0xfffu) / 4095.0 * bl[3]);
+    // What each candidate's material shows in all, once each (they were added up per candidate, twice).
+    let s0 = live_share(ids0, ids1, ws0, ws1, ids0.x);
+    let s1 = live_share(ids0, ids1, ws0, ws1, ids0.y);
+    let s2 = live_share(ids0, ids1, ws0, ws1, ids0.z);
+    let s3 = live_share(ids0, ids1, ws0, ws1, ids0.w);
+    let s4 = live_share(ids0, ids1, ws0, ws1, ids1.x);
+    let s5 = live_share(ids0, ids1, ws0, ws1, ids1.y);
+    let s6 = live_share(ids0, ids1, ws0, ws1, ids1.z);
+    let s7 = live_share(ids0, ids1, ws0, ws1, ids1.w);
     var id = 0u;
     var best = 0.0;
-    for (var k = 0; k < 8; k++) {
-        if (cand_id[k] == 0u) {
-            continue;
-        }
-        var w = 0.0;
-        for (var j = 0; j < 8; j++) {
-            w += select(0.0, cand_w[j], cand_id[j] == cand_id[k]);
-        }
-        if (w > best) {
-            best = w;
-            id = cand_id[k];
-        }
-    }
+    if (ids0.x != 0u && s0 > best) { best = s0; id = ids0.x; }
+    if (ids0.y != 0u && s1 > best) { best = s1; id = ids0.y; }
+    if (ids0.z != 0u && s2 > best) { best = s2; id = ids0.z; }
+    if (ids0.w != 0u && s3 > best) { best = s3; id = ids0.w; }
+    if (ids1.x != 0u && s4 > best) { best = s4; id = ids1.x; }
+    if (ids1.y != 0u && s5 > best) { best = s5; id = ids1.y; }
+    if (ids1.z != 0u && s6 > best) { best = s6; id = ids1.z; }
+    if (ids1.w != 0u && s7 > best) { best = s7; id = ids1.w; }
     if (id == 0u) {
         return d;
     }
     var id2 = 0u;
     var best2 = 0.0;
-    for (var k = 0; k < 8; k++) {
-        if (cand_id[k] == 0u || cand_id[k] == id) {
-            continue;
-        }
-        var w = 0.0;
-        for (var j = 0; j < 8; j++) {
-            w += select(0.0, cand_w[j], cand_id[j] == cand_id[k]);
-        }
-        if (w > best2) {
-            best2 = w;
-            id2 = cand_id[k];
-        }
-    }
+    if (ids0.x != 0u && ids0.x != id && s0 > best2) { best2 = s0; id2 = ids0.x; }
+    if (ids0.y != 0u && ids0.y != id && s1 > best2) { best2 = s1; id2 = ids0.y; }
+    if (ids0.z != 0u && ids0.z != id && s2 > best2) { best2 = s2; id2 = ids0.z; }
+    if (ids0.w != 0u && ids0.w != id && s3 > best2) { best2 = s3; id2 = ids0.w; }
+    if (ids1.x != 0u && ids1.x != id && s4 > best2) { best2 = s4; id2 = ids1.x; }
+    if (ids1.y != 0u && ids1.y != id && s5 > best2) { best2 = s5; id2 = ids1.y; }
+    if (ids1.z != 0u && ids1.z != id && s6 > best2) { best2 = s6; id2 = ids1.z; }
+    if (ids1.w != 0u && ids1.w != id && s7 > best2) { best2 = s7; id2 = ids1.w; }
     if (best2 < 0.002) {
         id2 = 0u;
     }
