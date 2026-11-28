@@ -325,6 +325,9 @@ pub struct Settings {
     pub maps_dir: Option<PathBuf>,
     pub maps_preset: Option<crate::maps::Preset>,
     pub maps_format: Option<crate::maps::Format>,
+    /// 16-bit height and normal maps, and the baked mesh maps too, in both exports.
+    #[serde(default)]
+    pub export_options: Option<crate::export::ExportOptions>,
     pub maps_template: Option<String>,
     /// Only in a recovery file: the project it is unsaved work on, if it was ever saved.
     pub project_path: Option<PathBuf>,

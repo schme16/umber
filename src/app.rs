@@ -658,14 +658,14 @@ enum Opened {
 struct ExportJob {
     plan: export::Plan,
     done: Arc<AtomicU32>,
-    result: mpsc::Receiver<anyhow::Result<()>>,
+    result: mpsc::Receiver<anyhow::Result<export::Written>>,
 }
 
 /// Texture maps on their own being written on a worker thread.
 struct MapsJob {
     plan: maps::Plan,
     done: Arc<AtomicU32>,
-    result: mpsc::Receiver<anyhow::Result<()>>,
+    result: mpsc::Receiver<anyhow::Result<maps::Written>>,
 }
 
 /// A project save running on a worker thread.
@@ -1300,6 +1300,8 @@ pub struct UmberApp {
     export_dir: Option<PathBuf>,
     /// One of [`export::SIZES`].
     export_size: u32,
+    /// 16-bit height and normal maps, and the baked mesh maps too, for both exports.
+    export_opts: export::ExportOptions,
     /// Materials exported at a size of their own, by name: a crate's maps smaller than a hero's.
     export_sizes: std::collections::HashMap<String, u32>,
     maps_dir: Option<PathBuf>,
@@ -1621,6 +1623,7 @@ impl UmberApp {
             // Scripted captures set this, since a folder picker would open on the real desktop.
             export_dir: std::env::var_os("UMBER_EXPORT_DIR").map(PathBuf::from),
             export_size: 2048,
+            export_opts: export::ExportOptions::default(),
             export_sizes: Default::default(),
             maps_dir: None,
             maps_preset: maps::Preset::Godot,
@@ -2319,7 +2322,14 @@ impl UmberApp {
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-        Some(maps::Plan::new(dir, &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format))
+        let mut plan = maps::Plan::new(dir, &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
+        (plan.deep, plan.with_baked) = (self.export_opts.deep, self.export_opts.baked);
+        Some(plan)
+    }
+
+    /// What each set's bakes hold, copied for a worker thread to write, when they're asked for.
+    fn export_bakes(&self) -> Vec<Option<export::BakeSource>> {
+        self.sets.iter().map(|s| s.bakes.as_deref().filter(|_| self.export_opts.baked).map(export::BakeSource::of)).collect()
     }
 
     /// Texture maps on their own: ask where each time (starting at the last place), then read
@@ -2349,6 +2359,7 @@ impl UmberApp {
         // Read back on the worker, as Export to Godot does: at 4K the three maps of one material
         // took 160 ms to come back, at 8K 675 ms, all of it with the window standing still.
         let sources = self.export_sources();
+        let (bakes, deep) = (self.export_bakes(), self.export_opts.deep);
         // The model too, as a .glb with the maps inside, for engines that take glTF.
         let model = match (self.maps_with_model, &self.mesh) {
             (true, Some(mesh)) => Some(mesh.clone()),
@@ -2378,18 +2389,26 @@ impl UmberApp {
         let (job_plan, job_done) = (plan.clone(), done.clone());
         let (device, queue) = (self.rs.device.clone(), self.rs.queue.clone());
         std::thread::spawn(move || {
-            let raws: Vec<maps::Raw> = sources.iter().map(|(s, size)| maps::read(&device, &queue, s, *size)).collect();
-            let result = maps::write(&job_plan, &raws, &job_done)
-                .and_then(|()| match &model {
-                    Some(mesh) => {
-                        let set_maps: Vec<export::SetMaps> = sources.iter().map(|(s, size)| export::read_maps(&device, &queue, s, *size)).collect();
-                        export::write_glb(&job_plan.dir, &mesh.name, mesh, &set_maps).map(|_| ())
-                    }
-                    None => Ok(()),
+            let raws: Vec<maps::Raw> = sources
+                .iter()
+                .enumerate()
+                .map(|(i, (s, size))| {
+                    let mut raw = maps::read(&device, &queue, s, *size, deep);
+                    raw.baked = bakes.get(i).and_then(|b| b.as_ref()).map(|b| export::BakedMaps::new(b, raw.size));
+                    raw
                 })
-                .and_then(|()| match &fbx {
-                    Some((mesh, path, stem, maps)) => fbx::write(path, mesh, stem, maps),
-                    None => Ok(()),
+                .collect();
+            let result = maps::write(&job_plan, &raws, &job_done)
+                .and_then(|written| {
+                    if let Some(mesh) = &model {
+                        let set_maps: Vec<export::SetMaps> = sources.iter().map(|(s, size)| export::read_maps(&device, &queue, s, *size, false)).collect();
+                        export::write_glb(&job_plan.dir, &mesh.name, mesh, &set_maps)?;
+                    }
+                    Ok(written)
+                })
+                .and_then(|written| match &fbx {
+                    Some((mesh, path, stem, maps)) => fbx::write(path, mesh, stem, maps).map(|()| written),
+                    None => Ok(written),
                 });
             let _ = tx.send(result);
         });
@@ -2409,10 +2428,11 @@ impl UmberApp {
         let job = self.maps_job.take().expect("checked above");
         self.toast = Some((
             match outcome {
-                Ok(()) => format!(
-                    "Wrote {} {} maps{} to {}.",
-                    job.plan.files.len(),
+                Ok(written) => format!(
+                    "Wrote {} {} maps{}{} to {}.",
+                    written.files,
                     self.maps_preset.name(),
+                    if written.skipped > 0 { format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() }) } else { String::new() },
                     match (self.maps_with_model, self.maps_with_fbx) {
                         (true, true) => " and the model as .glb and .fbx",
                         (true, false) => " and the model as a .glb",
@@ -2597,12 +2617,21 @@ impl UmberApp {
         // Read back on the worker too: the GPU's copies queue behind what's already sent, so they
         // get the maps as composited now.
         let sources = self.export_sources();
+        let (bakes, deep) = (self.export_bakes(), self.export_opts.deep);
         let (device, queue) = (device.clone(), queue.clone());
         let done = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
         let (job_plan, job_done) = (plan.clone(), done.clone());
         std::thread::spawn(move || {
-            let maps: Vec<export::SetMaps> = sources.iter().map(|(s, size)| export::read_maps(&device, &queue, s, *size)).collect();
+            let maps: Vec<export::SetMaps> = sources
+                .iter()
+                .enumerate()
+                .map(|(i, (s, size))| {
+                    let mut m = export::read_maps(&device, &queue, s, *size, deep);
+                    m.baked = bakes.get(i).and_then(|b| b.as_ref()).map(|b| export::BakedMaps::new(b, m.size));
+                    m
+                })
+                .collect();
             let _ = tx.send(export::write(&job_plan, &mesh, &maps, &job_done));
         });
         self.export_job = Some(ExportJob { plan, done, result: rx });
@@ -2620,13 +2649,17 @@ impl UmberApp {
         };
         let job = self.export_job.take().expect("checked above");
         match outcome {
-            Ok(()) => {
+            Ok(written) => {
                 let plan = &job.plan;
-                let maps = plan.materials.len() * 5;
-                let what = match plan.materials.len() {
+                let maps = written.files.saturating_sub(plan.materials.len() + 2);
+                let mut what = match plan.materials.len() {
                     1 => format!("{} (drag it into a level) with its model, material and {maps} maps", plan.scene),
                     n => format!("{} (drag it into a level) with its model, {n} materials and {maps} maps", plan.scene),
                 };
+                // The maps nobody painted aren't written.
+                if written.skipped > 0 {
+                    what += &format!(", leaving out {} nobody painted{}", written.skipped, if written.removed > 0 { format!(" (and removing {} an earlier export left)", written.removed) } else { String::new() });
+                }
                 let msg = match (&plan.godot, plan.res_dir()) {
                     (Some(g), Some(res)) => format!("Exported {what} to {res} in {}. Godot picks them up when you switch to it.", g.name),
                     _ => format!("Exported {what} to {}.", home_relative(&plan.dir)),
@@ -2639,6 +2672,16 @@ impl UmberApp {
                 self.toast = Some((format!("{e:#}"), self.now));
             }
         }
+    }
+
+    /// The two things either export can add: deeper height and normal maps, and the baked maps.
+    fn export_extras(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            widgets::chip(ui, "16-bit height and normal", &mut self.export_opts.deep)
+                .on_hover_text("Write the normal and height maps as 16-bit PNGs, so a smooth curve or a shallow slope doesn't band in steps of 1/255. Blender and Unreal keep all 16 bits; Godot reads them at 8, so it gains nothing there. The files are about twice the size. Not for TGA; EXR is float already.");
+            widgets::chip(ui, "Baked maps too", &mut self.export_opts.baked)
+                .on_hover_text("Also write the maps baked from the mesh: occlusion, curvature, thickness, world normal and colour ID, for a shader that reads them at runtime. Bake them first, in Mesh maps.");
+        });
     }
 
     fn export_panel(&mut self, ctx: &egui::Context, vp: Rect) {
@@ -2730,12 +2773,23 @@ impl UmberApp {
                         }
                     }
 
+                    panel_divider(ui);
+                    widgets::caps_label(ui, "Extras");
+                    ui.add_space(6.0);
+                    self.export_extras(ui);
+
                     if let Some(plan) = &plan {
                         panel_divider(ui);
                         widgets::caps_label(ui, "Writes");
                         ui.add_space(4.0);
                         for f in plan.files() {
                             ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(pal().text_2));
+                        }
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Then a map each for height, emission, clear coat, sheen, subsurface, anisotropy and see-through, but only the ones you painted; one an earlier export left where nothing is painted now is removed.").color(pal().text_3));
+                        if self.export_opts.baked {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("And, from the mesh, occlusion, curvature, thickness, world normal and colour ID, where they're baked.").color(pal().text_3));
                         }
                     }
                     panel_divider(ui);
@@ -2805,6 +2859,8 @@ impl UmberApp {
         ui.add_space(4.0);
         ui.add(egui::TextEdit::singleline(&mut self.maps_template).font(theme::mono(12.0)).desired_width(f32::INFINITY))
             .on_hover_text("{model}, {material} and {map} are filled in. With one material, {material} drops out. {udim} puts a UDIM tile's number in, as Mari and Substance name them: {model}_{map}.{udim}");
+        ui.add_space(6.0);
+        self.export_extras(ui);
         if let Some(mesh) = &self.mesh {
             let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
             let plan = maps::Plan::new(Path::new(""), &self.maps_template, &mesh.name, &names, self.maps_preset, self.maps_format);
@@ -2815,6 +2871,7 @@ impl UmberApp {
             if plan.files.len() > 6 {
                 ui.label(egui::RichText::new(format!("and {} more", plan.files.len() - 6)).color(pal().text_3));
             }
+            ui.label(egui::RichText::new("A map nobody painted (glow, clear coat, sheen, subsurface, anisotropy, see-through, a flat height) isn't written.").color(pal().text_3));
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -3101,6 +3158,7 @@ impl UmberApp {
         }
         self.maps_preset = s.maps_preset.unwrap_or(self.maps_preset);
         self.maps_format = s.maps_format.unwrap_or(self.maps_format);
+        self.export_opts = s.export_options.unwrap_or(self.export_opts);
         if let Some(t) = s.maps_template.filter(|t| !t.trim().is_empty()) {
             self.maps_template = t;
         }
@@ -3152,6 +3210,7 @@ impl UmberApp {
             maps_dir: self.maps_dir.clone(),
             maps_preset: Some(self.maps_preset),
             maps_format: Some(self.maps_format),
+            export_options: Some(self.export_opts),
             maps_template: Some(self.maps_template.clone()),
             project_path: None,
         }
