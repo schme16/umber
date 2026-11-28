@@ -11013,8 +11013,9 @@ impl UmberApp {
         // The same layer is chosen in every tile.
         let selected = self.sets.get(self.active_set).map_or(0, |s| s.selected);
         for g in tiles::group(&self.sets, self.active_set) {
-            let set = &mut self.sets[g];
-            set.selected = selected.min(set.layers.len().saturating_sub(1));
+            if let Some(set) = self.sets.get_mut(g) {
+                set.selected = selected.min(set.layers.len().saturating_sub(1));
+            }
         }
         for from in tiles::changed(&self.sets, self.active_set) {
             let stale = tiles::mirror(&mut self.sets, from, &self.rs.device, &self.rs.queue);
