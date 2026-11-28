@@ -90,6 +90,12 @@ pub enum Cmd {
     LayerDown,
     NewFolder,
     MaskFromId,
+    /// The selected folder, kept as a smart material of your own.
+    SaveSmartMaterial,
+    /// The selected layer's smart mask, kept as one of your own.
+    SaveSmartMask,
+    /// Smart materials and masks from files others shared.
+    ImportSmart,
     /// One of [`crate::smart::ALL`].
     Smart(u8),
     /// The selected layer's starter material at one of [`LEVELS`] of age.
@@ -462,6 +468,9 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::Smart(3), "Smart material: Snowy wood", G::Layers, &[], "smart material snow snowy wood winter frost", "Wood with snow on what faces up, in a folder"),
     c(Cmd::Smart(4), "Smart material: Muddy rubber", G::Layers, &[], "smart material mud muddy rubber tyre tire boots", "Rubber with mud splashed up from the ground, in a folder"),
     c(Cmd::Smart(5), "Smart material: Weathered concrete", G::Layers, &[], "smart material weathered concrete grime moss old", "Concrete with grime in the creases and moss on top, in a folder"),
+    c(Cmd::SaveSmartMaterial, "Save folder as Smart Material", G::Layers, &[], "smart material save folder own library keep reuse share preset template stack", "Keep the selected folder's layers, materials, blend modes and smart masks as a smart material on the Materials shelf, for any model. Hand-painted layers can't come along"),
+    c(Cmd::SaveSmartMask, "Save mask as Smart Mask", G::Layers, &[], "smart mask save own library keep reuse share preset recipe wear", "Keep the selected layer's smart mask (its generator and sliders) on the Materials shelf, to put on a layer of any model"),
+    c(Cmd::ImportSmart, "Import smart material or mask", G::Layers, &[], "smart material mask import open file share umbersmart load", "Add smart materials and masks from .umbersmart files someone shared"),
     c(Cmd::MaskFromId, "Mask from colour ID", G::Layers, &[], "id map idmap material part piece pick mask", "Click a part of the model: the selected layer shows only on parts with the same colour ID"),
     c(Cmd::NewFolder, "New folder", G::Layers, &[ctrl(Key::G)], "group folder layers organise organize together set", "Put the selected layer in a new folder; the folder's eye, opacity and mask then work on everything in it"),
     c(Cmd::LeaveFolder, "Take out of the folder", G::Layers, &[ctrl_shift(Key::G)], "ungroup folder remove out unfolder", "Take the selected layer out of its folder, or a folder's layers out of it"),
@@ -991,6 +1000,10 @@ mod tests {
         ("worn edges", Cmd::MaskFrom(MF::Edges)),
         ("rusty", Cmd::Smart(1)),
         ("smart material", Cmd::Smart(0)),
+        ("save my folder as a material", Cmd::SaveSmartMaterial),
+        ("share a smart material", Cmd::SaveSmartMaterial),
+        ("save my wear mask", Cmd::SaveSmartMask),
+        ("import a smart material", Cmd::ImportSmart),
         ("stabilizer", Cmd::PenSettings),
         ("smoothing", Cmd::PenSettings),
         ("save my own material", Cmd::SaveMaterial),

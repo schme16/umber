@@ -47,6 +47,7 @@ use crate::stats::{self, Stats};
 use crate::renderer::{FrameParams, LightPreset, Lighting, Overlay, ViewMode, ViewportRenderer};
 use crate::selection::{self, Combine, Selection, Shape};
 use crate::smart_mask;
+use crate::smart_recipe;
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
 use crate::uv_edit;
@@ -638,7 +639,9 @@ enum Painted {
 /// set, the undo steps from before it, where it goes, the brush settings to put back, and the
 /// layers made so far.
 struct SmartJob {
-    index: usize,
+    recipe: Rc<smart_recipe::Recipe>,
+    /// The texture settings to put back: projection, size, turn, break up repeats.
+    kept_place: (Projection, f32, f32, bool),
     set: usize,
     from: usize,
     start: usize,
@@ -1208,6 +1211,12 @@ pub struct UmberApp {
     /// Mesh maps being baked on the GPU and a worker, and what to do once they're in.
     baking: Option<Baking>,
     smart_job: Option<SmartJob>,
+    /// Smart materials and masks you saved, shown on the shelf beside the built-in ones.
+    saved_smart: Vec<smart_recipe::Recipe>,
+    /// Asked for from the layer panel; begun once it's done drawing.
+    pending_smart_save: Option<smart_recipe::Kind>,
+    /// The window naming one about to be saved, and what it leaves out.
+    smart_saving: Option<(smart_recipe::Recipe, Vec<String>)>,
     /// A texture size change waiting for its new textures (see [`UmberApp::start_resize`]).
     resizing: Option<Resizing>,
     /// Old work let go of a piece a frame (see [`UmberApp::take_out_trash`]).
@@ -1668,6 +1677,9 @@ impl UmberApp {
             graph_wire: None,
             graph_preview: None,
             graph_gpu: Default::default(),
+            saved_smart: smart_recipe::load(),
+            pending_smart_save: None,
+            smart_saving: None,
             my_materials: library::load(),
             offered_materials: Vec::new(),
             offered_ptex: Vec::new(),
@@ -3864,6 +3876,8 @@ impl UmberApp {
             Cmd::MaterialAge(_) | Cmd::MaterialWear(_) if self.layer_starter().is_none() => {
                 Some("Select a layer filled with a starter material (from the shelf, with New material layer)".into())
             }
+            Cmd::SaveSmartMaterial if !layer.is_some() => Some("Select a folder of layers first".into()),
+            Cmd::SaveSmartMask if !layer.is_some_and(|l| l.smart.is_some() && l.mask.is_some()) => Some("Needs a layer with a smart mask: Mask, From…, then Edges, Crevices or another".into()),
             Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MaskFollowsPaint if layer.is_none() => Some("Select a layer first".into()),
@@ -4329,6 +4343,9 @@ impl UmberApp {
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
+            Cmd::SaveSmartMaterial => self.begin_save_smart(smart_recipe::Kind::Material),
+            Cmd::SaveSmartMask => self.begin_save_smart(smart_recipe::Kind::Mask),
+            Cmd::ImportSmart => self.import_smart(),
             Cmd::MaterialAge(i) | Cmd::MaterialWear(i) => {
                 if let Some(mut st) = self.layer_starter() {
                     let level = commands::LEVELS[i as usize % 3];
@@ -9680,12 +9697,17 @@ impl UmberApp {
     /// The selected layer gets a mask from the model's shape: its edges, crevices or thin
     /// parts. Bakes first if there's nothing baked yet.
     fn mask_from_bake(&mut self, from: bake::MaskFrom) {
+        self.mask_from_recipe(smart_mask::MaskRecipe::new(from));
+    }
+
+    /// The selected layer gets a smart mask made by `recipe`: see [`Self::mask_from_bake`].
+    fn mask_from_recipe(&mut self, recipe: smart_mask::MaskRecipe) {
         if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
             // Once baked, on the layer chosen now (if it still is).
             let (set, layer) = (self.active_set, self.sets[self.active_set].selected);
             self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
                 if app.active_set == set && app.sets.get(set).is_some_and(|s| s.selected == layer && s.bakes.is_some()) {
-                    app.mask_from_bake(from);
+                    app.mask_from_recipe(recipe);
                 }
             })));
             return;
@@ -9696,7 +9718,6 @@ impl UmberApp {
         let size = set.size;
         let Some(layer) = set.layers.get_mut(set.selected) else { return };
         // Kept as a recipe, so its sliders can change it later (see smart_mask.rs).
-        let recipe = smart_mask::MaskRecipe::new(from);
         let made = recipe.evaluate(&bakes.inputs());
         layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
         layer.smart = Some(smart_mask::SmartMask { recipe, last: Some(Rc::new(made)) });
@@ -9819,18 +9840,157 @@ impl UmberApp {
         self.toast = Some((format!("Masked to that part ({} of the material).", pct(share)), self.now));
     }
 
+    /// Start keeping the selected folder (or the selected layer's smart mask) as a smart
+    /// material (or mask) of your own: asks for a name first, and says what it leaves out.
+    fn begin_save_smart(&mut self, kind: smart_recipe::Kind) {
+        let Some(s) = self.sets.get(self.active_set) else { return };
+        let Some(layer) = s.layers.get(s.selected) else { return };
+        let made = match kind {
+            smart_recipe::Kind::Material => {
+                let unit = texset::stack_units(&s.layers).into_iter().find(|u| u.contains(&s.selected));
+                let name = unit.and_then(|u| s.layers.get(u.end - 1)).map_or(layer.name.clone(), |l| l.name.clone());
+                smart_recipe::recipe_from_stack(&name, &s.layers, s.selected)
+            }
+            smart_recipe::Kind::Mask => {
+                let name = layer.smart.as_ref().map_or_else(|| "Smart mask".to_owned(), |sm| format!("{} mask", sm.recipe.from.name()));
+                smart_recipe::mask_recipe_of(&name, layer).map(|r| (r, Vec::new()))
+            }
+        };
+        match made {
+            Some((mut r, left_out)) => {
+                r.name = smart_recipe::free_name(&r.name, &self.saved_smart);
+                self.smart_saving = Some((r, left_out));
+            }
+            None => {
+                let why = match kind {
+                    smart_recipe::Kind::Material => "Nothing in that folder can be kept: hand-painted layers, filters and image-file fills don't travel to another model. Fill layers with a material do.",
+                    smart_recipe::Kind::Mask => "That layer has no smart mask to keep. Mask, From… makes one.",
+                };
+                self.toast = Some((why.into(), self.now));
+            }
+        }
+    }
+
+    /// The window that names a smart material or mask about to be kept.
+    fn smart_save_modal(&mut self, ctx: &egui::Context) {
+        let Some((recipe, left_out)) = &mut self.smart_saving else { return };
+        let mut choice = None;
+        let what = if recipe.kind == smart_recipe::Kind::Mask { "Smart Mask" } else { "Smart Material" };
+        let modal = egui::Modal::new(egui::Id::unique("save-smart")).frame(theme::panel_frame().inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new(format!("Save as {what}")).font(theme::semibold(17.0)));
+            ui.add_space(6.0);
+            let n = recipe.parts.len();
+            let note = match recipe.kind {
+                smart_recipe::Kind::Mask => "Keeps the generator and its sliders. It goes on the Materials shelf, ready for any model.".to_owned(),
+                smart_recipe::Kind::Material => format!("Keeps {n} layer{} with their materials, blend modes and smart masks. It goes on the Materials shelf, ready for any model.", if n == 1 { "" } else { "s" }),
+            };
+            ui.label(egui::RichText::new(note).color(pal().text_2));
+            if !left_out.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(format!("Left out, since it can't move to another model's UVs: {}.", left_out.join(", "))).color(pal().text_2));
+            }
+            ui.add_space(10.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut recipe.name).desired_width(f32::INFINITY).hint_text("Name"));
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            let named = !recipe.name.trim().is_empty();
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && named {
+                choice = Some(true);
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui.add_enabled_ui(named, |ui| widgets::button(ui, "Save", true, 36.0)).inner.clicked() {
+                    choice = Some(true);
+                }
+                if widgets::button(ui, "Cancel", false, 36.0).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                if let Some((mut r, _)) = self.smart_saving.take() {
+                    r.name = r.name.trim().to_owned();
+                    match smart_recipe::save(&r) {
+                        Ok(()) => {
+                            self.toast = Some((format!("Saved {}. It's on the Materials shelf under Smart materials.", r.name), self.now));
+                            self.saved_smart = smart_recipe::load();
+                        }
+                        Err(e) => self.toast = Some((format!("Couldn't save it: {e}"), self.now)),
+                    }
+                }
+            }
+            Some(false) => self.smart_saving = None,
+            None => {}
+        }
+    }
+
+    /// Smart materials and masks from `.umbersmart` files, kept like your own.
+    fn import_smart(&mut self) {
+        let dialog = self.dialog().set_title("Import smart materials or masks").add_filter("Umber smart material or mask", &[smart_recipe::EXTENSION]);
+        let preset = std::env::var("UMBER_IMPORT_FILES").ok().map(|v| v.split(':').map(PathBuf::from).collect::<Vec<_>>());
+        let Some(paths) = preset.or_else(|| dialog.pick_files()) else { return };
+        let (mut got, mut failed) = (Vec::new(), Vec::new());
+        for p in paths {
+            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| smart_recipe::parse(&b)) {
+                Ok(mut r) => {
+                    r.name = smart_recipe::free_name(&r.name, &self.saved_smart);
+                    if smart_recipe::save(&r).is_ok() {
+                        got.push(r.name.clone());
+                        self.saved_smart.push(r);
+                    }
+                }
+                Err(e) => failed.push(format!("{}: {e}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+            }
+        }
+        self.saved_smart = smart_recipe::load();
+        let text = match (got.len(), failed.first()) {
+            (0, Some(f)) => format!("Couldn't read {f}"),
+            (0, None) => return,
+            (_, None) => format!("Added {} to the shelf.", got.join(", ")),
+            (_, Some(f)) => format!("Added {}; couldn't read {f}", got.join(", ")),
+        };
+        self.toast = Some((text, self.now));
+    }
+
+    /// Write a saved smart material or mask to a file to share.
+    fn export_smart(&mut self, index: usize) {
+        let Some(r) = self.saved_smart.get(index) else { return };
+        let dialog = self.dialog().set_title("Share smart material").add_filter("Umber smart material or mask", &[smart_recipe::EXTENSION]).set_file_name(format!("{}.{}", r.name, smart_recipe::EXTENSION));
+        let Some(path) = std::env::var("UMBER_EXPORT_FILE").ok().map(PathBuf::from).or_else(|| dialog.save_file()) else { return };
+        let text = smart_recipe::export_text(r);
+        match text.and_then(|t| Ok(std::fs::write(&path, t)?)) {
+            Ok(()) => self.toast = Some((format!("Saved {} to share.", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), self.now)),
+            Err(e) => self.toast = Some((format!("Couldn't write it: {e}"), self.now)),
+        }
+    }
+
     /// A smart material: its materials filled into new layers, each masked from the bakes,
     /// all in a folder above the selected layer (or its folder), as one undo step.
     fn apply_smart(&mut self, index: usize) {
-        if crate::smart::ALL.get(index).is_none() {
+        if let Some(r) = smart_recipe::builtin(index) {
+            self.apply_recipe(Rc::new(r));
+        }
+    }
+
+    /// A smart material (built in, or one of yours): see [`Self::apply_smart`].
+    fn apply_recipe(&mut self, recipe: Rc<smart_recipe::Recipe>) {
+        if recipe.kind == smart_recipe::Kind::Mask {
+            self.apply_smart_mask(&recipe);
             return;
         }
-        if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+        if recipe.parts.iter().any(|p| p.mask.is_some()) && self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
             // Its masks come from the bakes: lay it once they're in.
             let set = self.active_set;
             self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
                 if app.active_set == set && app.sets.get(set).is_some_and(|s| s.bakes.is_some()) {
-                    app.apply_smart(index);
+                    app.apply_recipe(recipe);
                 }
             })));
             return;
@@ -9853,16 +10013,41 @@ impl UmberApp {
         // Each part fills at full strength, every channel, whatever the brush is set to.
         let b = &self.brush;
         let kept = (b.texture.clone(), b.use_texture, b.opacity, [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height]);
-        self.smart_job = Some(SmartJob { index, set, from, start, folder_unit_end, kept, made: Vec::new() });
+        let kept_place = (b.projection, b.texture_scale, b.texture_turn, b.texture_break_up);
+        self.smart_job = Some(SmartJob { recipe, kept_place, set, from, start, folder_unit_end, kept, made: Vec::new() });
         self.step_smart();
+    }
+
+    /// A smart mask on the selected layer: its recipe, worked out from the bakes.
+    fn apply_smart_mask(&mut self, recipe: &smart_recipe::Recipe) {
+        let Some(part) = recipe.parts.first() else { return };
+        let Some(mask) = part.mask else { return };
+        if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+            let (set, layer) = (self.active_set, self.sets[self.active_set].selected);
+            let again = recipe.clone();
+            self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
+                if app.active_set == set && app.sets.get(set).is_some_and(|s| s.selected == layer && s.bakes.is_some()) {
+                    app.apply_smart_mask(&again);
+                }
+            })));
+            return;
+        }
+        self.history.record_stack_changes(&mut self.sets);
+        self.mask_from_recipe(mask);
+        let s = &mut self.sets[self.active_set];
+        if let Some(l) = s.layers.get_mut(s.selected) {
+            l.mask_invert = part.invert;
+        }
+        self.history.record_stack_changes(&mut self.sets);
+        self.toast = Some((format!("{} is the mask of the selected layer now. Its sliders are under Mask.", recipe.name), self.now));
     }
 
     /// Lay the next part of a smart material, one a frame so the screen keeps drawing, and
     /// gather them into a folder after the last.
     fn step_smart(&mut self) {
         let Some(job) = self.smart_job.take() else { return };
-        let Some(recipe) = crate::smart::ALL.get(job.index) else { return };
-        let SmartJob { set, from, start, folder_unit_end, ref kept, .. } = job;
+        let recipe = job.recipe.clone();
+        let SmartJob { set, from, start, folder_unit_end, ref kept, kept_place, .. } = job;
         if set >= self.sets.len() {
             return;
         }
@@ -9871,25 +10056,40 @@ impl UmberApp {
             self.brush.opacity = 1.0;
             (self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height) = (true, true, true, true);
             self.active_set = set;
-            // Drawn once: its average colour is the layer's picture in the list, and it's
-            // loaded onto the GPU now, so the fill lays the material rather than plain colour.
-            let source = Source::Material(part.material.into());
-            let px = self.texture_chosen(&source);
-            let swatch = px.as_ref().ok().map(brush_texture::Chosen::mean);
-            self.choose_texture_pixels(source, px);
-            self.fill_new_layer();
-            if let Some((mask, invert)) = part.mask {
-                self.mask_from_bake(mask);
-                let s = &mut self.sets[set];
-                if let Some(l) = s.layers.get_mut(s.selected) {
-                    l.mask_invert = invert;
+            let mut swatch = None;
+            match &part.look {
+                Some(smart_recipe::Look::Material { source, projection, scale, turn, break_up }) => {
+                    (self.brush.projection, self.brush.texture_scale, self.brush.texture_turn, self.brush.texture_break_up) = (*projection, *scale, *turn, *break_up);
+                    // Drawn once: its average colour is the layer's picture in the list, and it's
+                    // loaded onto the GPU now, so the fill lays the material rather than plain colour.
+                    let px = self.texture_chosen(source);
+                    swatch = px.as_ref().ok().map(brush_texture::Chosen::mean);
+                    self.choose_texture_pixels(source.clone(), px);
+                    self.fill_new_layer();
                 }
+                Some(smart_recipe::Look::Colour { colour, rough, metal, height, channels }) => {
+                    let s = &mut self.sets[set];
+                    let at = (s.selected + 1).min(s.layers.len());
+                    s.layers.insert(at, Layer::fill(part.name.clone(), smart_recipe::fill_of(*colour, *rough, *metal, *height, *channels)));
+                    s.selected = at;
+                    s.touch();
+                    swatch = Some(Color32::from_rgb(colour[0], colour[1], colour[2]));
+                }
+                None => {}
+            }
+            if let Some(mask) = part.mask {
+                self.mask_from_recipe(mask);
             }
             let s = &mut self.sets[set];
             match s.layers.get_mut(s.selected) {
                 Some(l) => {
-                    l.name = part.name.to_owned();
+                    l.name = part.name.clone();
                     l.opacity = part.opacity;
+                    l.blend = part.blend_mode();
+                    l.visible = part.visible;
+                    l.adjust = part.adjust;
+                    l.follows = part.follows;
+                    l.mask_invert = part.invert && l.mask.is_some();
                     l.swatch = swatch;
                     job.made.push(s.selected);
                 }
@@ -9902,6 +10102,7 @@ impl UmberApp {
         }
         (self.brush.texture, self.brush.use_texture, self.brush.opacity) = (kept.0.clone(), kept.1, kept.2);
         [self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height] = kept.3;
+        (self.brush.projection, self.brush.texture_scale, self.brush.texture_turn, self.brush.texture_break_up) = kept_place;
         // Gather them into a folder, in the order made, just above where they started.
         let mut made = job.made;
         let s = &mut self.sets[set];
@@ -9915,7 +10116,7 @@ impl UmberApp {
         for l in &mut layers {
             l.in_folder = true;
         }
-        layers.push(Layer::folder(recipe.name));
+        layers.push(Layer::folder(recipe.name.clone()));
         let at = folder_unit_end.min(s.layers.len());
         let n = layers.len();
         s.layers.splice(at..at, layers);
@@ -12644,6 +12845,7 @@ impl UmberApp {
         // A mask made from a bake (or from the selection, with None), once the layer is let go.
         let mut mask_from: Option<Option<bake::MaskFrom>> = None;
         let mut pick_id = false;
+        let mut saved_mask: Option<usize> = None;
         let mut follow = false;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
@@ -12682,6 +12884,12 @@ impl UmberApp {
                             ui.close();
                         }
                     }
+                    for (i, r) in self.saved_smart.iter().enumerate().filter(|(_, r)| r.kind == smart_recipe::Kind::Mask) {
+                        if ui.button(format!("{} (yours)", r.name)).on_hover_text("One of your saved smart masks").clicked() {
+                            saved_mask = Some(i);
+                            ui.close();
+                        }
+                    }
                     if !layer.is_folder() && layer.filter_settings().is_none() && ui.button("The paint under it").on_hover_text(commands::get(Cmd::MaskFollowsPaint).about).clicked() {
                         follow = true;
                         ui.close();
@@ -12710,15 +12918,32 @@ impl UmberApp {
         }
         let mut smart_changed = false;
         let mut smart_baked = false;
+        let mut save_smart_mask = false;
+        let mut save_smart_folder = false;
         if let Some(sm) = &mut layer.smart
             && layer.mask.is_some()
         {
-            let (changed, bake_in) = smart_mask_settings(ui, &mut sm.recipe, w);
+            let (changed, bake_in, save) = smart_mask_settings(ui, &mut sm.recipe, w);
             smart_changed = changed;
             smart_baked = bake_in;
+            save_smart_mask = save;
+        }
+        if layer.is_folder() {
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "Save as Smart Material…", false, 28.0).on_hover_text(commands::get(Cmd::SaveSmartMaterial).about).clicked() {
+                    save_smart_folder = true;
+                }
+            });
+            ui.add_space(4.0);
         }
         if smart_baked {
             layer.smart = None;
+        }
+        if save_smart_mask {
+            self.pending_smart_save = Some(smart_recipe::Kind::Mask);
+        }
+        if save_smart_folder {
+            self.pending_smart_save = Some(smart_recipe::Kind::Material);
         }
         if smart_changed {
             self.smart_dirty = Some((self.active_set, i));
@@ -12772,6 +12997,9 @@ impl UmberApp {
         }
         if pick_id {
             self.run(Cmd::MaskFromId);
+        }
+        if let Some(r) = saved_mask.and_then(|i| self.saved_smart.get(i).cloned()) {
+            self.apply_smart_mask(&r);
         }
         if relay {
             let first = !self.placing;
@@ -14883,6 +15111,7 @@ impl UmberApp {
         // Tags or a folder to change: the material's name, the text, and whether it's the folder.
         let mut retag: Option<(String, String, bool)> = None;
         let mut smart: Option<Cmd> = None;
+        let (mut saved_apply, mut saved_export, mut saved_delete, mut import_smart): (Option<usize>, Option<usize>, Option<usize>, bool) = (None, None, None, false);
         // The whole view, less the frame's margin on each side.
         let width = (vp.width() - 48.0).max(320.0);
         // How wide the panel came out last frame: a row of buttons can push it past `width`,
@@ -14920,6 +15149,46 @@ impl UmberApp {
                         if r.clicked() {
                             smart = Some(cmd);
                         }
+                    }
+                    // Your own, on the same shelf: click to lay one, right-click to share or delete it.
+                    for (i, recipe) in self.saved_smart.iter().enumerate() {
+                        let masks = recipe.kind == smart_recipe::Kind::Mask;
+                        let has_layer = self.sets.get(self.active_set).is_some_and(|s| s.selected_layer().is_some());
+                        let cmd = Cmd::Smart(0);
+                        let why = if self.mesh.is_none() {
+                            Some("Open a model first".to_owned())
+                        } else if masks && !has_layer {
+                            Some("Select a layer first: this is a mask for one".to_owned())
+                        } else {
+                            self.unavailable(cmd).filter(|_| !masks)
+                        };
+                        let label = if masks { format!("{} (mask)", recipe.name) } else { recipe.name.clone() };
+                        let r = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, &label, false, 30.0)).inner;
+                        let tip = if masks {
+                            "Your smart mask. Click to make it the selected layer's mask; right-click to share or delete it".to_owned()
+                        } else {
+                            format!("Your smart material, {} layer{}. Added as a folder above the selected one; right-click to share or delete it", recipe.parts.len(), if recipe.parts.len() == 1 { "" } else { "s" })
+                        };
+                        let r = match &why {
+                            None => r.on_hover_text(tip),
+                            Some(w) => r.on_disabled_hover_text(w.clone()),
+                        };
+                        if r.clicked() {
+                            saved_apply = Some(i);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Share as a file…").clicked() {
+                                saved_export = Some(i);
+                                ui.close();
+                            }
+                            if ui.button("Delete").clicked() {
+                                saved_delete = Some(i);
+                                ui.close();
+                            }
+                        });
+                    }
+                    if widgets::button(ui, "Import…", false, 30.0).on_hover_text(commands::get(Cmd::ImportSmart).about).clicked() {
+                        import_smart = true;
                     }
                 });
                 ui.add_space(10.0);
@@ -15256,6 +15525,24 @@ impl UmberApp {
             self.run(cmd);
             // To see the folder it adds: the shelf covers the model.
             self.workspace = Workspace::Paint;
+        }
+        if let Some(i) = saved_apply
+            && let Some(r) = self.saved_smart.get(i).cloned()
+        {
+            self.apply_recipe(Rc::new(r));
+            self.workspace = Workspace::Paint;
+        }
+        if let Some(i) = saved_export {
+            self.export_smart(i);
+        }
+        if let Some(i) = saved_delete
+            && let Some(r) = self.saved_smart.get(i)
+        {
+            smart_recipe::delete(&r.name);
+            self.saved_smart = smart_recipe::load();
+        }
+        if import_smart {
+            self.import_smart();
         }
         if let Some(name) = forget {
             if let Err(e) = library::remove(&name) {
@@ -15817,6 +16104,10 @@ impl eframe::App for UmberApp {
         }
         self.render_out_ui(&ctx);
         self.save_changes_modal(&ctx);
+        if let Some(kind) = self.pending_smart_save.take() {
+            self.begin_save_smart(kind);
+        }
+        self.smart_save_modal(&ctx);
         self.offered_material_modal(&ctx);
         self.offered_ptex_modal(&ctx);
         self.retag_modal(&ctx);
@@ -15921,10 +16212,11 @@ fn slider_with_value(
 /// it off sets the amount below 0.
 /// A smart mask's sliders: the ones that matter always, the rest under More. Whether any moved,
 /// and whether it was asked to stop being live (keep the mask as it is, as paint).
-fn smart_mask_settings(ui: &mut egui::Ui, r: &mut smart_mask::MaskRecipe, w: f32) -> (bool, bool) {
+fn smart_mask_settings(ui: &mut egui::Ui, r: &mut smart_mask::MaskRecipe, w: f32) -> (bool, bool, bool) {
     let d = smart_mask::MaskRecipe::new(r.from);
     let mut changed = false;
     let mut bake_in = false;
+    let mut save = false;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Smart mask").color(pal().text_2))
@@ -15962,10 +16254,15 @@ fn smart_mask_settings(ui: &mut egui::Ui, r: &mut smart_mask::MaskRecipe, w: f32
         changed |= row_slider(ui, "White", &mut r.levels[1], 1.0, 0.05..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Levels: everything lighter than this is fully shown").changed();
         changed |= row_slider(ui, "Midtones", &mut r.levels[2], 1.0, 0.3..=3.0, w, |v| format!("{v:.2}")).on_hover_text("Levels: above 1 lifts the greys").changed();
         changed |= row_slider(ui, "Blur", &mut r.blur, d.blur, 0.0..=32.0, w, |v| format!("{v:.0} px")).on_hover_text("Soften the finished mask").changed();
+        ui.horizontal(|ui| {
+            if widgets::button(ui, "Save as Smart Mask…", false, 26.0).on_hover_text(commands::get(Cmd::SaveSmartMask).about).clicked() {
+                save = true;
+            }
+        });
     });
     let _ = more;
     ui.add_space(4.0);
-    (changed, bake_in)
+    (changed, bake_in, save)
 }
 
 fn follows_settings(ui: &mut egui::Ui, fo: &mut texset::Follows, has_mask: bool, w: f32) {

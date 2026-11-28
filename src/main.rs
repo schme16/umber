@@ -44,6 +44,7 @@ mod renderer;
 mod selection;
 mod smart;
 mod smart_mask;
+mod smart_recipe;
 mod ssao;
 mod starters;
 #[cfg(test)]
