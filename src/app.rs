@@ -9194,7 +9194,7 @@ impl UmberApp {
         // What a pixel shows: nothing, or a piece and its UV island, so a seam counts as an edge too.
         let shows: Vec<u32> = ids.iter().map(|&t| if t == crate::pick::NONE { 0 } else { 1 + pieces[t as usize].wrapping_mul(7919) ^ islands[t as usize].wrapping_mul(104729) }).collect();
         let params = self.frame_params(rect);
-        self.renderer.sync(&self.rs.device, &self.sets, None);
+        self.renderer.sync(&self.rs.device, &self.sets, &[]);
         let rgba = self.renderer.render_offscreen(&self.rs, size, &params, Some(Color32::from_gray(128)));
         self.renderer.release_offscreen(&self.rs);
         let edge = selection::edge_strength(&rgba, &shows, size[0] as usize, size[1] as usize);
