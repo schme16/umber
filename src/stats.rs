@@ -127,6 +127,17 @@ pub fn timestamps(label: &'static str) -> Option<Slot> {
     Some(Slot { set: t.queries.clone(), begin: n * 2 })
 }
 
+/// The GPU time of each timed pass in what has been submitted since the last call, for the
+/// benchmark: waits for the GPU to finish. Empty without timestamp queries.
+pub fn pass_times(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<(&'static str, f64)> {
+    let mut gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = gpu.as_mut().filter(|t| t.on) else { return Vec::new() };
+    t.end_frame(device, queue);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    t.end_frame(device, queue);
+    std::mem::take(&mut t.latest)
+}
+
 struct Readback {
     buffer: wgpu::Buffer,
     labels: Vec<&'static str>,

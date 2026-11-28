@@ -556,7 +556,7 @@ impl UmberApp {
 
     /// Draw the ball for `key` now, small if `draft`. Whether it could be: not while the
     /// material's maps are still being drawn.
-    fn draw_ball(&mut self, key: &BallKey, draft: bool, now: f64) -> bool {
+    pub(super) fn draw_ball(&mut self, key: &BallKey, draft: bool, now: f64) -> bool {
         if let Some(source) = &key.source
             && !self.ball_base(source)
         {
