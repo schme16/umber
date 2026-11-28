@@ -39,7 +39,7 @@ fn side(layer: Option<&Layer>) -> SideGpu {
         levels: [l.adjust.shadows, l.adjust.highlights.max(l.adjust.shadows + 0.01), l.adjust.midtones, 0.0],
         opacity: l.opacity.clamp(0.0, 1.0),
         mask_invert: l.mask_invert as u32,
-        extras: l.pixels.as_ref().is_some_and(|p| p.extras().is_some()) as u32,
+        extras: l.raster().is_some_and(|p| p.extras().is_some()) as u32,
         ..Default::default()
     };
     match &l.kind {
@@ -126,7 +126,7 @@ pub fn merged(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, lower: &Lay
     let out = PaintPixels::new(device, size);
     let stand_in = PaintPixels::new(device, 1);
     let white = Mask::white(device, queue, 1);
-    let either = |f: &dyn Fn(&PaintPixels) -> bool| [Some(lower), upper].into_iter().flatten().any(|l| l.pixels.as_ref().is_some_and(|p| f(p)));
+    let either = |f: &dyn Fn(&PaintPixels) -> bool| [Some(lower), upper].into_iter().flatten().any(|l| l.pixels().is_some_and(|p| f(p)));
     let extras = either(&|p| p.extras().is_some());
     let trans = either(&|p| p.extras().is_some_and(|x| x.trans_used.get()));
     let params = ParamsGpu { lower: side(Some(lower)), upper: side(upper), mode: upper.map_or(0, |u| u.blend as u32), trans: trans as u32, _pad: [0; 2] };
@@ -136,7 +136,7 @@ pub fn merged(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, lower: &Lay
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("merge params"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM })
     };
     // A layer without paint (a fill) is read from 1x1 stand-ins that its kind says to ignore.
-    let px = |l: Option<&Layer>| l.and_then(|l| l.pixels.clone());
+    let px = |l: Option<&Layer>| l.and_then(|l| l.pixels().cloned());
     let (lp, up) = (px(Some(lower)), px(upper));
     let lp = lp.as_deref().unwrap_or(&stand_in);
     let up = up.as_deref().unwrap_or(&stand_in);
@@ -256,7 +256,7 @@ mod tests {
         let layer = Layer::paint(device, name, N);
         let colour: Vec<u8> = (0..N * N).flat_map(|i| rgba(i % N, i / N)).collect();
         let cov: Vec<u8> = colour.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
-        let px = layer.pixels.as_ref().unwrap();
+        let px = layer.pixels().unwrap();
         px.write_map(queue, 0, &colour);
         px.write_map(queue, 2, &cov);
         layer

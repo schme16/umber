@@ -61,7 +61,7 @@ impl Change {
             Change::Group(steps) => steps.iter().map(Change::gpu_bytes).sum(),
             Change::Mesh { stacks, tail, .. } => {
                 let layer = |l: &Layer| {
-                    l.pixels.as_ref().map_or(0, |p| p.bytes()) + l.mask.as_ref().map_or(0, |m| m.size() as u64 * m.size() as u64 * 4)
+                    l.raster().map_or(0, |p| p.bytes()) + l.mask.as_ref().map_or(0, |m| m.size() as u64 * m.size() as u64 * 4)
                 };
                 stacks.iter().flat_map(|(layers, _)| layers).chain(tail.iter().flat_map(|s| &s.layers)).map(layer).sum::<u64>() + tail.iter().map(TextureSet::map_bytes).sum::<u64>()
             }
@@ -337,6 +337,9 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("Mask of {n}")
     } else if b.adjust != a.adjust {
         format!("Adjusted colour of {n}")
+    } else if b.awaits_pixels() && a.awaits_pixels() {
+        // A fill laid from its settings, laid again with others.
+        format!("Placed {n}")
     } else if let (Some(fb), Some(fa)) = (b.filter_settings(), a.filter_settings()) {
         if fb.kind != fa.kind { format!("Made {n} a {} filter", fa.kind.name().to_lowercase()) } else { format!("{} settings", fa.kind.name()) }
     } else {

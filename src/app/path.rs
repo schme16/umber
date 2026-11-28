@@ -206,7 +206,7 @@ impl UmberApp {
         if !object.keeps() {
             return;
         }
-        let Some(layer) = self.sets.get_mut(st.set).and_then(|s| s.layers.iter_mut().find(|l| l.pixels.as_ref().is_some_and(|p| Rc::ptr_eq(p, pixels)))) else { return };
+        let Some(layer) = self.sets.get_mut(st.set).and_then(|s| s.layers.iter_mut().find(|l| l.raster().is_some_and(|p| Rc::ptr_eq(p, pixels)))) else { return };
         let auto = match &layer.path {
             Some(old) => old.layer_name() == layer.name,
             None => layer.name == "Path" || layer.name.starts_with("Path: "),
@@ -286,11 +286,11 @@ impl UmberApp {
         if let Some(set) = self.sets.get_mut(st.set) {
             set.touch();
             if let Painted::Layer(pixels) = &st.target
-                && let Some(at) = set.layers.iter().position(|l| l.pixels.as_ref().is_some_and(|p| Rc::ptr_eq(p, pixels)))
+                && let Some(at) = set.layers.iter().position(|l| l.raster().is_some_and(|p| Rc::ptr_eq(p, pixels)))
             {
                 match st.edit {
                     Some((object, old)) => {
-                        set.layers[at].pixels = Some(old);
+                        set.layers[at].set_pixels(Some(old));
                         set.layers[at].path = Some(object);
                     }
                     None if st.smart => {
@@ -332,12 +332,12 @@ impl UmberApp {
             self.toast = Some((way.into(), self.now));
             return;
         }
-        let Some(old) = layer.pixels.clone() else { return };
+        let Some(old) = layer.pixels().cloned() else { return };
         let fresh = Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()));
         let set_index = self.active_set;
         let selected = self.sets[set_index].selected;
         if let Some(layer) = self.sets[set_index].layers.get_mut(selected) {
-            layer.pixels = Some(fresh.clone());
+            layer.set_pixels(Some(fresh.clone()));
             layer.alpha_lock = false;
             layer.placed = None;
             layer.path = None;

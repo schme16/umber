@@ -32,6 +32,10 @@ mod catalogue;
 mod layer_merge;
 mod library;
 mod live;
+#[cfg(test)]
+mod lay_tests;
+#[cfg(test)]
+mod grain_tests;
 mod material_maker;
 mod materials;
 mod icons;

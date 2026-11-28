@@ -18,9 +18,9 @@ impl UmberApp {
     /// A layer's textures, copied to `size` (resampled when that isn't theirs) and a mask of its own.
     fn layer_copy(&self, layer: &Layer, size: u32) -> Layer {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let mut copy = if layer.pixels.as_ref().is_some_and(|p| p.size() != size) {
+        let mut copy = if layer.pixels().is_some_and(|p| p.size() != size) {
             let mut c = layer.clone();
-            if let Some(px) = &layer.pixels {
+            if let Some(px) = layer.pixels() {
                 let fresh = texset::PaintPixels::new(device, size);
                 if px.extras().is_some() {
                     fresh.ensure_extras_like(device, px);
@@ -28,7 +28,7 @@ impl UmberApp {
                 for ((from, _), (to, _)) in px.textures().into_iter().zip(fresh.textures()) {
                     texset::resample(device, queue, from, to);
                 }
-                c.pixels = Some(Rc::new(fresh));
+                c.set_pixels(Some(Rc::new(fresh)));
             }
             c
         } else {
@@ -119,7 +119,7 @@ impl UmberApp {
         let folder_block = clip.layers.len() > 1 || clip.layers.last().is_some_and(|l| l.is_folder());
         let mut pasted: Vec<Layer> = clip.layers.iter().map(|l| self.layer_copy(l, size)).collect();
         let (from, same_material) = (clip.from.clone(), clip.from == set.name);
-        let painted = pasted.iter().any(|l| l.pixels.is_some());
+        let painted = pasted.iter().any(|l| l.is_paint());
         let set = &mut self.sets[self.active_set];
         let sel = sel.min(set.layers.len().saturating_sub(1));
         let (at, member) = match set.layers.get(sel) {

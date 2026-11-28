@@ -192,8 +192,21 @@ impl Bench {
             OpenProject,
             Export,
         ];
+        // UMBER_BENCH_FILLS=n: n material fills at 4K, then the view turning, its GPU time, the
+        // composite's and the memory. UMBER_BENCH_UV=1 lays them across the UVs (the fills that
+        // are kept as settings); UMBER_LAZY_OFF=1 makes those pixels again, to compare.
+        let fills: Vec<Step> = std::env::var("UMBER_BENCH_FILLS").ok().and_then(|v| v.parse::<usize>().ok()).map_or_else(Vec::new, |n| {
+            let mut v = vec![Previews, Starters, Open(PathBuf::from(std::env::var("UMBER_BENCH_MODEL").unwrap_or_else(|_| "assets/practice/chest.glb".into()))), Wait(10), Run { name: "texture_size_4k", cmd: Cmd::TextureSize(3) }];
+            v.extend((0..n).map(|_| Run { name: "fill_material_layer", cmd: Cmd::FillNewLayer }));
+            v.extend([View { name: "view_still", orbit: false }, View { name: "view_turning_fills", orbit: true }, GpuView("gpu_view_fills"), GpuComposite("gpu_composite_fills"), Memory]);
+            // UMBER_BENCH_HOLD=n: then n frames more before it closes, for a screenshot.
+            v.extend(std::env::var("UMBER_BENCH_HOLD").ok().and_then(|h| h.parse().ok()).map(Wait));
+            v
+        });
         // UMBER_BENCH_UI=1: only the start and the panels, up to the GPU view.
-        let steps = if std::env::var_os("UMBER_BENCH_LIVE").is_some() {
+        let steps = if !fills.is_empty() {
+            fills.into_iter().collect()
+        } else if std::env::var_os("UMBER_BENCH_LIVE").is_some() {
             live.into_iter().collect()
         } else if std::env::var_os("UMBER_BENCH_UI").is_some() {
             steps.into_iter().take_while(|s| !matches!(s, GpuView(_))).collect()
@@ -415,7 +428,7 @@ impl Bench {
                     app.tool = Tool::Brush;
                     if *under
                         && let Some(set) = app.sets.get_mut(app.active_set)
-                        && let Some(i) = set.layers.iter().position(|l| l.pixels.is_some())
+                        && let Some(i) = set.layers.iter().position(|l| l.is_paint())
                     {
                         set.selected = i;
                     }
@@ -461,6 +474,9 @@ impl Bench {
                 let run_at = if cmd == Cmd::FillNewLayer { 5 } else { 1 };
                 if cmd == Cmd::FillNewLayer && self.frames == 1 {
                     app.brush.use_texture = true;
+                    if std::env::var_os("UMBER_BENCH_UV").is_some() {
+                        app.brush.projection = crate::brush_texture::Projection::Uv;
+                    }
                     // UMBER_BENCH_MATERIAL=n: the nth starter (0 steel, 3 rust, 8 concrete).
                     let n = std::env::var("UMBER_BENCH_MATERIAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
                     app.choose_texture(Source::Material(materials::Material::ALL[n.min(materials::Material::ALL.len() - 1)].into()));
@@ -582,7 +598,7 @@ impl Bench {
             }
             Step::PaintLayers(n) => {
                 let n = *n;
-                let paint_layers = |app: &UmberApp| app.sets.get(app.active_set).map_or(0, |s| s.layers.iter().filter(|l| l.pixels.is_some()).count());
+                let paint_layers = |app: &UmberApp| app.sets.get(app.active_set).map_or(0, |s| s.layers.iter().filter(|l| l.is_paint()).count());
                 if paint_layers(app) < n && self.frames < 100 {
                     app.run(Cmd::NewPaintLayer);
                     return true;

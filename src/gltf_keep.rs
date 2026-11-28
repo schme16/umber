@@ -983,7 +983,7 @@ pub(crate) mod tests {
             .map(|m| {
                 let mut set = comp.new_set(&device, &queue, m, n);
                 let paint = crate::texset::Layer::paint(&device, "Stripe", n);
-                let px = paint.pixels.clone().unwrap();
+                let px = paint.pixels().unwrap().clone();
                 let stripe: Vec<u8> = (0..n * n).flat_map(|i| if (i / n) / 64 % 2 == 0 { [220, 30, 30, 255] } else { [0; 4] }).collect();
                 px.write_map(&queue, 0, &stripe);
                 set.layers.push(paint);

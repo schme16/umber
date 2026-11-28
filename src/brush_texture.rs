@@ -284,6 +284,68 @@ pub struct GpuTexture {
     pub effects: wgpu::TextureView,
     /// See [`Pixels::maps_of_effects`].
     pub fx: [bool; 4],
+    /// Every texel of the colour is solid, so a fill with it lays the same amount everywhere.
+    pub opaque: bool,
+    /// Which way the texture's grain runs (wood, brushed metal, streaks): see [`Grain`].
+    pub grain: Grain,
+}
+
+/// Which way a texture's streaks run, found from how its picture changes: little along the
+/// grain, a lot across it. A texture without a direction (stone, concrete, bricks) has none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Grain {
+    #[default]
+    None,
+    /// Streaks run along the texture's U (across the picture).
+    AlongU,
+    /// Streaks run along V (down the picture).
+    AlongV,
+}
+
+impl Grain {
+    /// The code the shaders read: 0 none, 1 along U, 2 along V. UMBER_GRAIN_OFF lays every texture
+    /// as if it had none, to compare.
+    pub fn code(self) -> u32 {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("UMBER_GRAIN_OFF").is_some()) { 0 } else { self as u32 }
+    }
+
+    /// The grain of a picture (RGBA8, `w` by `h`): its luminance, shrunk to about 128 across,
+    /// changes at least a third as much again across the streaks as along them.
+    pub fn of_rgba(rgba: &[u8], w: u32, h: u32) -> Grain {
+        let (mut level, mut w, mut h) = (std::borrow::Cow::Borrowed(rgba), w as usize, h as usize);
+        while w > 128 && h > 128 {
+            level = std::borrow::Cow::Owned(halve(&level, w as u32, h as u32));
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        }
+        if w < 8 || h < 8 || level.len() < w * h * 4 {
+            return Grain::None;
+        }
+        let lum = |x: usize, y: usize| {
+            let p = &level[(y * w + x) * 4..];
+            0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32
+        };
+        // How much it changes from texel to texel along U, and along V (wrapping, as it tiles).
+        let (mut along_u, mut along_v) = (0.0f32, 0.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let here = lum(x, y);
+                along_u += (lum((x + 1) % w, y) - here).abs();
+                along_v += (lum(x, (y + 1) % h) - here).abs();
+            }
+        }
+        // Flat, or too faint to say.
+        if along_u + along_v < (w * h) as f32 * 0.5 {
+            return Grain::None;
+        }
+        if along_v > along_u * 1.35 {
+            Grain::AlongU
+        } else if along_u > along_v * 1.35 {
+            Grain::AlongV
+        } else {
+            Grain::None
+        }
+    }
 }
 
 impl GpuTexture {
@@ -295,6 +357,8 @@ impl GpuTexture {
             trans: px.has_transmission(),
             effects: upload(device, queue, "brush texture effects", px.effects.as_ref().unwrap_or(&Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] })),
             fx: px.maps_of_effects(),
+            opaque: px.colour.rgba.chunks_exact(4).all(|p| p[3] == 255),
+            grain: Grain::of_rgba(&px.colour.rgba, px.colour.width, px.colour.height),
         }
     }
 }
