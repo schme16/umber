@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Sense, Stroke, Vec2};
 
+use crate::app::Tool;
 use crate::commands::{self, Cmd, Group, COMMANDS};
 use crate::theme::{self, *};
 use crate::widgets;
@@ -507,13 +508,19 @@ pub enum Tip {
     Select,
     /// The Path tool, picked up for the first time.
     Path,
+    /// The Text tool, picked up for the first time.
+    Text,
+    /// A picture laid on from the View, with the stencil showing.
+    Stencil,
+    /// The Parts panel, opened for the first time.
+    Parts,
     Uv,
     Export,
 }
 
 impl Tip {
     #[cfg(test)]
-    pub const ALL: [Tip; 7] = [Tip::Start, Tip::EraseFill, Tip::Mask, Tip::Select, Tip::Path, Tip::Uv, Tip::Export];
+    pub const ALL: [Tip; 10] = [Tip::Start, Tip::EraseFill, Tip::Mask, Tip::Select, Tip::Path, Tip::Text, Tip::Stencil, Tip::Parts, Tip::Uv, Tip::Export];
 
     fn id(self) -> &'static str {
         match self {
@@ -522,6 +529,9 @@ impl Tip {
             Tip::Mask => "mask",
             Tip::Select => "select",
             Tip::Path => "path",
+            Tip::Text => "text",
+            Tip::Stencil => "stencil",
+            Tip::Parts => "parts",
             Tip::Uv => "uv",
             Tip::Export => "export",
         }
@@ -550,6 +560,19 @@ impl Tip {
                 key(Cmd::InvertSelection)
             ),
             Tip::Path => "Click points where the line should go, dragging as you click to bend it. The brush or a decal is laid along the curve as you go. Click a point to move it, the curve to add one; Enter sets it down.".to_owned(),
+            Tip::Text => format!(
+                "Click the model and type; Enter sets it down. Smudge, blur or paint over it and it stays text you can retype, move and restyle. Edit text and Flatten text are in the palette ({}); {} brings this tool back.",
+                key(Cmd::Palette),
+                key(Cmd::Tool(Tool::Text))
+            ),
+            Tip::Stencil => format!(
+                "The picture shows see-through over the model so you can see where it lands. Hold {} and drag to move it, Shift scales, Ctrl turns; let go and the brush paints through it as before.",
+                key(Cmd::StencilAdjust)
+            ),
+            Tip::Parts => format!(
+                "Hide a part with its eye, or Solo it to show only that one, to reach what's in the way. Hiding is only the view: the export keeps every part, and {} closes this list.",
+                key(Cmd::PartsPanel)
+            ),
             Tip::Uv => "The square is the model's texture, unrolled: brass is where paint can go, red is where two parts share the same spot. Unwrap lays it out again, and your paint moves with it.".to_owned(),
             Tip::Export => format!(
                 "Pick a folder inside your Godot project and the material finds its maps by res:// path. After the first export, {} exports again in one press.",
@@ -932,6 +955,28 @@ mod tests {
         assert!(commands::COMMANDS.iter().any(|c| c.name == "Join UDIM tiles into one material"));
         assert!(commands::COMMANDS.iter().any(|c| c.name == "Move islands to a new UDIM tile"));
         assert!(commands::COMMANDS.iter().any(|c| c.name == "Edit path") && commands::COMMANDS.iter().any(|c| c.name == "Edit decal"));
+    }
+
+    /// The tool tips name keys the command table gives those tools, and commands it lists, so
+    /// a key changed there changes the tip.
+    #[test]
+    fn the_tool_tips_name_keys_that_work() {
+        let has = |cmd: Cmd, name: &str| commands::COMMANDS.iter().any(|c| c.cmd == cmd && c.name == name);
+        let (text, stencil, parts) = (Tip::Text.text(), Tip::Stencil.text(), Tip::Parts.text());
+        for (tip, cmd, name) in [(&text, Cmd::Tool(Tool::Text), "Text"), (&stencil, Cmd::StencilAdjust, "Move the stencil"), (&parts, Cmd::PartsPanel, "Parts…")] {
+            assert!(has(cmd, name), "{name} is a command");
+            let key = commands::key_label(cmd).unwrap_or_else(|| panic!("{name} has a key"));
+            assert!(tip.contains(&key), "the tip names {key}: {tip}");
+        }
+        assert_eq!(commands::key_label(Cmd::Tool(Tool::Text)).as_deref(), Some("Shift+T"));
+        assert_eq!(commands::key_label(Cmd::StencilAdjust).as_deref(), Some("N"));
+        assert_eq!(commands::key_label(Cmd::PartsPanel).as_deref(), Some("P"));
+        // The commands the Text tip points at are in the palette, under the names it gives.
+        assert!(has(Cmd::EditText, "Edit text") && has(Cmd::FlattenText, "Flatten text"));
+        assert!(text.contains("Edit text") && text.contains("Flatten text"));
+        for tip in [&text, &stencil, &parts] {
+            assert!(!tip.contains('\u{2014}') && !tip.contains('\u{2013}'), "no dashes that run on");
+        }
     }
 
     #[test]
