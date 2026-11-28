@@ -579,44 +579,71 @@ fn scene_nodes(json: &Value, surfaces: &HashMap<usize, Vec<Option<usize>>>) -> V
         path.reverse();
         path
     };
+    // The skeleton sits at the parent of the joints' common top; with more than one skin there
+    // would be several, which Godot numbers in an order not worth guessing.
+    let skeleton_path = |skin: usize| -> Option<Vec<String>> {
+        if skins != 1 {
+            return None;
+        }
+        let joints: Vec<usize> = json["skins"][skin]["joints"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|j| j as usize).collect();
+        let is_joint: BTreeSet<usize> = joints.iter().copied().collect();
+        let tops: BTreeSet<usize> = joints.iter().copied().filter(|j| parent.get(j).is_none_or(|p| !is_joint.contains(p))).collect();
+        if tops.len() != 1 {
+            return None;
+        }
+        let top = *tops.iter().next().expect("one top");
+        let mut path = match parent.get(&top) {
+            Some(&p) => path_to(p),
+            None => Vec::new(),
+        };
+        path.push("Skeleton3D".to_owned());
+        Some(path)
+    };
     let mut out = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         let Some(mesh) = n["mesh"].as_u64() else { continue };
         let Some(materials) = surfaces.get(&(mesh as usize)) else { continue };
         let (parent_path, name) = match n["skin"].as_u64() {
             None => {
-                // Under a bone Godot hangs it off an attachment node of its own making.
+                // A bone that is itself a mesh is made into a node in a way not worth guessing.
+                if joints.contains(&i) {
+                    continue;
+                }
+                // Under a bone Godot hangs the node off an attachment named for the bone (shared by
+                // everything that hangs from that bone); nodes lower down keep their places under it.
+                let mut between = Vec::new();
                 let mut up = i;
-                let mut hung = joints.contains(&i);
+                let mut bone = None;
                 while let Some(&p) = parent.get(&up) {
-                    hung |= joints.contains(&p);
+                    if joints.contains(&p) {
+                        bone = Some(p);
+                        break;
+                    }
+                    between.push(p);
                     up = p;
                 }
-                if hung {
-                    continue;
+                match bone {
+                    None => {
+                        let mut path = path_to(i);
+                        let own = path.pop().expect("a path has a node");
+                        (path, own)
+                    }
+                    Some(bone) => {
+                        let owner = json["skins"].as_array().into_iter().flatten().position(|s| s["joints"].as_array().into_iter().flatten().any(|j| j.as_u64() == Some(bone as u64)));
+                        let Some(mut path) = owner.and_then(skeleton_path) else { continue };
+                        if !godot_safe(&name(bone)) {
+                            continue;
+                        }
+                        path.push(name(bone));
+                        path.extend(between.iter().rev().map(|&c| name(c)));
+                        (path, name(i))
+                    }
                 }
-                let mut path = path_to(i);
-                let own = path.pop().expect("a path has a node");
-                (path, own)
             }
-            // The skeleton sits at the parent of the joints' common top; with more than one
-            // skin there would be several, which Godot numbers in an order not worth guessing.
-            Some(skin) if skins == 1 => {
-                let joints: Vec<usize> = json["skins"][skin as usize]["joints"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|j| j as usize).collect();
-                let is_joint: BTreeSet<usize> = joints.iter().copied().collect();
-                let tops: BTreeSet<usize> = joints.iter().copied().filter(|j| parent.get(j).is_none_or(|p| !is_joint.contains(p))).collect();
-                if tops.len() != 1 {
-                    continue;
-                }
-                let top = *tops.iter().next().expect("one top");
-                let mut path = match parent.get(&top) {
-                    Some(&p) => path_to(p),
-                    None => Vec::new(),
-                };
-                path.push("Skeleton3D".to_owned());
-                (path, name(i))
-            }
-            Some(_) => continue,
+            Some(skin) => match skeleton_path(skin as usize) {
+                Some(path) => (path, name(i)),
+                None => continue,
+            },
         };
         out.push(SceneNode { parent: if parent_path.is_empty() { ".".into() } else { parent_path.join("/") }, name, materials: materials.clone() });
     }
@@ -1283,6 +1310,30 @@ pub(crate) mod tests {
         for name in &names {
             assert!(scene.contains(&format!("[node name=\"{name}\" parent=\".\" index=\"0\"]")), "{name} in {scene}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A mesh hung under a bone is a child of the bone attachment Godot makes, and gets its material in the scene like any other.
+    #[test]
+    fn a_mesh_under_a_bone_gets_its_material_in_the_scene() {
+        let dir = temp("under-bone");
+        let path = write_rigged_quad(&dir);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let attributes = json!({ "POSITION": doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"], "TEXCOORD_0": doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] });
+        let indices = doc["meshes"][0]["primitives"][0]["indices"].clone();
+        doc["meshes"].as_array_mut().unwrap().push(json!({ "name": "CapMesh", "primitives": [{ "attributes": attributes, "indices": indices, "material": 0 }] }));
+        // Cap hangs from Knee, a bone; Brim from a plain node under Cap.
+        doc["nodes"].as_array_mut().unwrap().push(json!({ "name": "Cap", "mesh": 1, "children": [4] }));
+        doc["nodes"].as_array_mut().unwrap().push(json!({ "name": "Brim", "mesh": 1 }));
+        doc["nodes"][2]["children"] = json!([3]);
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let mesh = load(&path).unwrap();
+        let plan = crate::export::Plan::new(&dir.join("out"), "rig", &["Skin"]);
+        crate::export::write(&plan, &mesh, &flat_maps(&mesh), &std::sync::atomic::AtomicU32::new(0)).unwrap();
+        let scene = std::fs::read_to_string(dir.join("out").join(&plan.scene)).unwrap();
+        assert!(scene.contains("[node name=\"Cap\" parent=\"Skeleton3D/Knee\" index=\"0\"]"), "{scene}");
+        assert!(scene.contains("[node name=\"Brim\" parent=\"Skeleton3D/Knee/Cap\" index=\"0\"]"), "{scene}");
+        assert!(scene.contains("[node name=\"Body\" parent=\"Skeleton3D\" index=\"0\"]"), "{scene}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

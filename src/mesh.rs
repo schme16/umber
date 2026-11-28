@@ -50,6 +50,8 @@ pub struct Material {
     pub emissive_texture: Option<Arc<Image>>,
     /// Linear RGB, times its strength.
     pub emissive: [f32; 3],
+    /// The file gave a glow colour with no map: the whole surface gives off `emissive`.
+    pub emissive_flat: bool,
 }
 
 impl Material {
@@ -69,14 +71,16 @@ impl Material {
             alpha_cutoff: None,
             emissive_texture: None,
             emissive: [1.0; 3],
+            emissive_flat: false,
         }
     }
 
-    /// Whether the file brought any texture, so its texture set gets a layer of them.
+    /// Whether the file brought any texture (or a glow colour), so its texture set gets a layer of them.
     pub fn has_textures(&self) -> bool {
         self.base_color_texture.is_some()
             || self.normal_texture.is_some()
             || self.emissive_texture.is_some()
+            || self.emissive_flat
             || [&self.roughness_texture, &self.metallic_texture, &self.occlusion_texture, &self.height_texture, &self.opacity_texture]
                 .into_iter()
                 .any(Option::is_some)
@@ -744,6 +748,8 @@ fn gltf_material(material: &gltf::Material, n: usize, picture: &mut dyn FnMut(us
         if let Some(info) = material.emissive_texture() {
             out.emissive_texture = picture(info.texture().source().index());
         }
+        // A glow colour with no picture lights the whole surface.
+        out.emissive_flat = out.emissive_texture.is_none();
     }
     // Only a material that says it blends or cuts out reads its colour's alpha as opacity.
     if material.alpha_mode() != AlphaMode::Opaque {
@@ -1153,6 +1159,17 @@ fn fbx_material(m: &ufbx::Material, dir: &Path, pictures: &mut std::collections:
         let factor = if pbr.emission_factor.has_value { pbr.emission_factor.value_vec4.x as f32 } else { 1.0 };
         out.emissive = [factor.max(0.0); 3];
         out.emissive_texture = Some(img);
+    } else {
+        // A glow colour with no picture: the whole surface gives off that light.
+        let colour = [&pbr.emission_color, &fbx.emission_color].into_iter().find(|c| c.has_value).map(|c| c.value_vec4);
+        let factor = [&pbr.emission_factor, &fbx.emission_factor].into_iter().find(|c| c.has_value).map_or(1.0, |c| c.value_vec4.x as f32);
+        if let Some(c) = colour {
+            let light = [c.x as f32, c.y as f32, c.z as f32].map(|v| v.max(0.0) * factor.max(0.0));
+            if light.iter().any(|&v| v > 0.004) {
+                out.emissive = light;
+                out.emissive_flat = true;
+            }
+        }
     }
     if let Some(img) = picture(&pbr.opacity) {
         // The colour's own alpha when it's the same file, a grey map otherwise.
@@ -1609,6 +1626,44 @@ Connections:  {
         assert_eq!(mesh.vertices.len(), 4);
         // The FBX corner at uv (0, 0) is at the bottom of the image, which is v = 1 here.
         assert!(mesh.vertices.iter().any(|v| v.uv == [0.0, 1.0]));
+    }
+
+    /// A glow colour with no map is the light of the whole surface, from an FBX and from a glTF.
+    #[test]
+    fn a_glow_colour_with_no_map_comes_in_as_glow() {
+        let diffuse = r#"P: "DiffuseColor", "Color", "", "A",0.8,0.6,0.2"#;
+        let lit = QUAD_FBX.replace(diffuse, &format!("{diffuse}\n\t\t\tP: \"EmissiveColor\", \"Color\", \"\", \"A\",1.0,0.5,0.0\n\t\t\tP: \"EmissiveFactor\", \"Number\", \"\", \"A\",0.5"));
+        let path = std::env::temp_dir().join(format!("umber-lit-quad-{}.fbx", std::process::id()));
+        std::fs::write(&path, lit).unwrap();
+        let mesh = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let m = &mesh.materials[0];
+        assert!(m.emissive_flat && m.emissive_texture.is_none());
+        assert!((m.emissive[0] - 0.5).abs() < 1e-4 && (m.emissive[1] - 0.25).abs() < 1e-4 && m.emissive[2] == 0.0, "{:?}", m.emissive);
+        // A plain material (black emission) isn't a glow.
+        let path = std::env::temp_dir().join(format!("umber-dark-quad-{}.fbx", std::process::id()));
+        std::fs::write(&path, QUAD_FBX).unwrap();
+        let plain = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!plain.materials[0].emissive_flat);
+        // A glTF's emissive factor with no texture.
+        let dir = crate::gltf_keep::tests::temp("gltf-flat-glow");
+        let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(dir.join("tri.bin"), &bin).unwrap();
+        let json = r#"{
+          "asset": {"version": "2.0"},
+          "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+          "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+          "materials": [{"name": "Lamp", "emissiveFactor": [0.2, 0.4, 1.0]}],
+          "buffers": [{"uri": "tri.bin", "byteLength": 36}],
+          "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+          "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}]
+        }"#;
+        std::fs::write(dir.join("tri.gltf"), json).unwrap();
+        let mesh = load(&dir.join("tri.gltf")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let m = &mesh.materials[0];
+        assert!(m.emissive_flat && m.emissive == [0.2, 0.4, 1.0], "{:?}", m.emissive);
     }
 
     /// Opens every model in $UMBER_TEST_MODELS (skipped when it isn't set).

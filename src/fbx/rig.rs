@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use serde_json::json;
 
 use super::*;
@@ -39,7 +39,16 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Result<st
         }
     };
     let (doc, buffers, _) = gltf::import_slice(&kept.glb)?;
-    Ok(Ok(write_scene(&doc, &buffers, mesh, model_name, maps)))
+    // What each mesh's shape keys are called (glTF keeps the names in the mesh's extras).
+    let json = crate::gltf_keep::raw_json(&kept.glb)?;
+    let names: HashMap<usize, Vec<String>> = json["meshes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, m)| Some((i, m["extras"]["targetNames"].as_array()?.iter().map(|n| n.as_str().unwrap_or("").to_owned()).collect())))
+        .collect();
+    Ok(Ok(write_scene(&doc, &buffers, mesh, model_name, maps, &names)))
 }
 
 fn vec3(v: Vec3) -> Vec<Prop> {
@@ -55,32 +64,72 @@ fn vector_prop(name: &str, v: Vec3) -> Node {
     p(name, name, "", "A", vec3(v))
 }
 
+/// A shape key as FBX writes it: what each vertex moves by at full weight.
+struct Shape {
+    name: String,
+    offsets: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    /// Where the key rests, 0 to 1.
+    weight: f32,
+}
+
 struct Geometry {
     points: Vec<[f32; 3]>,
     /// Per corner of each triangle, three numbers.
     normals: Vec<f64>,
     uvs: Vec<f64>,
+    /// The second UV set, one pair a vertex, when the mesh has one.
+    uvs1: Option<Vec<f64>>,
+    /// Vertex colours, four a vertex, when the mesh has them.
+    colours: Option<Vec<f64>>,
     polygon: Vec<i32>,
     uv_index: Vec<i32>,
     tri_material: Vec<i32>,
-    joints: Vec<[u16; 4]>,
-    weights: Vec<[f32; 4]>,
+    /// Up to eight a vertex: glTF's JOINTS_0 and JOINTS_1.
+    joints: Vec<[u16; 8]>,
+    weights: Vec<[f32; 8]>,
+    shapes: Vec<Shape>,
 }
 
 /// One glTF mesh as FBX geometry: its primitives one after another, every vertex a point of its own
 /// (a skin's weights belong to the vertex, which a seam may have copied).
-fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data]) -> Geometry {
-    let mut g = Geometry { points: Vec::new(), normals: Vec::new(), uvs: Vec::new(), polygon: Vec::new(), uv_index: Vec::new(), tri_material: Vec::new(), joints: Vec::new(), weights: Vec::new() };
-    for prim in mesh.primitives().filter(|p| p.mode() == gltf::mesh::Mode::Triangles) {
-        let reader = prim.reader(|b| Some(&buffers[b.index()]));
+fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data], target_names: &[String]) -> Geometry {
+    let mut g = Geometry { points: Vec::new(), normals: Vec::new(), uvs: Vec::new(), uvs1: None, colours: None, polygon: Vec::new(), uv_index: Vec::new(), tri_material: Vec::new(), joints: Vec::new(), weights: Vec::new(), shapes: Vec::new() };
+    let prims: Vec<gltf::Primitive> = mesh.primitives().filter(|p| p.mode() == gltf::mesh::Mode::Triangles).collect();
+    let readers: Vec<_> = prims.iter().map(|p| p.reader(|b| Some(&buffers[b.index()]))).collect();
+    // A set is written when any primitive has it; one that doesn't gets zeros (or white).
+    let any_uv1 = readers.iter().any(|r| r.read_tex_coords(1).is_some());
+    let any_colour = readers.iter().any(|r| r.read_colors(0).is_some());
+    let morphs = prims.iter().map(|p| p.morph_targets().len()).max().unwrap_or(0);
+    let weights = mesh.weights().unwrap_or(&[]);
+    for k in 0..morphs {
+        g.shapes.push(Shape { name: target_names.get(k).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Key {}", k + 1)), offsets: Vec::new(), normals: None, weight: weights.get(k).copied().unwrap_or(0.0) });
+    }
+    if any_uv1 {
+        g.uvs1 = Some(Vec::new());
+    }
+    if any_colour {
+        g.colours = Some(Vec::new());
+    }
+    for (prim, reader) in prims.iter().zip(&readers) {
         let Some(positions) = reader.read_positions() else { continue };
         let base = g.points.len() as i32;
         let positions: Vec<[f32; 3]> = positions.collect();
         let n = positions.len();
         let normals: Vec<[f32; 3]> = reader.read_normals().map(|v| v.collect()).unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; n]);
         let uvs: Vec<[f32; 2]> = reader.read_tex_coords(0).map(|v| v.into_f32().collect()).unwrap_or_else(|| vec![[0.0; 2]; n]);
-        let joints: Vec<[u16; 4]> = reader.read_joints(0).map(|j| j.into_u16().collect()).unwrap_or_default();
-        let weights: Vec<[f32; 4]> = reader.read_weights(0).map(|w| w.into_f32().collect()).unwrap_or_default();
+        let mut joints: Vec<[u16; 8]> = vec![[0; 8]; n];
+        let mut weights: Vec<[f32; 8]> = vec![[0.0; 8]; n];
+        for set in 0..2 {
+            let (Some(j), Some(w)) = (reader.read_joints(set), reader.read_weights(set)) else { continue };
+            let (j, w): (Vec<[u16; 4]>, Vec<[f32; 4]>) = (j.into_u16().collect(), w.into_f32().collect());
+            if j.len() == n && w.len() == n {
+                for v in 0..n {
+                    joints[v][set as usize * 4..set as usize * 4 + 4].copy_from_slice(&j[v]);
+                    weights[v][set as usize * 4..set as usize * 4 + 4].copy_from_slice(&w[v]);
+                }
+            }
+        }
         let indices: Vec<u32> = reader.read_indices().map(|i| i.into_u32().collect()).unwrap_or_else(|| (0..n as u32).collect());
         let material = prim.material().index().unwrap_or(0) as i32;
         for tri in indices.chunks_exact(3) {
@@ -96,12 +145,42 @@ fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data]) -> Geometry {
         g.points.extend(positions);
         // FBX puts v = 0 at the bottom; glTF puts it at the top.
         g.uvs.extend(uvs.iter().flat_map(|uv| [uv[0] as f64, 1.0 - uv[1] as f64]));
-        if joints.len() == n && weights.len() == n {
-            g.joints.extend(joints);
-            g.weights.extend(weights);
-        } else {
-            g.joints.extend(vec![[0; 4]; n]);
-            g.weights.extend(vec![[0.0; 4]; n]);
+        if let Some(out) = &mut g.uvs1 {
+            match reader.read_tex_coords(1) {
+                Some(t) => out.extend(t.into_f32().flat_map(|uv| [uv[0] as f64, 1.0 - uv[1] as f64])),
+                None => out.extend(std::iter::repeat_n(0.0, n * 2)),
+            }
+        }
+        if let Some(out) = &mut g.colours {
+            match reader.read_colors(0) {
+                Some(c) => out.extend(c.into_rgba_f32().flatten().map(f64::from)),
+                None => out.extend(std::iter::repeat_n(1.0, n * 4)),
+            }
+        }
+        g.joints.extend(joints);
+        g.weights.extend(weights);
+        // Each shape key moves these same vertices (a primitive with fewer keys leaves the rest still).
+        let mut moves = reader.read_morph_targets();
+        for shape in &mut g.shapes {
+            match moves.next() {
+                Some((p, nrm, _)) => {
+                    let p: Vec<[f32; 3]> = p.map(|p| p.collect()).unwrap_or_default();
+                    shape.offsets.extend((0..n).map(|v| p.get(v).copied().unwrap_or([0.0; 3])));
+                    if let Some(nrm) = nrm {
+                        let nrm: Vec<[f32; 3]> = nrm.collect();
+                        let all = shape.normals.get_or_insert_with(|| vec![[0.0; 3]; base as usize]);
+                        all.extend((0..n).map(|v| nrm.get(v).copied().unwrap_or([0.0; 3])));
+                    } else if let Some(all) = &mut shape.normals {
+                        all.extend(std::iter::repeat_n([0.0; 3], n));
+                    }
+                }
+                None => {
+                    shape.offsets.extend(std::iter::repeat_n([0.0; 3], n));
+                    if let Some(all) = &mut shape.normals {
+                        all.extend(std::iter::repeat_n([0.0; 3], n));
+                    }
+                }
+            }
         }
     }
     g
@@ -109,60 +188,78 @@ fn geometry_of(mesh: &gltf::Mesh, buffers: &[gltf::buffer::Data]) -> Geometry {
 
 fn geometry_node(id: i64, name: &str, g: &Geometry, several_materials: bool) -> Node {
     let tri_material = if several_materials { g.tri_material.clone() } else { vec![0] };
-    node(
-        "Geometry",
-        vec![Prop::I64(id), named(name, "Geometry"), s("Mesh")],
+    let layer_element = |kind: &str, index: i32| node("LayerElement", vec![], vec![node("Type", vec![s(kind)], vec![]), node("TypedIndex", vec![Prop::I32(index)], vec![])]);
+    let uv_layer = |index: i32, name: &str, uvs: &[f64]| {
+        node(
+            "LayerElementUV",
+            vec![Prop::I32(index)],
+            vec![
+                node("Version", vec![Prop::I32(101)], vec![]),
+                node("Name", vec![s(name)], vec![]),
+                node("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
+                node("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+                node("UV", vec![Prop::F64s(uvs.to_vec())], vec![]),
+                node("UVIndex", vec![Prop::I32s(g.uv_index.clone())], vec![]),
+            ],
+        )
+    };
+    let mut children = vec![
+        node("Properties70", vec![], vec![]),
+        node("GeometryVersion", vec![Prop::I32(124)], vec![]),
+        node("Vertices", vec![Prop::F64s(g.points.iter().flat_map(|p| p.map(f64::from)).collect())], vec![]),
+        node("PolygonVertexIndex", vec![Prop::I32s(g.polygon.clone())], vec![]),
+        node(
+            "LayerElementNormal",
+            vec![Prop::I32(0)],
+            vec![
+                node("Version", vec![Prop::I32(101)], vec![]),
+                node("Name", vec![s("")], vec![]),
+                node("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
+                node("ReferenceInformationType", vec![s("Direct")], vec![]),
+                node("Normals", vec![Prop::F64s(g.normals.clone())], vec![]),
+            ],
+        ),
+        uv_layer(0, "UVMap", &g.uvs),
+    ];
+    if let Some(uvs1) = &g.uvs1 {
+        children.push(uv_layer(1, "UVMap2", uvs1));
+    }
+    if let Some(colours) = &g.colours {
+        children.push(node(
+            "LayerElementColor",
+            vec![Prop::I32(0)],
+            vec![
+                node("Version", vec![Prop::I32(101)], vec![]),
+                node("Name", vec![s("Col")], vec![]),
+                node("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
+                node("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+                node("Colors", vec![Prop::F64s(colours.clone())], vec![]),
+                node("ColorIndex", vec![Prop::I32s(g.uv_index.clone())], vec![]),
+            ],
+        ));
+    }
+    children.push(node(
+        "LayerElementMaterial",
+        vec![Prop::I32(0)],
         vec![
-            node("Properties70", vec![], vec![]),
-            node("GeometryVersion", vec![Prop::I32(124)], vec![]),
-            node("Vertices", vec![Prop::F64s(g.points.iter().flat_map(|p| p.map(f64::from)).collect())], vec![]),
-            node("PolygonVertexIndex", vec![Prop::I32s(g.polygon.clone())], vec![]),
-            node(
-                "LayerElementNormal",
-                vec![Prop::I32(0)],
-                vec![
-                    node("Version", vec![Prop::I32(101)], vec![]),
-                    node("Name", vec![s("")], vec![]),
-                    node("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
-                    node("ReferenceInformationType", vec![s("Direct")], vec![]),
-                    node("Normals", vec![Prop::F64s(g.normals.clone())], vec![]),
-                ],
-            ),
-            node(
-                "LayerElementUV",
-                vec![Prop::I32(0)],
-                vec![
-                    node("Version", vec![Prop::I32(101)], vec![]),
-                    node("Name", vec![s("UVMap")], vec![]),
-                    node("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
-                    node("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
-                    node("UV", vec![Prop::F64s(g.uvs.clone())], vec![]),
-                    node("UVIndex", vec![Prop::I32s(g.uv_index.clone())], vec![]),
-                ],
-            ),
-            node(
-                "LayerElementMaterial",
-                vec![Prop::I32(0)],
-                vec![
-                    node("Version", vec![Prop::I32(101)], vec![]),
-                    node("Name", vec![s("")], vec![]),
-                    node("MappingInformationType", vec![s(if several_materials { "ByPolygon" } else { "AllSame" })], vec![]),
-                    node("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
-                    node("Materials", vec![Prop::I32s(tri_material)], vec![]),
-                ],
-            ),
-            node(
-                "Layer",
-                vec![Prop::I32(0)],
-                vec![
-                    node("Version", vec![Prop::I32(100)], vec![]),
-                    node("LayerElement", vec![], vec![node("Type", vec![s("LayerElementNormal")], vec![]), node("TypedIndex", vec![Prop::I32(0)], vec![])]),
-                    node("LayerElement", vec![], vec![node("Type", vec![s("LayerElementUV")], vec![]), node("TypedIndex", vec![Prop::I32(0)], vec![])]),
-                    node("LayerElement", vec![], vec![node("Type", vec![s("LayerElementMaterial")], vec![]), node("TypedIndex", vec![Prop::I32(0)], vec![])]),
-                ],
-            ),
+            node("Version", vec![Prop::I32(101)], vec![]),
+            node("Name", vec![s("")], vec![]),
+            node("MappingInformationType", vec![s(if several_materials { "ByPolygon" } else { "AllSame" })], vec![]),
+            node("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+            node("Materials", vec![Prop::I32s(tri_material)], vec![]),
         ],
-    )
+    ));
+    let mut first = vec![node("Version", vec![Prop::I32(100)], vec![]), layer_element("LayerElementNormal", 0), layer_element("LayerElementUV", 0)];
+    if g.colours.is_some() {
+        first.push(layer_element("LayerElementColor", 0));
+    }
+    first.push(layer_element("LayerElementMaterial", 0));
+    children.push(node("Layer", vec![Prop::I32(0)], first));
+    if g.uvs1.is_some() {
+        // A layer holds one of each kind, so the second UV set gets a layer of its own.
+        children.push(node("Layer", vec![Prop::I32(1)], vec![node("Version", vec![Prop::I32(100)], vec![]), layer_element("LayerElementUV", 1)]));
+    }
+    node("Geometry", vec![Prop::I64(id), named(name, "Geometry"), s("Mesh")], children)
 }
 
 /// A node's world transform at rest.
@@ -189,26 +286,74 @@ fn euler(q: Quat) -> Vec3 {
     Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI)
 }
 
-/// One keyed property of a node, as FBX animation curves: a curve node and its three curves.
-fn animate(path: &str, target: i64, layer: i64, times: &[f32], values: &[Vec3], id: &mut dyn FnMut() -> i64, objects: &mut Vec<Node>, connections: &mut Vec<Node>, counts: &mut [i32; 2]) {
-    let (label, property, default) = match path {
-        "translation" => ("T", "Lcl Translation", Vec3::ZERO),
-        "rotation" => ("R", "Lcl Rotation", Vec3::ZERO),
-        _ => ("S", "Lcl Scaling", Vec3::ONE),
-    };
+/// How a curve gets from one key to the next.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Interp {
+    Linear,
+    /// Each key holds until the next.
+    Step,
+    /// A cubic spline: the keys carry the slopes that leave and arrive at them.
+    Cubic,
+}
+
+/// The keys of one curve node: its times, and a value for each axis at each.
+struct Keys {
+    times: Vec<f32>,
+    values: Vec<Vec3>,
+    interp: Interp,
+    /// For a cubic spline, each key's slope coming in and going out, per second.
+    tangents: Option<(Vec<Vec3>, Vec<Vec3>)>,
+}
+
+/// FBX's key flags: how a key goes on to the next (constant, linear, or cubic with tangents
+/// the file gives, which can break at each key).
+const KEY_STEP: i32 = 0x2;
+const KEY_LINEAR: i32 = 0x4;
+const KEY_CUBIC: i32 = 0x8 | 0x400 | 0x800;
+
+/// One keyed property: a curve node and a curve for each of its axes.
+struct Property {
+    label: &'static str,
+    property: &'static str,
+    axes: &'static [&'static str],
+    default: Vec3,
+}
+
+const TRANSLATION: Property = Property { label: "T", property: "Lcl Translation", axes: &["d|X", "d|Y", "d|Z"], default: Vec3::ZERO };
+const ROTATION: Property = Property { label: "R", property: "Lcl Rotation", axes: &["d|X", "d|Y", "d|Z"], default: Vec3::ZERO };
+const SCALING: Property = Property { label: "S", property: "Lcl Scaling", axes: &["d|X", "d|Y", "d|Z"], default: Vec3::ONE };
+/// A shape key's weight, in percent.
+const SHAPE: Property = Property { label: "DeformPercent", property: "DeformPercent", axes: &["d|DeformPercent"], default: Vec3::ZERO };
+
+/// One keyed property of an object, as FBX animation curves: a curve node and its curves.
+fn animate(prop: &Property, target: i64, layer: i64, keys: &Keys, id: &mut dyn FnMut() -> i64, objects: &mut Vec<Node>, connections: &mut Vec<Node>, counts: &mut [i32; 2]) {
     let curve_node = id();
     objects.push(node(
         "AnimationCurveNode",
-        vec![Prop::I64(curve_node), named(label, "AnimCurveNode"), s("")],
-        vec![node("Properties70", vec![], ["d|X", "d|Y", "d|Z"].iter().zip(values.first().copied().unwrap_or(default).to_array()).map(|(n, v)| p(n, "Number", "", "A", vec![Prop::F64(v as f64)])).collect())],
+        vec![Prop::I64(curve_node), named(prop.label, "AnimCurveNode"), s("")],
+        vec![node("Properties70", vec![], prop.axes.iter().zip(keys.values.first().copied().unwrap_or(prop.default).to_array()).map(|(n, v)| p(n, "Number", "", "A", vec![Prop::F64(v as f64)])).collect())],
     ));
     counts[0] += 1;
     connections.push(node("C", vec![s("OO"), Prop::I64(curve_node), Prop::I64(layer)], vec![]));
-    connections.push(node("C", vec![s("OP"), Prop::I64(curve_node), Prop::I64(target), s(property)], vec![]));
-    let key_times: Vec<i64> = times.iter().map(|&t| (t as f64 * KTIME).round() as i64).collect();
-    for (axis, name) in ["d|X", "d|Y", "d|Z"].iter().enumerate() {
+    connections.push(node("C", vec![s("OP"), Prop::I64(curve_node), Prop::I64(target), s(prop.property)], vec![]));
+    let key_times: Vec<i64> = keys.times.iter().map(|&t| (t as f64 * KTIME).round() as i64).collect();
+    let n = key_times.len();
+    for (axis, name) in prop.axes.iter().enumerate() {
         let curve = id();
-        let column: Vec<f32> = values.iter().map(|v| v[axis]).collect();
+        let column: Vec<f32> = keys.values.iter().map(|v| v[axis]).collect();
+        // One setting for every key when there are no tangents to carry; else one for each.
+        let (flags, data, refs) = match (keys.interp, &keys.tangents) {
+            (Interp::Cubic, Some((into, out))) => {
+                let mut data = Vec::with_capacity(n * 4);
+                for k in 0..n {
+                    // The slope that leaves this key, and the one that arrives at the next.
+                    data.extend([out[k][axis], into.get(k + 1).map_or(0.0, |t| t[axis]), 0.0, 0.0]);
+                }
+                (vec![KEY_CUBIC; n], data, vec![1; n])
+            }
+            (Interp::Step, _) => (vec![KEY_STEP], vec![0.0; 4], vec![n as i32]),
+            _ => (vec![KEY_LINEAR], vec![0.0; 4], vec![n as i32]),
+        };
         objects.push(node(
             "AnimationCurve",
             vec![Prop::I64(curve), named("", "AnimCurve"), s("")],
@@ -217,10 +362,9 @@ fn animate(path: &str, target: i64, layer: i64, times: &[f32], values: &[Vec3], 
                 node("KeyVer", vec![Prop::I32(4009)], vec![]),
                 node("KeyTime", vec![Prop::I64s(key_times.clone())], vec![]),
                 node("KeyValueFloat", vec![Prop::F32s(column)], vec![]),
-                // One setting for every key: linear, with no tangents to carry.
-                node("KeyAttrFlags", vec![Prop::I32s(vec![4])], vec![]),
-                node("KeyAttrDataFloat", vec![Prop::F32s(vec![0.0; 4])], vec![]),
-                node("KeyAttrRefCount", vec![Prop::I32s(vec![key_times.len() as i32])], vec![]),
+                node("KeyAttrFlags", vec![Prop::I32s(flags)], vec![]),
+                node("KeyAttrDataFloat", vec![Prop::F32s(data)], vec![]),
+                node("KeyAttrRefCount", vec![Prop::I32s(refs)], vec![]),
             ],
         ));
         counts[1] += 1;
@@ -228,84 +372,120 @@ fn animate(path: &str, target: i64, layer: i64, times: &[f32], values: &[Vec3], 
     }
 }
 
-/// The animations, as stacks of layers of curves on the models.
-fn animations(doc: &gltf::Document, buffers: &[gltf::buffer::Data], model_of: &HashMap<usize, i64>, id: &mut dyn FnMut() -> i64, objects: &mut Vec<Node>, connections: &mut Vec<Node>) -> [i32; 4] {
+/// A cubic spline between two keys at `s` (0 to 1 along the way): glTF's Hermite curve, `dt` seconds long.
+fn hermite(v0: Vec4, out0: Vec4, v1: Vec4, in1: Vec4, dt: f32, s: f32) -> Vec4 {
+    let (s2, s3) = (s * s, s * s * s);
+    v0 * (2.0 * s3 - 3.0 * s2 + 1.0) + out0 * (dt * (s3 - 2.0 * s2 + s)) + v1 * (-2.0 * s3 + 3.0 * s2) + in1 * (dt * (s3 - s2))
+}
+
+/// Rotation keys as the Euler keys FBX has. Wide turns are split so a blend in Euler angles stays
+/// close to the quaternion blend glTF means; a cubic spline is sampled, since its slopes are on the
+/// quaternion and FBX's are on each angle; a step keeps its keys as they are (the turn is sudden).
+fn rotation_keys(times: &[f32], quats: &[Vec4], tangents: Option<(&[Vec4], &[Vec4])>, interp: Interp) -> Keys {
+    let mut t: Vec<f32> = Vec::new();
+    let mut q: Vec<Quat> = Vec::new();
+    for k in 0..quats.len() {
+        if k > 0 && interp != Interp::Step {
+            let (a, b) = (quats[k - 1], quats[k]);
+            let (qa, qb) = (Quat::from_vec4(a).normalize(), Quat::from_vec4(b).normalize());
+            let angle = 2.0 * qa.dot(if qa.dot(qb) < 0.0 { -qb } else { qb }).clamp(-1.0, 1.0).acos();
+            let pieces = (angle / MAX_STEP).ceil().max(if interp == Interp::Cubic { 4.0 } else { 1.0 }) as usize;
+            for j in 1..pieces {
+                let f = j as f32 / pieces as f32;
+                t.push(times[k - 1] + (times[k] - times[k - 1]) * f);
+                q.push(match tangents {
+                    Some((into, out)) => Quat::from_vec4(hermite(a, out[k - 1], b, into[k], times[k] - times[k - 1], f)).normalize(),
+                    None => {
+                        let b = if qa.dot(qb) < 0.0 { -qb } else { qb };
+                        qa.slerp(b, f)
+                    }
+                });
+            }
+        }
+        t.push(times[k]);
+        q.push(Quat::from_vec4(quats[k]).normalize());
+    }
+    let mut e: Vec<Vec3> = q.iter().map(|&q| euler(q)).collect();
+    for k in 1..e.len() {
+        for axis in 0..3 {
+            let turns = ((e[k - 1][axis] - e[k][axis]) / 360.0).round();
+            e[k][axis] += turns * 360.0;
+        }
+    }
+    // What was sampled is a line from key to key.
+    Keys { times: t, values: e, interp: if interp == Interp::Step { Interp::Step } else { Interp::Linear }, tangents: None }
+}
+
+/// The animations, as stacks of layers of curves on the models and the shape keys.
+fn animations(doc: &gltf::Document, buffers: &[gltf::buffer::Data], model_of: &HashMap<usize, i64>, shape_channels: &HashMap<usize, Vec<i64>>, id: &mut dyn FnMut() -> i64, objects: &mut Vec<Node>, connections: &mut Vec<Node>) -> [i32; 4] {
     let mut counts = [0i32; 2];
     let mut stacks = 0;
     for anim in doc.animations() {
-        // Per node and property, its keys.
-        let mut keyed: BTreeMap<(usize, &'static str), (Vec<f32>, Vec<Vec3>)> = BTreeMap::new();
+        // Per node, property and (for shape keys) key, its keys.
+        let mut keyed: BTreeMap<(usize, &'static str, usize), Keys> = BTreeMap::new();
         for ch in anim.channels() {
-            let path = match ch.target().property() {
+            let property = ch.target().property();
+            let path = match property {
                 gltf::animation::Property::Translation => "translation",
                 gltf::animation::Property::Rotation => "rotation",
                 gltf::animation::Property::Scale => "scale",
-                gltf::animation::Property::MorphTargetWeights => continue,
+                gltf::animation::Property::MorphTargetWeights => "weights",
             };
+            let node_index = ch.target().node().index();
             let reader = ch.reader(|b| Some(&buffers[b.index()]));
             let Some(times) = reader.read_inputs().map(|t| t.collect::<Vec<f32>>()) else { continue };
             let Some(outputs) = reader.read_outputs() else { continue };
-            // A cubic spline stores its tangents around each value; the value is the middle one.
-            let cubic = ch.sampler().interpolation() == gltf::animation::Interpolation::CubicSpline;
-            let pick = |len: usize| -> Box<dyn Fn(usize) -> usize> { if cubic && len == times.len() * 3 { Box::new(|k| k * 3 + 1) } else { Box::new(|k| k) } };
-            let values: Vec<Vec3> = match outputs {
-                gltf::animation::util::ReadOutputs::Translations(v) => {
-                    let all: Vec<[f32; 3]> = v.collect();
-                    let at = pick(all.len());
-                    (0..times.len()).filter_map(|k| all.get(at(k)).map(|&v| Vec3::from(v))).collect()
-                }
-                gltf::animation::util::ReadOutputs::Scales(v) => {
-                    let all: Vec<[f32; 3]> = v.collect();
-                    let at = pick(all.len());
-                    (0..times.len()).filter_map(|k| all.get(at(k)).map(|&v| Vec3::from(v))).collect()
-                }
-                gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => continue,
-                gltf::animation::util::ReadOutputs::Rotations(v) => {
-                    let all: Vec<[f32; 4]> = v.into_f32().collect();
-                    let at = pick(all.len());
-                    let quats: Vec<Quat> = (0..times.len()).filter_map(|k| all.get(at(k)).map(|&q| Quat::from_array(q).normalize())).collect();
-                    if quats.len() != times.len() {
-                        continue;
-                    }
-                    // Split wide turns, then take the Euler angles key by key, each the one nearest the last.
-                    let mut t: Vec<f32> = Vec::new();
-                    let mut q: Vec<Quat> = Vec::new();
-                    for k in 0..quats.len() {
-                        if k > 0 {
-                            let (a, mut b) = (quats[k - 1], quats[k]);
-                            if a.dot(b) < 0.0 {
-                                b = -b;
-                            }
-                            let angle = 2.0 * a.dot(b).clamp(-1.0, 1.0).acos();
-                            let pieces = (angle / MAX_STEP).ceil().max(1.0) as usize;
-                            for j in 1..pieces {
-                                let f = j as f32 / pieces as f32;
-                                t.push(times[k - 1] + (times[k] - times[k - 1]) * f);
-                                q.push(a.slerp(b, f));
-                            }
-                        }
-                        t.push(times[k]);
-                        q.push(quats[k]);
-                    }
-                    let mut e: Vec<Vec3> = q.iter().map(|&q| euler(q)).collect();
-                    for k in 1..e.len() {
-                        for axis in 0..3 {
-                            let turns = ((e[k - 1][axis] - e[k][axis]) / 360.0).round();
-                            e[k][axis] += turns * 360.0;
-                        }
-                    }
-                    keyed.insert((ch.target().node().index(), path), (t, e));
-                    continue;
-                }
+            if times.is_empty() {
+                continue;
+            }
+            let interp = match ch.sampler().interpolation() {
+                gltf::animation::Interpolation::Linear => Interp::Linear,
+                gltf::animation::Interpolation::Step => Interp::Step,
+                gltf::animation::Interpolation::CubicSpline => Interp::Cubic,
             };
-            if values.len() == times.len() && !times.is_empty() {
-                keyed.insert((ch.target().node().index(), path), (times, values));
+            let flat: Vec<f32> = match outputs {
+                gltf::animation::util::ReadOutputs::Translations(v) => v.flatten().collect(),
+                gltf::animation::util::ReadOutputs::Scales(v) => v.flatten().collect(),
+                gltf::animation::util::ReadOutputs::Rotations(v) => v.into_f32().flatten().collect(),
+                gltf::animation::util::ReadOutputs::MorphTargetWeights(v) => v.into_f32().collect(),
+            };
+            // A cubic spline keeps three of each per key: the slope in, the value, the slope out.
+            let spline = if interp == Interp::Cubic { 3 } else { 1 };
+            let width = match property {
+                gltf::animation::Property::Translation | gltf::animation::Property::Scale => 3,
+                gltf::animation::Property::Rotation => 4,
+                gltf::animation::Property::MorphTargetWeights => flat.len() / (times.len() * spline),
+            };
+            if width == 0 || flat.len() != times.len() * spline * width {
+                continue;
+            }
+            let per_key = width * spline;
+            let value = |k: usize, j: usize| flat[k * per_key + if spline == 3 { width } else { 0 } + j];
+            let slope_in = |k: usize, j: usize| flat[k * per_key + j];
+            let slope_out = |k: usize, j: usize| flat[k * per_key + 2 * width + j];
+            let n = times.len();
+            if path == "rotation" {
+                let vec4 = |f: &dyn Fn(usize, usize) -> f32| -> Vec<Vec4> { (0..n).map(|k| Vec4::new(f(k, 0), f(k, 1), f(k, 2), f(k, 3))).collect() };
+                let quats = vec4(&value);
+                let tangents = (interp == Interp::Cubic).then(|| (vec4(&slope_in), vec4(&slope_out)));
+                keyed.insert((node_index, path, 0), rotation_keys(&times, &quats, tangents.as_ref().map(|(a, b)| (&a[..], &b[..])), interp));
+            } else if path == "weights" {
+                // A weights channel moves every shape key at once; FBX has a curve for each, in percent.
+                for j in 0..width {
+                    let values: Vec<Vec3> = (0..n).map(|k| Vec3::new(value(k, j) * 100.0, 0.0, 0.0)).collect();
+                    let tangents = (interp == Interp::Cubic).then(|| ((0..n).map(|k| Vec3::new(slope_in(k, j) * 100.0, 0.0, 0.0)).collect(), (0..n).map(|k| Vec3::new(slope_out(k, j) * 100.0, 0.0, 0.0)).collect()));
+                    keyed.insert((node_index, path, j), Keys { times: times.clone(), values, interp, tangents });
+                }
+            } else {
+                let vec3 = |f: &dyn Fn(usize, usize) -> f32| -> Vec<Vec3> { (0..n).map(|k| Vec3::new(f(k, 0), f(k, 1), f(k, 2))).collect() };
+                let tangents = (interp == Interp::Cubic).then(|| (vec3(&slope_in), vec3(&slope_out)));
+                keyed.insert((node_index, path, 0), Keys { times, values: vec3(&value), interp, tangents });
             }
         }
         if keyed.is_empty() {
             continue;
         }
-        let (start, stop) = keyed.values().fold((f32::MAX, f32::MIN), |(lo, hi), (t, _)| (lo.min(t[0]), hi.max(t[t.len() - 1])));
+        let (start, stop) = keyed.values().fold((f32::MAX, f32::MIN), |(lo, hi), k| (lo.min(k.times[0]), hi.max(k.times[k.times.len() - 1])));
         let (stack, layer) = (id(), id());
         let range = |name: &str, t: f32| p(name, "KTime", "Time", "", vec![Prop::I64((t as f64 * KTIME).round() as i64)]);
         objects.push(node(
@@ -316,15 +496,21 @@ fn animations(doc: &gltf::Document, buffers: &[gltf::buffer::Data], model_of: &H
         objects.push(node("AnimationLayer", vec![Prop::I64(layer), named("BaseLayer", "AnimLayer"), s("")], vec![]));
         connections.push(node("C", vec![s("OO"), Prop::I64(layer), Prop::I64(stack)], vec![]));
         stacks += 1;
-        for ((target, path), (times, values)) in &keyed {
-            let Some(&model) = model_of.get(target) else { continue };
-            animate(path, model, layer, times, values, id, objects, connections, &mut counts);
+        for ((target, path, which), keys) in &keyed {
+            let (prop, object) = match *path {
+                "translation" => (&TRANSLATION, model_of.get(target)),
+                "rotation" => (&ROTATION, model_of.get(target)),
+                "scale" => (&SCALING, model_of.get(target)),
+                _ => (&SHAPE, shape_channels.get(target).and_then(|c| c.get(*which))),
+            };
+            let Some(&object) = object else { continue };
+            animate(prop, object, layer, keys, id, objects, connections, &mut counts);
         }
     }
     [stacks, stacks, counts[0], counts[1]]
 }
 
-fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
+fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh, model_name: &str, maps: &[MaterialMaps], target_names: &HashMap<usize, Vec<String>>) -> Vec<u8> {
     let mut next_id = 1_000_000i64;
     let mut id = move || {
         next_id += 1;
@@ -347,6 +533,9 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
     let mut attributes = 0;
     let mut deformers = 0;
     let mut shared: HashMap<usize, i64> = HashMap::new();
+    // The blend channel of each shape key of a geometry, and the nodes that draw it.
+    let mut shape_channels: HashMap<usize, Vec<i64>> = HashMap::new();
+    let mut channels_of_mesh: HashMap<i64, Vec<i64>> = HashMap::new();
 
     for n in &nodes {
         let model = model_of[&n.index()];
@@ -387,10 +576,46 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
         let geometry_id = match (n.skin().is_some(), shared.get(&gmesh.index())) {
             (false, Some(&g)) => g,
             _ => {
-                let g = geometry_of(&gmesh, buffers);
+                let g = geometry_of(&gmesh, buffers, target_names.get(&gmesh.index()).map_or(&[][..], |v| &v[..]));
                 let gid = id();
                 objects.push(geometry_node(gid, gmesh.name().unwrap_or(&name_of(n)), &g, several));
                 geometries += 1;
+                if !g.shapes.is_empty() {
+                    let blend = id();
+                    objects.push(node("Deformer", vec![Prop::I64(blend), named(gmesh.name().unwrap_or("Shape keys"), "Deformer"), s("BlendShape")], vec![node("Version", vec![Prop::I32(100)], vec![])]));
+                    connections.push(node("C", vec![s("OO"), Prop::I64(blend), Prop::I64(gid)], vec![]));
+                    deformers += 1;
+                    let mut channels = Vec::new();
+                    for shape in &g.shapes {
+                        // Only the vertices a key moves are listed, as FBX has them.
+                        let moved: Vec<usize> = (0..shape.offsets.len()).filter(|&v| shape.offsets[v] != [0.0; 3] || shape.normals.as_ref().is_some_and(|n| n[v] != [0.0; 3])).collect();
+                        let (shape_id, channel) = (id(), id());
+                        let mut children = vec![
+                            node("Version", vec![Prop::I32(100)], vec![]),
+                            node("Indexes", vec![Prop::I32s(moved.iter().map(|&v| v as i32).collect())], vec![]),
+                            node("Vertices", vec![Prop::F64s(moved.iter().flat_map(|&v| shape.offsets[v].map(f64::from)).collect())], vec![]),
+                        ];
+                        if let Some(normals) = &shape.normals {
+                            children.push(node("Normals", vec![Prop::F64s(moved.iter().flat_map(|&v| normals[v].map(f64::from)).collect())], vec![]));
+                        }
+                        objects.push(node("Geometry", vec![Prop::I64(shape_id), named(&shape.name, "Geometry"), s("Shape")], children));
+                        objects.push(node(
+                            "Deformer",
+                            vec![Prop::I64(channel), named(&shape.name, "SubDeformer"), s("BlendShapeChannel")],
+                            vec![
+                                node("Version", vec![Prop::I32(100)], vec![]),
+                                node("Properties70", vec![], vec![p("DeformPercent", "Number", "", "A", vec![Prop::F64(shape.weight as f64 * 100.0)])]),
+                                node("FullWeights", vec![Prop::F64s(vec![100.0])], vec![]),
+                            ],
+                        ));
+                        connections.push(node("C", vec![s("OO"), Prop::I64(shape_id), Prop::I64(channel)], vec![]));
+                        connections.push(node("C", vec![s("OO"), Prop::I64(channel), Prop::I64(blend)], vec![]));
+                        geometries += 1;
+                        deformers += 1;
+                        channels.push(channel);
+                    }
+                    channels_of_mesh.insert(gid, channels);
+                }
                 if n.skin().is_none() {
                     shared.insert(gmesh.index(), gid);
                 }
@@ -404,7 +629,7 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
                     for (j, joint) in skin.joints().enumerate() {
                         let (mut indexes, mut weights) = (Vec::new(), Vec::new());
                         for (v, (js, ws)) in g.joints.iter().zip(&g.weights).enumerate() {
-                            for k in 0..4 {
+                            for k in 0..8 {
                                 if js[k] as usize == j && ws[k] > 0.0 {
                                     indexes.push(v as i32);
                                     weights.push(ws[k] as f64);
@@ -439,6 +664,9 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
             }
         };
         connections.push(node("C", vec![s("OO"), Prop::I64(geometry_id), Prop::I64(model)], vec![]));
+        if let Some(channels) = channels_of_mesh.get(&geometry_id) {
+            shape_channels.insert(n.index(), channels.clone());
+        }
     }
 
     // Where each joint was bound, for the importers that read a pose.
@@ -469,7 +697,7 @@ fn write_scene(doc: &gltf::Document, buffers: &[gltf::buffer::Data], mesh: &Mesh
     let made = material_objects(mesh, maps, &mesh_models, &mut id);
     objects.extend(made.objects);
     connections.extend(made.connections);
-    let [stacks, layers, curve_nodes, curves] = animations(doc, buffers, &model_of, &mut id, &mut objects, &mut connections);
+    let [stacks, layers, curve_nodes, curves] = animations(doc, buffers, &model_of, &shape_channels, &mut id, &mut objects, &mut connections);
     let _ = model_name;
 
     let kinds: Vec<(&'static str, i32)> = [

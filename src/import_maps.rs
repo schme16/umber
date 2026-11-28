@@ -112,14 +112,18 @@ pub fn seed(material: &Material, size: u32) -> Option<Seed> {
     // surface's colour is that hue, the glow is exact; where it isn't (a lamp's glass that is
     // dark, an orange light on grey metal), the colour under the light is given the light's
     // hue instead, since a surface that shines its own colour hides the paint under it anyway.
-    let mut glow = material.emissive_texture.as_ref().map(|t| {
-        let emission = resized.rgba(t).into_owned();
+    // The same goes for a glow colour with no map: every texel gives off that light.
+    let glow_px: Option<Vec<u8>> = material.emissive_texture.as_ref().map(|t| resized.rgba(t).into_owned());
+    let flat = material.emissive_flat && glow_px.is_none();
+    let mut glow = (glow_px.is_some() || flat).then(|| {
         let e = material.emissive;
         let mut glow = Vec::with_capacity(n);
-        let mut lifted: Vec<(usize, [f32; 3])> = Vec::new();
-        for (i, p) in emission.chunks_exact(4).enumerate() {
+        for i in 0..n {
             // The light wanted, in units of the colour at full glow.
-            let want = Vec3::new(to_linear[p[0] as usize] * e[0], to_linear[p[1] as usize] * e[1], to_linear[p[2] as usize] * e[2]) / GLOW;
+            let want = match &glow_px {
+                Some(px) => Vec3::new(to_linear[px[i * 4] as usize] * e[0], to_linear[px[i * 4 + 1] as usize] * e[1], to_linear[px[i * 4 + 2] as usize] * e[2]) / GLOW,
+                None => Vec3::new(e[0], e[1], e[2]) / GLOW,
+            };
             if want.max_element() <= 0.004 {
                 glow.push(0.0);
                 continue;
@@ -133,16 +137,13 @@ pub fn seed(material: &Material, size: u32) -> Option<Seed> {
                 glow.push(g);
             } else {
                 // Full glow of the light's own colour (as bright as the colour can be).
-                let colour = want / want.max_element().max(1.0);
-                lifted.push((i, colour.to_array()));
+                let colour = (want / want.max_element().max(1.0)).to_array();
+                for k in 0..3 {
+                    color[i * 4 + k] = linear_to_srgb8(colour[k]);
+                }
+                color[i * 4 + 3] = 255;
                 glow.push(1.0);
             }
-        }
-        for (i, c) in lifted {
-            for k in 0..3 {
-                color[i * 4 + k] = linear_to_srgb8(c[k]);
-            }
-            color[i * 4 + 3] = 255;
         }
         glow
     });
@@ -298,6 +299,25 @@ mod tests {
         m.emissive_texture = Some(solid(2, [0, 0, 0, 255]));
         let dark = seed(&m, 2).unwrap();
         assert_eq!(dark.cov[3], 0, "a black emissive map is no glow");
+    }
+
+    /// A glow colour with no map lights every texel, in that colour.
+    #[test]
+    fn a_flat_glow_colour_lights_the_whole_surface() {
+        let mut m = Material::named("lamp");
+        m.emissive = [0.2, 0.4, 1.0];
+        m.emissive_flat = true;
+        let s = seed(&m, 4).expect("a glow is a layer");
+        assert!(s.cov.chunks_exact(4).all(|c| c[3] == 255), "every texel has glow");
+        assert!(!s.has_colour);
+        for texel in [0, 7, 15] {
+            let light = light_of(&s, texel);
+            for k in 0..3 {
+                assert!((light[k] - m.emissive[k]).abs() < 0.03, "texel {texel}: {light:?}");
+            }
+        }
+        m.emissive_flat = false;
+        assert!(seed(&m, 4).is_none(), "without the flag, the default factor is nothing");
     }
 
     /// The light a texel gives once painted: its colour times its glow times the strength.
