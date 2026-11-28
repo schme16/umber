@@ -472,7 +472,7 @@ impl Tip {
                 key(Cmd::Deselect),
                 key(Cmd::InvertSelection)
             ),
-            Tip::Path => "Click points along where the line should go, and drag as you click to bend it. The stroke is laid along the curve as you go, with the brush or a decal. Click a point to move it, the curve to add one; Enter sets it down.".to_owned(),
+            Tip::Path => "Click points where the line should go, dragging as you click to bend it. The brush or a decal is laid along the curve as you go. Click a point to move it, the curve to add one; Enter sets it down.".to_owned(),
             Tip::Uv => "The square is the model's texture, unrolled: brass is where paint can go, red is where two parts share the same spot. Unwrap lays it out again, and your paint moves with it.".to_owned(),
             Tip::Export => format!(
                 "Pick a folder inside your Godot project and the material finds its maps by res:// path. After the first export, {} exports again in one press.",

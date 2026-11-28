@@ -20,6 +20,7 @@ impl UmberApp {
         let Painted::Layer(pixels) = &st.target else { return };
         let b = &self.brush;
         let source = self.decal_picture.as_ref().map_or_else(|| b.decal.clone(), |(s, ..)| s.clone());
+        let edits = if matches!(source, decal::Source::Text { .. }) { self.decal_edits.clone() } else { Vec::new() };
         let object = decal::Object {
             source,
             at: st.at.at.to_array(),
@@ -34,6 +35,7 @@ impl UmberApp {
             gap: b.decal_gap,
             from_view: b.decal_from_view,
             wrap: b.decal_wrap,
+            edits,
         };
         if !object.keeps() {
             return;
@@ -52,22 +54,35 @@ impl UmberApp {
 
     /// Put the selected decal layer's decal back in the Decal tool's hands, to change.
     pub(super) fn edit_decal(&mut self) {
+        self.open_decal_edit(false);
+    }
+
+    /// [`Self::edit_decal`], or with `in_place` the decal is held without changing the tool: for
+    /// a stroke on a text layer (see `text`), which is one undo step with the text's own change.
+    pub(super) fn open_decal_edit(&mut self, in_place: bool) -> bool {
         self.set_down_decal();
-        self.end_stroke();
+        if !in_place {
+            self.end_stroke();
+        }
         self.history.record_stack_changes(&mut self.sets);
-        let Some(set) = self.sets.get_mut(self.active_set) else { return };
+        let Some(set) = self.sets.get_mut(self.active_set) else { return false };
         let sel = set.selected;
-        let Some(layer) = set.layers.get_mut(sel) else { return };
-        let (Some(object), Some(old)) = (layer.decal.clone(), layer.pixels().cloned()) else { return };
+        let Some(layer) = set.layers.get_mut(sel) else { return false };
+        let (Some(object), Some(old)) = (layer.decal.clone(), layer.pixels().cloned()) else { return false };
         // The old picture stays aside, for Remove; the layer is clear for the new one to land on.
         let fresh = Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()));
         layer.set_pixels(Some(fresh.clone()));
-        layer.alpha_lock = false;
+        if !in_place {
+            layer.alpha_lock = false;
+        }
         layer.placed = None;
         let (set_index, document, generation) = (self.active_set, self.document, self.mesh_generation);
-        self.history.record_stack_named(&mut self.sets, "Edit a decal".to_owned());
+        if !in_place {
+            self.history.record_stack_named(&mut self.sets, "Edit a decal".to_owned());
+        }
 
         // Its settings are the brush's now, so the sliders and panel show and change them.
+        self.reset_decal_edits(object.edits.clone());
         let b = &mut self.brush;
         b.decal = object.source.clone();
         b.decal_size = object.size;
@@ -86,13 +101,19 @@ impl UmberApp {
             self.decal_text_style = *style;
             self.decal_font = font.clone();
         }
-        self.workspace = Workspace::Paint;
-        self.tool = Tool::Decal;
-        self.mask_mode = false;
+        if !in_place {
+            self.workspace = Workspace::Paint;
+            self.tool = if object.is_text() { Tool::Text } else { Tool::Decal };
+            self.mask_mode = false;
+            if let decal::Source::Text { colour, .. } = &object.source {
+                self.primary = Color32::from_rgb(colour[0], colour[1], colour[2]);
+            }
+        }
         self.sync_decal_picture();
 
         self.brush_engine.set_selection(self.sets[set_index].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&fresh));
+        let is_text = object.is_text();
         let st = DecalState {
             set: set_index,
             target: Painted::Layer(fresh),
@@ -107,9 +128,12 @@ impl UmberApp {
             edit: Some((object, old)),
         };
         self.decal = Some(st);
-        self.decal_open = true;
+        if !in_place {
+            self.decal_open = !is_text;
+            self.toast = Some((if is_text { "Editing the text: retype it, change its font or colour, or drag it, a corner or the knob. Enter sets it down, Esc puts it back as it was." } else { "Editing the decal: drag it, a corner or the knob; retype or change the picture or font in Decal. Enter sets it down, Esc puts it back as it was." }.into(), self.now));
+        }
         self.repaint_decal();
-        self.toast = Some(("Editing the decal: drag it, a corner or the knob; retype or change the picture or font in Decal. Enter sets it down, Esc puts it back as it was.".into(), self.now));
+        true
     }
 
     /// Make the selected decal layer plain paint: it can't be moved or retyped after.

@@ -95,7 +95,7 @@ impl UmberApp {
     }
 
     /// How many points on screen a model (or texture) unit spans near `at`.
-    fn path_points_per_unit(&self, rect: Rect, space: Space, at: Vec3) -> f32 {
+    pub(super) fn path_points_per_unit(&self, rect: Rect, space: Space, at: Vec3) -> f32 {
         match (space, self.flat) {
             (Space::Uv, Some((_, across))) => across,
             _ => {
@@ -241,6 +241,7 @@ impl UmberApp {
             gap: b.decal_gap,
             from_view: b.decal_from_view,
             wrap: b.decal_wrap,
+            edits: Vec::new(),
         });
         PathObject { path: st.curve.clone(), profile: self.path_profile(), seed: st.seed, brush, colour: [c.r(), c.g(), c.b()], width: b.size / per_unit, decal }
     }

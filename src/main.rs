@@ -44,6 +44,7 @@ mod mesh;
 mod palette;
 mod parts;
 mod path_tool;
+mod picture_ops;
 mod photo_material;
 mod pen;
 mod pick;

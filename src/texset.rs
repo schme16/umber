@@ -583,6 +583,9 @@ pub struct Layer {
     /// A path drawn with the Path tool, kept on this layer to edit and lay again (see
     /// [`crate::path_tool::PathObject`]), until it's flattened. Painting on the layer flattens it.
     pub path: Option<crate::path_tool::PathObject>,
+    /// Paint kept over the text on the layer below it: strokes made on a text land here, so the
+    /// text stays live under them.
+    pub over_text: bool,
 }
 
 /// A mask worked out from what's painted under a layer (in its folder, if the folder blends as
@@ -943,6 +946,7 @@ impl Layer {
             alpha_lock: false,
             decal: None,
             path: None,
+            over_text: false,
         }
     }
 
@@ -1056,6 +1060,7 @@ impl Layer {
             alpha_lock: false,
             decal: None,
             path: None,
+            over_text: false,
         }
     }
 
@@ -1083,6 +1088,7 @@ impl Layer {
             && self.alpha_lock == o.alpha_lock
             && self.decal == o.decal
             && self.path == o.path
+            && self.over_text == o.over_text
             && same_pixels
             && same_rc(&self.mask, &o.mask)
     }

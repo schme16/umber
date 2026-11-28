@@ -1172,6 +1172,10 @@ pub struct Object {
     pub gap: f32,
     pub from_view: bool,
     pub wrap: bool,
+    /// Smudges, blurs and erasing done to a text's picture, run again over it whenever it's
+    /// drawn afresh (see [`crate::picture_ops`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<crate::picture_ops::Op>,
 }
 
 impl Object {
@@ -1779,6 +1783,7 @@ mod text_tests {
             gap: 0.25,
             from_view: true,
             wrap: false,
+            edits: Vec::new(),
         };
         let json = serde_json::to_string(&object).unwrap();
         assert_eq!(serde_json::from_str::<Object>(&json).unwrap(), object);
