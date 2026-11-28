@@ -102,6 +102,9 @@ struct MaterialInfo {
 #[derive(Serialize, Deserialize)]
 struct SetInfo {
     name: String,
+    /// A UDIM tile whose stack is shared with the material's other tiles (see [`crate::tiles`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    joined: bool,
     /// Texels along each side; the manifest's size when missing (projects from before
     /// materials had sizes of their own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +294,7 @@ impl PlacedInfo {
             scale: self.scale,
             turn: self.turn,
             offset: self.offset,
+            origin: [0.0; 2],
         }
     }
 }
@@ -640,7 +644,7 @@ impl Snapshot {
         crate::texset::defer_copies(copies);
         let set_infos = sets
             .iter()
-            .map(|set| SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, glass: set.glass, layers: set.layers.iter().map(layer_info).collect() })
+            .map(|set| SetInfo { name: set.name.clone(), joined: set.joined, size: Some(set.size), selected: set.selected, glass: set.glass, layers: set.layers.iter().map(layer_info).collect() })
             .collect();
 
         let mut bytes = Vec::with_capacity(mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4);
@@ -879,6 +883,7 @@ pub struct Loaded {
 
 struct LoadedSet {
     name: String,
+    joined: bool,
     size: u32,
     selected: usize,
     glass: crate::texset::Glass,
@@ -1001,7 +1006,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .collect();
         let ao = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_AO}"), true, set_size).ok().map(|px| px.chunks_exact(4).map(|p| p[0]).collect());
         let normal = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_NORMAL}"), false, set_size).ok();
-        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers, imported: (ao, normal) });
+        sets.push(LoadedSet { name: set.name, joined: set.joined, size: set_size, selected: set.selected, glass: set.glass, layers, imported: (ao, normal) });
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(Loaded { mesh, settings: manifest.settings, sets, size: manifest.size })
@@ -1213,6 +1218,7 @@ impl Loaded {
                 let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
                 made.glass = set.glass;
+                made.joined = set.joined;
                 if set.imported.0.is_some() || set.imported.1.is_some() {
                     made.imported = Some(std::rc::Rc::new(crate::texset::Imported::new(device, queue, set.size, set.imported.0, set.imported.1)));
                 }

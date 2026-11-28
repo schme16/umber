@@ -70,6 +70,7 @@ mod uv_edit;
 mod uv_solve;
 mod uv_cut;
 mod uv_hide;
+mod tiles;
 mod udim;
 mod uv_stack;
 mod widgets;

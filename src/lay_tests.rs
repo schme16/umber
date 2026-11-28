@@ -71,6 +71,35 @@ impl Quad {
     }
 }
 
+/// A brush's paint with nothing set but a fill's colour and a texture's place to be added.
+pub(crate) fn plain_paint() -> Paint {
+    Paint {
+        mode: Mode::Fill,
+        colour: [1.0, 1.0, 1.0],
+        material: [0.45, 0.15, 0.7],
+        channels: [true; 4],
+        glow: None,
+        alpha: None,
+        coat: None,
+        sheen: None,
+        subsurface: None,
+        aniso: None,
+        transmission: None,
+        hardness: 1.0,
+        fill_opacity: 1.0,
+        texture: None,
+        stamped: false,
+        grain: None,
+        decal: false,
+        square: false,
+        source: None,
+        smear: false,
+        blur: None,
+        gradient: None,
+        mirror: None,
+    }
+}
+
 /// How a fill is laid, for the matrix of looks below.
 #[derive(Clone, Copy)]
 struct Look {
@@ -113,7 +142,7 @@ fn placement(texture: &GpuTexture, quad: &Quad, look: Look) -> Placement {
         gradient: None,
         mirror: None,
     };
-    Placement { source: Source::Pattern(Pattern::Bricks), texture, paint, view: quad.view, base_tile: look.tile, scale: 1.0, turn: look.turn, offset: look.offset }
+    Placement { source: Source::Pattern(Pattern::Bricks), texture, paint, view: quad.view, base_tile: look.tile, scale: 1.0, turn: look.turn, offset: look.offset, origin: [0.0; 2] }
 }
 
 /// The fill as the brush lays it into a new layer (what a fill has always been).
@@ -651,4 +680,30 @@ fn alpha_lock_paints_on_a_lazy_fill_once_it_has_pixels() {
     assert_eq!(inside[3], before[3], "and how solid it was is left alone");
     let far = crate::texset::read_texel(&device, &queue, &pixels.color, 10, 10, 4);
     assert!(far[0] < 250, "outside the stroke it is the fill still: {far:?}");
+}
+
+/// A tile of a UDIM material that follows another is laid as if its UVs were that far on: its
+/// pattern carries on across the border instead of starting again.
+#[test]
+fn a_tiles_fill_carries_on_from_the_tile_before() {
+    let (device, queue) = gpu();
+    let texture = material(&device, &queue);
+    // 2.5 repeats a tile, so starting again would show.
+    let look = Look { tile: 0.4, ..PLAIN };
+    let here = Quad::new(&device);
+    // Read 2.5 repeats along, which is where one tile on is: 1 / 0.4 repeats a tile.
+    let want = brushed(&device, &queue, &here, &placement(&texture, &here, Look { offset: [-2.5, 0.0], ..look }));
+    let mut placed = placement(&texture, &here, look);
+    placed.origin = [1.0, 0.0];
+    let got = brushed(&device, &queue, &here, &placed);
+    let again = brushed(&device, &queue, &here, &placement(&texture, &here, look));
+    let colour = |p: &PaintPixels| read_level(&device, &queue, &p.color, 0, 4).1;
+    Gap::of_bytes(&colour(&got), &colour(&want), 4).within("the next tile", 1.0, 0.02);
+    let restarts = Gap::of_bytes(&colour(&again), &colour(&want), 4);
+    assert!(restarts.texels > N as usize * N as usize / 4, "a pattern that started again would look different ({} texels differ)", restarts.texels);
+    // Laid from settings, as the compositor lays it, it is the same.
+    let comp = Compositor::new(&device, &queue);
+    let lazy = Layer::fill_lazy("lazy", comp.lazy_fill(N), placed);
+    let made = lazy.pixels().expect("laid");
+    Gap::of_bytes(&colour(made), &colour(&want), 4).within("the next tile, laid from settings", 1.0, 0.07);
 }

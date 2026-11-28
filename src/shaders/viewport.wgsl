@@ -884,11 +884,13 @@ struct FlatOut {
 };
 
 @vertex
-fn vs_flat(@builtin(vertex_index) i: u32) -> FlatOut {
+fn vs_flat(@builtin(vertex_index) i: u32, @builtin(instance_index) tile: u32) -> FlatOut {
     let corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
     let c = corners[i];
     var o: FlatOut;
-    o.clip = vec4<f32>(g.flat.xy + c * g.flat.zw, 0.5, 1.0);
+    // The instance is the UDIM tile (1001 is 0): tiles lie side by side, the rows going up.
+    let origin = vec2<f32>(f32(tile % 10u), -f32(tile / 10u));
+    o.clip = vec4<f32>(g.flat.xy + (c + origin) * g.flat.zw, 0.5, 1.0);
     o.uv = c;
     return o;
 }
