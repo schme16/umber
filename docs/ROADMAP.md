@@ -422,8 +422,10 @@ On the board now:
   with ten layers (0.51 ms at 2K) on an RTX 4080 Super (task 160).
 - **Missed tiles (task 107, parked).** A stroke now and then misses a tile it reaches on one integrated GPU. The
   CPU and the GPU differ on the first frame of a stroke, and the cause isn't found.
-- **Lazy fills, recomposite speed (task 165).** Whole recomposites with many fills are a little slower than the
-  same fills as pixels. In progress.
+- **Lazy fills, cold recomposite round the model (task 172).** Task 165 made a change near the top of the stack blend
+  from the stack already made (5.3 ms at 4K with ten fills, not 14), but a whole recomposite of ten fills round the
+  model still takes about 24 ms against 11.5 as pixels. Next: a cheaper exact lookup, or laying runs of fills in one
+  pass. Other settings sliders still recomposite from the bottom.
 
 Open notes from finished tasks:
 
