@@ -3,33 +3,33 @@
 # is the photo. Run with BIN=target/release/umber, so the preview keeps up.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 1; }
 pause 1
-click 838 277
+click_text "Got it"
 pal "Material from a photo"
 move 1400 900
 pause 1.5
 shot photo-panel
-click 172 368
+click_text "Colour" 1 100,330,520,410
 move 1400 900
 pause 0.6
 shot photo-colour
-click 234 368
+click_text "Height" 1 100,330,520,410
 move 1400 900
 pause 0.6
 shot photo-height
-click 298 368
+click_text "Normal" 1 100,330,520,410
 move 1400 900
 pause 0.6
 shot photo-normal
-click 360 368
+click_text "Rough" 1 100,330,520,410
 move 1400 900
 pause 0.6
 shot photo-rough
-click 122 368
-click 417 368
+click_text "Lit" 1 100,330,520,410
+click_text "AO" 1 100,330,520,410
 pause 0.6
 shot photo-single
-click 417 368
-click 344 967
+click_text "AO" 1 100,330,520,410
+click_text "Add and fill a layer"
 pause 4
 move 1400 900
 pause 1

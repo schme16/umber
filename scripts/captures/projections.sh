@@ -4,44 +4,44 @@
 # Stills: offer, planar-picker, then proj-planar, proj-box, proj-cylinder, proj-sphere, proj-auto.
 pause 1.5
 shot offer
-click 653 280
+click_text "More ways"
 pause 1
-click 1355 782
+click_text "Planar"
 pause 0.5
 shot planar-picker
 # Planar from the view
-click 1317 917
+click_text "Unwrap" 1 1200,700,100000,100000
 pause 3
 shot proj-planar
 key ctrl+z
 pause 1
 # Box: no axis row, so Unwrap sits higher
-click 1405 782
+click_text "Box"
 pause 0.5
-click 1317 885
+click_text "Unwrap" 1 1200,700,100000,100000
 pause 3
 shot proj-box
 key ctrl+z
 pause 1
 # Cylinder around Y
-click 1461 782
+click_text "Cylinder"
 pause 0.5
-click 1317 917
+click_text "Unwrap" 1 1200,700,100000,100000
 pause 3
 shot proj-cylinder
 key ctrl+z
 pause 1
 # Sphere around Y
-click 1528 782
+click_text "Sphere"
 pause 0.5
-click 1317 917
+click_text "Unwrap" 1 1200,700,100000,100000
 pause 3
 shot proj-sphere
 key ctrl+z
 pause 1
 # Auto, for comparison
-click 1302 782
+click_text "Auto" 1 1200,700,100000,100000
 pause 0.5
-click 1317 885
+click_text "Unwrap" 1 1200,700,100000,100000
 pause 4
 shot proj-auto

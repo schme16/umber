@@ -3,28 +3,27 @@
 # thumbnails come from the cache, a material downloaded earlier is on the shelf and paints, and
 # one not downloaded says it needs a connection.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
 pause 0.6
 pal "Browse free materials"
 pause 4
-click 200 181
+click_text "Search materials"
 xdotool type --delay 60 "metal"
 pause 2.5
 move 1000 900
 shot offline-list
-click 158 330
+click_text "Metal Plate"
 pause 3
 move 1000 900
 shot offline-picked
-click 268 330
+click_text "Green Metal Rust"
 pause 3
 move 1000 900
 shot offline-not-downloaded
-click 158 330
+click_text "Metal Plate"
 pause 2
-click 816 910
+click_text "Add to my materials"
 pause 1.5
 drag 560 420 1000 600 40
 drag 560 600 1000 400 40

@@ -1,9 +1,9 @@
 # Smart materials on the Cube baked from cube-high.obj, each undone (one step) before the next.
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj scripts/capture.sh scripts/captures/smart.sh
 # Stills: smart-0-shelf, smart-1-worn, smart-2-rusty, smart-3-mossy, smart-4-snowy, smart-5-undone.
-click_text "Cube" 842 574        # Cube on the welcome card
+click_text "Cube"        # Cube on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 turn() {
     move "$1" "$2"; xdotool mousedown 3

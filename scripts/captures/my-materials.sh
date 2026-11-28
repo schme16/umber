@@ -3,9 +3,9 @@
 # its right-click menu. Run with BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 3
-click 838 277
+click_text "Got it"
 pal "Save material to library"
 pause 1
 xdotool type --delay 40 "Worn brass"
@@ -18,7 +18,7 @@ pause 1
 move 700 980
 pause 0.6
 shot my-materials-saved
-click 1183 96
+click_text "Close, back to painting"
 pause 1
 move 1000 900
 pause 0.6

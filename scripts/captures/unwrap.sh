@@ -4,13 +4,13 @@ pause 1
 record unwrap
 pause 1
 shot offer
-click 537 297
+click_text "Auto-unwrap"
 pause 0.2
 shot progress
 pause 2.5
 shot unwrapped
 pause 0.5
-click 751 26
+click_text "UV"
 pause 1.5
 shot uv-health
 stop_record

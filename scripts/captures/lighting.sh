@@ -2,9 +2,9 @@
 # (UMBER_ENV_FILE) lighting it with the image behind, the lighting popover, and six seconds
 # of turntable (turntable.mp4).
 pal() { key ctrl+k; pause 0.3; xdotool type --delay 20 "$1"; pause 0.3; key Return; pause 0.8; }
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 for i in 1 2 3 4; do key bracketright; done
 drag 360 520 900 480 60
 pause 0.4

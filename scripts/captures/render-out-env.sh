@@ -6,21 +6,21 @@
 # Files: Sphere.png (environment behind), Sphere turntable.gif. Shots: render-env-dialog,
 # render-gif-dialog, render-gif-saved.
 palette() { key ctrl+k; pause 0.5; xdotool type --delay 20 "$1"; pause 0.6; key Return; pause 0.8; }
-click 763 575
+click_text "Sphere"
 pause 0.5
-click 840 278
+click_text "Got it"
 palette "Load HDRI"
 pause 2
 palette "Save image"
-click 842 384
+click_text "Environment"
 shot render-env-dialog
-click 955 442
+click_text "Save image…"
 pause 4
 palette "Save turntable video"
-click 737 384
-click 671 453
-click 913 453
+click_text "Environment"
+click_text "GIF"
+click_text "Model turns"
 shot render-gif-dialog
-click 958 647
+click_text "Save video…"
 pause 20
 shot render-gif-saved

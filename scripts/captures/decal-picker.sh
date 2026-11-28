@@ -1,10 +1,10 @@
 # The decal picker's groups: shots of the top of the list and further down it.
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 key d
 pause 0.3
-click 180 94
+click_text "Decal" 1 90,0,1250,170
 pause 1
 shot picker-top
 move 250 300

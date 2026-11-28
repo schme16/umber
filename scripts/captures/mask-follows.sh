@@ -6,16 +6,16 @@
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.8; }
 park() { move 1300 900; pause 0.6; }
 pause 2
-click_text "Got it" 838 277          # Got it, on the tip
+click_text "Got it"          # Got it, on the tip
 pause 0.5
 cmd "New fill layer"
 pause 1
 cmd "Mask from the paint under it"
-click 1370 208         # Paint layer 1
+click_text "Paint layer 1"         # Paint layer 1
 pause 0.5
-click 456 134          # brush paints height only
-click 523 134
-click 653 134
+click_text "Colour"          # brush paints height only
+click_text "Rough"
+click_text "Height"
 rail_colour           # brush paints: height down to 0.25, a dent
 pause 0.5
 drag 253 531 154 531 10
@@ -34,12 +34,12 @@ pause 1.5
 stop_record
 park
 shot mask-follows-edges
-click 1370 153         # Fill layer 2
+click_text "Fill layer 2"         # Fill layer 2
 pause 1
 move 1490 569
 pause 0.5
-click 1490 569         # its Follows shape
+click_text "Add mask"         # its Follows shape
 pause 1
-click 1494 642         # Hollows
+click_text "10 px"         # Hollows
 park
 shot mask-follows-hollows

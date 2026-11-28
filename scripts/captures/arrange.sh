@@ -3,15 +3,15 @@
 # BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
-click 838 277
+click_text "Got it"
 for i in 1 2 3 4 5; do key bracketright; done
 drag 560 420 900 600 40
 pause 0.5
 pal "Arrange UV islands"
 pause 1.5
-click 847 166
+click_text "Got it"
 pause 0.5
 move 1150 850
 pause 0.6

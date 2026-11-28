@@ -3,15 +3,14 @@
 #   UMBER_PHOTO_FILE=bricks.jpg BIN=target/release/umber OUT=target/captures-new scripts/capture.sh scripts/captures/photo-tile.sh
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 1; }
 pause 1
-click 838 277
 pal "Material from a photo"
 move 1400 900
 pause 2
-click 172 368        # Colour
+click_text "Colour" 1 100,330,520,410        # Colour
 move 1400 900
 pause 1
 shot photo-tile-colour
-click 122 368        # Lit
+click_text "Lit" 1 100,330,520,410        # Lit
 move 1400 900
 pause 1
 shot photo-tile-lit

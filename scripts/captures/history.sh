@@ -1,8 +1,8 @@
 # The undo history list: a few named steps, one undone (dimmed), then going back by a click.
 # Stills: history-1-list, history-2-back.
-click_text "Sphere" 763 574        # Sphere on the welcome card
+click_text "Sphere"        # Sphere on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 25 "$1"; pause 0.6; key Return; pause 0.6; }
 drag 650 450 900 520 25
@@ -18,7 +18,7 @@ cmd "Undo history"
 move 700 800
 pause 0.5
 shot history-1-list
-click 1364 188       # Brush on Paint layer 1
+click_text "Undo back to here" 3       # Brush on Paint layer 1
 pause 0.8
 move 700 800
 pause 0.4

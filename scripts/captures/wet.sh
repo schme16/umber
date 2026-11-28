@@ -1,8 +1,8 @@
 # Painting wetness: Concrete filled over the Cube, then Paint wetness and a few strokes along
 # the bottom: darker and glossier where it's wet. Still: wet-1.
-click_text "Cube" 842 574        # Cube on the welcome card
+click_text "Cube"        # Cube on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 turn() {
     move "$1" "$2"; xdotool mousedown 3

@@ -1,9 +1,9 @@
 # Height as depth: the Cube baked from cube-high.obj with Worn painted metal under the Studio
 # HDRI, seen at a grazing angle with parallax off then on. Stills: pom-off, pom-on.
 #   UMBER_HIGHPOLY_FILE=$PWD/target/models/cube-high.obj UMBER_ENV_FILE=$PWD/assets/environments/studio.hdr scripts/capture.sh scripts/captures/parallax.sh
-click_text "Cube" 842 574        # Cube on the welcome card
+click_text "Cube"        # Cube on the welcome card
 pause 1.5
-click_text "Got it" 839 278        # Got it, on the first tip
+click_text "Got it"        # Got it, on the first tip
 pause 0.3
 turn() {
     move "$1" "$2"; xdotool mousedown 3

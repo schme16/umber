@@ -4,9 +4,9 @@
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
 if [ -z "${OFFER:-}" ]; then
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 pal "Materials workspace"
 pause 1
 move 488 190
@@ -14,7 +14,7 @@ pause 0.3
 xdotool click 3
 pause 0.8
 shot share-menu
-click 540 213
+click_text "ceramic"
 pause 1
 move 700 700
 pause 0.5
@@ -24,9 +24,9 @@ pause 2
 shot share-offer
 click 911 553
 pause 0.8
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 pal "Materials workspace"
 pause 1
 move 700 750

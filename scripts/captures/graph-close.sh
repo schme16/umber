@@ -3,21 +3,21 @@
 # fill drawn on the GPU at 2048 with UMBER_GRAPH_CPU=1's 512. Run with BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 3
-click 838 277
+click_text "Got it"
 pal "Materials workspace"
 pause 1
-click 638 935
+click_text "Build your own…"
 pause 1.5
 move 700 990
 pause 0.5
 shot editor
-click 280 878
+click_text "Fill a new layer"
 pause 3
-click 697 26
+click_text "Paint"
 pause 0.5
-click 534 959
+click_text "Lit"
 pause 0.8
 drag 1440 539 1520 539 20
 pause 3

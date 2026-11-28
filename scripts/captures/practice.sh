@@ -3,22 +3,22 @@
 pause 1
 shot practice-welcome
 record practice-crate
-click 669 651        # Wooden crate
+click_text "Wooden crate"        # Wooden crate
 pause 3
 move 1590 990
 pause 1
 shot practice-1
-click 796 304        # Paint with a texture
+click_text "Paint with a texture"        # Paint with a texture
 pause 1.5
-click 292 194        # Wood, on the shelf
+click_text "Close"        # Wood, on the shelf
 pause 1.5
 shot practice-2
-click 796 304        # New material layer
+click_text "New material layer"        # New material layer
 pause 2.5
 move 1590 990
 pause 1
 shot practice-3
-click 803 304        # New paint layer
+click_text "New paint layer"        # New paint layer
 pause 1.5
 move 1590 990
 pause 1
@@ -29,12 +29,12 @@ pause 1.5
 move 1590 990
 pause 1
 shot practice-5
-click 803 304        # New fill layer
+click_text "New fill layer"        # New fill layer
 pause 2
 move 1590 990
 pause 1
 shot practice-6
-click 803 304        # Mask from edges
+click_text "Mask from edges"        # Mask from edges
 pause 6
 move 1590 990
 pause 1.5

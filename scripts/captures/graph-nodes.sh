@@ -3,31 +3,31 @@
 # gradient map of three stops.
 #   UMBER_GRAPH_IMAGE=bricks.jpg BIN=target/release/umber scripts/capture.sh scripts/captures/graph-nodes.sh
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
-click_text "Sphere" 763 574        # Sphere on the welcome card
+click_text "Sphere"        # Sphere on the welcome card
 pause 1.5
-click 839 278
+click_text "Got it"
 pal "Materials workspace"
 pause 1
 move 700 650
 shot nodes-1
-click 1345 946       # Build your own...
+click_text "Build your own…"       # Build your own...
 pause 1.5
 move 700 700
 shot nodes-2
-click 266 96         # Add node
+click_text "Add node"         # Add node
 pause 0.8
 shot nodes-3-menu
-click 254 115        # Image: the picture is read in
+click_text "Image"        # Image: the picture is read in
 pause 1
-click 266 96
+click_text "Add node"
 pause 0.6
-click 277 877        # Transform 2D
+click_text "Transform 2D"        # Transform 2D
 pause 0.6
-click 266 96
+click_text "Add node"
 pause 0.6
-click 276 841        # Gradient map
+click_text "Gradient map"        # Gradient map
 pause 0.6
-click 353 96         # Tidy up
+click_text "Tidy up"         # Tidy up
 pause 1
 move 900 760
 shot nodes-4-added
@@ -42,9 +42,9 @@ pause 1
 move 1000 860
 shot nodes-5-wired
 shot nodes-5b-bricks
-click 266 96         # Add node: a gradient map
+click_text "Add node"         # Add node: a gradient map
 pause 0.6
-click 276 841
+click_text "Gradient map"
 pause 0.8
 move 1000 860
 shot nodes-6-added

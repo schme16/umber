@@ -1,12 +1,12 @@
 # Trace seams on the built-in cube: a rough line drawn near the top front edge and down the
 # corner snaps onto those edges, the cube's creases, when it's let go.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
-click 842 641
+click_text "Cube"
 pause 1.5
-click 838 277
+click_text "Got it"
 pal "Trace seams"
 pause 1
-click 847 166
+click_text "Got it"
 pause 0.5
 record seam-trace
 pause 0.8

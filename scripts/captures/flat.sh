@@ -2,10 +2,10 @@
 # model, Tab to lay it flat, a stroke and a rectangle selection on the texture, a stroke
 # through the selection, then Tab to stand the model back up.
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
-click 838 277
-click 594 959
+click_text "Got it"
+click_text "Colour" 1 300,700,100000,100000
 pause 0.5
 for i in 1 2 3; do key bracketright; done
 drag 560 420 900 520 50
@@ -19,7 +19,7 @@ drag 520 300 1000 700 60
 pause 0.5
 key w
 pause 0.4
-click 838 277
+click_text "Got it"
 pause 0.3
 drag 600 250 900 500 30
 pause 0.8

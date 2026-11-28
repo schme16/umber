@@ -1,6 +1,6 @@
 # The Gradient and Blur tools inside a selection on the model, and a gradient on the texture laid flat.
 # Shots in target/captures: gradient-select (selection kept the gradient inside), gradient-flat, blur-flat.
-click 842 641
+click_text "Cube"
 pause 1.5
 key w
 pause 0.3

@@ -1,7 +1,7 @@
 # Rebinding a key in the shortcut sheet (?): its rows, then the Tool wheel given F5.
-click 842 641
+click_text "Cube"
 pause 1
-click 838 277
+click_text "Got it"
 key question
 pause 1
 shot keys-sheet

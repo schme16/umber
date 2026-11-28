@@ -2,10 +2,10 @@
 # colour popover's material shelf, a rust layer over everything, then steel inside a selection.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
-click 838 277
-click 594 959
+click_text "Got it"
+click_text "Colour" 1 300,700,100000,100000
 pause 0.5
 pal "Paint with a texture"
 pause 1
@@ -28,7 +28,7 @@ drag 640 300 940 560 30
 pause 0.6
 rail_colour
 pause 0.8
-click 260 236
+click_text "Material"
 pause 0.6
 click 122 260
 pause 0.8

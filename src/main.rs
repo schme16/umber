@@ -80,6 +80,7 @@ mod uv_hide;
 mod tiles;
 mod udim;
 mod uv_stack;
+mod widget_names;
 mod widgets;
 
 /// eframe's GPU setup, plus timestamp queries where the adapter has them, so the F3 overlay

@@ -4,16 +4,16 @@
 # Ctrl+Z. Run with BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
-click 838 277
+click_text "Got it"
 for i in 1 2 3 4 5; do key bracketright; done
 drag 560 420 900 600 40
 drag 600 300 1000 420 40
 drag 300 500 700 700 40
-click 751 26
+click_text "UV"
 pause 1.5
-click 847 166
+click_text "Got it"
 key shift+Tab
 pause 1
 pal "Pick UV points"
@@ -40,15 +40,15 @@ move 1200 980
 pause 0.8
 shot uvp-point-moved
 # Soft: the points around come along, less the further they are.
-click 1407 523
+click_text "Unfold"
 pause 0.5
 drag 1065 680 1110 690 25
 move 1200 980
 pause 0.8
 shot uvp-soft
-click 1407 523
+click_text "Unfold"
 # Edges.
-click 1456 434
+click_text "Scale"
 move 937 700
 pause 0.8
 click 937 700

@@ -3,10 +3,10 @@
 # BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
-click 838 277
-click 594 959
+click_text "Got it"
+click_text "Colour" 1 300,700,100000,100000
 pause 0.5
 pal "Add images as layers"
 pause 2
@@ -27,7 +27,7 @@ stop_record
 move 700 850
 pause 0.6
 shot placement-moved
-click 1325 429
+click_text "Alpha lock"
 pause 0.8
 move 700 850
 pause 0.5

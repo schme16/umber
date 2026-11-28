@@ -3,10 +3,10 @@
 # together), then Unstack. Run with BIN=target/release/umber.
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; }
 pause 1
-click 537 297
+click_text "Auto-unwrap"
 pause 4
 # Some paint on one bolt's head, to see it shared.
-click 751 26
+click_text "UV"
 pause 1.5
 key shift+Tab
 pause 1

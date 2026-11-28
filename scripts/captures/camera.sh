@@ -3,7 +3,7 @@
 #   FIRST_FRAME_WAIT=300 BIN=target/release/umber scripts/capture.sh scripts/captures/camera.sh assets/practice/barrel.glb
 pal() { key ctrl+k; pause 0.3; xdotool type --delay 20 "$1"; pause 0.3; key Return; pause 1; }
 pause 3
-click 840 278
+click_text "Got it"
 move 800 600
 pause 0.5
 shot camera-perspective
