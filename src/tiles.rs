@@ -47,6 +47,10 @@ pub fn tile_of(set: &TextureSet) -> Option<u32> {
 
 /// Sets that share `of`'s stack, in tile order (`of` among them); just `of` when it isn't joined.
 pub fn group(sets: &[TextureSet], of: usize) -> Vec<usize> {
+    // No material there (no model open yet): no tiles, so nothing indexes past the end.
+    if of >= sets.len() {
+        return Vec::new();
+    }
     let Some(base) = sets.get(of).filter(|s| s.joined).and_then(|s| parts(&s.name)).map(|(b, _)| b) else { return vec![of] };
     let mut all: Vec<(u32, usize)> = sets.iter().enumerate().filter(|(_, s)| s.joined).filter_map(|(i, s)| parts(&s.name).filter(|(b, _)| *b == base).map(|(_, n)| (n, i))).collect();
     all.sort_unstable();
@@ -632,6 +636,11 @@ pub fn changed(sets: &[TextureSet], active: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_with_no_material_open_is_empty() {
+        assert!(group(&[], 0).is_empty());
+    }
 
     #[test]
     fn tile_names_and_origins() {
