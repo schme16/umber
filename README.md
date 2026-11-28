@@ -173,15 +173,19 @@ Press **?** in the app for the full sheet; click any key there to change it.
   glTF, and are converted both ways (Blender reads them so; Godot reads an FBX's raw, so open a glTF or **Export to
   Godot** for the true colours there, and note it only shows them with a material that reads them). A shape key with
   in-between shapes comes in as a key for each, and the channel's weight is mixed over them, so the in-between shows at
-  its own weight; every node that draws a morphing mesh is weighed, and each goes out with channels of its own. A bone that
-  is also a mesh goes out as the bone with its mesh hung from it. Glow goes out as the material's emission colour (or the
-  emission map, when the maps are exported). Umber's `.fbx` keeps step and cubic curves as they are, except rotations,
-  which are sampled (FBX holds angles, glTF holds a spin) and so go out as many short straight keys.
-- **Other rig cases:** a glTF mesh used by two nodes, or a model you replaced with **Update model…**, exports as one
-  plain mesh, with no on-screen note yet.
+  its own weight, but it goes out as a channel of its own, because a glTF can't mark a shape as an in-between. Every node
+  that draws a morphing mesh is weighed, and each goes out with channels of its own. A bone that is also a mesh goes out
+  as the bone with its mesh hung from it. Glow goes out as the emission map when there is one; a glow colour with no map
+  goes out from the file's own material, so what you paint over it doesn't reach it. Umber's `.fbx` keeps step and cubic
+  curves as they are, except rotations, which are sampled (FBX holds angles, glTF holds a spin) and so go out as many
+  short straight keys.
+- **Static fallback:** a glTF or FBX that Umber can't copy the rig from (Draco or meshopt compression, GPU instancing,
+  or a model you joined or rebuilt so its triangles no longer match the file) goes out as one plain mesh. Umber says
+  what that cost, and why, in a message, in the Export panel and after **Export texture maps…**. A mesh two nodes
+  share, and a model you replaced with **Update model…**, keep their rig and both copies.
 - **UDIMs:** Godot has no UDIMs, so **Export to Godot** writes each tile as a material of its own. Texture maps,
-  `.glb` and `.fbx` from **Export texture maps…** keep real UDIM UVs. Selections still stay on one tile, and
-  joining tiles whose layers differ isn't done.
+  `.glb` and `.fbx` from **Export texture maps…** keep real UDIM UVs. Tiles whose layers differ are joined too: a
+  tile that lacks a layer is given an empty one, and Umber says which, so no paint is lost.
 - **16-bit maps:** Godot reads 16-bit PNGs as 8-bit (checked in 4.7.2), so the extra depth is for other engines
   and your own tools.
 - **No window:** `umber --export` still needs a display to draw on. On a server, run it under `xvfb-run`.
@@ -191,16 +195,17 @@ Press **?** in the app for the full sheet; click any key there to change it.
   effect channels or selection; the first stroke, filter, merge or export makes its pixels once (256 MiB at 4K). The
   model's triangles take 64 MiB a texture set at 4K while any such fill is there, shared by all of them. A texture with
   see-through (cut-out) colour, or a fill laid while the texture is shown flat, still makes its pixels, and a fill
-  inside a selection is saved as pixels. Whole recomposites of Surface fills take about a third longer than
-  the same fills as pixels at 4K; strokes and idle frames don't. Too many 4K paint layers can run a card out.
+  inside a selection is saved as pixels. Whole recomposites with many fills are a little slower than the same fills
+  as pixels (still being worked on); strokes and idle frames aren't. Too many 4K paint layers can run a card out.
 - **Live materials:** one texture set holds 15 live materials, and 4 on a GPU that can't bind arrays of textures.
   Past that, a material falls back to its texels.
 - **Unmatched areas:** **Update model…** says how much of the model the paint followed onto, but it doesn't mark the
   unmatched areas on the model.
 - **Missed tiles:** a stroke now and then misses a tile it reaches, leaving a patch unpainted. It's rare, only seen
   on one integrated GPU, and still being chased.
-- **Speed:** saving a big project takes a couple of seconds (on its own thread), and opening one about a second.
-  Numbers from an integrated GPU still need a clean run.
+- **Speed:** saving a big project takes about a second and a half (on its own thread), and opening one about a
+  second. On an RTX 4080 Super the full-effects view draws in 0.84 ms at 4K with ten layers (0.51 ms at 2K), and
+  a smudged text drawn again takes about 205 ms. Numbers from an integrated GPU still need a clean run.
 
 ## Licence
 
