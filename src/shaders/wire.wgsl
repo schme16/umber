@@ -48,12 +48,14 @@ fn vs_wire(@builtin(vertex_index) vi: u32) -> WireOut {
     return o;
 }
 
-/// The same triangles on the texture laid flat.
+/// The same triangles on the texture laid flat. The instance says which UDIM tile (1001 is 0)
+/// they're drawn in, so tiles lie side by side, the rows going up.
 @vertex
-fn vs_wire_flat(@builtin(vertex_index) vi: u32) -> WireOut {
+fn vs_wire_flat(@builtin(vertex_index) vi: u32, @builtin(instance_index) tile: u32) -> WireOut {
     let b = indices[vi] * 12u;
     var o: WireOut;
-    o.clip = vec4<f32>(g.flat.xy + vec2<f32>(verts[b + 6u], verts[b + 7u]) * g.flat.zw, 0.4, 1.0);
+    let origin = vec2<f32>(f32(tile % 10u), -f32(tile / 10u));
+    o.clip = vec4<f32>(g.flat.xy + (vec2<f32>(verts[b + 6u], verts[b + 7u]) + origin) * g.flat.zw, 0.4, 1.0);
     o.bary = corner(vi);
     return o;
 }

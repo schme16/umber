@@ -54,7 +54,7 @@ impl UmberApp {
     pub(super) fn edit_decal(&mut self) {
         self.set_down_decal();
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let sel = set.selected;
         let Some(layer) = set.layers.get_mut(sel) else { return };
@@ -65,7 +65,7 @@ impl UmberApp {
         layer.alpha_lock = false;
         layer.placed = None;
         let (set_index, document, generation) = (self.active_set, self.document, self.mesh_generation);
-        self.history.record_stack_named(&mut self.sets, "Edit a decal".to_owned());
+        self.record_stack_named("Edit a decal".to_owned());
 
         // Its settings are the brush's now, so the sliders and panel show and change them.
         let b = &mut self.brush;
@@ -91,8 +91,21 @@ impl UmberApp {
         self.mask_mode = false;
         self.sync_decal_picture();
 
+        // The same layer in the other tiles of the material is cleared for it too.
+        let mut olds = Vec::new();
+        for s in tiles::group(&self.sets, set_index).into_iter().filter(|&s| s != set_index) {
+            let layer = self.sets[s].layers.get_mut(sel);
+            olds.push(layer.and_then(|l| {
+                let old = l.pixels().cloned()?;
+                l.set_pixels(Some(Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()))));
+                l.alpha_lock = false;
+                l.placed = None;
+                Some(old)
+            }));
+        }
         self.brush_engine.set_selection(self.sets[set_index].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&fresh));
+        let siblings = self.begin_decal_tiles(set_index, false, olds);
         let st = DecalState {
             set: set_index,
             target: Painted::Layer(fresh),
@@ -105,6 +118,7 @@ impl UmberApp {
             grip: None,
             smart: true,
             edit: Some((object, old)),
+            siblings,
         };
         self.decal = Some(st);
         self.decal_open = true;
@@ -115,14 +129,14 @@ impl UmberApp {
     /// Make the selected decal layer plain paint: it can't be moved or retyped after.
     pub(super) fn flatten_decal(&mut self) {
         self.set_down_decal();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(layer) = self.sets.get_mut(self.active_set).and_then(|s| s.layers.get_mut(s.selected)) else { return };
         if layer.decal.take().is_none() {
             return;
         }
         let name = layer.name.clone();
         self.toast = Some((format!("Flattened {name} into paint. Undo brings the decal back."), self.now));
-        self.history.record_stack_named(&mut self.sets, format!("Flattened {name}"));
+        self.record_stack_named(format!("Flattened {name}"));
     }
 
     /// Esc while editing: the decal goes back as it was. Otherwise a decal placed on a layer
@@ -135,6 +149,12 @@ impl UmberApp {
             Some((object, old)) => {
                 set.layers[at].set_pixels(Some(old));
                 set.layers[at].decal = Some(object);
+                // And in the other tiles, the paint their layers held.
+                for tile in st.siblings {
+                    if let (Some(old), Some(layer)) = (tile.old, self.sets.get_mut(tile.set).and_then(|s| s.layers.get_mut(at))) {
+                        layer.set_pixels(Some(old));
+                    }
+                }
             }
             None if st.smart => {
                 set.layers.remove(at);

@@ -431,7 +431,15 @@ impl Plan {
     }
 
     /// A plan for any list of maps: a built-in preset's, or a custom one's.
+    #[cfg(test)]
     pub fn with_maps(dir: &Path, template: &str, model: &str, materials: &[&str], maps: &[MapSpec], format: Format) -> Plan {
+        Self::with_tiles(dir, template, model, materials, maps, format, &[])
+    }
+
+    /// [`Plan::with_maps`] where `joined` says which materials are UDIM tiles that share a stack:
+    /// each tile's maps are numbered as Mari and Substance number them, `<name>.1001.png`,
+    /// whether or not the template has `{udim}` in it.
+    pub fn with_tiles(dir: &Path, template: &str, model: &str, materials: &[&str], maps: &[MapSpec], format: Format, joined: &[bool]) -> Plan {
         let model = Path::new(model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut files = Vec::new();
         let mut baked = Vec::new();
@@ -439,7 +447,10 @@ impl Plan {
         for (i, material) in materials.iter().enumerate() {
             // One material needs no name in its files; several each get theirs. With {udim} in
             // the template, a tile's number goes there and comes off its material's name.
-            let udim = crate::mesh::udim_of(material).filter(|_| template.contains("{udim}"));
+            let tiled = joined.get(i).copied().unwrap_or(false);
+            let udim = crate::mesh::udim_of(material).filter(|_| tiled || template.contains("{udim}"));
+            let numbered = if tiled && !template.contains("{udim}") { format!("{template}.{{udim}}") } else { template.to_owned() };
+            let template = numbered.as_str();
             let base = match udim {
                 Some(n) => material.trim_end_matches(&format!(" {n}")).to_owned(),
                 None => material.to_string(),
@@ -770,6 +781,26 @@ mod tests {
         let plan = Plan::new(Path::new("/tmp/x"), "{map}", "crate.glb", &["wood", "iron"], Preset::Godot, Format::Png);
         let unique: std::collections::HashSet<_> = plan.files.iter().map(|(_, _, f)| f.clone()).collect();
         assert_eq!(unique.len(), plan.files.len());
+    }
+
+    /// Tiles that share a stack write their maps numbered as the VFX tools number UDIMs, with the
+    /// template's {udim} or without it; other materials are named as ever.
+    #[test]
+    fn joined_tiles_write_numbered_maps() {
+        let names = ["Body 1001", "Body 1002", "Eyes"];
+        let preset = Preset::Godot.maps();
+        let joined = [true, true, false];
+        let plan = Plan::with_tiles(Path::new("/x"), DEFAULT_TEMPLATE, "hero.fbx", &names, &preset, Format::Png, &joined);
+        let of = |set: usize| -> Vec<&str> { plan.files.iter().filter(|(s, ..)| *s == set).map(|(.., f)| f.as_str()).collect() };
+        assert!(of(0).iter().all(|f| f.starts_with("hero_Body_") && f.ends_with(".1001.png")), "{:?}", of(0));
+        assert!(of(1).iter().all(|f| f.ends_with(".1002.png")), "{:?}", of(1));
+        assert!(of(2).iter().all(|f| f.starts_with("hero_Eyes_") && !f.contains(".10")), "{:?}", of(2));
+        // With {udim} where the person put it, it goes there once.
+        let plan = Plan::with_tiles(Path::new("/x"), "{model}_{map}.{udim}", "hero.fbx", &names[..2], &preset, Format::Png, &[true, true]);
+        assert!(plan.files.iter().any(|(.., f)| f.ends_with(".1002.png") && !f.contains("1002.1002")));
+        // Not joined: tiles are materials of their own, numbered only if the template says so.
+        let plan = Plan::with_tiles(Path::new("/x"), DEFAULT_TEMPLATE, "hero.fbx", &names[..2], &preset, Format::Png, &[false, false]);
+        assert!(plan.files.iter().all(|(.., f)| f.contains("Body_1001") || f.contains("Body_1002")), "split tiles keep the name they have");
     }
 
     #[test]

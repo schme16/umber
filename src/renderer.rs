@@ -272,6 +272,10 @@ pub struct FrameParams {
     /// Show texture set `set` flat instead of the model: clip-space position of UV (0, 0) and
     /// the clip-space size of the whole square.
     pub flat: Option<(usize, [f32; 4])>,
+    /// With `flat`: the sets laid out side by side, each with its UDIM tile's number less 1001
+    /// (so 1002 is 1, 1011 is 10): the tiles of a material that share a stack. Empty draws only
+    /// `flat`'s set, as the first tile.
+    pub tiles: Vec<(usize, u32)>,
     /// How the mask bound with [`ViewportRenderer::sync`] shows.
     pub overlay: Overlay,
     /// How deep the height channel's whole range runs, in model units, for parallax: 0 shows
@@ -1258,12 +1262,16 @@ impl ViewportRenderer {
                 ..Default::default()
             });
             if let (Some((set, _)), Some(mesh)) = (p.flat, &self.mesh) {
-                if let Some(bg) = mesh.materials.get(set) {
-                    pass.set_pipeline(&self.flat_pipeline);
-                    pass.set_bind_group(0, &self.globals_bg, &[]);
-                    pass.set_bind_group(2, frame_group, &[]);
-                    pass.set_bind_group(1, bg, &[]);
-                    pass.draw(0..6, 0..1);
+                pass.set_pipeline(&self.flat_pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, frame_group, &[]);
+                pass.set_bind_group(3, &self.no_behind, &[]);
+                let shown: &[(usize, u32)] = if p.tiles.is_empty() { &[(set, 0)] } else { &p.tiles };
+                for &(tile_set, code) in shown {
+                    if let Some(bg) = mesh.materials.get(tile_set) {
+                        pass.set_bind_group(1, bg, &[]);
+                        pass.draw(0..6, code..code + 1);
+                    }
                 }
             } else if env && l.background {
                 pass.set_pipeline(&self.sky_pipeline);
@@ -1290,8 +1298,18 @@ impl ViewportRenderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &mesh.wire, &[]);
                 for (range, material) in &mesh.submeshes {
-                    if p.flat.is_none_or(|(set, _)| set == *material) {
-                        pass.draw(range.clone(), 0..1);
+                    match p.flat {
+                        None => pass.draw(range.clone(), 0..1),
+                        Some((set, _)) if p.tiles.is_empty() => {
+                            if set == *material {
+                                pass.draw(range.clone(), 0..1);
+                            }
+                        }
+                        Some(_) => {
+                            if let Some(&(_, code)) = p.tiles.iter().find(|(s, _)| s == material) {
+                                pass.draw(range.clone(), code..code + 1);
+                            }
+                        }
                     }
                 }
             }
@@ -1515,6 +1533,7 @@ impl ViewportRenderer {
             light: Lighting { background: false, shadow: 0.0, ..*light },
             view_mode: ViewMode::Lit,
             flat: None,
+            tiles: Vec::new(),
             overlay: Overlay::Off,
             relief: 2.0 * 3f32.sqrt() * 0.04,
             occlusion: false,
@@ -1623,6 +1642,7 @@ impl ViewportRenderer {
             light: Lighting { env: false, background: false, shadow: 0.0, ..p.light },
             view_mode: ViewMode::Colour,
             flat: p.flat,
+            tiles: p.tiles.clone(),
             overlay: Overlay::Off,
             // What's painted where it lies on the texture, so clone and smudge line up.
             relief: 0.0,

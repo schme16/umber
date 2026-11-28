@@ -102,6 +102,9 @@ struct MaterialInfo {
 #[derive(Serialize, Deserialize)]
 struct SetInfo {
     name: String,
+    /// A UDIM tile whose stack is shared with the material's other tiles (see [`crate::tiles`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    joined: bool,
     /// Texels along each side; the manifest's size when missing (projects from before
     /// materials had sizes of their own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +294,7 @@ impl PlacedInfo {
             scale: self.scale,
             turn: self.turn,
             offset: self.offset,
+            origin: [0.0; 2],
         }
     }
 }
@@ -646,7 +650,7 @@ impl Snapshot {
         crate::texset::defer_copies(copies);
         let set_infos = sets
             .iter()
-            .map(|set| SetInfo { name: set.name.clone(), size: Some(set.size), selected: set.selected, glass: set.glass, layers: set.layers.iter().map(layer_info).collect() })
+            .map(|set| SetInfo { name: set.name.clone(), joined: set.joined, size: Some(set.size), selected: set.selected, glass: set.glass, layers: set.layers.iter().map(layer_info).collect() })
             .collect();
 
         let mut bytes = Vec::with_capacity(mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4);
@@ -885,6 +889,7 @@ pub struct Loaded {
 
 struct LoadedSet {
     name: String,
+    joined: bool,
     size: u32,
     selected: usize,
     glass: crate::texset::Glass,
@@ -1007,7 +1012,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .collect();
         let ao = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_AO}"), true, set_size).ok().map(|px| px.chunks_exact(4).map(|p| p[0]).collect());
         let normal = png_entry(&mut zip, &format!("sets/{s}/{IMPORTED_NORMAL}"), false, set_size).ok();
-        sets.push(LoadedSet { name: set.name, size: set_size, selected: set.selected, glass: set.glass, layers, imported: (ao, normal) });
+        sets.push(LoadedSet { name: set.name, joined: set.joined, size: set_size, selected: set.selected, glass: set.glass, layers, imported: (ao, normal) });
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(Loaded { mesh, settings: manifest.settings, sets, size: manifest.size })
@@ -1219,6 +1224,7 @@ impl Loaded {
                 let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
                 made.glass = set.glass;
+                made.joined = set.joined;
                 if set.imported.0.is_some() || set.imported.1.is_some() {
                     made.imported = Some(std::rc::Rc::new(crate::texset::Imported::new(device, queue, set.size, set.imported.0, set.imported.1)));
                 }
@@ -1404,6 +1410,45 @@ mod tests {
         assert!(after.ao == before.ao, "occlusion changed");
         assert!(after.normal == before.normal, "normal map changed");
         assert_eq!(after.ao.as_ref().unwrap()[7], 90);
+    }
+
+    /// A project saved with its UDIM tiles as separate materials (every project before tiles could
+    /// share a stack) opens as it was, and offers to join them; joined, the tiles come back joined.
+    #[test]
+    fn udim_tiles_open_as_they_were_saved() {
+        let (device, queue) = gpu();
+        let compositor = Compositor::new(&device, &queue);
+        let mut mesh = crate::mesh::cube();
+        let second = crate::mesh::Material { name: "Body 1002".into(), ..mesh.materials[0].clone() };
+        mesh.materials[0].name = "Body 1001".into();
+        mesh.materials.push(second);
+        let n = 512;
+        let sets: Vec<TextureSet> = mesh.materials.iter().map(|m| compositor.new_set(&device, &queue, m, n)).collect();
+        let dir = std::env::temp_dir().join(format!("umber-test-tiles-{}", std::process::id()));
+        let save_and_read = |sets: &[TextureSet], name: &str| {
+            let path = dir.join(name);
+            let snapshot = Snapshot::take(&device, &queue, &mesh, sets, Settings::default(), None);
+            assert_eq!(crate::texset::copy_deferred(&device, &queue, u64::MAX), 0);
+            snapshot.write(&path, &AtomicU32::new(0)).unwrap();
+            read(&path, &AtomicU32::new(0)).unwrap().into_sets(&device, &queue, &compositor).2
+        };
+        // As an old Umber wrote it: nothing says the tiles share anything.
+        let old = save_and_read(&sets, "old.umber");
+        assert!(old.iter().all(|s| !s.joined), "an old project's tiles open apart, as they were");
+        assert_eq!(crate::tiles::joinable(&old), vec![vec![0, 1]], "and are offered for joining");
+        assert!(crate::tiles::groups(&old).is_empty());
+        assert_eq!(old[1].layers.len(), sets[1].layers.len());
+        // Joined, they stay joined.
+        let mut joined = old;
+        let both = [0, 1];
+        assert!(crate::tiles::stacks_match(&joined, &both));
+        joined.iter_mut().for_each(|s| s.joined = true);
+        crate::tiles::relink(&mut joined, &both);
+        let back = save_and_read(&joined, "joined.umber");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(back.iter().all(|s| s.joined));
+        assert_eq!(crate::tiles::groups(&back), vec![vec![0, 1]]);
+        assert!(crate::tiles::joinable(&back).is_empty(), "nothing is left to offer");
     }
 
     /// Paint, a mask, a fill and every setting survive a save and reopen exactly.

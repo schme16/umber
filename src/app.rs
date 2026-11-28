@@ -28,6 +28,7 @@ use crate::commands::{self, Cmd};
 use crate::decal;
 use crate::palette;
 use crate::parts;
+use crate::tiles;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
@@ -618,6 +619,17 @@ struct StrokeState {
     /// In the flat view: the faces across each seam laid beside it, so the stroke carries on
     /// over the seam into the island it joins on the model.
     across: Option<SeamStandIns>,
+    /// The other tiles of a joined UDIM material, which a stroke reaching over a border also
+    /// paints, each as a stroke of its own on its own texture.
+    siblings: Vec<Sibling>,
+}
+
+/// A tile a stroke paints besides the one it began on.
+struct Sibling {
+    set: usize,
+    slot: brush::StrokeSlot,
+    /// Keeping to one face: the triangles of it that are in this tile.
+    only: Option<(wgpu::Buffer, u32)>,
 }
 
 /// Tile boxes being made on a thread of their own, or made.
@@ -760,6 +772,16 @@ struct DecalState {
     smart: bool,
     /// Being edited: what it was, and the paint the layer held, to put back on Remove.
     edit: Option<(decal::Object, Rc<texset::PaintPixels>)>,
+    /// The other tiles of a joined UDIM material, which a decal over a border lands on too.
+    siblings: Vec<DecalTile>,
+}
+
+/// A tile besides the one a decal was set down on, painted in a stroke slot of its own.
+struct DecalTile {
+    set: usize,
+    slot: brush::StrokeSlot,
+    /// Being edited: the paint its layer held, to put back on Remove.
+    old: Option<Rc<texset::PaintPixels>>,
 }
 
 /// An unwrap or repack running on a worker thread.
@@ -1191,6 +1213,8 @@ pub struct UmberApp {
 
     compositor: Compositor,
     brush_engine: BrushEngine,
+    /// Stroke state kept from tiles a stroke painted, for the next stroke over a border.
+    spare_slots: Vec<brush::StrokeSlot>,
     /// The brush texture on the GPU, what it was made from, and its thumbnail.
     brush_texture: Option<(Source, egui::TextureHandle, u64)>,
     /// Thumbnails for the texture picker, made the first time it shows each one, and the mesh
@@ -1744,6 +1768,7 @@ impl UmberApp {
             rail_right: 78.0,
             compositor,
             brush_engine,
+            spare_slots: Vec::new(),
             brush_texture: None,
             texture_thumbs: Vec::new(),
             previews: Vec::new(),
@@ -2031,6 +2056,46 @@ impl UmberApp {
             })
             .collect();
         self.install(mesh, sets);
+        // The tiles of a UDIM model are one material to paint: they share a stack.
+        for g in tiles::joinable(&self.sets) {
+            if tiles::stacks_match(&self.sets, &g) {
+                self.join_tiles(&g);
+            }
+        }
+    }
+
+    /// Join every group of UDIM tiles that opened as separate materials and has the same layers in
+    /// each, and say what couldn't be.
+    fn join_waiting_tiles(&mut self) {
+        let (mut joined, mut apart) = (Vec::new(), Vec::new());
+        for g in tiles::joinable(&self.sets) {
+            let base = tiles::parts(&self.sets[g[0]].name).map_or_else(String::new, |(b, _)| b.to_owned());
+            if tiles::stacks_match(&self.sets, &g) {
+                self.join_tiles(&g);
+                joined.push(base);
+            } else {
+                apart.push(base);
+            }
+        }
+        let list = |v: &[String]| v.join(", ");
+        self.toast = Some((
+            match (joined.is_empty(), apart.is_empty()) {
+                (false, true) => format!("Joined the tiles of {}: each is one material now, with one stack of layers.", list(&joined)),
+                (false, false) => format!("Joined the tiles of {}. {} have different layers in each tile, so they stay apart: give every tile the same layers (same names, same order), then join them.", list(&joined), list(&apart)),
+                (true, false) => format!("{} have different layers in each tile, so they stay apart: give every tile the same layers (same names, same order), then join them.", list(&apart)),
+                (true, true) => "No UDIM tiles are waiting to be joined.".into(),
+            },
+            self.now,
+        ));
+    }
+
+    /// Make these tiles of one material share a stack: the first one's layers become the
+    /// layers of all, the others keeping their own pixels.
+    fn join_tiles(&mut self, members: &[usize]) {
+        for &m in members {
+            self.sets[m].joined = true;
+        }
+        tiles::relink(&mut self.sets, members);
     }
 
     /// Make this the open work: a model with its texture sets, nothing to undo, nothing unsaved.
@@ -2551,7 +2616,7 @@ impl UmberApp {
     /// whose stack and paint it starts from.
     fn apply_layout_from(&mut self, done: unwrap::Unwrapped, what: String, by_hand: bool, sources: Vec<usize>) {
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(old) = self.mesh.replace(Arc::new(done.mesh)).map(Arc::unwrap_or_clone) else { return };
         self.uv_trouble = None;
         self.uv_trouble_job = None;
@@ -2611,6 +2676,20 @@ impl UmberApp {
             set.bakes = None;
             set.imported = None;
         }
+        // A tile made from a tile that shares its material's stack shares it too, with the
+        // layers it was copied from; tiles that have just been named for one material (Body
+        // 1001, Body 1002) are joined as models with UDIM tiles open.
+        for (i, &src) in sources.iter().enumerate() {
+            let joined = self.sets.get(src).is_some_and(|s| s.joined);
+            if let Some(set) = self.sets.get_mut(kept + i) {
+                set.joined = joined;
+            }
+        }
+        for g in tiles::joinable(&self.sets) {
+            if g.iter().any(|&i| i >= kept) && tiles::stacks_match(&self.sets, &g) {
+                self.join_tiles(&g);
+            }
+        }
         let same_shape = old.same_shape(self.mesh.as_ref().expect("just set"));
         let keeps = old.keeps_vertices(self.mesh.as_ref().expect("just set"));
         self.keep_pins(keeps);
@@ -2664,10 +2743,15 @@ impl UmberApp {
             .collect()
     }
 
+    /// For each material, whether it is a UDIM tile that shares a stack with its material's others.
+    fn joined_flags(&self) -> Vec<bool> {
+        self.sets.iter().map(|s| s.joined).collect()
+    }
+
     fn maps_plan(&self, dir: &Path) -> Option<maps::Plan> {
         let mesh = self.mesh.as_ref()?;
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-        let mut plan = maps::Plan::with_maps(dir, &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format);
+        let mut plan = maps::Plan::with_tiles(dir, &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format, &self.joined_flags());
         (plan.deep, plan.with_baked) = (self.export_opts.deep, self.export_opts.baked);
         Some(plan)
     }
@@ -2714,15 +2798,22 @@ impl UmberApp {
         let sources = self.export_sources();
         let (bakes, deep) = (self.export_bakes(), self.export_opts.deep);
         // The model too, as a .glb with the maps inside, for engines that take glTF.
-        let model = match (self.maps_with_model, &self.mesh) {
-            (true, Some(mesh)) => Some(mesh.clone()),
+        // Tiles that share a stack leave as they are in UDIM space: their UVs 1001 is 0 to 1, 1002
+        // 1 to 2, and the tiles one material, wearing the first tile's maps (every tile's maps are
+        // written beside it, numbered). Blender, Unreal and the film tools read it so; Godot has no
+        // UDIMs, so Export to Godot keeps a material to each tile.
+        let joined = self.joined_flags();
+        let exchanged = self.mesh.as_ref().map(|mesh| tiles::true_udims(mesh, &joined));
+        let model = match (self.maps_with_model, &exchanged) {
+            (true, Some((mesh, stand_for))) => Some((mesh.clone(), stand_for.clone())),
             _ => None,
         };
         // The FBX points each material at its colour and normal maps among the files written.
-        let fbx = match (self.maps_with_fbx, &self.mesh) {
-            (true, Some(mesh)) => {
-                let maps: Vec<fbx::MaterialMaps> = (0..mesh.materials.len())
-                    .map(|i| {
+        let fbx = match (self.maps_with_fbx, &exchanged) {
+            (true, Some((mesh, stand_for))) => {
+                let maps: Vec<fbx::MaterialMaps> = stand_for
+                    .iter()
+                    .map(|&i| {
                         let mine = || plan.files.iter().filter(move |(set, ..)| *set == i);
                         fbx::MaterialMaps {
                             colour: mine().find(|(_, spec, _)| spec.srgb).map(|(.., f)| f.clone()),
@@ -2753,8 +2844,8 @@ impl UmberApp {
                 .collect();
             let result = maps::write(&job_plan, &raws, &job_done)
                 .and_then(|written| {
-                    if let Some(mesh) = &model {
-                        let set_maps: Vec<export::SetMaps> = sources.iter().map(|(s, size)| export::read_maps(&device, &queue, s, *size, false)).collect();
+                    if let Some((mesh, stand_for)) = &model {
+                        let set_maps: Vec<export::SetMaps> = stand_for.iter().filter_map(|&i| sources.get(i)).map(|(s, size)| export::read_maps(&device, &queue, s, *size, false)).collect();
                         export::write_glb(&job_plan.dir, &mesh.name, mesh, &set_maps)?;
                     }
                     Ok(written)
@@ -2832,6 +2923,7 @@ impl UmberApp {
             light,
             view_mode: ViewMode::Lit,
             flat: None,
+            tiles: Vec::new(),
             overlay: Overlay::Off,
             relief: if self.parallax { self.model_size() * 0.04 } else { 0.0 },
             occlusion: self.occlusion,
@@ -3608,7 +3700,7 @@ impl UmberApp {
         self.export_extras(ui);
         if let Some(mesh) = &self.mesh {
             let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
-            let plan = maps::Plan::with_maps(Path::new(""), &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format);
+            let plan = maps::Plan::with_tiles(Path::new(""), &self.maps_template, &mesh.name, &names, &self.pack_maps(), self.maps_format, &self.joined_flags());
             ui.add_space(4.0);
             for (_, _, f) in plan.files.iter().take(6) {
                 ui.label(egui::RichText::new(f).font(theme::mono(12.0)).color(pal().text_2));
@@ -3779,7 +3871,7 @@ impl UmberApp {
         let tiles = mesh.materials.iter().filter(|m| mesh::udim_of(&m.name).is_some()).count();
         let note = mesh.has_uvs.then(|| {
             if tiles > 1 {
-                format!("Opened {}: its UVs use {tiles} UDIM tiles, so each tile is a texture set of its own, painted and exported as its own material. Put {{udim}} in the map file names to number them.", mesh.name)
+                format!("Opened {}: its UVs use {tiles} UDIM tiles. They share one stack of layers, a stroke carries on over a border, and Export maps numbers each tile's maps (.1001.png). Export to Godot gives each tile a material, since Godot has no UDIMs.", mesh.name)
             } else {
                 format!("Opened {} · {} triangles", mesh.name, fmt_count(mesh.triangle_count()))
             }
@@ -3795,6 +3887,14 @@ impl UmberApp {
         let started = std::time::Instant::now();
         let (mesh, settings, sets, placed) = loaded.into_sets(&self.rs.device, &self.rs.queue, &self.compositor);
         self.install(mesh, sets);
+        for g in tiles::groups(&self.sets) {
+            if tiles::stacks_match(&self.sets, &g) {
+                tiles::relink(&mut self.sets, &g);
+            } else {
+                // Stacks that grew apart (a file edited by hand) can't be told twin from twin.
+                g.iter().for_each(|&m| self.sets[m].joined = false);
+            }
+        }
         // Fills that can be changed again get their textures back, and so do the materials
         // strokes laid, which the view draws live, each drawn once (most already are).
         let mut drawn = std::mem::take(&mut job.drawn);
@@ -3808,8 +3908,11 @@ impl UmberApp {
         };
         for (si, li, info) in placed {
             let Some(gpu) = draw(self, &info.source) else { continue };
+            let origin = self.sets.get(si).map_or([0.0; 2], tiles::origin);
             if let Some(layer) = self.sets.get_mut(si).and_then(|s| s.layers.get_mut(li)) {
-                layer.placed = Some(info.placement(gpu));
+                let mut placement = info.placement(gpu);
+                placement.origin = origin;
+                layer.placed = Some(placement);
                 // A fill laid from its settings shows once it has them.
                 if let Some(s) = self.sets.get_mut(si) {
                     s.touch();
@@ -3839,6 +3942,11 @@ impl UmberApp {
         } else {
             self.project_path = Some(path.to_owned());
             self.toast = Some((format!("Opened {}", project::display_name(path)), self.now));
+        }
+        // Tiles saved as separate materials open as they were; joining them is up to you.
+        if !tiles::joinable(&self.sets).is_empty() {
+            self.toast = Some(("This project's UDIM tiles are separate materials, each with its own layers. Join them to share one stack, with strokes that carry on over a tile's border.".into(), self.now));
+            self.toast_button = Some(("Join tiles", Cmd::JoinTiles, self.now));
         }
     }
 
@@ -4086,7 +4194,7 @@ impl UmberApp {
     /// Copy the work on the GPU now, and compress and write it on a worker.
     fn start_save(&mut self, path: PathBuf, recovery: bool) {
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         if self.mesh.is_none() {
             return;
         }
@@ -4149,7 +4257,7 @@ impl UmberApp {
                 if recovery_slot { self.autosave_job = Some(job) } else { self.save_job = Some(job) }
                 continue;
             }
-            self.history.record_stack_changes(&mut self.sets);
+            self.record_stack_changes();
             let Some(mesh) = &self.mesh else { continue };
             let mut settings = self.settings();
             if recovery {
@@ -4574,6 +4682,7 @@ impl UmberApp {
             Cmd::LayerUp | Cmd::LayerDown if set.is_some_and(|s| texset::move_in_stack(&mut s.layers.clone(), s.selected, cmd == Cmd::LayerUp).is_none()) => {
                 Some(if cmd == Cmd::LayerUp { "It's at the top already".into() } else { "It's at the bottom already".into() })
             }
+            Cmd::JoinTiles if tiles::joinable(&self.sets).is_empty() => Some("No UDIM tiles are waiting to be joined".into()),
             Cmd::MoveToNewTile | Cmd::PackOverTiles if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MoveToNewTile | Cmd::PackOverTiles if self.unwrap_job.is_some() => Some("Already working on it".into()),
             Cmd::StraightenIslands | Cmd::PinIslands | Cmd::MatchDensity | Cmd::PackIntoSpace | Cmd::MoveToNewTile if self.picked_islands.is_empty() => Some("Pick an island first: Arrange UV islands, then tap one".into()),
@@ -4818,6 +4927,7 @@ impl UmberApp {
                 self.workspace = Workspace::Uv;
             }
             Cmd::PackOverTiles => self.pack_over_tiles(),
+            Cmd::JoinTiles => self.join_waiting_tiles(),
             Cmd::DensityView => {
                 self.density_view = !self.density_view;
                 if self.density_view {
@@ -5283,7 +5393,7 @@ impl UmberApp {
 
     fn undo(&mut self) {
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(mesh) = self.mesh.as_mut().map(Arc::make_mut) else { return };
         let tris = mesh.triangle_count();
         let applied = self.history.undo(&mut self.sets, mesh, &self.rs.device, &self.rs.queue);
@@ -5292,7 +5402,7 @@ impl UmberApp {
 
     fn redo(&mut self) {
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(mesh) = self.mesh.as_mut().map(Arc::make_mut) else { return };
         let tris = mesh.triangle_count();
         let applied = self.history.redo(&mut self.sets, mesh, &self.rs.device, &self.rs.queue);
@@ -5707,11 +5817,13 @@ impl UmberApp {
             offset.x += (layout.width() - split.layout_width) * 0.5;
         }
         split.layout_width = layout.width();
+        let (cols, rows) = self.tile_extent();
+        let Some(split) = self.split.as_mut() else { return full };
         let fitted = *split.layout.get_or_insert_with(|| {
-            // Fitted into what the side panel leaves showing.
+            // Fitted into what the side panel leaves showing, with every tile of the material.
             let w = (layout.width() - cover).max(layout.width() * 0.5);
-            let across = (w.min(layout.height()) - 80.0).max(100.0);
-            (egui::vec2((w - across) * 0.5, (layout.height() - across) * 0.5), across)
+            let across = ((w - 80.0) / cols).min((layout.height() - 80.0) / rows).max(100.0);
+            (egui::vec2((w - across * cols) * 0.5, (layout.height() - across * rows) * 0.5 + (rows - 1.0) * across), across)
         });
         let active = split.active;
         // Both halves take part in hit-testing every frame, so the first tap in either lands.
@@ -5780,6 +5892,7 @@ impl UmberApp {
         self.stats.cpu("Drawing the other half", drawing.elapsed());
         ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
         self.uv_overlays(&ui.painter_at(rect), rect, None, false);
+        self.tile_labels(&ui.painter_at(rect), rect);
         self.flat = worked_in;
     }
 
@@ -5795,6 +5908,7 @@ impl UmberApp {
             light: self.lighting(),
             view_mode: if self.workspace == Workspace::Uv { ViewMode::UvCheck } else { self.view_mode },
             flat: self.flat_params(rect),
+            tiles: self.flat_tiles(),
             overlay: match (self.mask_mode, self.mask_alone) {
                 _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
                 (false, _) if self.shows_bake() => Overlay::Alone,
@@ -6373,8 +6487,9 @@ impl UmberApp {
 
         let compositing = std::time::Instant::now();
         // While a stroke paints, only the tiles it reached are composited again.
-        self.compositor.painting = if self.stroke.is_some() || self.quick.is_some() { self.brush_engine.frame_marks() } else { None };
-        for set in &mut self.sets {
+        let (own, others) = self.stroke_marks();
+        for (i, set) in self.sets.iter_mut().enumerate() {
+            self.compositor.painting = others.iter().find(|(s, _)| *s == i).map(|(_, m)| m.clone()).or_else(|| own.clone());
             self.compositor.update(&self.rs.device, &self.rs.queue, set);
         }
         self.compositor.painting = None;
@@ -6487,6 +6602,7 @@ impl UmberApp {
             }
         }
         self.uv_overlays(&ui.painter_at(rect), rect, hover.filter(|_| response.hovered()), seam_mode);
+        self.tile_labels(&ui.painter_at(rect), rect);
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
         // that's being copied now.
         if in_paint && self.tool == Tool::Clone
@@ -6594,6 +6710,28 @@ impl UmberApp {
             ui.painter().rect_stroke(rect.shrink(8.0), CornerRadius::same(16), Stroke::new(2.0, pal().accent), egui::StrokeKind::Inside);
         }
         rect
+    }
+
+    /// With the tiles of a UDIM material side by side in the flat view: each tile's number at its
+    /// lower corner and a line where it ends, so you can see where a stroke crosses from one into the next.
+    fn tile_labels(&self, p: &egui::Painter, rect: Rect) {
+        let (Some((offset, across)), true) = (self.flat, self.flat_tiled()) else { return };
+        let tiles_here = self.flat_tiles();
+        if tiles_here.len() < 2 {
+            return;
+        }
+        let line = Stroke::new(1.0, Color32::from_white_alpha(70));
+        for (set, code) in tiles_here {
+            let o = tiles::origin(&self.sets[set]);
+            let min = rect.min + offset + Vec2::new(o[0], o[1]) * across;
+            let tile = Rect::from_min_size(min, Vec2::splat(across));
+            p.rect_stroke(tile, CornerRadius::ZERO, line, egui::StrokeKind::Inside);
+            let label = (1001 + code).to_string();
+            let galley = p.layout_no_wrap(label, theme::mono(12.0), Color32::from_white_alpha(200));
+            let at = tile.left_bottom() + Vec2::new(10.0, -galley.size().y - 10.0);
+            p.rect_filled(Rect::from_min_size(at - Vec2::new(4.0, 2.0), galley.size() + Vec2::new(8.0, 4.0)), CornerRadius::same(3), Color32::from_black_alpha(130));
+            p.galley(at, galley, Color32::WHITE);
+        }
     }
 
     /// Over the model or the layout in the UV workspace: seams in red on the model, with the
@@ -6968,27 +7106,32 @@ impl UmberApp {
         self.mesh.as_ref()?.raycast_shown(origin, dir, self.shown_slice())
     }
 
-    /// The triangle of the active material whose UVs cover `uv`, as if it had been clicked.
+    /// The triangle of the active material whose UVs cover `uv`, as if it had been clicked. With
+    /// tiles laid side by side that is any tile of the active material, where `uv` falls in it.
     fn uv_hit(&self, uv: glam::Vec2) -> Option<mesh::Hit> {
         let mesh = self.mesh.as_ref()?;
-        let draw = self.renderer.mesh_draw(self.active_set)?;
         let shown = self.shown_slice();
-        for r in &draw.ranges {
-            for tri in (r.start / 3)..(r.end / 3) {
-                if shown.is_some_and(|s| !s[tri as usize]) {
-                    continue;
-                }
-                let idx = &mesh.indices[tri as usize * 3..tri as usize * 3 + 3];
-                let [a, b, c] = [0, 1, 2].map(|k| glam::Vec2::from(mesh.vertices[idx[k] as usize].uv));
-                let (v0, v1, v2) = (b - a, c - a, uv - a);
-                let den = v0.perp_dot(v1);
-                if den.abs() < 1e-12 {
-                    continue;
-                }
-                let s = v2.perp_dot(v1) / den;
-                let t = v0.perp_dot(v2) / den;
-                if s >= 0.0 && t >= 0.0 && s + t <= 1.0 {
-                    return Some(mesh::Hit { triangle: tri as usize, t: 0.0, bary: [1.0 - s - t, s, t] });
+        let sets = if self.flat_tiled() { tiles::group(&self.sets, self.active_set) } else { vec![self.active_set] };
+        for set in sets {
+            let uv = uv - glam::Vec2::from(self.flat_origin(set));
+            let draw = self.renderer.mesh_draw(set)?;
+            for r in &draw.ranges {
+                for tri in (r.start / 3)..(r.end / 3) {
+                    if shown.is_some_and(|s| !s[tri as usize]) {
+                        continue;
+                    }
+                    let idx = &mesh.indices[tri as usize * 3..tri as usize * 3 + 3];
+                    let [a, b, c] = [0, 1, 2].map(|k| glam::Vec2::from(mesh.vertices[idx[k] as usize].uv));
+                    let (v0, v1, v2) = (b - a, c - a, uv - a);
+                    let den = v0.perp_dot(v1);
+                    if den.abs() < 1e-12 {
+                        continue;
+                    }
+                    let s = v2.perp_dot(v1) / den;
+                    let t = v0.perp_dot(v2) / den;
+                    if s >= 0.0 && t >= 0.0 && s + t <= 1.0 {
+                        return Some(mesh::Hit { triangle: tri as usize, t: 0.0, bary: [1.0 - s - t, s, t] });
+                    }
                 }
             }
         }
@@ -6999,7 +7142,14 @@ impl UmberApp {
     fn activate_set_at(&mut self, pos: Pos2, rect: Rect) -> Option<mesh::Hit> {
         let hit = self.pick(pos, rect);
         if let (Some(h), Some(mesh)) = (&hit, &self.mesh) {
+            let before = self.active_set;
             self.active_set = mesh.material_of(h.triangle).min(self.sets.len().saturating_sub(1));
+            // Another tile of the same material shows the same stack, with the same layer chosen.
+            if before != self.active_set && self.sets.get(before).is_some_and(|b| b.joined) && tiles::group(&self.sets, before).contains(&self.active_set) {
+                let selected = self.sets[before].selected;
+                let now = &mut self.sets[self.active_set];
+                now.selected = selected.min(now.layers.len().saturating_sub(1));
+            }
         }
         hit
     }
@@ -7084,6 +7234,41 @@ impl UmberApp {
         brush::View { view_proj, eye: self.camera.eye(), size, along: self.camera.ortho.then(|| -self.camera.forward()), flat: false }
     }
 
+    /// How many UDIM tiles across and up the active material's tiles reach, to fit in the flat view.
+    fn tile_extent(&self) -> (f32, f32) {
+        let (mut cols, mut rows) = (1.0f32, 1.0f32);
+        if self.workspace == Workspace::Paint {
+            for i in tiles::group(&self.sets, self.active_set) {
+                let o = tiles::origin(&self.sets[i]);
+                (cols, rows) = (cols.max(o[0] + 1.0), rows.max(1.0 - o[1]));
+            }
+        }
+        (cols, rows)
+    }
+
+    /// Whether the texture laid flat shows the tiles of a material side by side, as they lie
+    /// in UDIM space: while painting. (The UV workspace edits one tile's layout at a time.)
+    fn flat_tiled(&self) -> bool {
+        self.flat.is_some() && self.workspace == Workspace::Paint
+    }
+
+    /// Where tile `set` lies in the flat view, in UV space: right and down in Umber's v.
+    fn flat_origin(&self, set: usize) -> [f32; 2] {
+        if self.flat_tiled() { self.sets.get(set).map_or([0.0; 2], tiles::origin) } else { [0.0; 2] }
+    }
+
+    /// The sets the flat view lays out, with their tiles: those that share the active one's stack.
+    fn flat_tiles(&self) -> Vec<(usize, u32)> {
+        if !self.flat_tiled() {
+            return Vec::new();
+        }
+        let group = tiles::group(&self.sets, self.active_set);
+        if group.len() < 2 {
+            return Vec::new();
+        }
+        group.into_iter().filter_map(|i| Some((i, tiles::tile_of(&self.sets[i])? - 1001))).collect()
+    }
+
     /// The texture laid flat for `rect`, as the renderer wants it: clip-space corner and size.
     fn flat_params(&self, rect: Rect) -> Option<(usize, [f32; 4])> {
         let (offset, across) = self.flat?;
@@ -7106,8 +7291,10 @@ impl UmberApp {
         }
         self.set_down_decal();
         let rect = self.view_full;
-        let across = (rect.width().min(rect.height()) - 120.0).max(100.0);
-        self.flat = Some((egui::vec2((rect.width() - across) * 0.5, (rect.height() - across) * 0.5), across));
+        // The tiles of a joined material side by side, all in view.
+        let (cols, rows) = self.tile_extent();
+        let across = ((rect.width() - 120.0) / cols).min((rect.height() - 120.0) / rows).max(100.0);
+        self.flat = Some((egui::vec2((rect.width() - across * cols) * 0.5, (rect.height() - across * rows) * 0.5 + (rows - 1.0) * across), across));
     }
 
     /// Every triangle's UV island, made once per layout.
@@ -8535,6 +8722,7 @@ impl UmberApp {
             light: self.lighting(),
             view_mode: ViewMode::Colour,
             flat: self.flat_params(rect),
+            tiles: self.flat_tiles(),
             overlay: Overlay::Off,
             relief: 0.0,
             occlusion: false,
@@ -9262,9 +9450,9 @@ impl UmberApp {
             self.toast = Some((format!("Ctrl+click where to clone from first, then paint ({key} is the Clone stamp)."), self.now));
             return false;
         }
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some((mask, mut paint)) = self.prepare_layer() else { return false };
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         // Clone and smudge paint what the view shows, unlit; clone from where Ctrl+click
         // chose, smudge from just behind the brush as it moves.
         if matches!(self.tool, Tool::Clone | Tool::Smudge | Tool::Blur) {
@@ -9282,7 +9470,8 @@ impl UmberApp {
 
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return false };
-        let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let laid = self.paint_for_set(&paint, set);
+        let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &laid));
         let locked = layer.alpha_lock && !mask;
         let target = match (mask, &layer.mask, layer.pixels()) {
             (true, Some(m), _) => brush::Target::Mask(m),
@@ -9301,13 +9490,82 @@ impl UmberApp {
         let _ = self.tile_boxes(set);
         let pressure = self.pressure();
         let one_face = self.brush.stroke_reach == Reach::Face;
-        let only = if one_face { self.pick(pos, rect).and_then(|hit| self.face_triangles(hit.triangle, set)) } else { None };
+        let face = if one_face { self.pick(pos, rect).map(|hit| hit.triangle) } else { None };
+        let only = face.and_then(|t| self.face_triangles(t, set));
         let finding_face = one_face && only.is_none();
         // A new pattern of scatter for every stroke.
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
         let across = if self.brush.across_seams && self.flat.is_some() && only.is_none() && paint.source.is_none() { self.seam_stand_ins(set) } else { None };
-        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across });
+        let siblings = self.begin_siblings(set, mask, &paint, one_face.then_some(face));
+        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across, siblings });
         true
+    }
+
+    /// The other tiles of the material under way, begun on the same layer of each, so a stroke
+    /// that crosses a tile border carries on into the next tile's texture. `face`: keeping to one
+    /// face (and the triangle that chose it, once it has).
+    fn begin_siblings(&mut self, set: usize, mask: bool, paint: &brush::Paint, face: Option<Option<usize>>) -> Vec<Sibling> {
+        let mut out = Vec::new();
+        // A selection is a shape on one tile's texture: strokes stay in the tile it is on.
+        if self.sets[set].selection.is_some() {
+            return out;
+        }
+        for s in tiles::group(&self.sets, set).into_iter().filter(|&s| s != set) {
+            let selected = self.sets[set].selected;
+            self.sets[s].selected = selected.min(self.sets[s].layers.len().saturating_sub(1));
+            let only = match face {
+                Some(Some(t)) => match self.face_triangles(t, s) {
+                    Some(only) => Some(only),
+                    None => continue,
+                },
+                _ => None,
+            };
+            let _ = self.tile_boxes(s);
+            let laid = self.paint_for_set(paint, s);
+            let Some(layer) = self.sets[s].selected_layer() else { continue };
+            let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &laid));
+            let locked = layer.alpha_lock && !mask;
+            let target = match (mask, &layer.mask, layer.pixels()) {
+                (true, Some(m), _) => brush::Target::Mask(m),
+                (false, _, Some(p)) => brush::Target::Layer(p),
+                _ => continue,
+            };
+            let selection = self.sets[s].selection.as_ref().map(|x| x.mask.view());
+            let mut slot = self.spare_slots.pop().unwrap_or_else(|| brush::StrokeSlot::new(&self.rs.device));
+            self.brush_engine.swap_slot(&mut slot);
+            self.brush_engine.set_selection(selection);
+            self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
+            self.brush_engine.set_live(live);
+            self.brush_engine.set_locked(locked);
+            self.brush_engine.swap_slot(&mut slot);
+            out.push(Sibling { set: s, slot, only });
+        }
+        out
+    }
+
+    /// `cam`, the view of the whole texture laid flat or of the model, as it paints tile `set`:
+    /// in the flat view the tiles lie side by side, so each starts where its UDIM tile does.
+    fn cam_for(&self, cam: &brush::View, set: usize) -> brush::View {
+        let o = self.flat_origin(set);
+        if !cam.flat || o == [0.0; 2] {
+            return *cam;
+        }
+        brush::View { view_proj: cam.view_proj * glam::Mat4::from_translation(glam::Vec3::new(o[0], o[1], 0.0)), ..*cam }
+    }
+
+    /// `paint` as it lays a texture tiled over the UVs in tile `set`: carried on from the tile
+    /// before, not started again.
+    fn paint_for_set(&self, paint: &brush::Paint, set: usize) -> brush::Paint {
+        let o = self.sets.get(set).map_or([0.0; 2], tiles::origin);
+        match paint.texture {
+            Some(t) if o != [0.0; 2] && t.projection == Projection::Uv => {
+                let (cs, sn, tile) = (t.rotation.cos(), t.rotation.sin(), t.tile.max(1e-6));
+                let v = [o[0] / tile, o[1] / tile];
+                let offset = [t.offset[0] - (v[0] * cs - v[1] * sn), t.offset[1] - (v[0] * sn + v[1] * cs)];
+                brush::Paint { texture: Some(brush::TexturePaint { offset, ..t }), ..*paint }
+            }
+            _ => *paint,
+        }
     }
 
     /// An index buffer of the triangles in `set` on the same face as `triangle`, and its
@@ -9410,9 +9668,26 @@ impl UmberApp {
         if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.reach = boxes.as_deref();
             self.brush_engine.restart(&self.rs.device, &self.rs.queue);
-            self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &[dab]);
+            self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, &self.cam_for(cam, set), &self.paint_for_set(&paint, set), &[dab]);
             let layer = self.sets[set].selected;
             self.sets[set].paint_touch(layer);
+        }
+        // Laid over the other tiles of the material too, so it runs on across the borders.
+        let mut siblings = self.stroke.as_mut().map(|st| std::mem::take(&mut st.siblings)).unwrap_or_default();
+        for sib in &mut siblings {
+            let boxes = self.tile_boxes(sib.set);
+            if let Some(mut draw) = self.renderer.paint_draw(sib.set) {
+                draw.reach = boxes.as_deref();
+                self.brush_engine.swap_slot(&mut sib.slot);
+                self.brush_engine.restart(&self.rs.device, &self.rs.queue);
+                self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, &self.cam_for(cam, sib.set), &self.paint_for_set(&paint, sib.set), &[dab]);
+                self.brush_engine.swap_slot(&mut sib.slot);
+                let layer = self.sets[sib.set].selected;
+                self.sets[sib.set].paint_touch(layer);
+            }
+        }
+        if let Some(st) = self.stroke.as_mut() {
+            st.siblings = siblings;
         }
     }
 
@@ -9483,10 +9758,23 @@ impl UmberApp {
         // Keeping to one face: the first point that lands on the model chooses it, and until
         // then nothing is painted.
         if let Some((true, set)) = self.stroke.as_ref().map(|st| (st.finding_face, st.set)) {
-            let found = points.iter().find_map(|p| self.pick(*p, rect)).and_then(|hit| self.face_triangles(hit.triangle, set));
-            if let (Some(only), Some(st)) = (found, self.stroke.as_mut()) {
-                st.only = Some(only);
-                st.finding_face = false;
+            let hit = points.iter().find_map(|p| self.pick(*p, rect));
+            let found = hit.as_ref().and_then(|hit| self.face_triangles(hit.triangle, set));
+            if let (Some(only), Some(hit)) = (found, hit) {
+                // The same face in the other tiles it reaches into.
+                let others: Vec<usize> = self.stroke.as_ref().map(|st| st.siblings.iter().map(|s| s.set).collect()).unwrap_or_default();
+                let faces: Vec<_> = others.into_iter().map(|s| (s, self.face_triangles(hit.triangle, s))).collect();
+                if let Some(st) = self.stroke.as_mut() {
+                    st.only = Some(only);
+                    st.finding_face = false;
+                    for (s, f) in faces {
+                        if let Some(sib) = st.siblings.iter_mut().find(|x| x.set == s) {
+                            sib.only = f;
+                        }
+                    }
+                    // Tiles the face isn't in are left alone.
+                    st.siblings.retain(|x| x.only.is_some());
+                }
             }
         }
         let pen = self.pen.status();
@@ -9575,23 +9863,81 @@ impl UmberApp {
         let boxes = self.tile_boxes(set);
         let Some(st) = self.stroke.as_ref() else { return };
         let only = st.only.as_ref().map(|(b, n)| (b, *n));
+        let (cam_set, paint_set) = (self.cam_for(cam, set), self.paint_for_set(&paint, set));
         if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.only = only;
             draw.stand_ins = st.across.as_ref().map(|(b, n, _)| (&**b, *n));
             draw.stand_in_reach = st.across.as_ref().map(|(.., r)| &**r);
             draw.reach = boxes.as_deref();
-            self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &dabs);
+            self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, &cam_set, &paint_set, &dabs);
             let layer = self.sets[set].selected;
             self.sets[set].paint_touch(layer);
         }
+        // Over a tile's border the stroke goes on into the next tile's texture.
+        let mut siblings = self.stroke.as_mut().map(|st| std::mem::take(&mut st.siblings)).unwrap_or_default();
+        for sib in &mut siblings {
+            let boxes = self.tile_boxes(sib.set);
+            let (cam_s, paint_s) = (self.cam_for(cam, sib.set), self.paint_for_set(&paint, sib.set));
+            if let Some(mut draw) = self.renderer.paint_draw(sib.set) {
+                draw.only = sib.only.as_ref().map(|(b, n)| (b, *n));
+                draw.reach = boxes.as_deref();
+                self.brush_engine.swap_slot(&mut sib.slot);
+                self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, &cam_s, &paint_s, &dabs);
+                self.brush_engine.swap_slot(&mut sib.slot);
+                let layer = self.sets[sib.set].selected;
+                self.sets[sib.set].paint_touch(layer);
+            }
+        }
+        if let Some(st) = self.stroke.as_mut() {
+            st.siblings = siblings;
+        }
+    }
+
+    /// Where a stroke over several tiles has got to on each, and each tile's tiles marked this
+    /// frame, for the compositor to blend again (see [`BrushEngine::frame_marks`]).
+    fn stroke_marks(&mut self) -> (Option<(u32, wgpu::Buffer)>, Vec<(usize, (u32, wgpu::Buffer))>) {
+        let own = if self.stroke.is_some() || self.quick.is_some() { self.brush_engine.frame_marks() } else { None };
+        let mut others = Vec::new();
+        if let Some(st) = self.stroke.as_mut() {
+            for sib in &mut st.siblings {
+                self.brush_engine.swap_slot(&mut sib.slot);
+                if let Some(m) = self.brush_engine.frame_marks() {
+                    others.push((sib.set, m));
+                }
+                self.brush_engine.swap_slot(&mut sib.slot);
+            }
+        }
+        (own, others)
+    }
+
+    /// Let the other tiles' stroke go: put them back as they were, or end them, handing back
+    /// what undoing each takes.
+    fn end_siblings(&mut self, siblings: Vec<Sibling>, cancel: bool) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for mut sib in siblings {
+            self.brush_engine.swap_slot(&mut sib.slot);
+            if cancel {
+                self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+            } else if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
+                changes.push(Change::Pixels { set: sib.set, tiles });
+            }
+            self.brush_engine.swap_slot(&mut sib.slot);
+            if let Some(s) = self.sets.get_mut(sib.set) {
+                s.touch();
+            }
+            self.spare_slots.push(sib.slot);
+        }
+        changes
     }
 
     /// Finish the stroke and keep it as one undo step.
     fn end_stroke(&mut self) {
-        let Some(st) = self.stroke.take() else { return };
+        let Some(mut st) = self.stroke.take() else { return };
+        let siblings = std::mem::take(&mut st.siblings);
         // A gradient that was only tapped never ran anywhere: nothing to keep.
         if self.tool == Tool::Gradient && st.next == 0.0 {
             self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+            self.end_siblings(siblings, true);
             return;
         }
         if let Some(p) = &mut self.practice {
@@ -9604,17 +9950,26 @@ impl UmberApp {
             self.finish_quick(set, &scratch, combine);
             return;
         }
-        let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) else { return };
+        let tiles = self.brush_engine.end(&self.rs.device, &self.rs.queue);
+        let mut steps: Vec<Change> = tiles.into_iter().map(|tiles| Change::Pixels { set: st.set, tiles }).collect();
+        steps.extend(self.end_siblings(siblings, false));
         let label = self.step_label(self.tool.name(), st.set, st.mask);
-        self.history.push_as(label, Change::Pixels { set: st.set, tiles });
+        match steps.len() {
+            0 => return,
+            1 => self.history.push_as(label, steps.pop().expect("one step")),
+            // A stroke over a tile's border is one step, though it painted both tiles.
+            _ => self.history.push_as(label, Change::Group(steps)),
+        }
         // Once over, all of it: padding past island edges reaches beyond the tiles painted.
         if let Some(s) = self.sets.get_mut(st.set) {
             s.touch();
         }
         if !st.mask && st.paint.mode == brush::Mode::Paint && st.paint.channels[0] {
-            let set = &mut self.sets[st.set];
-            if let Some(layer) = set.layers.get_mut(set.selected) {
-                layer.swatch.get_or_insert(self.primary);
+            for set in tiles::group(&self.sets, st.set) {
+                let set = &mut self.sets[set];
+                if let Some(layer) = set.layers.get_mut(set.selected) {
+                    layer.swatch.get_or_insert(self.primary);
+                }
             }
         }
     }
@@ -9700,20 +10055,37 @@ impl UmberApp {
     }
 
     /// Fill the triangles flagged in `members` (all of the material with `None`) on the selected
-    /// paint layer, or its mask in mask mode.
+    /// paint layer, or its mask in mask mode: in every tile of a UDIM material, so a fill covers
+    /// all of it.
     fn fill_triangles(&mut self, members: Option<Vec<bool>>, cam: &brush::View) {
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some((mask, paint)) = self.prepare_layer() else { return };
-        self.history.record_stack_changes(&mut self.sets);
-        let set = self.active_set;
+        self.record_stack_changes();
+        let first = self.active_set;
+        // A selection is a shape on one tile's texture: the fill stays in it.
+        let group = if self.sets[first].selection.is_some() { vec![first] } else { tiles::group(&self.sets, first) };
+        let mut steps = Vec::new();
+        for set in group {
+            steps.extend(self.fill_in_set(set, &members, cam, mask, &paint));
+        }
+        let label = self.step_label("Fill", first, self.mask_mode);
+        match steps.len() {
+            0 => {}
+            1 => self.history.push_as(label, steps.pop().expect("one step")),
+            _ => self.history.push_as(label, Change::Group(steps)),
+        }
+    }
+
+    /// [`Self::fill_triangles`] on one tile, as a step to keep.
+    fn fill_in_set(&mut self, set: usize, members: &Option<Vec<bool>>, cam: &brush::View, mask: bool, paint: &brush::Paint) -> Option<Change> {
         let boxes = self.tile_boxes(set);
-        let (Some(mesh), Some(mut draw)) = (&self.mesh, self.renderer.mesh_draw(set)) else { return };
+        let (Some(mesh), Some(mut draw)) = (&self.mesh, self.renderer.mesh_draw(set)) else { return None };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         draw.reach = boxes.as_deref();
 
         let island_buffer;
         let island_boxes;
-        let draw = if let Some(members) = &members {
+        let draw = if let Some(members) = members {
             let mut indices = Vec::new();
             for r in &draw.ranges {
                 for tri in (r.start / 3)..(r.end / 3) {
@@ -9723,7 +10095,7 @@ impl UmberApp {
                 }
             }
             if indices.is_empty() {
-                return;
+                return None;
             }
             island_buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
                 device,
@@ -9739,23 +10111,22 @@ impl UmberApp {
         } else {
             draw
         };
-        let Some(layer) = self.sets[set].selected_layer() else { return };
+        let paint = self.paint_for_set(paint, set);
+        let cam = self.cam_for(cam, set);
+        let layer = self.sets[set].selected_layer()?;
         let live = layer.pixels().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
         let locked = layer.alpha_lock && !mask;
         let target = match (mask, &layer.mask, layer.pixels()) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
-            _ => return,
+            _ => return None,
         };
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(device, queue, target);
         self.brush_engine.set_live(live);
         self.brush_engine.set_locked(locked);
-        self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
-        if let Some(tiles) = self.brush_engine.end(device, queue) {
-            let label = self.step_label("Fill", set, self.mask_mode);
-            self.history.push_as(label, Change::Pixels { set, tiles });
-        }
+        self.brush_engine.paint(device, queue, &draw, &cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
+        let step = self.brush_engine.end(device, queue).map(|tiles| Change::Pixels { set, tiles });
         self.sets[set].touch();
         if !mask && paint.channels[0] {
             let s = &mut self.sets[set];
@@ -9763,6 +10134,7 @@ impl UmberApp {
                 layer.swatch.get_or_insert(self.primary);
             }
         }
+        step
     }
 
     /// Pick up the colour and material under `pos`, as the stack shows them.
@@ -10162,7 +10534,7 @@ impl UmberApp {
         let paint = brush::Paint { mode: brush::Mode::Paint, colour: [1.0; 3], texture: None, grain: None, stamped: false, decal: false, square: false, ..self.paint_values() };
         let pressure = self.pressure();
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across: None });
+        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across: None, siblings: Vec::new() });
         self.quick = Some((set, scratch, combine));
         true
     }
@@ -10464,7 +10836,7 @@ impl UmberApp {
             self.set_down_decal();
         }
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(old_name) = self.mesh.as_ref().map(|m| m.name.clone()) else { return };
         let mut mesh = done.mesh;
         // It's the same model, so it keeps its name (and with it the names of exported files).
@@ -10708,6 +11080,39 @@ impl UmberApp {
         layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
         sm.last = Some(Rc::new(generated));
         s.touch();
+    }
+
+    /// Make the stack changes since the last step one undo step, the tiles of a joined UDIM
+    /// material following the one that changed (see [`tiles::mirror`]).
+    fn record_stack_changes(&mut self) {
+        self.mirror_tiles();
+        self.history.record_stack_changes(&mut self.sets);
+    }
+
+    /// [`Self::record_stack_changes`], under a name of its own for the step.
+    fn record_stack_named(&mut self, label: String) {
+        self.mirror_tiles();
+        self.history.record_stack_named(&mut self.sets, label);
+    }
+
+    /// Bring the other tiles of any joined material whose stack changed into line with it.
+    fn mirror_tiles(&mut self) {
+        if !self.sets.iter().any(|s| s.joined) {
+            return;
+        }
+        // The same layer is chosen in every tile.
+        let selected = self.sets.get(self.active_set).map_or(0, |s| s.selected);
+        for g in tiles::group(&self.sets, self.active_set) {
+            if let Some(set) = self.sets.get_mut(g) {
+                set.selected = selected.min(set.layers.len().saturating_sub(1));
+            }
+        }
+        for from in tiles::changed(&self.sets, self.active_set) {
+            let stale = tiles::mirror(&mut self.sets, from, &self.rs.device, &self.rs.queue);
+            for (set, layer) in stale {
+                self.refresh_smart(set, layer);
+            }
+        }
     }
 
     /// Work out every smart mask of a texture set again (its bakes are new).
@@ -10963,7 +11368,7 @@ impl UmberApp {
         }
         self.set_down_decal();
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let from = self.history.undo_len();
         let set = self.active_set;
         // Above the selected layer, or above the folder it's in.
@@ -10995,13 +11400,13 @@ impl UmberApp {
             })));
             return;
         }
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         self.mask_from_recipe(mask);
         let s = &mut self.sets[self.active_set];
         if let Some(l) = s.layers.get_mut(s.selected) {
             l.mask_invert = part.invert;
         }
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         self.toast = Some((format!("{} is the mask of the selected layer now. Its sliders are under Mask.", recipe.name), self.now));
     }
 
@@ -11070,7 +11475,7 @@ impl UmberApp {
         let mut made = job.made;
         let s = &mut self.sets[set];
         if made.len() != recipe.parts.len() || made.contains(&usize::MAX) || start == 0 && s.layers.is_empty() {
-            self.history.record_stack_changes(&mut self.sets);
+            self.record_stack_changes();
             return;
         }
         made.sort_unstable();
@@ -11085,7 +11490,7 @@ impl UmberApp {
         s.layers.splice(at..at, layers);
         s.selected = at + n - 1;
         s.touch();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         self.history.merge_since(from, format!("Smart material {}", recipe.name));
         self.toast = Some((format!("Added {} as a folder of {} layers. Each can be changed, masks and all.", recipe.name, recipe.parts.len()), self.now));
     }
@@ -11146,6 +11551,7 @@ impl UmberApp {
             light,
             view_mode: ViewMode::Lit,
             flat: None,
+            tiles: Vec::new(),
             overlay: Overlay::Off,
             relief: 0.0,
             occlusion: false,
@@ -11239,7 +11645,7 @@ impl UmberApp {
 
     /// Erase everything selected on the selected layer of `set`, as one undo step.
     fn clear_selected(&mut self, set: usize) {
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let boxes = self.tile_boxes(set);
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let Some(s) = self.sets.get(set) else { return };
@@ -11555,7 +11961,7 @@ impl UmberApp {
         }
         let Some((point, normal, _)) = self.surface_at(pos, rect) else { return };
         self.sync_decal_picture();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         // Its own layer, which keeps it to change later; not for a piece pasted, which goes on the
         // layer it's pasted into, nor when painting a mask.
         let own = self.brush.decal_own_layer && !self.decal_classic && !self.mask_mode;
@@ -11563,7 +11969,7 @@ impl UmberApp {
             self.add_decal_layer();
         }
         let Some((mask, _)) = self.prepare_layer() else { return };
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let Some(target) = Painted::of(layer, mask) else { return };
@@ -11574,13 +11980,14 @@ impl UmberApp {
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
         self.brush_engine.set_locked(locked);
+        let siblings = self.begin_decal_tiles(set, mask, Vec::new());
         let b = &self.brush;
         let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
         let size_k = 1.0 - b.decal_size_varies.clamp(0.0, 0.9) * j.next();
         let turn_j = b.decal_turn_varies.clamp(0.0, 1.0) * j.signed() * std::f32::consts::PI;
         let normal = self.decal_facing(pos, rect, normal);
         let at = decal::Placed::new(point, normal, self.camera.rot * Vec3::Y, 1.0, 0.0, 1.0);
-        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None, smart: own, edit: None };
+        let mut st = DecalState { set, target, document: self.document, generation: self.mesh_generation, at, size_k, turn_j, painted: None, grip: None, smart: own, edit: None, siblings };
         if follow {
             st.grip = Some((decal::Grip::Move, pos, self.decal_placed(&st), false));
         }
@@ -11663,36 +12070,102 @@ impl UmberApp {
         let copies = self.decal_row(&placed);
         // Wrapping round edges: each copy paints only through its faces unfolded into its plane.
         let near = if self.brush.decal_wrap { self.model_neighbours() } else { None };
-        let boxes = self.tile_boxes(set);
-        if let Some(mut draw) = self.renderer.paint_draw(set) {
-            draw.reach = boxes.as_deref();
-            let (device, queue) = (&self.rs.device, &self.rs.queue);
-            self.brush_engine.restart(device, queue);
-            for copy in copies {
+        let size = self.sets[set].size;
+        let prepared: Vec<(brush::View, Option<(wgpu::Buffer, u32, brush::TileBoxes)>)> = copies
+            .into_iter()
+            .map(|copy| {
                 let view = copy.view(self.model_size() * 2.0);
                 let wrapped = near.as_ref().zip(self.mesh.as_ref()).and_then(|(near, mesh)| {
                     let reach = copy.size.max(1e-4);
                     let hit = mesh.raycast_shown(copy.at + copy.normal * reach, -copy.normal, self.shown_slice()).filter(|h| h.t < reach * 2.0)?;
                     let corners = copy.wrapped(mesh, near, hit.triangle, DECAL_WRAP_ANGLE);
                     let buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
-                        device,
+                        &self.rs.device,
                         &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor { label: Some("decal wrapped"), contents: bytemuck::cast_slice(&corners), usage: eframe::egui_wgpu::wgpu::BufferUsages::VERTEX },
                     );
-                    Some((buffer, corners.len() as u32, brush::TileBoxes::of_corners(self.sets[set].size, &corners)))
+                    Some((buffer, corners.len() as u32, brush::TileBoxes::of_corners(size, &corners)))
                 });
-                match &wrapped {
+                (view, wrapped)
+            })
+            .collect();
+        self.brush_engine.restart(&self.rs.device, &self.rs.queue);
+        self.lay_decal(set, &prepared, &paint, strength);
+        let mut tiles_of = self.decal.as_mut().map(|st| std::mem::take(&mut st.siblings)).unwrap_or_default();
+        for tile in &mut tiles_of {
+            self.brush_engine.swap_slot(&mut tile.slot);
+            self.brush_engine.restart(&self.rs.device, &self.rs.queue);
+            self.lay_decal(tile.set, &prepared, &paint, strength);
+            self.brush_engine.swap_slot(&mut tile.slot);
+        }
+        if let Some(st) = self.decal.as_mut() {
+            st.siblings = tiles_of;
+            st.painted = now;
+        }
+    }
+
+    /// The copies of a decal laid on the texture of tile `set`, on top of what the stroke in the
+    /// engine has already been restarted for.
+    fn lay_decal(&mut self, set: usize, prepared: &[(brush::View, Option<(wgpu::Buffer, u32, brush::TileBoxes)>)], paint: &brush::Paint, strength: f32) {
+        let boxes = self.tile_boxes(set);
+        let paint = self.paint_for_set(paint, set);
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
+            draw.reach = boxes.as_deref();
+            let (device, queue) = (&self.rs.device, &self.rs.queue);
+            for (view, wrapped) in prepared {
+                match wrapped {
                     Some((buffer, n, reach)) => {
                         let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), occluders: draw.occluders.clone(), long_z: draw.long_z };
-                        self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
+                        self.brush_engine.paint(device, queue, &only_wrapped, view, &paint, &[decal::Placed::dab(strength)]);
                     }
-                    None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),
+                    None => self.brush_engine.paint(device, queue, &draw, view, &paint, &[decal::Placed::dab(strength)]),
                 }
             }
             self.sets[set].touch();
         }
-        if let Some(st) = self.decal.as_mut() {
-            st.painted = now;
+    }
+
+    /// The other tiles of the material a decal is set down on, each begun on the same layer as
+    /// the first. `olds`: for a decal being edited, the paint each tile's layer held, in the
+    /// order of the tiles.
+    fn begin_decal_tiles(&mut self, set: usize, mask: bool, olds: Vec<Option<Rc<texset::PaintPixels>>>) -> Vec<DecalTile> {
+        let mut out = Vec::new();
+        if self.sets[set].selection.is_some() {
+            return out;
         }
+        for (k, s) in tiles::group(&self.sets, set).into_iter().filter(|&s| s != set).enumerate() {
+            let selected = self.sets[set].selected;
+            self.sets[s].selected = selected.min(self.sets[s].layers.len().saturating_sub(1));
+            let Some(layer) = self.sets[s].selected_layer() else { continue };
+            let Some(target) = Painted::of(layer, mask) else { continue };
+            let locked = layer.alpha_lock && !mask;
+            let mut slot = self.spare_slots.pop().unwrap_or_else(|| brush::StrokeSlot::new(&self.rs.device));
+            self.brush_engine.swap_slot(&mut slot);
+            self.brush_engine.set_selection(None);
+            self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
+            self.brush_engine.set_locked(locked);
+            self.brush_engine.swap_slot(&mut slot);
+            out.push(DecalTile { set: s, slot, old: olds.get(k).cloned().flatten() });
+        }
+        out
+    }
+
+    /// Finish the decal on the other tiles: what each took, as steps to undo, or put back.
+    fn end_decal_tiles(&mut self, tiles_of: Vec<DecalTile>, cancel: bool) -> Vec<Change> {
+        let mut steps = Vec::new();
+        for mut tile in tiles_of {
+            self.brush_engine.swap_slot(&mut tile.slot);
+            if cancel {
+                self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+            } else if let Some(tiles) = self.brush_engine.end(&self.rs.device, &self.rs.queue) {
+                steps.push(Change::Pixels { set: tile.set, tiles });
+            }
+            self.brush_engine.swap_slot(&mut tile.slot);
+            if let Some(s) = self.sets.get_mut(tile.set) {
+                s.touch();
+            }
+            self.spare_slots.push(tile.slot);
+        }
+        steps
     }
 
     /// Which way a decal laid at `pos` faces: out of the surface, or back towards the viewer.
@@ -11729,19 +12202,23 @@ impl UmberApp {
     /// Keep the decal being placed as it is now, as one undo step. A pasted piece goes back to
     /// the tool that was in use before.
     fn set_down_decal(&mut self) {
-        let Some(st) = self.decal.take() else { return };
+        let Some(mut st) = self.decal.take() else { return };
         let laid = self.brush_engine.end(&self.rs.device, &self.rs.queue);
         let painted = laid.is_some();
         let from = self.history.undo_len();
         let label = self.step_label("Decal", st.set, self.mask_mode);
-        if let Some(tiles) = laid {
-            self.history.push_as(label.clone(), Change::Pixels { set: st.set, tiles });
+        let mut steps: Vec<Change> = laid.into_iter().map(|tiles| Change::Pixels { set: st.set, tiles }).collect();
+        steps.extend(self.end_decal_tiles(std::mem::take(&mut st.siblings), false));
+        match steps.len() {
+            0 => {}
+            1 => self.history.push_as(label.clone(), steps.pop().expect("one step")),
+            _ => self.history.push_as(label.clone(), Change::Group(steps)),
         }
         // On a layer of its own it's kept to change, if it painted anything (or was being
         // edited, and so is still that decal). The paint and the keeping are one undo step.
         if st.smart && (painted || st.edit.is_some()) {
             self.keep_decal_object(&st);
-            self.history.record_stack_changes(&mut self.sets);
+            self.record_stack_changes();
             self.history.merge_since(from, label);
         }
         if let Some(tool) = self.pasting.take() {
@@ -11751,11 +12228,12 @@ impl UmberApp {
 
     /// Take away the decal being placed, leaving the layer as it was.
     fn remove_decal(&mut self) {
-        let Some(st) = self.decal.take() else { return };
+        let Some(mut st) = self.decal.take() else { return };
         if let Some(tool) = self.pasting.take() {
             self.tool = tool;
         }
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+        self.end_decal_tiles(std::mem::take(&mut st.siblings), true);
         let set = st.set;
         // The layer made for it goes too; one being edited gets its decal back.
         self.drop_decal_layer(st);
@@ -11777,8 +12255,9 @@ impl UmberApp {
     fn settle_decal(&mut self) {
         let Some(st) = self.decal.as_ref() else { return };
         if st.document != self.document || st.generation != self.mesh_generation {
-            self.decal = None;
+            let gone = self.decal.take().map(|mut st| std::mem::take(&mut st.siblings)).unwrap_or_default();
             self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+            self.end_decal_tiles(gone, true);
             return;
         }
         let same_layer = self.active_set == st.set
@@ -13101,6 +13580,12 @@ impl UmberApp {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(egui::RichText::new("Layers").font(theme::semibold(14.0)));
                 let name = self.sets.get(self.active_set).map(|s| s.name.as_str()).unwrap_or("No material");
+                // The tiles of a UDIM material are one material with one list of layers.
+                let tiles_of = tiles::group(&self.sets, self.active_set);
+                let name = match (tiles_of.len() > 1, tiles::parts(name)) {
+                    (true, Some((base, _))) => format!("{base} · {} tiles", tiles_of.len()),
+                    _ => name.to_owned(),
+                };
                 let sub = format!("{name} · {} px", self.sets.get(self.active_set).map_or_else(texset::size, |s| s.size));
                 if self.sets.len() > 1 {
                     // One painted widget, so the whole line (text and chevron) takes the click.
@@ -13117,8 +13602,21 @@ impl UmberApp {
                     );
                     let resp = resp.on_hover_text("Switch material");
                     egui::Popup::menu(&resp).show(|ui| {
+                        // A material whose tiles share a stack is listed once, as its first tile.
+                        let mut shown = Vec::new();
                         for (i, set) in self.sets.iter().enumerate() {
-                            if ui.selectable_label(i == self.active_set, &set.name).clicked() {
+                            let group = tiles::group(&self.sets, i);
+                            if group.first() != Some(&i) {
+                                continue;
+                            }
+                            let label = match tiles::parts(&set.name) {
+                                Some((base, _)) if group.len() > 1 => format!("{base} ({} tiles)", group.len()),
+                                _ => set.name.clone(),
+                            };
+                            shown.push((i, group.contains(&self.active_set), label));
+                        }
+                        for (i, on, label) in shown {
+                            if ui.selectable_label(on, label).clicked() && !on {
                                 self.active_set = i;
                             }
                         }
@@ -13234,7 +13732,7 @@ impl UmberApp {
         self.end_stroke();
         self.brush.use_texture = true;
         self.sync_brush_tip();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let names: Vec<mesh::Material> = self.mesh.as_ref().map(|m| m.materials.clone()).unwrap_or_default();
         let set = self.active_set;
         let (rect, ppp) = self.view;
@@ -13242,6 +13740,7 @@ impl UmberApp {
         let cam = self.brush_view(rect, size);
         let paint = brush::Paint { mode: brush::Mode::Fill, ..self.paint_values() };
         // Laid over everything (not inside a selection), it can be moved, sized and turned again.
+        let origin = self.sets.get(set).map_or([0.0; 2], tiles::origin);
         let placement = self.sets.get(set).filter(|s| s.selection.is_none()).and_then(|_| paint.texture).map(|t| texset::Placement {
             source: source.clone(),
             texture: self.brush_engine.texture(),
@@ -13251,6 +13750,7 @@ impl UmberApp {
             scale: self.brush.texture_scale,
             turn: self.brush.texture_turn,
             offset: [0.0; 2],
+            origin,
         });
         // A texture tiled across the UVs, with nothing but colour, roughness, metalness and
         // height, is kept as its settings and laid by the compositor: it takes no video memory
@@ -13262,7 +13762,7 @@ impl UmberApp {
         {
             let lazy = self.compositor.lazy_fill(s.size);
             self.insert_layer(Layer::fill_lazy(source.name(&names), lazy, placed));
-            self.history.record_stack_changes(&mut self.sets);
+            self.record_stack_changes();
             self.sets[set].touch();
             return;
         }
@@ -13270,20 +13770,31 @@ impl UmberApp {
         let Some(s) = self.sets.get_mut(set) else { return };
         let Some(layer) = s.layers.get_mut(s.selected) else { return };
         layer.name = source.name(&names);
-        let Some(pixels) = layer.pixels().cloned() else { return };
-        self.history.record_stack_changes(&mut self.sets);
-        let boxes = self.tile_boxes(set);
-        let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
-        draw.reach = boxes.as_deref();
-        self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
-        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
-        self.brush_engine.paint(device, queue, &draw, &cam, &paint, &[]);
-        if let Some(tiles) = self.brush_engine.end(device, queue) {
-            let label = self.step_label("Fill", set, false);
-            self.history.push_as(label, Change::Pixels { set, tiles });
+        if layer.pixels().is_none() {
+            return;
         }
-        self.sets[set].touch();
+        self.record_stack_changes();
+        // Laid on every tile of a UDIM material, so the picture carries on across the borders.
+        let group = if self.sets[set].selection.is_some() { vec![set] } else { tiles::group(&self.sets, set) };
+        let mut steps = Vec::new();
+        for tile in group {
+            let Some(pixels) = self.sets[tile].selected_layer().and_then(|l| l.pixels().cloned()) else { continue };
+            let boxes = self.tile_boxes(tile);
+            let (device, queue) = (&self.rs.device, &self.rs.queue);
+            let Some(mut draw) = self.renderer.mesh_draw(tile) else { continue };
+            draw.reach = boxes.as_deref();
+            self.brush_engine.set_selection(self.sets[tile].selection.as_ref().map(|x| x.mask.view()));
+            self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+            self.brush_engine.paint(device, queue, &draw, &self.cam_for(&cam, tile), &self.paint_for_set(&paint, tile), &[]);
+            steps.extend(self.brush_engine.end(device, queue).map(|tiles| Change::Pixels { set: tile, tiles }));
+            self.sets[tile].touch();
+        }
+        let label = self.step_label("Fill", set, false);
+        match steps.len() {
+            0 => {}
+            1 => self.history.push_as(label, steps.pop().expect("one step")),
+            _ => self.history.push_as(label, Change::Group(steps)),
+        }
         if let Some(placed) = placement {
             let s = &mut self.sets[set];
             if let Some(layer) = s.layers.get_mut(s.selected) {
@@ -13393,39 +13904,51 @@ impl UmberApp {
         }
         let Some(s) = self.sets.get(set) else { return };
         let Some(layer) = s.selected_layer() else { return };
-        let (Some(placed), Some(pixels)) = (layer.placed.clone(), layer.pixels().cloned()) else { return };
-        let boxes = self.tile_boxes(set);
-        let Some(mut draw) = self.renderer.mesh_draw(set) else { return };
-        draw.reach = boxes.as_deref();
-        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let (Some(placed), Some(_)) = (layer.placed.clone(), layer.pixels()) else { return };
+        self.mirror_tiles();
         let brush_texture = self.brush_engine.texture();
         self.brush_engine.set_texture(&placed.texture);
         self.brush_engine.set_selection(None);
-        let texture = placed.paint.texture.map(|t| brush::TexturePaint {
-            tile: placed.base_tile * placed.scale,
-            rotation: placed.turn.to_radians(),
-            offset: placed.offset,
-            ..t
-        });
-        let clear = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, texture: None, ..placed.paint };
-        let fill = brush::Paint { texture, ..placed.paint };
         if first.is_some() {
             self.history.record_stack_changes(&mut self.sets);
         }
-        // Two strokes, since a stroke lays over how the layer was when it began. Undo swaps
-        // tiles back, so the first one's (the layer before) covers both.
-        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
-        self.brush_engine.paint(device, queue, &draw, &placed.view, &clear, &[]);
-        let tiles = self.brush_engine.end(device, queue);
-        self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
-        self.brush_engine.paint(device, queue, &draw, &placed.view, &fill, &[]);
-        self.brush_engine.end(device, queue);
+        // Every tile of a UDIM material is laid again, each reading the picture on from the tile
+        // before it.
+        let mut before_steps = Vec::new();
+        for tile in tiles::group(&self.sets, set) {
+            let here = texset::Placement { origin: tiles::origin(&self.sets[tile]), ..placed.clone() };
+            let (selected, tile_size) = (self.sets[tile].selected, self.sets[tile].size);
+            let Some(layer) = self.sets[tile].layers.get_mut(selected) else { continue };
+            layer.placed = Some(here.clone());
+            if layer.awaits_pixels() {
+                layer.set_pixels(Some(Rc::new(texset::PaintPixels::new(&self.rs.device, tile_size))));
+            }
+            let Some(pixels) = self.sets[tile].selected_layer().and_then(|l| l.pixels().cloned()) else { continue };
+            let boxes = self.tile_boxes(tile);
+            let Some(mut draw) = self.renderer.mesh_draw(tile) else { continue };
+            draw.reach = boxes.as_deref();
+            let (device, queue) = (&self.rs.device, &self.rs.queue);
+            let texture = here.laid();
+            let clear = brush::Paint { mode: brush::Mode::Clear, channels: [true; 4], fill_opacity: 1.0, texture: None, ..placed.paint };
+            let fill = brush::Paint { texture, ..placed.paint };
+            // Two strokes, since a stroke lays over how the layer was when it began. Undo swaps
+            // tiles back, so the first one's (the layer before) covers both.
+            self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+            self.brush_engine.paint(device, queue, &draw, &placed.view, &clear, &[]);
+            let tiles = self.brush_engine.end(device, queue);
+            self.brush_engine.begin(device, queue, brush::Target::Layer(&pixels));
+            self.brush_engine.paint(device, queue, &draw, &placed.view, &fill, &[]);
+            self.brush_engine.end(device, queue);
+            before_steps.extend(tiles.map(|tiles| Change::Pixels { set: tile, tiles }));
+            self.sets[tile].touch();
+        }
         if let Some(before) = first
-            && let Some(tiles) = tiles
+            && !before_steps.is_empty()
         {
             let label = self.step_label("Placed the picture", set, false);
             let layer = self.sets[set].selected;
-            self.history.push_as(label, Change::Group(vec![Change::Pixels { set, tiles }, Change::Placed { set, layer, placed: Box::new(Some(before)) }]));
+            before_steps.push(Change::Placed { set, layer, placed: Box::new(Some(before)) });
+            self.history.push_as(label, Change::Group(before_steps));
         }
         self.brush_engine.set_texture(&brush_texture);
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|x| x.mask.view()));
@@ -17704,7 +18227,7 @@ impl eframe::App for UmberApp {
 
         // Anything the panels changed becomes one undo step once the pointer lets go.
         if !ctx.input(|i| i.pointer.any_down()) {
-            self.history.record_stack_changes(&mut self.sets);
+            self.record_stack_changes();
         }
         self.history.settle(&self.rs.device, &self.rs.queue);
         self.autosave(&ctx);
