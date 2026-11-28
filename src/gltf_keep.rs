@@ -1286,6 +1286,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A file Umber couldn't keep still tells its export why, after the project is saved and opened again.
+    #[test]
+    fn a_file_that_could_not_be_kept_remembers_why_in_a_project() {
+        let source = ModelSource::unusable("it is squeezed", Some("its skeleton and its 2 animations".into()));
+        let again = ModelSource::from_glb(&source.to_glb()).unwrap();
+        assert_eq!(again.unusable.as_deref(), Some("it is squeezed"));
+        assert_eq!(static_note("Fox", &again, "it is squeezed").unwrap(), "Fox went out as one static mesh, without its skeleton and its 2 animations, because it is squeezed.");
+    }
+
     #[test]
     fn the_source_survives_a_project_file() {
         let dir = temp("src");

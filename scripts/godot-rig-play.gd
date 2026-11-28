@@ -91,7 +91,7 @@ func _report(n: Node, depth: int) -> void:
 
 func _place(t: float) -> void:
 	var angle := 0.6 + (t * 0.5 if OS.get_environment("RIG_ORBIT") != "" else 0.0)
-	var d := radius * 2.4
+	var d := radius * 1.9
 	var pos := centre + Vector3(sin(angle) * d, radius * 0.5, cos(angle) * d)
 	cam.transform = Transform3D(Basis.looking_at(centre - pos), pos)
 
