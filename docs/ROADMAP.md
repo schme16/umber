@@ -414,7 +414,10 @@ Grouped the way you'd meet them. `git log --first-parent` has the detail.
 On the board now:
 
 - **Windows and macOS (task 13).** A Windows `.exe` builds (`scripts/windows.sh`) and opens under Wine on Vulkan.
-  Windows Ink pen pressure needs a real Windows PC. macOS needs a Mac, and has no build.
+  Windows Ink pen pressure needs a real Windows PC. macOS needs a Mac, and has no build. From the Windows build,
+  the Rust code, wgpu (on Metal instead of Vulkan), the pen's touches-with-force path and the C++ parts (xatlas,
+  ufbx) carry over; the MinGW cross-build and static runtime in `scripts/windows.sh` and `.cargo/config.toml` don't,
+  so a Mac build wants its own script (cargo on the Mac, an `.app` bundle, signing and notarising).
 - **Wayland pen (task 27).** The tablet protocol code is in (octotablet); it needs a Wayland session with a pen to
   check.
 - **Performance (task 76).** Most of the review is done. Left: numbers from an integrated GPU on a clean run,
