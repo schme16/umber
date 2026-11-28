@@ -1180,6 +1180,8 @@ pub struct UmberApp {
     /// tab that suits what the brush paints with).
     paints_tab: PaintsTab,
     colour_was_open: bool,
+    /// The Material tab's ball, and the maps it's drawn from.
+    ball_preview: dots::BallPreview,
     /// The small picture of the back dot's material.
     back_thumb: Option<(Source, egui::TextureHandle)>,
     /// Where the brush bar was drawn last frame, for the colour strip to sit under.
@@ -1735,6 +1737,7 @@ impl UmberApp {
             secondary: remembered_dots(&tips).map_or(Color32::from_rgb(0xe8, 0xcf, 0xa4), |d| d[1]),
             colour_open: false,
             paints_tab: PaintsTab::Colour,
+            ball_preview: Default::default(),
             colour_was_open: false,
             back_thumb: None,
             brush_bar_rect: Rect::NOTHING,
