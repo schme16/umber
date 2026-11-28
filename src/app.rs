@@ -4,6 +4,7 @@ mod bench;
 mod dots;
 mod layers;
 mod smart_decal;
+mod path;
 mod lettering;
 mod presets;
 mod stencil;
@@ -26,6 +27,7 @@ use crate::brush_tip::{self, Grain};
 use crate::camera::{self, CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
+use crate::path_tool;
 use crate::palette;
 use crate::parts;
 use crate::udim;
@@ -136,13 +138,14 @@ pub(crate) enum Tool {
     Gradient,
     Clone,
     Decal,
+    Path,
     Select,
     Picker,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Tool; 10] =
-        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Blur, Tool::Fill, Tool::Gradient, Tool::Clone, Tool::Decal, Tool::Select, Tool::Picker];
+    pub(crate) const ALL: [Tool; 11] =
+        [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Blur, Tool::Fill, Tool::Gradient, Tool::Clone, Tool::Decal, Tool::Path, Tool::Select, Tool::Picker];
 
     fn icon(self) -> char {
         match self {
@@ -154,6 +157,7 @@ impl Tool {
             Tool::Gradient => icons::GRADIENT,
             Tool::Clone => icons::CLONE,
             Tool::Decal => icons::DECAL,
+            Tool::Path => icons::PATH,
             Tool::Select => icons::SELECT,
             Tool::Picker => icons::PICKER,
         }
@@ -175,7 +179,7 @@ impl Tool {
 
     /// Tools that work in mask mode (Blur softens what the view shows, which a mask isn't).
     fn paints_masks(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Select | Tool::Picker)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Path | Tool::Select | Tool::Picker)
     }
 
     /// Tools on the rail that don't work yet.
@@ -363,6 +367,17 @@ struct BrushSettings {
     /// A decal placed goes on a layer of its own, which keeps it to change later (see
     /// [`decal::Object`]); off, it's set down as paint on the selected layer.
     decal_own_layer: bool,
+    /// The Path tool: how a stroke along the curve tapers at each end (a share of its length),
+    /// and the pen pressure it has at each end, steadily changing between.
+    path_taper_in: f32,
+    path_taper_out: f32,
+    path_press_in: f32,
+    path_press_out: f32,
+    /// Lay the Decal tool's picture along the curve, in place of the brush.
+    path_decal: bool,
+    /// A path goes on a layer of its own and stays a curve there to edit (see
+    /// [`path_tool::PathObject`]); off, it's set down as paint on the selected layer.
+    path_keep: bool,
     /// In the texture view, a stroke that runs off an island's edge carries on into the island
     /// that edge joins on the model.
     across_seams: bool,
@@ -566,6 +581,12 @@ impl Default for BrushSettings {
             decal_from_view: false,
             decal_wrap: false,
             decal_own_layer: true,
+            path_taper_in: 0.0,
+            path_taper_out: 0.0,
+            path_press_in: 1.0,
+            path_press_out: 1.0,
+            path_decal: false,
+            path_keep: true,
             across_seams: true,
             mirror: None,
             mirror_axes: 0,
@@ -617,6 +638,9 @@ struct StrokeState {
     /// In the flat view: the faces across each seam laid beside it, so the stroke carries on
     /// over the seam into the island it joins on the model.
     across: Option<SeamStandIns>,
+    /// A stroke laid along a path (see `path`): how it swells, tapers and changes in pressure from
+    /// end to end, in place of the pen's pressure, and not smoothed by Steady.
+    profile: Option<path_tool::Profile>,
 }
 
 /// Tile boxes being made on a thread of their own, or made.
@@ -1218,6 +1242,8 @@ pub struct UmberApp {
     presets: crate::brush_preset::Library,
     /// The decal being placed, if one is.
     decal: Option<DecalState>,
+    /// The path being drawn or edited with the Path tool, if one is (see `path`).
+    path: Option<path::PathState>,
     /// The decal picture on the GPU: its thumbnail, its width over height, and whether it has
     /// a height map.
     decal_picture: Option<(decal::Source, egui::TextureHandle, f32, bool)>,
@@ -1229,6 +1255,8 @@ pub struct UmberApp {
     decal_import: Option<(decal_library::Progress, std::thread::JoinHandle<anyhow::Result<decal_library::Report>>)>,
     /// The decal picture popover is open.
     decal_open: bool,
+    /// The Path tool's taper and pressure popover is open.
+    path_open: bool,
     /// Where the next decal would land under the pointer: the pointer and camera it was worked
     /// out for, and the answer.
     decal_ghost: Option<(Pos2, glam::Mat4, Option<decal::Placed>)>,
@@ -1739,12 +1767,14 @@ impl UmberApp {
             preset_name: String::new(),
             presets: crate::brush_preset::Library::load(),
             decal: None,
+            path: None,
             decal_picture: None,
             decal_thumbs: Vec::new(),
             thumb_budget: (0.0, 0),
             decal_packs: decal_library::packs(),
             decal_import: None,
             decal_open: false,
+            path_open: false,
             decal_ghost: None,
             thumbs_generation: 0,
             stroke: None,
@@ -2005,6 +2035,7 @@ impl UmberApp {
     fn rebuild_for_size(&mut self) {
         self.stroke = None;
         self.decal = None;
+        self.path = None;
         self.quick = None;
         self.stretch_map = None;
     }
@@ -4467,7 +4498,7 @@ impl UmberApp {
             Cmd::ExportMaps if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::ExportMaps if self.maps_job.is_some() => Some("Already writing maps".into()),
             Cmd::Undo if self.decal.is_none() && !self.history.can_undo() => Some("Nothing to undo".into()),
-            Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() => Some("No decal is being placed. Click the model with the Decal tool to place one".into()),
+            Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() && self.path.is_none() => Some("No decal or path is being placed. Click the model with the Decal or Path tool to place one".into()),
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
             Cmd::PartsPanel | Cmd::HidePart | Cmd::IsolatePart | Cmd::ShowAllParts if model.is_none() => no_model(),
@@ -4487,6 +4518,8 @@ impl UmberApp {
             Cmd::StencilAdjust | Cmd::StencilShow if self.stencil_unavailable().is_some() => self.stencil_unavailable(),
             Cmd::EditDecal | Cmd::FlattenDecal if set.is_none() => no_model(),
             Cmd::EditDecal | Cmd::FlattenDecal if !layer.is_some_and(|l| l.decal.is_some()) => Some("The selected layer isn't a decal layer: place one with the Decal tool, with Own layer on".into()),
+            Cmd::EditPath | Cmd::FlattenPath if set.is_none() => no_model(),
+            Cmd::EditPath | Cmd::FlattenPath if !layer.is_some_and(|l| l.path.is_some()) => Some("The selected layer isn't a path layer: draw one with the Path tool, with Keep editable on".into()),
             Cmd::EditDecal if self.flat.is_some() => Some("Works on the model: stand it back up first (Texture view off)".into()),
             Cmd::PasteLayer if self.layer_clip.is_none() => Some("Nothing copied yet. Copy layer keeps the selected one".into()),
             Cmd::SelectAll | Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if set.is_none() => no_model(),
@@ -4626,6 +4659,7 @@ impl UmberApp {
             Cmd::Undo
                 | Cmd::RemoveDecal
                 | Cmd::Tool(Tool::Decal)
+                | Cmd::Tool(Tool::Path)
                 | Cmd::BrushSmaller
                 | Cmd::BrushBigger
                 | Cmd::SwapColours
@@ -4665,6 +4699,7 @@ impl UmberApp {
         );
         if !keeps_decal {
             self.set_down_decal();
+            self.set_down_path();
         }
         match cmd {
             Cmd::Open => self.open_dialog(),
@@ -4881,7 +4916,10 @@ impl UmberApp {
             }
             // Goes through handle_close like the window's close button.
             Cmd::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Cmd::Undo if self.decal.is_some() => self.remove_decal(),
+            Cmd::Undo if self.decal.is_some() || self.path.is_some() => {
+                self.remove_decal();
+                self.remove_path();
+            }
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
             Cmd::Tool(t) => match self.unavailable(cmd) {
@@ -4969,8 +5007,14 @@ impl UmberApp {
             }
             Cmd::OpenDecal => self.open_decal(),
             Cmd::AddDecals => self.add_decals(),
-            Cmd::SetDownDecal => self.set_down_decal(),
-            Cmd::RemoveDecal => self.remove_decal(),
+            Cmd::SetDownDecal => {
+                self.set_down_decal();
+                self.set_down_path();
+            }
+            Cmd::RemoveDecal => {
+                self.remove_decal();
+                self.remove_path();
+            }
             Cmd::ReachAll => self.brush.stroke_reach = Reach::All,
             Cmd::ReachFace => self.brush.stroke_reach = Reach::Face,
             Cmd::PenSettings => {
@@ -5006,6 +5050,8 @@ impl UmberApp {
             Cmd::MergeDown => self.merge_down(),
             Cmd::EditDecal => self.edit_decal(),
             Cmd::FlattenDecal => self.flatten_decal(),
+            Cmd::EditPath => self.edit_path(),
+            Cmd::FlattenPath => self.flatten_path(),
             Cmd::FlattenFolder => self.flatten_folder(),
             Cmd::AlphaLock => self.toggle_alpha_lock(),
             Cmd::CopyLayer => self.copy_layer(),
@@ -6089,7 +6135,7 @@ impl UmberApp {
         } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
-        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.presets_open && !self.decal_open && self.radial.is_none() {
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.presets_open && !self.decal_open && !self.path_open && self.radial.is_none() {
             if let Some(origin) = origin {
                 let part_tap = self.part_pick_wanted(ui);
                 let ctrl = ui.input(|i| i.modifiers.command);
@@ -6143,6 +6189,10 @@ impl UmberApp {
                         self.toast = Some(("Decals go on the model: Tab stands it back up.".into(), self.now));
                     }
                     Tool::Decal => self.decal_press(origin, rect),
+                    Tool::Path => {
+                        let ctrl = ui.input(|i| i.modifiers.command);
+                        self.path_press(origin, rect, ctrl);
+                    }
                     Tool::Select => {
                         let ctrl = ui.input(|i| i.modifiers.command);
                         let combine = self.select_combine(shift, ctrl);
@@ -6159,6 +6209,12 @@ impl UmberApp {
         }
         if self.decal.is_some() && self.flat.is_none() {
             self.decal_frame(hover, primary_down, shift, rect);
+        }
+        if self.path.is_some() {
+            self.path_frame(hover, primary_down, rect, ppp, &cam);
+            if primary_down || self.path.as_ref().is_some_and(|p| p.grip.is_some()) {
+                ui.ctx().request_repaint();
+            }
         }
         // Arranging the layout: a tap picks the island, point, edge or face under it (Shift adds
         // or takes away), on the model or in the layout. In the layout, dragging what's picked
@@ -6521,6 +6577,10 @@ impl UmberApp {
         if self.workspace == Workspace::Paint && self.tool == Tool::Decal && self.mesh.is_some() && self.flat.is_none() {
             let ghost_at = if hand || nav_drag || !response.hovered() || self.decal_open { None } else { hover };
             self.decal_overlay(ui.painter(), rect, ghost_at);
+        }
+
+        if self.workspace == Workspace::Paint && self.tool == Tool::Path && self.mesh.is_some() {
+            self.path_overlay(ui.painter(), rect, hover);
         }
 
         // While turning, a small brass dot marks what the model turns about.
@@ -9151,7 +9211,7 @@ impl UmberApp {
             return match self.tool {
                 // On a mask the eraser hides, as it does everywhere else.
                 Tool::Eraser => Some((true, brush::Paint { colour: [0.0; 3], texture: None, ..base })),
-                Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal => {
+                Tool::Brush | Tool::Smudge | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Path => {
                     let grey = 0.2126 * base.colour[0] + 0.7152 * base.colour[1] + 0.0722 * base.colour[2];
                     Some((true, brush::Paint { colour: [grey; 3], ..base }))
                 }
@@ -9160,7 +9220,7 @@ impl UmberApp {
         }
         // Painted on now, so its texture can't be laid again without wiping that.
         if is_paint
-            && matches!(self.tool, Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Eraser)
+            && matches!(self.tool, Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Path | Tool::Eraser)
             && let Some(layer) = set.layers.get_mut(set.selected)
         {
             layer.unplace(device, queue);
@@ -9168,11 +9228,14 @@ impl UmberApp {
             if layer.decal.take().is_some() {
                 self.toast = Some((format!("{} is plain paint now, since you painted on it. Undo brings the decal back.", layer.name), now));
             }
+            if layer.path.take().is_some() && self.path.is_none() {
+                self.toast = Some((format!("{} is plain paint now, since you painted on it. Undo brings the path back.", layer.name), now));
+            }
         }
         match self.tool {
             // A fill layer or a folder has no paint of its own: say so and offer a paint layer,
             // rather than making one the person didn't ask for.
-            Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal if !is_paint => {
+            Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Path if !is_paint => {
                 let msg = if was_folder {
                     format!("{folder_name} is a folder, which holds layers rather than paint. Pick a paint layer, or add one.")
                 } else {
@@ -9183,7 +9246,7 @@ impl UmberApp {
                 self.toast_button = Some(("New paint layer", Cmd::NewPaintLayer, now));
                 None
             }
-            Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal => Some((false, base)),
+            Tool::Brush | Tool::Smudge | Tool::Blur | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Decal | Tool::Path => Some((false, base)),
             Tool::Eraser if is_paint => Some((false, brush::Paint { mode: brush::Mode::Erase, texture: None, ..base })),
             Tool::Eraser => {
                 ensure_mask(set)?;
@@ -9251,7 +9314,7 @@ impl UmberApp {
         // A new pattern of scatter for every stroke.
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
         let across = if self.brush.across_seams && self.flat.is_some() && only.is_none() && paint.source.is_none() { self.seam_stand_ins(set) } else { None };
-        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across });
+        self.stroke = Some(StrokeState { set, mask, paint, last: pos, next: 0.0, pressure, only, finding_face, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across, profile: None });
         true
     }
 
@@ -9390,7 +9453,7 @@ impl UmberApp {
         }
         // Steady: the brush follows the pen on a string, moving only once the pen pulls it
         // taut, so a wobble shorter than the string never reaches the paint.
-        let reach = self.brush.steady.clamp(0.0, 1.0) * STEADY_REACH;
+        let reach = if self.stroke.as_ref().is_some_and(|st| st.profile.is_some()) { 0.0 } else { self.brush.steady.clamp(0.0, 1.0) * STEADY_REACH };
         let steadied: Vec<Pos2>;
         let points = match self.stroke.as_mut() {
             Some(st) if reach > 0.0 => {
@@ -9447,7 +9510,9 @@ impl UmberApp {
         let alpha_k = |k: f32| if b.pen_opacity { k } else { 1.0 };
         let dy = b.dynamics;
         let gap = dy.spacing.clamp(MIN_SPACING, 2.0);
-        let spacing = |k: f32| (b.size * size_k(k) * gap).max(0.5);
+        // Along a path, the pressure and the taper come from where on the curve a dab sits.
+        let profile = st.profile;
+        let spacing = |k: f32, taper: f32| (b.size * size_k(k) * taper * gap).max(0.5);
         // Flow is what one pass of the brush over a texel lays down, so it's shared out over
         // the dabs that cover it. A texel near the middle of a stroke sits under about
         // 1 / spacing dabs; giving each a big flat share would show every dab as a ring.
@@ -9478,9 +9543,12 @@ impl UmberApp {
                     break;
                 }
                 let at = if len > 0.0 { from + seg * (d / len) } else { from };
-                let k = if total > 0.0 { p0 + (p1 - p0) * ((travelled + d) / total) } else { p1 };
+                let (k, taper) = match profile {
+                    Some(pr) => pr.at(travelled + d, total),
+                    None => (if total > 0.0 { p0 + (p1 - p0) * ((travelled + d) / total) } else { p1 }, 1.0),
+                };
                 let j = &mut st.jitter;
-                let size = b.size * size_k(k);
+                let size = b.size * size_k(k) * taper;
                 let shrink = 1.0 - dy.size_jitter.clamp(0.0, 1.0) * j.next();
                 // Scatter anywhere in a disc around the path.
                 let (a, r) = (j.next() * std::f32::consts::TAU, j.next().sqrt() * dy.scatter * size);
@@ -9505,7 +9573,7 @@ impl UmberApp {
                     turn: [angle.cos(), angle.sin()],
                     _pad: [0.0; 2],
                 });
-                d += spacing(k);
+                d += spacing(k, taper);
             }
             st.next = d - len;
             travelled += len;
@@ -10107,7 +10175,7 @@ impl UmberApp {
         let paint = brush::Paint { mode: brush::Mode::Paint, colour: [1.0; 3], texture: None, grain: None, stamped: false, decal: false, square: false, ..self.paint_values() };
         let pressure = self.pressure();
         let jitter = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3));
-        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across: None });
+        self.stroke = Some(StrokeState { set, mask: true, paint, last: pos, next: 0.0, pressure, only: None, finding_face: false, jitter, heading: Vec2::ZERO, lazy: pos, pointer: pos, across: None, profile: None });
         self.quick = Some((set, scratch, combine));
         true
     }
@@ -10402,6 +10470,7 @@ impl UmberApp {
         if self.decal.is_some() {
             self.set_down_decal();
         }
+        self.set_down_path();
         self.end_stroke();
         self.history.record_stack_changes(&mut self.sets);
         let Some(old_name) = self.mesh.as_ref().map(|m| m.name.clone()) else { return };
@@ -11564,6 +11633,15 @@ impl UmberApp {
         }
         let set = st.set;
         let copies = self.decal_row(&placed);
+        self.lay_decals(set, copies, paint, strength);
+        if let Some(st) = self.decal.as_mut() {
+            st.painted = now;
+        }
+    }
+
+    /// Paint `copies` of the decal (each through its own view, wrapped round edges if the
+    /// decal wraps) over the layer as it was when the stroke began.
+    fn lay_decals(&mut self, set: usize, copies: Vec<decal::Placed>, paint: brush::Paint, strength: f32) {
         // Wrapping round edges: each copy paints only through its faces unfolded into its plane.
         let near = if self.brush.decal_wrap { self.model_neighbours() } else { None };
         let boxes = self.tile_boxes(set);
@@ -11592,9 +11670,6 @@ impl UmberApp {
                 }
             }
             self.sets[set].touch();
-        }
-        if let Some(st) = self.decal.as_mut() {
-            st.painted = now;
         }
     }
 
@@ -12149,6 +12224,7 @@ impl UmberApp {
                         Tool::Gradient => self.gradient_controls(ui),
                         Tool::Picker => hint(ui, "Click the model to pick up its colour and material"),
                         Tool::Decal => self.decal_controls(ui, one_row),
+                        Tool::Path => self.path_controls(ui, one_row),
                         Tool::Select => {
                             self.select_shape_controls(ui);
                             if one_row {
@@ -12167,6 +12243,9 @@ impl UmberApp {
                 }
                 if self.tool == Tool::Decal && !one_row {
                     ui.horizontal(|ui| self.decal_actions(ui));
+                }
+                if self.tool == Tool::Path && !one_row {
+                    ui.horizontal_wrapped(|ui| self.path_actions(ui));
                 }
             });
         });
@@ -13368,7 +13447,7 @@ impl UmberApp {
         }
         // What the right-click menu offers, with why not: it works on the layer clicked, which
         // the click selects.
-        let menu: Vec<(Cmd, Option<String>)> = [Cmd::EditDecal, Cmd::FlattenDecal, Cmd::MergeDown, Cmd::FlattenFolder, Cmd::AlphaLock, Cmd::DuplicateLayer, Cmd::CopyLayer, Cmd::PasteLayer, Cmd::RenameLayer, Cmd::DeleteLayer]
+        let menu: Vec<(Cmd, Option<String>)> = [Cmd::EditDecal, Cmd::FlattenDecal, Cmd::EditPath, Cmd::FlattenPath, Cmd::MergeDown, Cmd::FlattenFolder, Cmd::AlphaLock, Cmd::DuplicateLayer, Cmd::CopyLayer, Cmd::PasteLayer, Cmd::RenameLayer, Cmd::DeleteLayer]
             .into_iter()
             .map(|c| (c, self.unavailable(c)))
             .collect();
@@ -13437,6 +13516,9 @@ impl UmberApp {
                             continue;
                         }
                         if matches!(cmd, Cmd::EditDecal | Cmd::FlattenDecal) && set.layers[i].decal.is_none() {
+                            continue;
+                        }
+                        if matches!(cmd, Cmd::EditPath | Cmd::FlattenPath) && set.layers[i].path.is_none() {
                             continue;
                         }
                         let on = why.is_none();
@@ -13561,6 +13643,7 @@ impl UmberApp {
         let is_folder = layer.is_some_and(|l| l.is_folder());
         let locked = layer.is_some_and(|l| l.alpha_lock);
         let is_decal = layer.is_some_and(|l| l.decal.is_some());
+        let is_path = layer.is_some_and(|l| l.path.is_some());
         if is_paint || is_folder || layer.is_some_and(|l| matches!(l.kind, LayerKind::Fill(_))) {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
@@ -13569,6 +13652,17 @@ impl UmberApp {
                     for (label, cmd) in [("Edit decal", Cmd::EditDecal), ("Flatten", Cmd::FlattenDecal)] {
                         let why = self.unavailable(cmd);
                         let resp = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, label, cmd == Cmd::EditDecal, 28.0)).inner;
+                        if why.is_some() {
+                            resp.on_disabled_hover_text(self.tip(cmd));
+                        } else if resp.on_hover_text(commands::tip(cmd)).clicked() {
+                            action = Some(cmd);
+                        }
+                    }
+                } else if is_path {
+                    // A path on its own layer: still a curve until flattened.
+                    for (label, cmd) in [("Edit path", Cmd::EditPath), ("Flatten", Cmd::FlattenPath)] {
+                        let why = self.unavailable(cmd);
+                        let resp = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, label, cmd == Cmd::EditPath, 28.0)).inner;
                         if why.is_some() {
                             resp.on_disabled_hover_text(self.tip(cmd));
                         } else if resp.on_hover_text(commands::tip(cmd)).clicked() {
@@ -16811,6 +16905,7 @@ impl UmberApp {
             Workspace::Paint if self.tool == Tool::Eraser && on_fill => Tip::EraseFill,
             Workspace::Paint if self.mask_mode => Tip::Mask,
             Workspace::Paint if self.tool == Tool::Select => Tip::Select,
+            Workspace::Paint if self.tool == Tool::Path => Tip::Path,
             Workspace::Uv => Tip::Uv,
             Workspace::Export => Tip::Export,
             _ => return,
@@ -17215,6 +17310,7 @@ impl eframe::App for UmberApp {
         self.pen.feed_touches(&ctx);
         self.settle_mask_mode();
         self.settle_decal();
+        self.settle_path();
         self.poll_high_poly(&ctx);
         self.poll_weathering();
         self.previews_this_frame = 0;

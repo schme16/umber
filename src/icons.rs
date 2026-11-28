@@ -9,6 +9,7 @@ pub const PALETTE: char = '\u{e5a4}'; // swatch-book
 pub const MINUS: char = '\u{e120}';
 pub const FILL: char = '\u{e2e6}';
 pub const CLONE: char = '\u{e3bf}';
+pub const PATH: char = '\u{e38f}'; // spline
 pub const DECAL: char = '\u{e0f9}';
 pub const MASK: char = '\u{e4b5}';
 pub const PICKER: char = '\u{e13f}';
