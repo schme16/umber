@@ -14462,6 +14462,12 @@ impl UmberApp {
                     let found: Vec<&Tile> = tiles.iter().filter(|t| shown(t)).collect();
                     sections.push((if found.is_empty() { "Nothing matches".to_owned() } else { format!("Found {}", found.len()) }, found));
                 } else {
+                    // The last ones painted with, across projects, for going back to one without
+                    // looking for it (two rows of them, cut to fit below).
+                    let recent: Vec<&Tile> = self.tips.recent_materials().iter().filter_map(|k| tiles.iter().find(|t| t.key == *k)).collect();
+                    if !recent.is_empty() {
+                        sections.push(("Recent".into(), recent));
+                    }
                     let favs: Vec<&Tile> = tiles.iter().filter(|t| favourites.contains(&t.key)).collect();
                     if !favs.is_empty() {
                         sections.push(("Favourites".into(), favs));
@@ -14484,6 +14490,9 @@ impl UmberApp {
                 let side = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
                 // Names don't fit under a small ball; the hover has it.
                 let named = side >= 64.0;
+                if let Some(recent) = sections.iter_mut().find(|s| s.0 == "Recent") {
+                    recent.1.truncate(cols * 2);
+                }
                 let mut star = None;
                 // Down to the foot of the view from wherever the tags end, less the row of
                 // buttons under it, so the shelf never grows past it and gets pushed up over the
