@@ -16133,6 +16133,7 @@ impl UmberApp {
                         egui::Frame::new().fill(pal().panel).stroke(Stroke::new(1.0, if node == graph::Node::Output { pal().accent_soft_line } else { pal().panel_line })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(w - 20.0);
                             let (head, head_resp) = ui.allocate_exact_size(egui::vec2(w - 20.0, 20.0), Sense::drag());
+                            let head_resp = if node.about().is_empty() { head_resp } else { head_resp.on_hover_text(node.about()) };
                             ui.painter().text(head.left_center(), Align2::LEFT_CENTER, node.name(), theme::medium(13.0), pal().text);
                             if node != graph::Node::Output {
                                 let x = Rect::from_center_size(head.right_center() - egui::vec2(8.0, 0.0), Vec2::splat(16.0));

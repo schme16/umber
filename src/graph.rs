@@ -357,6 +357,16 @@ impl Node {
         }
     }
 
+    /// A line of help for the node's title, for the nodes that need one.
+    pub fn about(&self) -> &'static str {
+        match self {
+            Node::Image(_) => "A picture from a file, kept inside the graph so it travels with the project. It's stretched over the square and tiles with everything else. Colour, its brightness and its alpha (the see-through part) come out. A Godot shader gets it as a texture beside it",
+            Node::Transform2D { .. } => "Repeats, slides and turns what you plug in: tile it across and down, slide it by a share of the square, turn it about its middle. Only quarter turns keep it tiling. In a Godot shader it's maths on the coordinates when a picture feeds it; anything else is drawn into a picture first",
+            Node::GradientMap { .. } => "Turns a value into colour along any number of colour stops: each is where it sits (0 to 100%) and its colour. Dark values take the first stop, bright ones the last. Colourise is the two-stop kind",
+            _ => "",
+        }
+    }
+
     pub fn name(&self) -> String {
         match self {
             Node::Output => "Material".into(),
@@ -1377,6 +1387,9 @@ pub(crate) mod picture_node_tests {
             assert!(palette.iter().any(|n| n.name() == want), "{want} is on the Add node menu");
         }
         assert_eq!(palette.iter().find(|n| matches!(n, Node::Image(_))).map(Node::group), Some("Inputs"));
+        for n in palette.iter().filter(|n| matches!(n, Node::Image(_) | Node::Transform2D { .. } | Node::GradientMap { .. })) {
+            assert!(n.about().len() > 40, "{} has help on its title", n.name());
+        }
         let g = picture_graph(Some(Node::GradientMap { stops: vec![Stop { at: 0.0, colour: [1, 2, 3] }, Stop { at: 1.0, colour: [4, 5, 6] }] }));
         let back: Graph = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
         assert_eq!(back, g, "the picture and the stops came back");
