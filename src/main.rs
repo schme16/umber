@@ -1,9 +1,11 @@
 //! Umber: GPU-accelerated UV unwrapping and texture/material painting.
 
+mod abr;
 mod app;
 mod bake;
 mod brush;
 mod brush_texture;
+mod brush_preset;
 mod brush_tip;
 mod camera;
 mod cc0;

@@ -2,6 +2,7 @@
 
 mod bench;
 mod layers;
+mod presets;
 mod photo;
 mod psd_job;
 pub use bench::STARTED;
@@ -1095,6 +1096,10 @@ pub struct UmberApp {
     grain_thumbs: Vec<(Grain, egui::TextureHandle)>,
     /// The brush tip popover is open.
     tip_open: bool,
+    /// The brush presets are showing, and the name being typed for the next one.
+    presets_open: bool,
+    preset_name: String,
+    presets: crate::brush_preset::Library,
     /// The decal being placed, if one is.
     decal: Option<DecalState>,
     /// The decal picture on the GPU: its thumbnail, its width over height, and whether it has
@@ -1575,6 +1580,9 @@ impl UmberApp {
             tip_thumbs: Vec::new(),
             grain_thumbs: Vec::new(),
             tip_open: false,
+            presets_open: false,
+            preset_name: String::new(),
+            presets: crate::brush_preset::Library::load(),
             decal: None,
             decal_picture: None,
             decal_thumbs: Vec::new(),
@@ -4295,6 +4303,14 @@ impl UmberApp {
                 self.tip_open = true;
             }
             Cmd::OpenBrushTip => self.open_brush_tip(),
+            Cmd::BrushPresets => {
+                self.workspace = Workspace::Paint;
+                if !self.tool.strokes() {
+                    self.tool = Tool::Brush;
+                }
+                self.presets_open = true;
+            }
+            Cmd::ImportBrushes => self.import_brushes(),
             Cmd::DecalPicture => {
                 self.workspace = Workspace::Paint;
                 self.tool = Tool::Decal;
@@ -5401,7 +5417,7 @@ impl UmberApp {
         if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !has_uvs {
             self.no_uv_offer_dismissed = false;
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
-        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open && self.radial.is_none() {
+        } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.presets_open && !self.decal_open && self.radial.is_none() {
             if let Some(origin) = origin {
                 let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
@@ -10848,6 +10864,7 @@ impl UmberApp {
                     match self.tool {
                         t if t.strokes() => {
                             self.tip_button(ui);
+                            self.presets_button(ui);
                             widgets::caps_label(ui, "Size");
                             widgets::size_slider(ui, &mut self.brush.size, 1.0, 500.0, 110.0);
                             slider_with_value(ui, "Opacity", &mut self.brush.opacity, BrushSettings::default().opacity, 0.0..=1.0, 80.0, pct, "");
@@ -16612,6 +16629,25 @@ fn bundled_environments() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every setting a brush preset keeps is one the brush really has under that name, and a
+    /// preset laid back over the brush reads as the same brush.
+    #[test]
+    fn brush_presets_keep_settings_the_brush_has() {
+        let brush = BrushSettings::default();
+        let now = serde_json::to_value(&brush).unwrap();
+        for key in crate::brush_preset::KEPT {
+            assert!(now.get(*key).is_some(), "the brush has no setting called {key}");
+        }
+        let mut other = BrushSettings { size: 3.0, flow: 0.2, tip: brush_tip::Tip::Stamp(brush_tip::Stamp::Leaf), ..BrushSettings::default() };
+        other.dynamics.spacing = 0.77;
+        let preset = crate::brush_preset::Preset::capture("t", &serde_json::to_value(&other).unwrap());
+        let mut v = serde_json::to_value(&brush).unwrap();
+        preset.apply(&mut v);
+        let back: BrushSettings = serde_json::from_value(v).unwrap();
+        assert_eq!((back.size, back.flow, back.dynamics.spacing), (3.0, 0.2, 0.77));
+        assert_eq!(back.tip, brush_tip::Tip::Stamp(brush_tip::Stamp::Leaf));
+    }
 
     /// Your colours go into the project and the preferences with the rest of the brush, come
     /// back as they were, and a brush written before palettes reads as having none, so opening
