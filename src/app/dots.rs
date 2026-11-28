@@ -32,6 +32,16 @@ impl DotMaterial {
     }
 }
 
+/// The tab for a dot: Material for a material (starter, graph, library or photo material),
+/// Texture for a pattern or the model's own picture, Colour when it paints plain colour.
+pub(super) fn opening_tab(use_texture: bool, texture: Option<&Source>) -> PaintsTab {
+    match texture.filter(|_| use_texture) {
+        None => PaintsTab::Colour,
+        Some(Source::Pattern(_) | Source::Model(_)) => PaintsTab::Texture,
+        Some(_) => PaintsTab::Material,
+    }
+}
+
 /// What the dots hold, swapped: the front's colour and material go to the back, and the back's
 /// come to the front. Pure, so it can be checked without a window.
 pub(super) fn swapped(front: (Color32, Option<DotMaterial>), back: (Color32, Option<DotMaterial>)) -> ((Color32, Option<DotMaterial>), (Color32, Option<DotMaterial>)) {
@@ -67,7 +77,13 @@ impl UmberApp {
             }
             None => self.brush.use_texture = false,
         }
-        self.paints_tab = if self.brush.use_texture { PaintsTab::Texture } else { PaintsTab::Colour };
+        self.paints_tab = self.opening_tab();
+    }
+
+    /// The tab the popup opens on for the front dot: Material when it holds a material (its
+    /// quick adjustments are what you're after), Texture for a plain picture, else Colour.
+    pub(super) fn opening_tab(&self) -> PaintsTab {
+        opening_tab(self.brush.use_texture, self.brush.texture.as_ref())
     }
 
     /// The small picture for the back dot's material, made the first time it's wanted.

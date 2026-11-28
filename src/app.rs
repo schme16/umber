@@ -11846,7 +11846,7 @@ impl UmberApp {
                     // quick adjustments (see `dots`). Colour and Texture are what the brush paints
                     // with; Material is where either is adjusted.
                     if !self.colour_was_open {
-                        self.paints_tab = if self.brush.use_texture { PaintsTab::Texture } else { PaintsTab::Colour };
+                        self.paints_tab = self.opening_tab();
                     }
                     self.colour_was_open = true;
                     let before = self.paints_tab;
@@ -18219,6 +18219,18 @@ mod tests {
     }
 
     /// Swapping the dots takes each dot's material with it, and swapping back puts them right.
+    #[test]
+    fn a_dot_holding_a_material_opens_the_popup_on_the_material_tab() {
+        use brush_texture::Pattern;
+        let starter = Source::Material(materials::Starter::new(materials::Material::ALL[0]));
+        assert_eq!(dots::opening_tab(true, Some(&starter)), PaintsTab::Material);
+        assert_eq!(dots::opening_tab(true, Some(&Source::Graph(graph::Graph::default()))), PaintsTab::Material);
+        assert_eq!(dots::opening_tab(true, Some(&Source::Pattern(Pattern::Bricks))), PaintsTab::Texture);
+        // Painting with colour, the material only kept for later: the Colour tab.
+        assert_eq!(dots::opening_tab(false, Some(&starter)), PaintsTab::Colour);
+        assert_eq!(dots::opening_tab(true, None), PaintsTab::Colour);
+    }
+
     #[test]
     fn swapping_the_dots_carries_each_material_with_its_dot() {
         use brush_texture::Pattern;
