@@ -332,6 +332,10 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("{} {n}", if a.decal.is_some() { "Made a decal of" } else { "Flattened" })
     } else if b.decal != a.decal {
         format!("Edited the decal {n}")
+    } else if b.path.is_some() != a.path.is_some() {
+        format!("{} {n}", if a.path.is_some() { "Made a path of" } else { "Flattened" })
+    } else if b.path != a.path {
+        format!("Edited the path {n}")
     } else if b.alpha_lock != a.alpha_lock {
         format!("{} alpha lock on {n}", if a.alpha_lock { "Turned on" } else { "Turned off" })
     } else if b.mask.is_some() != a.mask.is_some() {

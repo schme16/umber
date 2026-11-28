@@ -239,7 +239,7 @@ fn straight(g: &Graph, order: &[usize]) -> String {
 /// once each in order, so one that feeds many isn't drawn many times. `None` if it needs more
 /// pictures than a shader can take.
 pub fn wgsl(g: &Graph) -> Option<Program> {
-    let sources: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.node, Node::Pattern(_) | Node::Material(_))).map(|(k, _)| k).collect();
+    let sources: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.node, Node::Pattern(_) | Node::Material(_) | Node::Image(_))).map(|(k, _)| k).collect();
     // Soften nodes after the ones that feed them.
     let mut softs: Vec<usize> = Vec::new();
     let mut todo: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.node, Node::Soften { .. })).map(|(k, _)| k).collect();
@@ -404,6 +404,44 @@ fn node_body(node: &Node, n: usize, k: usize, args: bool) -> String {
         Node::Colour(c) => format!("    return {};", rgb(c)),
         Node::Value(v) => format!("    return {};", f(*v)),
         Node::Noise { scale, detail, seed } => format!("    return fbm(p.x, p.y, {}, {}, {});", i((*scale).max(1) as i32), u((*detail).clamp(1, 8)), u(*seed)),
+        Node::Image(_) => {
+            let pick = match k {
+                0 => "return c.rgb;",
+                1 => "return dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));",
+                _ => "return c.a;",
+            };
+            format!("    let size = i32(textureDimensions(src_c{n}).x);\n    let t = vec2<i32>(texel_of(p.x, size), texel_of(p.y, size));\n    let c = textureLoad(src_c{n}, t, 0);\n    {pick}")
+        }
+        Node::Transform2D { tile, offset, rotate } => {
+            let (s, c) = rotate.to_radians().sin_cos();
+            format!(
+                "    let q = p - vec2<f32>(0.5) - vec2<f32>({}, {});\n    let r = vec2<f32>({} * q.x - {} * q.y, {} * q.x + {} * q.y);\n    return {};",
+                f(offset[0]),
+                f(offset[1]),
+                f(c),
+                f(s),
+                f(s),
+                f(c),
+                at(0, &format!("r * vec2<f32>({}, {}) + vec2<f32>(0.5)", f(tile[0].max(1) as f32), f(tile[1].max(1) as f32)))
+            )
+        }
+        Node::GradientMap { stops } => {
+            let mut sorted = stops.clone();
+            sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
+            match sorted.split_first() {
+                None => format!("    return vec3<f32>(clamp({}, 0.0, 1.0));", inp(0)),
+                Some((first, rest)) => {
+                    let mut body = format!("    let t = clamp({}, 0.0, 1.0);\n    var c = {};\n", inp(0), rgb(&first.colour));
+                    let mut before = *first;
+                    for s in rest {
+                        let _ = writeln!(body, "    c = mix(c, {}, clamp((t - {}) / {}, 0.0, 1.0));", rgb(&s.colour), f(before.at), f((s.at - before.at).max(1e-5)));
+                        before = *s;
+                    }
+                    body.push_str("    return c;");
+                    body
+                }
+            }
+        }
         Node::Pattern(_) | Node::Material(_) => {
             let pattern = matches!(node, Node::Pattern(_));
             let pick = match (pattern, k) {
@@ -989,7 +1027,8 @@ impl GraphGpu {
             let px = match &g.nodes[n].node {
                 Node::Pattern(pattern) => crate::generators::pixels(pattern),
                 Node::Material(m) => crate::materials::pixels(*m),
-                _ => unreachable!("only patterns and materials are sources"),
+                Node::Image(b) => crate::brush_texture::Pixels::from_image(Image::clone(&b.at_size(size))),
+                _ => unreachable!("only patterns, materials and images are sources"),
             };
             source_textures.push(upload(&px.colour));
             source_textures.push(upload(&px.height));
@@ -1161,6 +1200,34 @@ mod tests {
                 let off = a.iter().zip(b.iter()).filter(|(x, y)| (**x as i32 - **y as i32).abs() > 3).count();
                 assert!(off * 100 <= a.len(), "{name}: {off} of {} {what} bytes differ by more than 3", a.len());
             }
+        }
+    }
+
+    /// A picture, moved about and turned, and a gradient map of three stops, come out the same
+    /// on the GPU as on the CPU.
+    #[test]
+    fn gpu_draws_images_transforms_and_gradient_maps_like_the_cpu() {
+        use crate::graph::{Placed, Stop, picture_node_tests::picture_graph};
+        let (device, queue) = crate::texset::tests::gpu();
+        let mut gpu = GraphGpu::default();
+        let mut graphs = vec![
+            ("Picture", picture_graph(None)),
+            ("Transformed picture", picture_graph(Some(Node::Transform2D { tile: [2, 3], offset: [0.25, -0.125], rotate: 90.0 }))),
+            ("Turned picture", picture_graph(Some(Node::Transform2D { tile: [1, 1], offset: [0.0, 0.0], rotate: 30.0 }))),
+        ];
+        let mut g = Graph::default();
+        let out = g.output().unwrap();
+        let n = g.nodes.len();
+        g.nodes.push(Placed { node: Node::Noise { scale: 3, detail: 2, seed: 4 }, at: [0.0; 2] });
+        g.nodes.push(Placed { node: Node::GradientMap { stops: vec![Stop { at: 0.7, colour: [250, 240, 10] }, Stop { at: 0.1, colour: [10, 20, 200] }, Stop { at: 0.4, colour: [200, 30, 30] }] }, at: [0.0; 2] });
+        assert!(g.connect((n, 0), (n + 1, 0)) && g.connect((n + 1, 0), (out, 0)));
+        graphs.push(("Gradient map", g));
+        for (name, g) in graphs {
+            let size = 32;
+            let cpu = g.render(size);
+            let on_gpu = gpu.render(&device, &queue, &g, size).unwrap_or_else(|| panic!("{name} didn't draw on the GPU"));
+            let off = cpu.colour.rgba.iter().zip(on_gpu.colour.rgba.iter()).filter(|(x, y)| (**x as i32 - **y as i32).abs() > 3).count();
+            assert!(off * 100 <= cpu.colour.rgba.len() * 2, "{name}: {off} of {} colour bytes differ by more than 3", cpu.colour.rgba.len());
         }
     }
 

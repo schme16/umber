@@ -161,6 +161,12 @@ struct LayerInfo {
     /// A decal or lettering kept on the layer to change later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decal: Option<crate::decal::Object>,
+    /// A path drawn with the Path tool, kept on the layer to edit and lay again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<crate::path_tool::PathObject>,
+    /// Paint kept over a text on the layer below.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    over_text: bool,
     /// A filter layer's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filter: Option<crate::texset::Filter>,
@@ -858,6 +864,8 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         blends_alone: layer.blends_alone,
         alpha_lock: layer.alpha_lock,
         decal: layer.decal.clone().filter(|d| d.keeps()),
+        path: layer.path.clone().filter(|p| p.keeps()),
+        over_text: layer.over_text,
         filter: layer.filter_settings().copied(),
         live: layer.raster().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
         lazy: saves_lazily(layer),
@@ -1270,6 +1278,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compos
     layer.blends_alone = info.blends_alone;
     layer.alpha_lock = info.alpha_lock;
     layer.decal = info.decal.clone();
+    layer.path = info.path.clone();
+    layer.over_text = info.over_text;
     // The live materials' textures are drawn again by the app (see crate::live::LayerIds::
     // redraw); a plain one stands in until then, which adds no detail.
     if let (Some(ids), Some(px)) = (l.live, layer.raster()) {
@@ -1493,9 +1503,22 @@ mod tests {
             gap: 0.5,
             from_view: false,
             wrap: true,
+            edits: vec![crate::picture_ops::Op { points: vec![[0.1, 0.2], [0.3, 0.2]], ..crate::picture_ops::Op::new(crate::picture_ops::Kind::Smudge, 0.05, 0.8, 0.5, [0; 3]) }],
         };
         paint.decal = Some(object.clone());
+        // And as a path, with the brush it was laid with.
+        let mut brush = serde_json::Map::new();
+        brush.insert("size".into(), serde_json::json!(31.0));
+        let curve = {
+            let mut c = crate::path_tool::Path::new(crate::path_tool::Space::Model);
+            c.anchors.push(crate::path_tool::Anchor { at: [0.0, 0.1, 0.2], back: [0.0; 3], fwd: [0.1, 0.0, 0.0], smooth: true });
+            c.anchors.push(crate::path_tool::Anchor::corner(glam::Vec3::new(1.0, 0.5, 0.0)));
+            c
+        };
+        let kept = crate::path_tool::PathObject { path: curve, profile: crate::path_tool::Profile { taper_in: 0.1, ..Default::default() }, seed: 5, brush, colour: [4, 5, 6], width: 0.01, decal: None };
+        paint.path = Some(kept.clone());
         paint.alpha_lock = true;
+        paint.over_text = true;
         // Strokes of two materials, live in the view.
         let ids: Vec<u8> = (0..texels).map(|i| (i % 3) as u8).collect();
         {
@@ -1566,6 +1589,9 @@ mod tests {
         let l = &set2.layers[1];
         assert_eq!((l.name.as_str(), l.blend, l.opacity, l.mask_invert, l.swatch), ("Rust", BlendMode::Overlay, 0.4, true, Some(Color32::from_rgb(1, 2, 3))));
         assert_eq!(l.decal.as_ref(), Some(&object), "the decal kept on the layer came back");
+        assert_eq!(l.path.as_ref(), Some(&kept), "the path kept on the layer came back");
+        assert!(l.over_text, "paint kept over a text stays marked as over it");
+        assert!(l.decal.as_ref().is_some_and(|d| d.is_text() && d.edits.len() == 1), "the text came back live, with its smudge");
         assert!(l.alpha_lock, "and its alpha lock");
         let px = l.pixels().unwrap();
         assert!(read_level(&device, &queue, &px.color, 0, 4).1 == colour, "colour changed");
