@@ -255,7 +255,9 @@ impl Bench {
         } else if !udim.is_empty() {
             udim.into_iter().collect()
         } else if std::env::var_os("UMBER_BENCH_FEATURES").is_some() {
-            features.into_iter().collect()
+            // UMBER_BENCH_ONLY=smart_mask_slider,path_commit: just these (the opening stays).
+            let only = std::env::var("UMBER_BENCH_ONLY").ok();
+            features.into_iter().filter(|s| only.as_ref().is_none_or(|o| matches!(s, Starters | Open(_) | Wait(_)) || o.split(',').any(|n| n == s.name()))).collect()
         } else if std::env::var_os("UMBER_BENCH_LIVE").is_some() {
             live.into_iter().filter(|s| !quick || !matches!(s, Previews | Hover { .. } | View { .. } | BakeLive(_))).collect()
         } else if std::env::var_os("UMBER_BENCH_VIEW").is_some() {
