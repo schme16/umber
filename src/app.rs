@@ -13963,7 +13963,8 @@ impl UmberApp {
         // something needs its pixels. Inside a selection too, which it keeps (but it can't then be
         // moved or sized again, as any fill inside one can't), on a material of one tile.
         // UMBER_LAZY_OFF makes every fill pixels, to compare.
-        let within = self.sets.get(set).and_then(|s| s.selection.as_ref()).filter(|_| tiles::group(&self.sets, set).len() == 1).map(|x| x.mask.clone());
+        // Through the selection less any hidden part's texels, as a stroke inside it is.
+        let within = self.paint_selection(set).filter(|_| tiles::group(&self.sets, set).len() == 1);
         if let Some(placed) = placement.clone().or(placed_now.filter(|_| within.is_some())).filter(|p| p.lays_from_settings() && std::env::var_os("UMBER_LAZY_OFF").is_none())
             && self.renderer.mesh_draw(set).is_some()
             && let Some(s) = self.sets.get(set)
