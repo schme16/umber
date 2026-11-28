@@ -527,6 +527,14 @@ impl Mask {
         Self { view: texture.create_view(&Default::default()), texture }
     }
 
+    /// A map in colours, from RGBA8 texels, `size` square: for the viewport to show a bake as
+    /// it is, so it isn't a mask to paint through.
+    pub fn upload_colour(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, rgba: &[u8]) -> Self {
+        let texture = layer_texture(device, "baked colours", wgpu::TextureFormat::Rgba8Unorm, size);
+        write_full(queue, &texture, rgba, 4);
+        Self { view: texture.create_view(&Default::default()), texture }
+    }
+
     /// A mask from grey bytes, one a texel, `size` square.
     pub fn upload_grey(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, grey: &[u8]) -> Self {
         let texture = layer_texture(device, "layer mask", MASK_FORMAT, size);

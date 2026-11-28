@@ -6053,6 +6053,7 @@ impl UmberApp {
             tiles: self.flat_tiles(),
             overlay: match (self.mask_mode, self.mask_alone) {
                 _ if self.picking_id && self.id_preview.is_some() => Overlay::Tint,
+                (false, _) if self.shows_bake() && self.view_mode.is_colour_bake() => Overlay::Colour,
                 (false, _) if self.shows_bake() => Overlay::Alone,
                 (false, _) if density => Overlay::Density,
                 (false, _) if islands => Overlay::Islands,
@@ -6106,6 +6107,11 @@ impl UmberApp {
                 .sets
                 .iter()
                 .map(|set| match &set.bakes {
+                    Some(b) if mode.is_colour_bake() => {
+                        let rgba = bake_colours(mode, b);
+                        Rc::new(Mask::upload_colour(device, queue, b.size, &rgba))
+                    }
+                    None if mode.is_colour_bake() => Rc::new(Mask::upload_colour(device, queue, 2, &[40; 16])),
                     Some(b) => {
                         let grey = match mode {
                             ViewMode::Curvature => &b.curvature,
@@ -15858,7 +15864,7 @@ impl UmberApp {
                     let groups: [(&str, &[ViewMode]); 4] = [
                         ("Shading", &[ViewMode::Lit, ViewMode::Colour, ViewMode::Normals]),
                         ("Maps, one at a time", &[ViewMode::Roughness, ViewMode::Metal, ViewMode::Height, ViewMode::Occlusion, ViewMode::Glow, ViewMode::Alpha]),
-                        ("Baked from the model", &[ViewMode::Curvature, ViewMode::Thickness, ViewMode::BakedOcclusion]),
+                        ("Baked from the model", &[ViewMode::Curvature, ViewMode::Thickness, ViewMode::BakedOcclusion, ViewMode::BakedNormal, ViewMode::ColourId]),
                         ("Checks", &[ViewMode::UvCheck, ViewMode::Stretch]),
                     ];
                     for (name, modes) in groups {
@@ -18975,6 +18981,18 @@ fn visibility_views(v: &parts::Visibility, mesh: &Mesh) -> (Option<Arc<Vec<bool>
         return (None, None);
     }
     (Some(Arc::new(v.shown(mesh))), Some(v.drawn(mesh)))
+}
+
+/// A bake in the colours it's shown in: the world normal as the map has it, or the colour each
+/// part was given (black where no part is), as RGBA8 texels.
+fn bake_colours(mode: ViewMode, b: &bake::Bakes) -> Vec<u8> {
+    match mode {
+        ViewMode::ColourId => b.ids.iter().flat_map(|&id| {
+            let [r, g, bl] = highpoly::id_colour(id);
+            [r, g, bl, 255]
+        }).collect(),
+        _ => b.normal.chunks_exact(3).flat_map(|n| [n[0], n[1], n[2], 255]).collect(),
+    }
 }
 
 /// A preset of your own being made or changed in the Export panel.
