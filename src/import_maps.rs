@@ -7,6 +7,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use glam::Vec3;
+
 use crate::mesh::{ChannelMap, Image, Material};
 use crate::texset::{linear_to_srgb8, srgb8_to_linear};
 
@@ -105,29 +107,46 @@ pub fn seed(material: &Material, size: u32) -> Option<Seed> {
     let rough = material.roughness_texture.as_ref().map(|m| resized.channel(m));
     let metal = material.metallic_texture.as_ref().map(|m| resized.channel(m));
     let height = material.height_texture.as_ref().map(|m| resized.channel(m));
-    let glow = material.emissive_texture.as_ref().map(|t| {
+    // Glow: Umber's glow is a strength of the surface's own colour (colour times glow times
+    // [`GLOW`] is the light it gives), so a map's light is matched colour for colour. Where the
+    // surface's colour is that hue, the glow is exact; where it isn't (a lamp's glass that is
+    // dark, an orange light on grey metal), the colour under the light is given the light's
+    // hue instead, since a surface that shines its own colour hides the paint under it anyway.
+    let mut glow = material.emissive_texture.as_ref().map(|t| {
         let emission = resized.rgba(t).into_owned();
-        // The surface's own colour, which the glow is laid on (the factor where it has no map).
-        let base = |i: usize| -> f32 {
-            match &colour_px {
-                Some(_) => {
-                    let p = &color[i * 4..i * 4 + 3];
-                    0.2126 * to_linear[p[0] as usize] + 0.7152 * to_linear[p[1] as usize] + 0.0722 * to_linear[p[2] as usize]
-                }
-                None => 0.2126 * factor[0] + 0.7152 * factor[1] + 0.0722 * factor[2],
-            }
-        };
         let e = material.emissive;
-        emission
-            .chunks_exact(4)
-            .enumerate()
-            .map(|(i, p)| {
-                let lum = 0.2126 * to_linear[p[0] as usize] * e[0] + 0.7152 * to_linear[p[1] as usize] * e[1] + 0.0722 * to_linear[p[2] as usize] * e[2];
-                (lum / (GLOW * base(i).max(0.04))).clamp(0.0, 1.0)
-            })
-            .collect::<Vec<f32>>()
+        let mut glow = Vec::with_capacity(n);
+        let mut lifted: Vec<(usize, [f32; 3])> = Vec::new();
+        for (i, p) in emission.chunks_exact(4).enumerate() {
+            // The light wanted, in units of the colour at full glow.
+            let want = Vec3::new(to_linear[p[0] as usize] * e[0], to_linear[p[1] as usize] * e[1], to_linear[p[2] as usize] * e[2]) / GLOW;
+            if want.max_element() <= 0.004 {
+                glow.push(0.0);
+                continue;
+            }
+            let own = match &colour_px {
+                Some(_) => Vec3::new(to_linear[color[i * 4] as usize], to_linear[color[i * 4 + 1] as usize], to_linear[color[i * 4 + 2] as usize]),
+                None => Vec3::new(factor[0], factor[1], factor[2]),
+            };
+            let g = (want.dot(own) / own.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            if (own * g - want).length() <= 0.04 + 0.1 * want.length() {
+                glow.push(g);
+            } else {
+                // Full glow of the light's own colour (as bright as the colour can be).
+                let colour = want / want.max_element().max(1.0);
+                lifted.push((i, colour.to_array()));
+                glow.push(1.0);
+            }
+        }
+        for (i, c) in lifted {
+            for k in 0..3 {
+                color[i * 4 + k] = linear_to_srgb8(c[k]);
+            }
+            color[i * 4 + 3] = 255;
+        }
+        glow
     });
-    let glow = glow.filter(|g| g.iter().any(|&v| v > 0.004));
+    glow = glow.filter(|g| g.iter().any(|&v| v > 0.004));
 
     let mut mat = Vec::with_capacity(n * 8);
     let mut cov = Vec::with_capacity(n * 4);
@@ -279,6 +298,60 @@ mod tests {
         m.emissive_texture = Some(solid(2, [0, 0, 0, 255]));
         let dark = seed(&m, 2).unwrap();
         assert_eq!(dark.cov[3], 0, "a black emissive map is no glow");
+    }
+
+    /// The light a texel gives once painted: its colour times its glow times the strength.
+    fn light_of(s: &Seed, texel: usize) -> [f32; 3] {
+        let g = f16_at(&s.mat, texel, 3);
+        [0, 1, 2].map(|k| srgb8_to_linear(s.color[texel * 4 + k]) * g * GLOW)
+    }
+
+    /// Orange light from a dark, grey surface comes out as that orange light, not as a grey glow.
+    #[test]
+    fn a_light_of_another_colour_than_the_surface_is_given_its_colour() {
+        let mut m = Material::named("lamp");
+        m.base_color_texture = Some(solid(2, [60, 60, 60, 255]));
+        m.emissive_texture = Some(solid(2, [255, 140, 20, 255]));
+        m.emissive = [1.0; 3];
+        let s = seed(&m, 2).unwrap();
+        let want = [1.0, srgb8_to_linear(140), srgb8_to_linear(20)];
+        let got = light_of(&s, 0);
+        for k in 0..3 {
+            assert!((got[k] - want[k]).abs() < 0.03, "channel {k}: wanted {} got {}", want[k], got[k]);
+        }
+        assert!(s.color[0] > s.color[2], "the surface under it took the light's hue");
+        assert_eq!(s.cov[3], 255);
+    }
+
+    /// Light from a surface with no colour map of its own: only where it shines does it get a colour.
+    #[test]
+    fn a_glowing_patch_on_a_plain_surface_is_the_only_colour_laid() {
+        let mut m = Material::named("screen");
+        m.base_color = [0.1, 0.1, 0.1, 1.0];
+        // Left texel dark, right texel green light.
+        let image = Arc::new(Image { width: 2, height: 1, rgba: vec![0, 0, 0, 255, 0, 255, 0, 255] });
+        m.emissive_texture = Some(image);
+        m.emissive = [1.0; 3];
+        let s = seed(&m, 2).unwrap();
+        // A 2x2 set samples the 2x1 map stretched: columns left and right.
+        assert_eq!(s.color[3], 0, "no colour where there's no light");
+        assert_eq!(s.color[7], 255, "a colour where there is");
+        let got = light_of(&s, 1);
+        assert!((got[1] - 1.0).abs() < 0.03 && got[0] < 0.03, "{got:?}");
+    }
+
+    #[test]
+    fn a_light_the_surface_already_carries_leaves_its_colour_alone() {
+        let mut m = Material::named("lit");
+        m.base_color_texture = Some(solid(2, [200, 100, 50, 255]));
+        // Exactly the surface's own colour at half strength.
+        let own = [200u8, 100, 50].map(srgb8_to_linear);
+        let px = own.map(|c| linear_to_srgb8(c * 0.5 * GLOW));
+        m.emissive_texture = Some(solid(2, [px[0], px[1], px[2], 255]));
+        m.emissive = [1.0; 3];
+        let s = seed(&m, 2).unwrap();
+        assert_eq!(&s.color[..3], &[200, 100, 50], "the paint is the file's own");
+        assert!((f16_at(&s.mat, 0, 3) - 0.5).abs() < 0.02);
     }
 
     #[test]

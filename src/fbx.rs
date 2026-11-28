@@ -416,12 +416,12 @@ pub fn encode(mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Vec<u8> {
     out
 }
 
-pub fn write(path: &Path, mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Result<()> {
+pub fn write(path: &Path, mesh: &Mesh, model_name: &str, maps: &[MaterialMaps]) -> Result<Option<String>> {
     let bytes = encode(mesh, model_name, maps);
     let tmp = path.with_extension("fbx.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

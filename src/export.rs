@@ -94,11 +94,13 @@ impl Tonemap {
 
 /// What a write did: files written, and the optional maps nobody painted (not written, with any
 /// an earlier export left behind taken away, since Godot would pick them up again).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
     pub files: usize,
     pub skipped: usize,
     pub removed: usize,
+    /// Said when the model had to leave as one static mesh while its file had more to it, and why.
+    pub note: Option<String>,
 }
 
 /// A texture set's baked mesh maps at the export size: grey bytes, and RGB for the world normal
@@ -618,7 +620,8 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
         written.files += 1;
     }
-    let (glb, kept) = glb(plan, mesh, maps, &pngs)?;
+    let (glb, kept, note) = glb(plan, mesh, maps, &pngs)?;
+    written.note = note;
     write_file(&plan.dir.join(&plan.glb), &glb)?;
     write_file(&plan.dir.join(&plan.scene), godot_scene(plan, mesh.materials.len(), kept.as_deref()).as_bytes())?;
     write_file(&plan.dir.join(&plan.environment), godot_environment(plan.tonemap).as_bytes())?;
@@ -649,6 +652,11 @@ fn put(plan: &Plan, file: &str, png: Option<Result<Vec<u8>>>, written: &mut Writ
 /// Just the model: a `.glb` with its maps inside (glTF's metal-roughness material, which
 /// Unreal, Unity's glTF importer and Blender all read), named after the model, in `dir`.
 pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) -> Result<PathBuf> {
+    write_glb_noted(dir, model_name, mesh, maps).map(|(path, _)| path)
+}
+
+/// [`write_glb`], and what to tell the person if the model had to leave as one static mesh.
+pub fn write_glb_noted(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) -> Result<(PathBuf, Option<String>)> {
     std::fs::create_dir_all(dir).with_context(|| format!("Couldn't create {}", dir.display()))?;
     let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
     let plan = Plan::new(dir, model_name, &names);
@@ -658,8 +666,9 @@ pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) ->
         .map(|(rgb, size)| encode_png(rgb, size))
         .collect::<Result<Vec<_>>>()?;
     let path = dir.join(&plan.glb);
-    write_file(&path, &glb(&plan, mesh, maps, &pngs)?.0)?;
-    Ok(path)
+    let (bytes, _, note) = glb(&plan, mesh, maps, &pngs)?;
+    write_file(&path, &bytes)?;
+    Ok((path, note))
 }
 
 /// A 16-bit PNG, grey (`channels` 1) or RGB (3), from `v` a sample at a time, 0 to 65535.
@@ -996,15 +1005,23 @@ fn glb_materials(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>], p
     Ok(crate::gltf_keep::Materials { materials, textures, images, samplers, extensions: used })
 }
 
-fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<(Vec<u8>, Option<Vec<crate::gltf_keep::SceneNode>>)> {
+/// The model's .glb, where its mesh nodes land in Godot's scene (when it kept its source's), and
+/// why not when the model had to leave as one static mesh while its file had more to it.
+type Glb = (Vec<u8>, Option<Vec<crate::gltf_keep::SceneNode>>, Option<String>);
+
+fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<Glb> {
     // A model that came from a glTF is that file again, with its materials and UVs swapped in:
     // its rig, animations, morph targets, vertex colours and node tree go through untouched.
+    let mut note = None;
     if let Some(source) = &mesh.source {
-        match crate::gltf_keep::patch(source, mesh, &mut |bin| glb_materials(plan, mesh, maps, pngs, &mut |bytes| bin.push_view(bytes))) {
-            Ok(Some(kept)) => return Ok((kept.glb, Some(kept.nodes))),
-            Ok(None) => log::info!("The model no longer matches the glTF it came from; exporting it as one mesh"),
-            Err(e) => log::warn!("Couldn't keep the glTF's structure ({e:#}); exporting it as one mesh"),
-        }
+        let why = match crate::gltf_keep::patch(source, mesh, &mut |bin| glb_materials(plan, mesh, maps, pngs, &mut |bytes| bin.push_view(bytes))) {
+            Ok(crate::gltf_keep::Patch::Kept(kept)) => return Ok((kept.glb, Some(kept.nodes), None)),
+            Ok(crate::gltf_keep::Patch::Static(why)) => why,
+            Err(e) => format!("Umber couldn't copy the file's structure ({e:#})"),
+        };
+        log::warn!("Exporting {} as one static mesh: {why}", mesh.name);
+        // Worth saying only when the file had something to lose.
+        note = source.lost.as_ref().map(|lost| format!("{} went out as one static mesh, without {lost}, because {why}.", if mesh.name.is_empty() { "The model" } else { &mesh.name }));
     }
     let mut bin: Vec<u8> = Vec::new();
     let mut views = Vec::new();
@@ -1123,7 +1140,7 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<(
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(b"BIN\0");
     out.extend_from_slice(&bin);
-    Ok((out, None))
+    Ok((out, None, note))
 }
 
 #[cfg(test)]

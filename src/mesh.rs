@@ -679,7 +679,9 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         Ok(source) => Some(Arc::new(source)),
         Err(e) => {
             log::warn!("{} will export as one static mesh: {e:#}", path.display());
-            None
+            // Said again when it's exported, if there's anything in the file that costs.
+            let lost = std::fs::read(path).ok().and_then(|f| crate::gltf_keep::raw_json(&f).ok()).and_then(|j| crate::gltf_keep::loss_of(&j));
+            lost.map(|lost| Arc::new(crate::gltf_keep::ModelSource::unusable(format!("{e:#}"), Some(lost))))
         }
     };
     Ok(out)
