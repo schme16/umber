@@ -80,6 +80,15 @@ pub enum Cmd {
     AddMask,
     MaskMode,
     DuplicateLayer,
+    /// Put the selected layer into the one under it.
+    MergeDown,
+    /// Make the selected folder one layer.
+    FlattenFolder,
+    /// Paint only where the selected layer already has paint.
+    AlphaLock,
+    /// Keep the selected layer (or folder) to paste into any material.
+    CopyLayer,
+    PasteLayer,
     RenameLayer,
     DeleteLayer,
     LayerUp,
@@ -463,6 +472,11 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::LeaveFolder, "Take out of the folder", G::Layers, &[ctrl_shift(Key::G)], "ungroup folder remove out unfolder", "Take the selected layer out of its folder, or a folder's layers out of it"),
     c(Cmd::RenameLayer, "Rename layer", G::Layers, &[key(Key::F2)], "name title label call", "Give the selected layer a name of its own. Double-clicking a layer does it too"),
     c(Cmd::DuplicateLayer, "Duplicate layer", G::Layers, &[], "copy clone", "Copy the selected layer"),
+    c(Cmd::MergeDown, "Merge down", G::Layers, &[], "merge combine join flatten layers one together", "Put the selected layer into the one under it, so the two are one layer that looks as they did"),
+    c(Cmd::FlattenFolder, "Flatten folder", G::Layers, &[], "merge combine join flatten group folder one layer together", "Make the selected folder one paint layer, looking as the folder did"),
+    c(Cmd::AlphaLock, "Alpha lock", G::Layers, &[key(Key::Slash)], "lock transparency preserve protect keep inside shape opacity", "Paint only where the selected layer already has paint, and leave how solid it is alone: shade or recolour a shape without spilling over its edge"),
+    c(Cmd::CopyLayer, "Copy layer to paste in another material", G::Layers, &[], "copy layer folder material between across duplicate move", "Keep the selected layer or folder, to paste into this material or any other"),
+    c(Cmd::PasteLayer, "Paste layer", G::Layers, &[], "paste layer folder material between across", "Put the layer or folder you copied above the selected layer, in this material or another"),
     c(Cmd::DeleteLayer, "Delete layer", G::Layers, &[], "remove trash bin", "Remove the selected layer"),
     c(Cmd::LayerUp, "Move layer up", G::Layers, &[], "raise order above forward", "Move the selected layer above the one over it"),
     c(Cmd::LayerDown, "Move layer down", G::Layers, &[], "lower order below backward", "Move the selected layer below the one under it"),
@@ -986,6 +1000,10 @@ mod tests {
         ("edit mask", Cmd::MaskMode),
         ("hide part of a layer", Cmd::MaskMode),
         ("copy layer", Cmd::DuplicateLayer),
+        ("merge layers", Cmd::MergeDown),
+        ("flatten folder", Cmd::FlattenFolder),
+        ("lock transparency", Cmd::AlphaLock),
+        ("paste layer in another material", Cmd::PasteLayer),
         ("rename layer", Cmd::RenameLayer),
         ("name layer", Cmd::RenameLayer),
         ("delete layer", Cmd::DeleteLayer),

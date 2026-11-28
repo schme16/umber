@@ -1,6 +1,7 @@
 //! Application state and the Graphite shell: top bar, full-bleed viewport, floating panels.
 
 mod bench;
+mod layers;
 mod photo;
 mod psd_job;
 pub use bench::STARTED;
@@ -35,6 +36,7 @@ use crate::materials;
 use crate::practice::{self, Progress};
 use crate::generators;
 use crate::graph;
+use crate::layer_merge;
 use crate::library;
 use crate::material_maker;
 use crate::help::{self, Tip};
@@ -1044,6 +1046,8 @@ pub struct UmberApp {
     quick: Option<(usize, Rc<Mask>, Combine)>,
     /// What Copy or Cut took last.
     clipboard: Option<Clipboard>,
+    /// A layer or folder kept to paste into any material.
+    layer_clip: Option<layers::LayerClip>,
     /// The tool to go back to once a pasted piece is set down.
     pasting: Option<Tool>,
     /// Where the Clone stamp copies from, chosen with Ctrl+click.
@@ -1538,6 +1542,7 @@ impl UmberApp {
             marquee: None,
             quick: None,
             clipboard: None,
+            layer_clip: None,
             pasting: None,
             clone_from: None,
             view: (Rect::NOTHING, 1.0),
@@ -3868,6 +3873,13 @@ impl UmberApp {
                 Some("Select a layer first".into())
             }
             Cmd::AddMask if layer.is_some_and(|l| l.mask.is_some()) => Some("This layer has a mask already".into()),
+            Cmd::MergeDown | Cmd::FlattenFolder | Cmd::AlphaLock | Cmd::CopyLayer | Cmd::PasteLayer if set.is_none() => no_model(),
+            Cmd::MergeDown | Cmd::FlattenFolder | Cmd::AlphaLock | Cmd::CopyLayer if layer.is_none() => Some("Select a layer first".into()),
+            Cmd::MergeDown if set.is_some_and(|s| s.selected == 0) => Some("There's no layer under it to merge into".into()),
+            Cmd::MergeDown => set.and_then(|s| s.selected.checked_sub(1).and_then(|l| s.layers.get(l)).zip(s.layers.get(s.selected))).and_then(|(lo, up)| layer_merge::blocker(lo, up)).map(str::to_owned),
+            Cmd::FlattenFolder => set.and_then(|s| layer_merge::flatten_blocker(&s.layers, s.selected)).map(str::to_owned),
+            Cmd::AlphaLock if !layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint)) => Some("Alpha lock is for paint layers: a fill covers everything already".into()),
+            Cmd::PasteLayer if self.layer_clip.is_none() => Some("Nothing copied yet. Copy layer keeps the selected one".into()),
             Cmd::SelectAll | Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if set.is_none() => no_model(),
             Cmd::Deselect | Cmd::InvertSelection | Cmd::MaskFromSelection if !self.sets.iter().any(|s| s.selection.is_some()) => {
                 Some("Nothing is selected. The Select tool picks part of the model".into())
@@ -4324,6 +4336,11 @@ impl UmberApp {
             Cmd::MaskMode if self.mask_mode => self.mask_mode = false,
             Cmd::MaskMode => self.layer_action(LayerAction::AddMask),
             Cmd::DuplicateLayer => self.layer_action(LayerAction::Duplicate),
+            Cmd::MergeDown => self.merge_down(),
+            Cmd::FlattenFolder => self.flatten_folder(),
+            Cmd::AlphaLock => self.toggle_alpha_lock(),
+            Cmd::CopyLayer => self.copy_layer(),
+            Cmd::PasteLayer => self.paste_layer(),
             Cmd::RenameLayer => {
                 if let Some(set) = self.sets.get(self.active_set) {
                     if let Some(l) = set.selected_layer() {
@@ -8443,6 +8460,7 @@ impl UmberApp {
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return false };
         let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let locked = layer.alpha_lock && !mask;
         let target = match (mask, &layer.mask, &layer.pixels) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
@@ -8455,6 +8473,7 @@ impl UmberApp {
         self.brush_engine.set_selection(selection);
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target);
         self.brush_engine.set_live(live);
+        self.brush_engine.set_locked(locked);
         // Under way from the first stroke, for the frames after.
         let _ = self.tile_boxes(set);
         let pressure = self.pressure();
@@ -8825,6 +8844,7 @@ impl UmberApp {
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
+        let locked = layer.alpha_lock && !mask;
         let target = match (mask, &layer.mask, &layer.pixels) {
             (true, Some(m), _) => brush::Target::Mask(m),
             (false, _, Some(p)) => brush::Target::Layer(p),
@@ -8833,6 +8853,7 @@ impl UmberApp {
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(device, queue, target);
         self.brush_engine.set_live(live);
+        self.brush_engine.set_locked(locked);
         self.brush_engine.paint(device, queue, &draw, cam, &brush::Paint { mode: brush::Mode::Fill, ..paint }, &[]);
         if let Some(tiles) = self.brush_engine.end(device, queue) {
             let label = self.step_label("Fill", set, self.mask_mode);
@@ -10121,11 +10142,13 @@ impl UmberApp {
         let set = self.active_set;
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let Some(target) = Painted::of(layer, mask) else { return };
+        let locked = layer.alpha_lock && !mask;
         if !layer.visible {
             self.toast = Some((format!("{} is hidden, so you won't see this decal until you show it.", layer.name), self.now));
         }
         self.brush_engine.set_selection(self.sets[set].selection.as_ref().map(|s| s.mask.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, target.target());
+        self.brush_engine.set_locked(locked);
         let b = &self.brush;
         let mut j = brush_tip::Jitter::new((self.now * 1000.0) as u32 ^ (pos.x.to_bits() >> 3) ^ pos.y.to_bits());
         let size_k = 1.0 - b.decal_size_varies.clamp(0.0, 0.9) * j.next();
@@ -12046,10 +12069,18 @@ impl UmberApp {
 
     /// The stack, top layer first.
     fn layer_list(&mut self, ui: &mut egui::Ui, height: f32) {
-        let Some(set) = self.sets.get_mut(self.active_set) else {
+        if self.sets.get(self.active_set).is_none() {
             ui.label(egui::RichText::new("Open a model to add layers.").color(pal().text_3));
             return;
-        };
+        }
+        // What the right-click menu offers, with why not: it works on the layer clicked, which
+        // the click selects.
+        let menu: Vec<(Cmd, Option<String>)> = [Cmd::MergeDown, Cmd::FlattenFolder, Cmd::AlphaLock, Cmd::DuplicateLayer, Cmd::CopyLayer, Cmd::PasteLayer, Cmd::RenameLayer, Cmd::DeleteLayer]
+            .into_iter()
+            .map(|c| (c, self.unavailable(c)))
+            .collect();
+        let mut run_cmd = None;
+        let Some(set) = self.sets.get_mut(self.active_set) else { return };
         let mut select = None;
         let mask_mode = self.mask_mode;
         let active = self.active_set;
@@ -12057,6 +12088,11 @@ impl UmberApp {
         if renaming.as_ref().is_some_and(|(s, l, _)| *s != active || *l >= set.layers.len()) {
             *renaming = None;
         }
+        let drag_id = egui::Id::unique("layer_drag");
+        // The layer being dragged, in this material.
+        let mut dragging: Option<usize> = ui.ctx().data(|d| d.get_temp::<(usize, usize)>(drag_id)).filter(|(s, l)| *s == active && *l < set.layers.len()).map(|(_, l)| l);
+        let mut drop_at: Option<usize> = None;
+        let mut rows: Vec<(usize, Rect)> = Vec::new();
         egui::ScrollArea::vertical().id_salt("layer_list").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for i in (0..set.layers.len()).rev() {
@@ -12077,7 +12113,9 @@ impl UmberApp {
                     set.layers[i].kind_label()
                 };
                 let edit = renaming.as_mut().filter(|(_, l, _)| *l == i).map(|(_, _, name)| name);
-                match layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub, edit) {
+                let out = layer_row(ui, i, &mut set.layers[i], selected, selected && mask_mode, folder.is_some(), &sub, edit, dragging == Some(i));
+                rows.push((i, out.rect));
+                match out.click {
                     RowClick::Row => select = Some((i, false)),
                     RowClick::Mask => select = Some((i, true)),
                     RowClick::Rename => {
@@ -12095,8 +12133,78 @@ impl UmberApp {
                     RowClick::KeepName => *renaming = None,
                     RowClick::None => {}
                 }
+                if out.resp.secondary_clicked() && i != set.selected {
+                    select = Some((i, false));
+                }
+                let is_folder = set.layers[i].is_folder();
+                out.resp.context_menu(|ui| {
+                    for (cmd, why) in &menu {
+                        // Merge belongs to layers and flatten to folders: the other is no use here.
+                        if (*cmd == Cmd::FlattenFolder) != is_folder && matches!(cmd, Cmd::FlattenFolder | Cmd::MergeDown | Cmd::AlphaLock) {
+                            continue;
+                        }
+                        let on = why.is_none();
+                        let label = if *cmd == Cmd::AlphaLock && set.layers[i].alpha_lock { "Alpha lock: on".to_owned() } else { commands::get(*cmd).name.to_owned() };
+                        let b = ui.add_enabled(on, egui::Button::new(label));
+                        if let Some(why) = why {
+                            b.on_disabled_hover_text(why);
+                        } else if b.clicked() {
+                            run_cmd = Some(*cmd);
+                            ui.close();
+                        }
+                    }
+                });
+                match out.drag {
+                    RowDrag::Started => {
+                        dragging = Some(i);
+                        select = Some((i, false));
+                        ui.ctx().data_mut(|d| d.insert_temp(drag_id, (active, i)));
+                    }
+                    RowDrag::Dropped => drop_at = Some(i),
+                    RowDrag::None => {}
+                }
+            }
+            if let (Some(from), Some(pointer)) = (dragging, ui.ctx().pointer_latest_pos()) {
+                let clip = ui.clip_rect();
+                // The list follows the pointer to its edges.
+                let near = 28.0;
+                if pointer.y < clip.top() + near {
+                    ui.scroll_with_delta(egui::vec2(0.0, 14.0));
+                    ui.ctx().request_repaint();
+                } else if pointer.y > clip.bottom() - near {
+                    ui.scroll_with_delta(egui::vec2(0.0, -14.0));
+                    ui.ctx().request_repaint();
+                }
+                if let Some((gap, line_y, rect)) = layer_gap(&set.layers, &rows, pointer.y) {
+                    let x = rect.x_range();
+                    let colour = pal().accent;
+                    ui.painter().hline(x, line_y, Stroke::new(3.0, colour));
+                    ui.painter().circle_filled(egui::pos2(x.min + 3.0, line_y), 4.0, colour);
+                    if drop_at.is_some() {
+                        let gap = Some(gap);
+                        let moved = gap.and_then(|g| texset::move_to_gap(&mut set.layers, from, g));
+                        if let Some(to) = moved {
+                            set.selected = to;
+                        }
+                    }
+                }
+                // What's being carried, by the pointer.
+                let ghost = ui.ctx().layer_painter(egui::LayerId::new(Order::Tooltip, egui::Id::unique("layer_drag_ghost")));
+                let name = set.layers.get(from).map_or("", |l| l.name.as_str());
+                let galley = ghost.layout_no_wrap(name.to_owned(), theme::medium(13.0), pal().text);
+                let r = Rect::from_min_size(pointer + egui::vec2(14.0, 8.0), galley.size() + egui::vec2(20.0, 12.0));
+                ghost.rect(r, CornerRadius::same(8), pal().raised, Stroke::new(1.0, pal().accent), egui::StrokeKind::Inside);
+                ghost.galley(r.min + egui::vec2(10.0, 6.0), galley, pal().text);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    dragging = None;
+                    drop_at = None;
+                }
             }
         });
+        if drop_at.is_some() || dragging.is_none() {
+            ui.ctx().data_mut(|d| d.remove::<(usize, usize)>(drag_id));
+        }
         if let Some((i, mask)) = select {
             let toggle = mask && i == set.selected;
             set.selected = i;
@@ -12105,6 +12213,9 @@ impl UmberApp {
             if self.mask_mode && !self.tool.paints_masks() {
                 self.tool = Tool::Brush;
             }
+        }
+        if let Some(cmd) = run_cmd {
+            self.run(cmd);
         }
     }
 
@@ -12149,6 +12260,29 @@ impl UmberApp {
                 }
             });
         });
+        // Putting layers together, and keeping paint inside its shape.
+        let is_paint = layer.is_some_and(|l| matches!(l.kind, LayerKind::Paint));
+        let is_folder = layer.is_some_and(|l| l.is_folder());
+        let locked = layer.is_some_and(|l| l.alpha_lock);
+        if is_paint || is_folder || layer.is_some_and(|l| matches!(l.kind, LayerKind::Fill(_))) {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if is_paint {
+                    let mut on = locked;
+                    if widgets::chip(ui, "Alpha lock", &mut on).on_hover_text(self.tip(Cmd::AlphaLock)).clicked() {
+                        action = Some(Cmd::AlphaLock);
+                    }
+                }
+                let (label, cmd) = if is_folder { ("Flatten folder", Cmd::FlattenFolder) } else { ("Merge down", Cmd::MergeDown) };
+                let why = self.unavailable(cmd);
+                let resp = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, label, false, 28.0)).inner;
+                if why.is_some() {
+                    resp.on_disabled_hover_text(self.tip(cmd));
+                } else if resp.on_hover_text(commands::tip(cmd)).clicked() {
+                    action = Some(cmd);
+                }
+            });
+        }
         match action {
             Some(cmd) => {
                 self.run(cmd);
@@ -16191,6 +16325,41 @@ fn menu_item(ui: &mut egui::Ui, title: &str, detail: &str) -> egui::Response {
 }
 
 /// One row in the layer stack. Returns true when the row was clicked.
+/// What a layer's row did with the pointer, beside being clicked.
+enum RowDrag {
+    None,
+    /// Picked up.
+    Started,
+    /// Let go (wherever the pointer is; the list says where that means).
+    Dropped,
+}
+
+struct RowOut {
+    click: RowClick,
+    resp: egui::Response,
+    rect: Rect,
+    drag: RowDrag,
+}
+
+/// Which gap between layers the pointer is at, for dropping a dragged layer: the gap's number
+/// (see [`texset::move_to_gap`]), where to draw its line, and the row beside it. `rows` run top
+/// to bottom, as drawn.
+fn layer_gap(layers: &[Layer], rows: &[(usize, Rect)], y: f32) -> Option<(usize, f32, Rect)> {
+    let (last, rect) = *rows.last()?;
+    for &(i, r) in rows {
+        if y < r.center().y {
+            return Some((i + 1, r.top() - 1.0, r));
+        }
+        if y <= r.bottom() + 1.0 {
+            // Under a closed folder is under all of its layers.
+            let gap = if layers[i].is_folder() && layers[i].collapsed { texset::folder_members(layers, i).start } else { i };
+            return Some((gap, r.bottom() + 1.0, r));
+        }
+    }
+    let gap = if layers[last].is_folder() && layers[last].collapsed { texset::folder_members(layers, last).start } else { last };
+    Some((gap, rect.bottom() + 1.0, rect))
+}
+
 /// What was clicked on a layer's row.
 #[derive(PartialEq)]
 enum RowClick {
@@ -16209,8 +16378,9 @@ enum RowClick {
 /// One layer in the list. `masking` is set while its mask is being painted.
 /// `edit` is the name being typed, while this layer is being renamed.
 #[allow(clippy::too_many_arguments)]
-fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str, edit: Option<&mut String>) -> RowClick {
-    let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
+fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool, masking: bool, indent: bool, sub: &str, edit: Option<&mut String>, lifted: bool) -> RowOut {
+    let (mut rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click_and_drag());
+    let full = rect;
     if indent {
         // A folder's layers sit in from its heading, with a line down to show what's inside.
         let line_x = rect.left() + 9.0;
@@ -16218,7 +16388,10 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         rect.min.x += 18.0;
     }
     let p = ui.painter_at(rect.expand(1.0));
-    if selected {
+    if lifted {
+        // Being carried: the row stays where it was, dimmed.
+        p.rect_filled(rect, CornerRadius::same(10), pal().hover);
+    } else if selected {
         p.rect(rect, CornerRadius::same(10), pal().raised, Stroke::new(1.0, pal().selected_line), egui::StrokeKind::Inside);
     } else if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(10), pal().hover);
@@ -16250,6 +16423,11 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
         p.rect_filled(badge, CornerRadius::same(4), pal().panel);
         p.text(badge.center(), Align2::CENTER_CENTER, icons::FILL, theme::icon_font(10.0), pal().icon);
+    }
+    if layer.alpha_lock {
+        let badge = Rect::from_min_size(thumb.right_bottom() - Vec2::splat(15.0), Vec2::splat(15.0));
+        p.rect_filled(badge, CornerRadius::same(4), pal().panel);
+        p.text(badge.center(), Align2::CENTER_CENTER, icons::LOCK, theme::icon_font(10.0), pal().accent);
     }
     let x = thumb.right() + 10.0;
     let name_color = if layer.visible { pal().text } else { pal().text_3 };
@@ -16318,7 +16496,7 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         theme::mono(12.0),
         pal().text_2,
     );
-    if let Some(e) = edited {
+    let click = if let Some(e) = edited {
         e
     } else if mask_clicked {
         RowClick::Mask
@@ -16328,7 +16506,17 @@ fn layer_row(ui: &mut egui::Ui, index: usize, layer: &mut Layer, selected: bool,
         RowClick::Row
     } else {
         RowClick::None
-    }
+    };
+    let drag = if toggled || mask_clicked {
+        RowDrag::None
+    } else if resp.drag_started_by(egui::PointerButton::Primary) {
+        RowDrag::Started
+    } else if resp.drag_stopped() {
+        RowDrag::Dropped
+    } else {
+        RowDrag::None
+    };
+    RowOut { click, resp, rect: full, drag }
 }
 
 /// Checkerboard for a layer with nothing painted yet.

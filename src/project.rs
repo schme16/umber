@@ -131,6 +131,9 @@ struct LayerInfo {
     /// A folder that blends as one, with its own blend mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blends_alone: bool,
+    /// Paint lands only where the layer already has some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alpha_lock: bool,
     /// A filter layer's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filter: Option<crate::texset::Filter>,
@@ -778,6 +781,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         collapsed: layer.collapsed,
         in_folder: layer.in_folder,
         blends_alone: layer.blends_alone,
+        alpha_lock: layer.alpha_lock,
         filter: layer.filter_settings().copied(),
         live: layer.pixels.as_ref().and_then(|p| p.live()).map_or_else(Vec::new, |l| l.table.borrow().iter().map(StrokedInfo::of).collect()),
     }
@@ -1171,6 +1175,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;
     layer.blends_alone = info.blends_alone;
+    layer.alpha_lock = info.alpha_lock;
     // The live materials' textures are drawn again by the app (see crate::live::LayerIds::
     // redraw); a plain one stands in until then, which adds no detail.
     if let (Some(ids), Some(px)) = (l.live, &layer.pixels) {

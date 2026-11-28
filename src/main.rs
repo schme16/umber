@@ -25,6 +25,7 @@ mod remodel;
 mod history;
 mod maps;
 mod catalogue;
+mod layer_merge;
 mod library;
 mod live;
 mod material_maker;

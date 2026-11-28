@@ -567,6 +567,9 @@ pub struct Layer {
     /// it with the folder's blend mode, as one layer. Otherwise (pass through) they blend
     /// with what's under the folder one by one.
     pub blends_alone: bool,
+    /// Paint lands only where the layer already has paint, and leaves how solid it is alone, so
+    /// a shape can be shaded or recoloured without spilling over its edge.
+    pub alpha_lock: bool,
 }
 
 /// A mask worked out from what's painted under a layer (in its folder, if the folder blends as
@@ -739,6 +742,7 @@ impl Layer {
             in_folder: false,
             collapsed: false,
             blends_alone: false,
+            alpha_lock: false,
         }
     }
 
@@ -780,6 +784,7 @@ impl Layer {
             in_folder: false,
             collapsed: false,
             blends_alone: false,
+            alpha_lock: false,
         }
     }
 
@@ -802,6 +807,7 @@ impl Layer {
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone
+            && self.alpha_lock == o.alpha_lock
             && same_rc(&self.pixels, &o.pixels)
             && same_rc(&self.mask, &o.mask)
     }
@@ -956,6 +962,38 @@ pub fn move_in_stack(layers: &mut [Layer], i: usize, up: bool) -> Option<usize> 
         layers[i - 1].in_folder = below_is_folder;
         Some(i - 1)
     }
+}
+
+/// Drop the layer at `i` (a folder with its layers, if it's a folder) into the gap numbered
+/// `gap`: 0 is under the bottom layer, `len` above the top, and 3 is between layers 2 and 3.
+/// A layer dropped between two of a folder's layers, or just under its heading, joins it; one
+/// dropped anywhere else is outside every folder. A folder can't go inside another. Gives the
+/// moved layer's new place (the heading, for a folder), or `None` where it can't go.
+pub fn move_to_gap(layers: &mut Vec<Layer>, i: usize, gap: usize) -> Option<usize> {
+    let n = layers.len();
+    if i >= n || gap > n {
+        return None;
+    }
+    let is_folder = layers[i].is_folder();
+    let block = if is_folder { folder_members(layers, i).start..i + 1 } else { i..i + 1 };
+    if gap > block.start && gap < block.end {
+        return None;
+    }
+    // Where the gap is, as if the block were still there and had not moved.
+    let g = if gap == block.end { block.start } else { gap };
+    let member = |l: &Layer| l.in_folder && !l.is_folder();
+    let inside = g.checked_sub(1).and_then(|k| layers.get(k)).is_some_and(member);
+    if is_folder && inside {
+        return None;
+    }
+    let mut moved: Vec<Layer> = layers.drain(block.clone()).collect();
+    let at = if g > block.start { g - moved.len() } else { g };
+    if !is_folder {
+        moved[0].in_folder = inside;
+    }
+    let last = at + moved.len() - 1;
+    layers.splice(at..at, moved);
+    Some(last)
 }
 
 pub fn same_stack(a: &[Layer], b: &[Layer]) -> bool {
@@ -4589,6 +4627,51 @@ mod folder_tests {
         assert_eq!(folder_of(&s, 0), None);
         assert_eq!(folder_members(&s, 3), 1..3);
         assert_eq!(stack_units(&s), vec![0..1, 1..4, 4..5]);
+    }
+
+    #[test]
+    fn dropping_in_a_gap_moves_a_layer_and_a_folder() {
+        // a, B C (folder F), d: gaps 0..=5 round them.
+        let mut s = stack("aBCFd");
+        // d down to the very bottom.
+        assert_eq!(move_to_gap(&mut s, 4, 0), Some(0));
+        assert_eq!(spell(&s), "daBCF");
+        // a up between B and C: it joins the folder.
+        assert_eq!(move_to_gap(&mut s, 1, 3), Some(2));
+        assert_eq!(spell(&s), "dBACF");
+        assert!(s[2].in_folder);
+        // C out to above the folder.
+        assert_eq!(move_to_gap(&mut s, 3, 5), Some(4));
+        assert_eq!(spell(&s), "dBAFc");
+        assert!(!s[4].in_folder);
+        // Just under the heading is the top of the folder; just over the bottom layer is outside.
+        assert_eq!(move_to_gap(&mut s, 0, 3), Some(2));
+        assert_eq!(spell(&s), "BADFc");
+        assert!(s[2].in_folder);
+        assert_eq!(move_to_gap(&mut s, 2, 0), Some(0));
+        assert!(!s[0].in_folder);
+        // A gap beside the layer itself changes nothing.
+        let before = spell(&s);
+        assert_eq!(move_to_gap(&mut s, 0, 0), Some(0));
+        assert_eq!(move_to_gap(&mut s, 0, 1), Some(0));
+        assert_eq!(spell(&s), before);
+    }
+
+    #[test]
+    fn a_folder_drops_whole_and_never_into_another() {
+        let mut s = stack("aBCFdEGFh");
+        // The first folder (index 3) up past d.
+        assert_eq!(move_to_gap(&mut s, 3, 5), Some(4));
+        assert_eq!(spell(&s), "adBCFEGFh");
+        // Into the middle of the other folder: refused.
+        assert_eq!(move_to_gap(&mut s, 4, 6), None);
+        // Into itself: refused.
+        assert_eq!(move_to_gap(&mut s, 4, 3), None);
+        assert_eq!(spell(&s), "adBCFEGFh");
+        // To the top, past the last layer.
+        assert_eq!(move_to_gap(&mut s, 4, 9), Some(8));
+        assert_eq!(spell(&s), "adEGFhBCF");
+        assert!(s[6].in_folder && s[7].in_folder && s[8].is_folder() && !s[5].in_folder);
     }
 
     #[test]

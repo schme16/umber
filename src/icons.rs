@@ -42,3 +42,4 @@ pub const SWAP: char = '\u{e41c}'; // arrow-right-left
 pub const IMAGE_PLUS: char = '\u{e1f7}';
 pub const ROTATE_3D: char = '\u{e2ea}';
 pub const RESET: char = '\u{e14c}'; // rotate-ccw
+pub const LOCK: char = '\u{e10f}';
