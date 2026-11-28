@@ -976,7 +976,7 @@ mod tests {
             }
         }
         let count = indices.len() as u32;
-        Mesh { name: "tube".into(), vertices, indices, submeshes: vec![mesh::Submesh { material: 0, index_start: 0, index_count: count }], has_uvs: false, materials: vec![mesh::Material::named("Tube")] }
+        Mesh { name: "tube".into(), vertices, indices, submeshes: vec![mesh::Submesh { material: 0, index_start: 0, index_count: count }], has_uvs: false, materials: vec![mesh::Material::named("Tube")], parts: Vec::new(), source: None }
     }
 
     #[test]

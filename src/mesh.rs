@@ -107,6 +107,22 @@ pub struct Mesh {
     /// False when the source had no texture coordinates; the UV workspace offers to unwrap.
     pub has_uvs: bool,
     pub materials: Vec<Material>,
+    /// The nodes (or objects) the model was made of, in the order of its triangles as opened:
+    /// what a part is called, and which triangles are its. Only as good as the triangle order
+    /// is still the one the file had.
+    pub parts: Vec<Part>,
+    /// A glTF's own file, kept so an export can write its rig, animations and node tree back.
+    pub source: Option<Arc<crate::gltf_keep::ModelSource>>,
+}
+
+/// One node's mesh in the model as opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The node's name, or its mesh's when it has none.
+    pub name: String,
+    /// Its triangles' indices in `Mesh::indices`, as opened.
+    pub index_start: u32,
+    pub index_count: u32,
 }
 
 impl Mesh {
@@ -447,35 +463,32 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         submeshes: Vec::new(),
         has_uvs: true,
         materials: Vec::new(),
+        parts: Vec::new(),
+        source: None,
     };
     let mut any_missing_uvs = false;
     // glTF material index (None = the default material) -> index into out.materials.
     let mut material_slots: std::collections::HashMap<Option<usize>, usize> = Default::default();
 
-    let scene = doc.default_scene().or_else(|| doc.scenes().next());
-    let roots: Vec<gltf::Node> = match &scene {
-        Some(s) => s.nodes().collect(),
-        None => doc.nodes().collect(),
-    };
-    let mut stack: Vec<(gltf::Node, Mat4)> = roots.into_iter().map(|n| (n, Mat4::IDENTITY)).collect();
     // Each image once, however many maps of however many materials read it.
     let mut pictures: std::collections::HashMap<usize, Option<Arc<Image>>> = Default::default();
     let mut picture = |i: usize| pictures.entry(i).or_insert_with(|| gltf_image_to_rgba(&images[i]).map(Arc::new)).clone();
 
-    while let Some((node, parent)) = stack.pop() {
-        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        for child in node.children() {
-            stack.push((child, world));
+    // Each node's mesh, primitive by primitive, in the order the export will look for them.
+    let instances = crate::gltf_keep::instances_of(&doc);
+    for gmesh in doc.meshes() {
+        if gmesh.primitives().any(|p| p.mode() != gltf::mesh::Mode::Triangles) {
+            log::warn!("Skipping non-triangle primitives in {}", gmesh.name().unwrap_or("mesh"));
         }
-        let Some(gmesh) = node.mesh() else { continue };
+    }
+    for inst in &instances {
+        let node = doc.nodes().nth(inst.node).expect("an instance's node");
+        let gmesh = node.mesh().expect("an instance's mesh");
+        let world = inst.world;
         let normal_mat = Mat3::from_mat4(world).inverse().transpose();
-        let flips_winding = Mat3::from_mat4(world).determinant() < 0.0;
+        let flips_winding = inst.flips;
 
-        for prim in gmesh.primitives() {
-            if prim.mode() != gltf::mesh::Mode::Triangles {
-                log::warn!("Skipping non-triangle primitive in {}", gmesh.name().unwrap_or("mesh"));
-                continue;
-            }
+        for prim in gmesh.primitives().skip(inst.primitive).take(1) {
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
             let Some(positions) = reader.read_positions() else { continue };
             let positions: Vec<Vec3> = positions.map(|p| world.transform_point3(Vec3::from(p))).collect();
@@ -511,6 +524,11 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
                 out.materials.push(gltf_material(&material, n, &mut picture));
                 n
             });
+            out.parts.push(Part {
+                name: node.name().or(gmesh.name()).map(str::to_owned).unwrap_or_else(|| format!("Node {}", node.index())),
+                index_start: out.indices.len() as u32,
+                index_count: idx.len() as u32,
+            });
             out.submeshes.push(Submesh {
                 material: slot,
                 index_start: out.indices.len() as u32,
@@ -520,7 +538,21 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         }
     }
     out.has_uvs = !any_missing_uvs && !out.vertices.is_empty();
+    out.source = match gltf_source(path, &buffers, instances) {
+        Ok(source) => Some(Arc::new(source)),
+        Err(e) => {
+            log::warn!("{} will export as one static mesh: {e:#}", path.display());
+            None
+        }
+    };
     Ok(out)
+}
+
+/// The glTF's own structure and data, kept for the export (see [`crate::gltf_keep`]).
+fn gltf_source(path: &Path, buffers: &[gltf::buffer::Data], instances: Vec<crate::gltf_keep::Instance>) -> Result<crate::gltf_keep::ModelSource> {
+    let json = crate::gltf_keep::raw_json(&std::fs::read(path)?)?;
+    let buffers: Vec<&[u8]> = buffers.iter().map(|b| &b[..]).collect();
+    crate::gltf_keep::ModelSource::from_import(json, &buffers, instances)
 }
 
 /// A material as the glTF said it: factors, and every texture it names (its packed
@@ -600,6 +632,8 @@ fn load_obj(path: &Path) -> Result<Mesh> {
         submeshes: Vec::new(),
         has_uvs: true,
         materials: Vec::new(),
+        parts: Vec::new(),
+        source: None,
     };
     // OBJ material id (None = no material) -> index into out.materials.
     let mut material_slots: std::collections::HashMap<Option<usize>, usize> = Default::default();
@@ -631,6 +665,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
             out.materials.push(out_mat);
             out.materials.len() - 1
         });
+        out.parts.push(Part { name: model.name.clone(), index_start: out.indices.len() as u32, index_count: m.indices.len() as u32 });
         out.submeshes.push(Submesh {
             material: slot,
             index_start: out.indices.len() as u32,
@@ -776,6 +811,8 @@ fn load_fbx(path: &Path) -> Result<Mesh> {
         submeshes: Vec::new(),
         has_uvs: true,
         materials: Vec::new(),
+        parts: Vec::new(),
+        source: None,
     };
     // FBX material element id (None = no material) -> index into out.materials.
     let mut material_slots: std::collections::HashMap<Option<u32>, usize> = Default::default();
@@ -854,6 +891,7 @@ fn load_fbx(path: &Path) -> Result<Mesh> {
             if !fmesh.vertex_normal.exists {
                 compute_normals(&mut out.vertices[base..], &idx);
             }
+            out.parts.push(Part { name: node.element.name.to_string(), index_start: out.indices.len() as u32, index_count: idx.len() as u32 });
             out.submeshes.push(Submesh { material: slot, index_start: out.indices.len() as u32, index_count: idx.len() as u32 });
             out.indices.extend(idx.into_iter().map(|i| i + base as u32));
         }
@@ -1152,6 +1190,8 @@ fn builtin(name: &str, mut vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
         indices,
         has_uvs: true,
         materials: vec![material],
+        parts: Vec::new(),
+        source: None,
     }
 }
 
@@ -1222,7 +1262,7 @@ mod tests {
             }
         }
         let n = idx.len() as u32;
-        let strip = Mesh { name: "strip".into(), vertices: verts, indices: idx, submeshes: vec![Submesh { index_start: 0, index_count: n, material: 0 }], has_uvs: true, materials: vec![Material::named("m")] };
+        let strip = Mesh { name: "strip".into(), vertices: verts, indices: idx, submeshes: vec![Submesh { index_start: 0, index_count: n, material: 0 }], has_uvs: true, materials: vec![Material::named("m")], parts: Vec::new(), source: None };
         let f = strip.faces(40.0);
         assert!(f.iter().all(|&v| v == f[0]), "a shallow curve is one face");
         assert!(strip.faces(5.0).iter().any(|&v| v != f[0]), "a tight edge angle splits it");

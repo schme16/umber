@@ -44,6 +44,9 @@ const IMPORTED_NORMAL: &str = "imported_normal.png";
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "project.json";
 const MESH: &str = "mesh.bin";
+/// A glTF model's own structure and data (see [`crate::gltf_keep`]), kept so an export can
+/// write its rig and animations back.
+const SOURCE: &str = "source.glb";
 
 // ---------------------------------------------------------------- manifest
 
@@ -67,6 +70,16 @@ struct MeshInfo {
     indices: usize,
     submeshes: Vec<SubmeshInfo>,
     materials: Vec<MaterialInfo>,
+    /// The nodes the model was made of, with their triangles as opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<SubmeshInfoNamed>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SubmeshInfoNamed {
+    name: String,
+    index_start: u32,
+    index_count: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -574,6 +587,7 @@ pub struct Snapshot {
     device: wgpu::Device,
     manifest: Manifest,
     mesh: Vec<u8>,
+    source: Option<Arc<crate::gltf_keep::ModelSource>>,
     textures: Vec<Readback>,
     /// The normal and occlusion maps models came with, by set: written as PNGs, which is slow
     /// enough to leave to the worker.
@@ -620,12 +634,13 @@ impl Snapshot {
                     .iter()
                     .map(|m| MaterialInfo { name: m.name.clone(), base_color: m.base_color, roughness: m.roughness, metallic: m.metallic })
                     .collect(),
+                parts: mesh.parts.iter().map(|p| SubmeshInfoNamed { name: p.name.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
             },
             sets: set_infos,
             settings,
         };
         let imported = sets.iter().enumerate().filter_map(|(s, set)| set.imported.as_ref().map(|i| (s, Arc::new(i.snapshot())))).collect();
-        Snapshot { device: device.clone(), manifest, mesh: bytes, textures, imported }
+        Snapshot { device: device.clone(), manifest, mesh: bytes, source: mesh.source.clone(), textures, imported }
     }
 
     /// Steps [`Snapshot::write`] counts through: one per texture, plus the mesh and the rename.
@@ -661,6 +676,10 @@ impl Snapshot {
         serde_json::to_writer_pretty(&mut zip, &self.manifest)?;
         zip.start_file(MESH, deflated)?;
         zip.write_all(&self.mesh)?;
+        if let Some(source) = &self.source {
+            zip.start_file(SOURCE, deflated)?;
+            zip.write_all(&source.to_glb())?;
+        }
         done.fetch_add(1, Ordering::Relaxed);
         for (s, maps) in &self.imported {
             if let Some(ao) = &maps.ao {
@@ -888,6 +907,9 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .iter()
             .map(|mi| Material { base_color: mi.base_color, roughness: mi.roughness, metallic: mi.metallic, ..Material::named(mi.name.clone()) })
             .collect(),
+        parts: m.parts.iter().map(|p| crate::mesh::Part { name: p.name.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
+        // A model whose file can't be read again just exports as one static mesh.
+        source: entry_bytes(&mut zip, SOURCE).ok().and_then(|b| crate::gltf_keep::ModelSource::from_glb(&b).ok()).map(Arc::new),
     };
     ensure!(manifest.sets.len() == mesh.materials.len(), "{} has a texture set missing", display_name(path));
 

@@ -555,9 +555,9 @@ fn write_with_relief(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], done: &AtomicU3
         write_file(&plan.dir.join(&files.tres), tres.as_bytes())?;
         written.files += 1;
     }
-    let glb = glb(plan, mesh, maps, &pngs)?;
+    let (glb, kept) = glb(plan, mesh, maps, &pngs)?;
     write_file(&plan.dir.join(&plan.glb), &glb)?;
-    write_file(&plan.dir.join(&plan.scene), godot_scene(plan, mesh.materials.len()).as_bytes())?;
+    write_file(&plan.dir.join(&plan.scene), godot_scene(plan, mesh.materials.len(), kept.as_deref()).as_bytes())?;
     written.files += 2;
     done.fetch_add(1, Ordering::Relaxed);
     Ok(written)
@@ -594,7 +594,7 @@ pub fn write_glb(dir: &Path, model_name: &str, mesh: &Mesh, maps: &[SetMaps]) ->
         .map(|(rgb, size)| encode_png(rgb, size))
         .collect::<Result<Vec<_>>>()?;
     let path = dir.join(&plan.glb);
-    write_file(&path, &glb(&plan, mesh, maps, &pngs)?)?;
+    write_file(&path, &glb(&plan, mesh, maps, &pngs)?.0)?;
     Ok(path)
 }
 
@@ -616,7 +616,7 @@ fn encode_grey_png(grey: &[u8], size: u32) -> Result<Vec<u8>> {
 
 /// A scene of the model, every surface wearing its material's `.tres` (with its height map,
 /// which glTF can't carry), so dragging it into a level shows it as painted.
-fn godot_scene(plan: &Plan, surfaces: usize) -> String {
+fn godot_scene(plan: &Plan, surfaces: usize, kept: Option<&[crate::gltf_keep::SceneNode]>) -> String {
     let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let node = plan.glb.trim_end_matches(".glb");
     let mut out = format!("[gd_scene load_steps={} format=3]\n\n", plan.materials.len() + 2);
@@ -625,10 +625,28 @@ fn godot_scene(plan: &Plan, surfaces: usize) -> String {
         out += &format!("[ext_resource type=\"Material\" path=\"{}\" id=\"{}_material\"]\n", quoted(&plan.resource_path(&m.tres)), i + 2);
     }
     out += &format!("\n[node name=\"{}\" instance=ExtResource(\"1_model\")]\n", quoted(node));
-    // The glTF's one mesh node, by the name Umber gave it.
-    out += &format!("\n[node name=\"{}\" parent=\".\" index=\"0\"]\n", quoted(node));
-    for i in 0..surfaces.min(plan.materials.len()) {
-        out += &format!("surface_material_override/{i} = ExtResource(\"{}_material\")\n", i + 2);
+    match kept {
+        // A glTF's own nodes, each mesh where Godot puts it, wearing its surfaces' materials.
+        Some(nodes) => {
+            for n in nodes {
+                if n.materials.iter().all(Option::is_none) {
+                    continue;
+                }
+                out += &format!("\n[node name=\"{}\" parent=\"{}\" index=\"0\"]\n", quoted(&n.name), quoted(&n.parent));
+                for (s, material) in n.materials.iter().enumerate() {
+                    if let Some(m) = material.filter(|&m| m < plan.materials.len()) {
+                        out += &format!("surface_material_override/{s} = ExtResource(\"{}_material\")\n", m + 2);
+                    }
+                }
+            }
+        }
+        // The glTF's one mesh node, by the name Umber gave it.
+        None => {
+            out += &format!("\n[node name=\"{}\" parent=\".\" index=\"0\"]\n", quoted(node));
+            for i in 0..surfaces.min(plan.materials.len()) {
+                out += &format!("surface_material_override/{i} = ExtResource(\"{}_material\")\n", i + 2);
+            }
+        }
     }
     out
 }
@@ -762,7 +780,163 @@ fn godot_see_through(maps: &SetMaps) -> String {
 /// No tangents: glTF readers (Godot included) generate MikkTSpace ones, which is what the spec
 /// asks for when a file has none. Umber's own are MikkTSpace too, run on this same vertex list
 /// (`mesh::compute_tangents_split`), so a bake made here reads flat there.
-fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<Vec<u8>> {
+/// The pictures, textures and materials of a glTF for these maps: each picture's bytes handed
+/// to `push`, which stores them and gives back the buffer view they're in.
+fn glb_materials(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>], push: &mut dyn FnMut(&[u8]) -> usize) -> Result<crate::gltf_keep::Materials> {
+    let mut images = Vec::new();
+    for (i, files) in plan.materials.iter().enumerate() {
+        for k in 0..3 {
+            let view = push(&pngs[i * 3 + k]);
+            images.push(json!({ "name": files.images[k], "bufferView": view, "mimeType": "image/png" }));
+        }
+    }
+    // Emission maps go in after the rest, only for materials that glow.
+    let mut emission_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(e) = &maps[i].emission {
+            let png = encode_png(e, maps[i].size)?;
+            let view = push(&png);
+            images.push(json!({ "name": files.emission_image, "bufferView": view, "mimeType": "image/png" }));
+            emission_index[i] = Some(images.len() - 1);
+        }
+    }
+    let mut coat_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(c) = &maps[i].coat {
+            let png = encode_png(c, maps[i].size)?;
+            let view = push(&png);
+            images.push(json!({ "name": files.coat_image, "bufferView": view, "mimeType": "image/png" }));
+            coat_index[i] = Some(images.len() - 1);
+        }
+    }
+    let mut aniso_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(a) = &maps[i].aniso {
+            let png = encode_png(a, maps[i].size)?;
+            let view = push(&png);
+            images.push(json!({ "name": files.aniso_image, "bufferView": view, "mimeType": "image/png" }));
+            aniso_index[i] = Some(images.len() - 1);
+        }
+    }
+    let mut transmission_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(t) = &maps[i].transmission {
+            let png = encode_png(t, maps[i].size)?;
+            let view = push(&png);
+            images.push(json!({ "name": files.transmission_image, "bufferView": view, "mimeType": "image/png" }));
+            transmission_index[i] = Some(images.len() - 1);
+        }
+    }
+    let mut sheen_index = vec![None; plan.materials.len()];
+    for (i, files) in plan.materials.iter().enumerate() {
+        if let Some(sh) = &maps[i].sheen {
+            // glTF's sheen colour: the amount, grey.
+            let grey: Vec<u8> = sh.chunks_exact(3).flat_map(|p| [p[0]; 3]).collect();
+            let png = encode_png(&grey, maps[i].size)?;
+            let view = push(&png);
+            images.push(json!({ "name": files.sheen_image, "bufferView": view, "mimeType": "image/png" }));
+            sheen_index[i] = Some(images.len() - 1);
+        }
+    }
+    let size_of_model = {
+        let (lo, hi) = mesh.bounds();
+        (hi - lo).length()
+    };
+    let textures: Vec<_> = (0..images.len()).map(|i| json!({ "sampler": 0, "source": i })).collect();
+    let materials: Vec<_> = plan
+        .materials
+        .iter()
+        .enumerate()
+        .map(|(i, files)| {
+            let t = i * 3;
+            let mut m = json!({
+                "name": files.name,
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": t },
+                    "metallicRoughnessTexture": { "index": t + 1 },
+                },
+                "normalTexture": { "index": t + 2 },
+            });
+            if maps[i].uses_ao {
+                m["occlusionTexture"] = json!({ "index": t + 1 });
+            }
+            if maps[i].cutout {
+                m["alphaMode"] = json!("MASK");
+                m["alphaCutoff"] = json!(0.5);
+                m["doubleSided"] = json!(true);
+            }
+            let mut ext = serde_json::Map::new();
+            if let Some(e) = emission_index[i] {
+                m["emissiveTexture"] = json!({ "index": e });
+                m["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+                ext.insert("KHR_materials_emissive_strength".into(), json!({ "emissiveStrength": GLOW_STRENGTH }));
+            }
+            if let Some(c) = coat_index[i] {
+                ext.insert("KHR_materials_clearcoat".into(), json!({ "clearcoatFactor": 1.0, "clearcoatTexture": { "index": c }, "clearcoatRoughnessFactor": 0.05 }));
+            }
+            if let Some(an) = aniso_index[i] {
+                ext.insert("KHR_materials_anisotropy".into(), json!({ "anisotropyStrength": 1.0, "anisotropyTexture": { "index": an } }));
+            }
+            if let Some(t) = transmission_index[i] {
+                // Light passing through, tinted by the base colour; the index of refraction;
+                // and, for anything with some thickness, the volume it travels through, which
+                // takes up the painted colour over its depth.
+                ext.insert("KHR_materials_transmission".into(), json!({ "transmissionFactor": 1.0, "transmissionTexture": { "index": t } }));
+                ext.insert("KHR_materials_ior".into(), json!({ "ior": maps[i].glass.ior }));
+                let thickness = maps[i].glass.depth * size_of_model;
+                if thickness > 0.0 {
+                    let tint = maps[i].tint.map(|c| c.clamp(0.0, 1.0));
+                    let srgb = |l: f32| if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                    ext.insert(
+                        "KHR_materials_volume".into(),
+                        json!({ "thicknessFactor": thickness, "attenuationDistance": thickness, "attenuationColor": tint.map(srgb).map(|c| c.clamp(0.0, 1.0)) }),
+                    );
+                }
+            }
+            if let Some(sh) = sheen_index[i] {
+                ext.insert("KHR_materials_sheen".into(), json!({ "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": { "index": sh }, "sheenRoughnessFactor": 0.5 }));
+            }
+            if !ext.is_empty() {
+                m["extensions"] = serde_json::Value::Object(ext);
+            }
+            m
+        })
+        .collect();
+    let mut used = Vec::new();
+    if emission_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_emissive_strength");
+    }
+    if coat_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_clearcoat");
+    }
+    if sheen_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_sheen");
+    }
+    if transmission_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_transmission");
+        used.push("KHR_materials_ior");
+        if maps.iter().zip(&transmission_index).any(|(m, t)| t.is_some() && m.glass.depth > 0.0) {
+            used.push("KHR_materials_volume");
+        }
+    }
+    if aniso_index.iter().any(Option::is_some) {
+        used.push("KHR_materials_anisotropy");
+    }
+    // Linear, trilinear mips, repeat.
+    let samplers = vec![json!({ "magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497 })];
+    Ok(crate::gltf_keep::Materials { materials, textures, images, samplers, extensions: used })
+}
+
+fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<(Vec<u8>, Option<Vec<crate::gltf_keep::SceneNode>>)> {
+    // A model that came from a glTF is that file again, with its materials and UVs swapped in:
+    // its rig, animations, morph targets, vertex colours and node tree go through untouched.
+    if let Some(source) = &mesh.source {
+        match crate::gltf_keep::patch(source, mesh, &mut |bin| glb_materials(plan, mesh, maps, pngs, &mut |bytes| bin.push_view(bytes))) {
+            Ok(Some(kept)) => return Ok((kept.glb, Some(kept.nodes))),
+            Ok(None) => log::info!("The model no longer matches the glTF it came from; exporting it as one mesh"),
+            Err(e) => log::warn!("Couldn't keep the glTF's structure ({e:#}); exporting it as one mesh"),
+        }
+    }
     let mut bin: Vec<u8> = Vec::new();
     let mut views = Vec::new();
     let mut accessors = Vec::new();
@@ -837,125 +1011,8 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
         }));
     }
 
-    let mut images = Vec::new();
-    for (i, files) in plan.materials.iter().enumerate() {
-        for k in 0..3 {
-            let view = push_view(&mut bin, &pngs[i * 3 + k], None);
-            images.push(json!({ "name": files.images[k], "bufferView": view, "mimeType": "image/png" }));
-        }
-    }
-    // Emission maps go in after the rest, only for materials that glow.
-    let mut emission_index = vec![None; plan.materials.len()];
-    for (i, files) in plan.materials.iter().enumerate() {
-        if let Some(e) = &maps[i].emission {
-            let png = encode_png(e, maps[i].size)?;
-            let view = push_view(&mut bin, &png, None);
-            images.push(json!({ "name": files.emission_image, "bufferView": view, "mimeType": "image/png" }));
-            emission_index[i] = Some(images.len() - 1);
-        }
-    }
-    let mut coat_index = vec![None; plan.materials.len()];
-    for (i, files) in plan.materials.iter().enumerate() {
-        if let Some(c) = &maps[i].coat {
-            let png = encode_png(c, maps[i].size)?;
-            let view = push_view(&mut bin, &png, None);
-            images.push(json!({ "name": files.coat_image, "bufferView": view, "mimeType": "image/png" }));
-            coat_index[i] = Some(images.len() - 1);
-        }
-    }
-    let mut aniso_index = vec![None; plan.materials.len()];
-    for (i, files) in plan.materials.iter().enumerate() {
-        if let Some(a) = &maps[i].aniso {
-            let png = encode_png(a, maps[i].size)?;
-            let view = push_view(&mut bin, &png, None);
-            images.push(json!({ "name": files.aniso_image, "bufferView": view, "mimeType": "image/png" }));
-            aniso_index[i] = Some(images.len() - 1);
-        }
-    }
-    let mut transmission_index = vec![None; plan.materials.len()];
-    for (i, files) in plan.materials.iter().enumerate() {
-        if let Some(t) = &maps[i].transmission {
-            let png = encode_png(t, maps[i].size)?;
-            let view = push_view(&mut bin, &png, None);
-            images.push(json!({ "name": files.transmission_image, "bufferView": view, "mimeType": "image/png" }));
-            transmission_index[i] = Some(images.len() - 1);
-        }
-    }
-    let mut sheen_index = vec![None; plan.materials.len()];
-    for (i, files) in plan.materials.iter().enumerate() {
-        if let Some(sh) = &maps[i].sheen {
-            // glTF's sheen colour: the amount, grey.
-            let grey: Vec<u8> = sh.chunks_exact(3).flat_map(|p| [p[0]; 3]).collect();
-            let png = encode_png(&grey, maps[i].size)?;
-            let view = push_view(&mut bin, &png, None);
-            images.push(json!({ "name": files.sheen_image, "bufferView": view, "mimeType": "image/png" }));
-            sheen_index[i] = Some(images.len() - 1);
-        }
-    }
-    let size_of_model = {
-        let (lo, hi) = mesh.bounds();
-        (hi - lo).length()
-    };
-    let textures: Vec<_> = (0..images.len()).map(|i| json!({ "sampler": 0, "source": i })).collect();
-    let materials: Vec<_> = plan
-        .materials
-        .iter()
-        .enumerate()
-        .map(|(i, files)| {
-            let t = i * 3;
-            let mut m = json!({
-                "name": files.name,
-                "pbrMetallicRoughness": {
-                    "baseColorTexture": { "index": t },
-                    "metallicRoughnessTexture": { "index": t + 1 },
-                },
-                "normalTexture": { "index": t + 2 },
-            });
-            if maps[i].uses_ao {
-                m["occlusionTexture"] = json!({ "index": t + 1 });
-            }
-            if maps[i].cutout {
-                m["alphaMode"] = json!("MASK");
-                m["alphaCutoff"] = json!(0.5);
-                m["doubleSided"] = json!(true);
-            }
-            let mut ext = serde_json::Map::new();
-            if let Some(e) = emission_index[i] {
-                m["emissiveTexture"] = json!({ "index": e });
-                m["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
-                ext.insert("KHR_materials_emissive_strength".into(), json!({ "emissiveStrength": GLOW_STRENGTH }));
-            }
-            if let Some(c) = coat_index[i] {
-                ext.insert("KHR_materials_clearcoat".into(), json!({ "clearcoatFactor": 1.0, "clearcoatTexture": { "index": c }, "clearcoatRoughnessFactor": 0.05 }));
-            }
-            if let Some(an) = aniso_index[i] {
-                ext.insert("KHR_materials_anisotropy".into(), json!({ "anisotropyStrength": 1.0, "anisotropyTexture": { "index": an } }));
-            }
-            if let Some(t) = transmission_index[i] {
-                // Light passing through, tinted by the base colour; the index of refraction;
-                // and, for anything with some thickness, the volume it travels through, which
-                // takes up the painted colour over its depth.
-                ext.insert("KHR_materials_transmission".into(), json!({ "transmissionFactor": 1.0, "transmissionTexture": { "index": t } }));
-                ext.insert("KHR_materials_ior".into(), json!({ "ior": maps[i].glass.ior }));
-                let thickness = maps[i].glass.depth * size_of_model;
-                if thickness > 0.0 {
-                    let tint = maps[i].tint.map(|c| c.clamp(0.0, 1.0));
-                    let srgb = |l: f32| if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-                    ext.insert(
-                        "KHR_materials_volume".into(),
-                        json!({ "thicknessFactor": thickness, "attenuationDistance": thickness, "attenuationColor": tint.map(srgb).map(|c| c.clamp(0.0, 1.0)) }),
-                    );
-                }
-            }
-            if let Some(sh) = sheen_index[i] {
-                ext.insert("KHR_materials_sheen".into(), json!({ "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": { "index": sh }, "sheenRoughnessFactor": 0.5 }));
-            }
-            if !ext.is_empty() {
-                m["extensions"] = serde_json::Value::Object(ext);
-            }
-            m
-        })
-        .collect();
+    let parts = glb_materials(plan, mesh, maps, pngs, &mut |bytes| push_view(&mut bin, bytes, None))?;
+    let (images, textures, materials) = (parts.images, parts.textures, parts.materials);
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
@@ -977,26 +1034,7 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
         "buffers": [{ "byteLength": bin.len() }],
     });
     let mut doc = doc;
-    let mut used = Vec::new();
-    if emission_index.iter().any(Option::is_some) {
-        used.push("KHR_materials_emissive_strength");
-    }
-    if coat_index.iter().any(Option::is_some) {
-        used.push("KHR_materials_clearcoat");
-    }
-    if sheen_index.iter().any(Option::is_some) {
-        used.push("KHR_materials_sheen");
-    }
-    if transmission_index.iter().any(Option::is_some) {
-        used.push("KHR_materials_transmission");
-        used.push("KHR_materials_ior");
-        if maps.iter().zip(&transmission_index).any(|(m, t)| t.is_some() && m.glass.depth > 0.0) {
-            used.push("KHR_materials_volume");
-        }
-    }
-    if aniso_index.iter().any(Option::is_some) {
-        used.push("KHR_materials_anisotropy");
-    }
+    let used = parts.extensions;
     if !used.is_empty() {
         doc["extensionsUsed"] = json!(used);
     }
@@ -1016,7 +1054,7 @@ fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<V
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(b"BIN\0");
     out.extend_from_slice(&bin);
-    Ok(out)
+    Ok((out, None))
 }
 
 #[cfg(test)]

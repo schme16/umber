@@ -16,6 +16,7 @@ mod export;
 mod fbx;
 mod formats;
 mod generators;
+mod gltf_keep;
 mod graph;
 mod graph_gpu;
 mod help;
