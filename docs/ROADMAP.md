@@ -400,11 +400,12 @@ Grouped the way you'd meet them. `git log --first-parent` has the detail.
   browsing, photo materials tiled by seam cuts, and Image, Transform 2D and Gradient map graph nodes.
 - **Import and baking.** A model's own maps come in, MikkTSpace tangents, and high-poly baking by part name with a
   cage and anti-aliasing.
-- **Export.** glTF rigs, animations and node trees kept; a Parts panel to hide and solo parts; a `.gdshader` export
-  with normals and parallax; blank maps skipped; 16-bit height and normals; baked maps; your own channel-packing
-  presets; a tonemapper setting; Godot `.tscn` scenes; Photoshop layers in and out.
-- **Tiles.** UDIM tiles share one layer stack, strokes and fills carry over tile borders, the flat view lays tiles
-  side by side, and Export maps writes true UDIM UVs and numbered maps.
+- **Export.** glTF and FBX rigs, animations and node trees kept (an FBX also keeps shape keys, vertex colours and
+  second UVs); a Parts panel to hide and solo parts; a `.gdshader` export with normals and parallax; blank maps
+  skipped; 16-bit height and normals; baked maps; your own channel-packing presets; a tonemapper setting; Godot `.tscn` scenes; Photoshop layers in and out.
+- **Tiles.** UDIM tiles share one layer stack (tiles whose layers differ are joined with empty layers where one is
+  missing), strokes and fills carry over tile borders, selections and masks reach every tile, the UV workspace and the
+  flat view lay tiles side by side, and Export maps writes true UDIM UVs and numbered maps.
 - **Workflow.** A **Model changed: Update?** banner, the **Send to Umber** add-on in `tools/blender`, `umber --send`
   and `umber --export`, and pictures and turntable videos of the view.
 
@@ -417,21 +418,28 @@ On the board now:
 - **Wayland pen (task 27).** The tablet protocol code is in (octotablet); it needs a Wayland session with a pen to
   check.
 - **Performance (task 76).** Most of the review is done. Left: numbers from an integrated GPU on a clean run,
-  opening a project (about a second), and saving a big one (about 2.5 s, on its own thread).
+  opening a project (about a second), and saving a big one (about 1.5 s, on its own thread). The full-effects view is back to 0.84 ms at 4K
+  with ten layers (0.51 ms at 2K) on an RTX 4080 Super (task 160).
 - **Missed tiles (task 107, parked).** A stroke now and then misses a tile it reaches on one integrated GPU. The
   CPU and the GPU differ on the first frame of a stroke, and the cause isn't found.
-- **UDIM follow-up (task 155).** Selections and masks across a material's tiles, the UV workspace across tiles,
-  joining tiles whose layers differ, decal editing across tiles, and a help topic.
+- **Lazy fills, recomposite speed (task 165).** Whole recomposites with many fills are a little slower than the
+  same fills as pixels. In progress.
 
 Open notes from finished tasks:
 
-- **FBX rigs.** A rig survives export only from glTF. A mesh used by two nodes, or a model replaced with **Update
-  model…**, exports as one plain mesh, and nothing on screen says so.
+- **FBX.** Rigs, takes, shape keys, vertex colours, second UVs, up to eight weights a vertex, step and cubic curves
+  and glow come through an FBX and go out again through both exports. An in-between shape key goes out as a channel
+  of its own, because a glTF can't mark one. A glow colour with no map goes out from the file's own material.
+  Godot reads FBX vertex colours unconverted, so the true colours there come only from **Export to Godot**.
+- **Static fallback.** A model whose rig Umber can't copy (Draco or meshopt compression, GPU instancing, or a model
+  joined or rebuilt so its triangles no longer match the file) goes out as one plain mesh, and says what that cost
+  and why.
 - **Godot and UDIMs.** Godot has no UDIM support, so **Export to Godot** writes a material per tile.
 - **16-bit maps.** Godot reads 16-bit PNGs as 8-bit.
 - **Headless export.** `umber --export` needs a display, so on a server it runs under `xvfb-run`.
 - **Grain.** Grain carries over an edge, but an end face isn't real end grain.
-- **Video memory.** Surface and View projection fills, effect-channel fills, see-through and cut-out textures and
-  selection fills still hold their pixels.
+- **Video memory.** Every projection's fills take none until they're painted on (task 159). See-through and cut-out
+  textures and fills laid on the flat texture still make their pixels, and a fill inside a selection is saved as
+  pixels.
 - **Update model.** It says how much of the model the paint followed onto, but doesn't mark the unmatched areas.
 - **Unwrap.** Health runs on the UI thread, which is fine to about 100,000 triangles and may hitch on a million.
