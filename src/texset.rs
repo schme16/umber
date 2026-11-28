@@ -4484,6 +4484,19 @@ pub(crate) mod tests {
         assert_eq!(at(TILE + 5, 2 * TILE + 5), 200, "redo puts the change back");
     }
 
+    /// What a material fill layer's textures take (run with --ignored --nocapture): the number
+    /// quoted for keeping fills as settings instead.
+    #[test]
+    #[ignore]
+    fn fill_layer_video_memory() {
+        let (device, _queue) = gpu();
+        for size in [2048u32, 4096] {
+            let l = Layer::paint(&device, "fill", size);
+            let mb = l.pixels.as_ref().expect("pixels").bytes() as f64 / (1 << 20) as f64;
+            eprintln!("{size}: one material fill layer holds {mb:.0} MiB (colour, material, coverage)");
+        }
+    }
+
     /// A fill laying material `k`, as a project would give it back, with a texture of its own.
     fn placed_for_test(device: &wgpu::Device, queue: &wgpu::Queue, k: usize) -> Placement {
         let info: crate::project::PlacedInfo = serde_json::from_value(serde_json::json!({
