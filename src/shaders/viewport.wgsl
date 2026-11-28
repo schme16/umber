@@ -884,11 +884,13 @@ struct FlatOut {
 };
 
 @vertex
-fn vs_flat(@builtin(vertex_index) i: u32) -> FlatOut {
+fn vs_flat(@builtin(vertex_index) i: u32, @builtin(instance_index) tile: u32) -> FlatOut {
     let corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
     let c = corners[i];
     var o: FlatOut;
-    o.clip = vec4<f32>(g.flat.xy + c * g.flat.zw, 0.5, 1.0);
+    // The instance is the UDIM tile (1001 is 0): tiles lie side by side, the rows going up.
+    let origin = vec2<f32>(f32(tile % 10u), -f32(tile / 10u));
+    o.clip = vec4<f32>(g.flat.xy + (c + origin) * g.flat.zw, 0.5, 1.0);
     o.uv = c;
     return o;
 }
@@ -898,10 +900,20 @@ fn vs_flat(@builtin(vertex_index) i: u32) -> FlatOut {
 @fragment
 fn fs_flat(i: FlatOut) -> @location(0) vec4<f32> {
     let mode = u32(g.params.z + 0.5);
-    let col = textureSample(color_tex, samp, i.uv);
+    // Held in from the texture's edge, so where the tiles of a material meet the view doesn't
+    // blend the last texels with the far edge of the same texture (the sampler repeats) or
+    // read the edge of a coarse mip, which is only half covered. Zoomed out, a mip's texel is
+    // wider, so it is held in further.
+    let dims = vec2<f32>(textureDimensions(color_tex, 0));
+    let dx = dpdx(i.uv);
+    let dy = dpdy(i.uv);
+    let lod = max(log2(max(length(dx * dims), length(dy * dims))), 0.0);
+    let reach = select(0.5, 1.5 * exp2(ceil(lod)), lod > 0.5);
+    let uv = clamp(i.uv, vec2<f32>(reach) / dims, vec2<f32>(1.0) - vec2<f32>(reach) / dims);
+    let col = textureSampleGrad(color_tex, samp, uv, dx, dy);
     var c = col.rgb;
     if (mode >= 5u && mode <= 10u) {
-        c = solo(mode, col.rgb, col.a, textureSample(mat_tex, samp, i.uv), textureSample(extra_tex, samp, i.uv).r);
+        c = solo(mode, col.rgb, col.a, textureSampleGrad(mat_tex, samp, uv, dx, dy), textureSampleGrad(extra_tex, samp, uv, dx, dy).r);
     }
-    return with_selection(with_mask(c, i.uv), i.uv, i.clip.xy);
+    return with_selection(with_mask(c, uv), uv, i.clip.xy);
 }

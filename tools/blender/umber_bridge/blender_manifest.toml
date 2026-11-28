@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "umber_bridge"
+version = "1.0.0"
+name = "Send to Umber"
+tagline = "Send the selection to Umber, to open it or update the open model"
+maintainer = "Shane Gadsby"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
+tags = ["Import-Export"]
+
+[permissions]
+files = "Writes the selection to a temporary .glb and a note for Umber"

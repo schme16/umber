@@ -175,6 +175,74 @@ impl LightPreset {
     }
 }
 
+/// What a preview ball is drawn from, as the viewport's shader reads it, `n` texels square: the
+/// shelf's balls (see [`Renderer::render_preview`]) and the Material tab's ball, which follows
+/// the brush's settings, are both made by [`BallMaps::build`].
+pub struct BallMaps {
+    pub n: u32,
+    /// sRGB colour, with glow in the alpha.
+    pub colour: Vec<u8>,
+    /// Roughness, metalness and height, as half floats, and 1.
+    pub mat: Vec<u8>,
+    pub normal: Vec<u8>,
+    /// Alpha, clear coat and transmission.
+    pub extra: Vec<u8>,
+    /// Sheen and subsurface.
+    pub effects: Vec<u8>,
+    /// Anisotropy, with its grain running along the texture.
+    pub aniso: Vec<u8>,
+    /// Some of it is see-through, so it's drawn as glass is.
+    pub sees: bool,
+}
+
+impl BallMaps {
+    /// From a colour map and a surface map (height, roughness and metalness, with how solid it
+    /// is in the alpha) and the effects map (glow, sheen, subsurface) if there is one, all `n`
+    /// texels square. Roughness and metalness come from the surface map where it has them
+    /// (`rough_map`, `metal_map`), and are 0.5 and 0 where it doesn't.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(n: u32, colour: &[u8], surface: &[u8], fx: Option<&[u8]>, rough_map: bool, metal_map: bool, coat: f32, aniso: f32) -> Self {
+        let texels = (n * n) as usize;
+        let k = crate::texset::normal_strength(n);
+        let h = |x: i64, y: i64| surface[((y.rem_euclid(n as i64) as u32 * n + x.rem_euclid(n as i64) as u32) * 4) as usize] as f32 / 255.0;
+        let mut mat = Vec::with_capacity(texels * 8);
+        let mut normal = Vec::with_capacity(texels * 4);
+        let mut extra = Vec::with_capacity(texels * 4);
+        // How much light passes, in the surface's alpha (how solid it is): glass, water, the
+        // holes in a mesh.
+        let mut sees = false;
+        let coat = (coat.clamp(0.0, 1.0) * 255.0).round() as u8;
+        for y in 0..n as i64 {
+            for x in 0..n as i64 {
+                let i = (y as usize * n as usize + x as usize) * 4;
+                let rough = if rough_map { surface[i + 1] as f32 / 255.0 } else { 0.5 };
+                let metal = if metal_map { surface[i + 2] as f32 / 255.0 } else { 0.0 };
+                for v in [rough, metal, h(x, y), 1.0] {
+                    mat.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                }
+                let (dx, dy) = ((h(x + 1, y) - h(x - 1, y)) * 0.5, (h(x, y + 1) - h(x, y - 1)) * 0.5);
+                let nv = Vec3::new(-dx * k, dy * k, 1.0).normalize();
+                normal.extend_from_slice(&[(nv.x * 127.5 + 127.5) as u8, (nv.y * 127.5 + 127.5) as u8, (nv.z * 127.5 + 127.5) as u8, 255]);
+                let trans = 255 - surface[i + 3];
+                sees |= trans as f32 / 255.0 > 0.02;
+                extra.extend_from_slice(&[colour[i + 3], coat, trans, 255]);
+            }
+        }
+        // Glow, sheen and subsurface from the material's effects map, when it has one: glow
+        // rides in the colour's alpha, as a layer's does.
+        let colour: Vec<u8> = colour.chunks_exact(4).enumerate().flat_map(|(i, p)| [p[0], p[1], p[2], fx.map_or(0, |f| f[i * 4])]).collect();
+        let effects: Vec<u8> = match fx {
+            Some(f) => f.chunks_exact(4).flat_map(|e| [e[1], e[2], 0, 0]).collect(),
+            None => vec![0u8; texels * 4],
+        };
+        let aniso = match (aniso * 255.0).round() as u8 {
+            0 => vec![0u8; texels * 4],
+            a => [a, 255, 128, 255].repeat(texels),
+        };
+        Self { n, colour, mat, normal, extra, effects, aniso, sees }
+    }
+}
+
 /// How the model is lit.
 #[derive(Clone, Copy, Debug)]
 pub struct Lighting {
@@ -204,6 +272,10 @@ pub struct FrameParams {
     /// Show texture set `set` flat instead of the model: clip-space position of UV (0, 0) and
     /// the clip-space size of the whole square.
     pub flat: Option<(usize, [f32; 4])>,
+    /// With `flat`: the sets laid out side by side, each with its UDIM tile's number less 1001
+    /// (so 1002 is 1, 1011 is 10): the tiles of a material that share a stack. Empty draws only
+    /// `flat`'s set, as the first tile.
+    pub tiles: Vec<(usize, u32)>,
     /// How the mask bound with [`ViewportRenderer::sync`] shows.
     pub overlay: Overlay,
     /// How deep the height channel's whole range runs, in model units, for parallax: 0 shows
@@ -276,6 +348,9 @@ pub struct ViewportRenderer {
     behind: Option<Behind>,
     /// A clear texel for the pipelines that can draw glass but aren't drawing any.
     no_behind: wgpu::BindGroup,
+    /// The sphere the preview balls are drawn on: its vertices, its indices and how many. Made
+    /// once, since working out its tangents took 15 ms of every ball.
+    ball_sphere: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     /// What each set's glass buffer holds, and whether any set shows see-through paint.
     glass_now: Vec<[f32; 4]>,
     see: bool,
@@ -773,7 +848,7 @@ impl ViewportRenderer {
                 usage: wgpu::BufferUsages::STORAGE,
             }),
         };
-        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, drawn: None, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, wire_pipeline: wire_model, wire_flat_pipeline: wire_flat, wire_layout, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, ball_sphere: None, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, drawn: None, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, wire_pipeline: wire_model, wire_flat_pipeline: wire_flat, wire_layout, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -1187,12 +1262,16 @@ impl ViewportRenderer {
                 ..Default::default()
             });
             if let (Some((set, _)), Some(mesh)) = (p.flat, &self.mesh) {
-                if let Some(bg) = mesh.materials.get(set) {
-                    pass.set_pipeline(&self.flat_pipeline);
-                    pass.set_bind_group(0, &self.globals_bg, &[]);
-                    pass.set_bind_group(2, frame_group, &[]);
-                    pass.set_bind_group(1, bg, &[]);
-                    pass.draw(0..6, 0..1);
+                pass.set_pipeline(&self.flat_pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, frame_group, &[]);
+                pass.set_bind_group(3, &self.no_behind, &[]);
+                let shown: &[(usize, u32)] = if p.tiles.is_empty() { &[(set, 0)] } else { &p.tiles };
+                for &(tile_set, code) in shown {
+                    if let Some(bg) = mesh.materials.get(tile_set) {
+                        pass.set_bind_group(1, bg, &[]);
+                        pass.draw(0..6, code..code + 1);
+                    }
                 }
             } else if env && l.background {
                 pass.set_pipeline(&self.sky_pipeline);
@@ -1219,8 +1298,18 @@ impl ViewportRenderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &mesh.wire, &[]);
                 for (range, material) in &mesh.submeshes {
-                    if p.flat.is_none_or(|(set, _)| set == *material) {
-                        pass.draw(range.clone(), 0..1);
+                    match p.flat {
+                        None => pass.draw(range.clone(), 0..1),
+                        Some((set, _)) if p.tiles.is_empty() => {
+                            if set == *material {
+                                pass.draw(range.clone(), 0..1);
+                            }
+                        }
+                        Some(_) => {
+                            if let Some(&(_, code)) = p.tiles.iter().find(|(s, _)| s == material) {
+                                pass.draw(range.clone(), code..code + 1);
+                            }
+                        }
                     }
                 }
             }
@@ -1354,45 +1443,20 @@ impl ViewportRenderer {
     /// square, nothing behind it (alpha 0). For the shelf, so materials are judged as they'll
     /// look rather than as flat swatches.
     pub fn render_preview(&mut self, rs: &egui_wgpu::RenderState, px: &crate::brush_texture::Pixels, light: &Lighting, size: u32) -> egui::ColorImage {
-        let (device, queue) = (&rs.device, &rs.queue);
         // The maps at 256, with mips, as a texture set's outputs would be.
         let n = 256u32;
         let small = |img: &crate::mesh::Image| crate::brush_texture::shrink(&img.rgba, img.width, img.height, n, n);
-        let colour = small(&px.colour);
-        let surface = small(&px.height);
-        let texels = (n * n) as usize;
-        let k = crate::texset::normal_strength(n);
-        let h = |x: i64, y: i64| surface[((y.rem_euclid(n as i64) as u32 * n + x.rem_euclid(n as i64) as u32) * 4) as usize] as f32 / 255.0;
-        let mut mat = Vec::with_capacity(texels * 8);
-        let mut normal = Vec::with_capacity(texels * 4);
-        let mut extra = Vec::with_capacity(texels * 4);
-        // How much light passes, in the surface's alpha (how solid it is): glass, water, the
-        // holes in a mesh.
-        let mut sees = false;
-        for y in 0..n as i64 {
-            for x in 0..n as i64 {
-                let i = (y as usize * n as usize + x as usize) * 4;
-                let rough = if px.rough_map { surface[i + 1] as f32 / 255.0 } else { 0.5 };
-                let metal = if px.metal_map { surface[i + 2] as f32 / 255.0 } else { 0.0 };
-                for v in [rough, metal, h(x, y), 1.0] {
-                    mat.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
-                }
-                let (dx, dy) = ((h(x + 1, y) - h(x - 1, y)) * 0.5, (h(x, y + 1) - h(x, y - 1)) * 0.5);
-                let nv = Vec3::new(-dx * k, dy * k, 1.0).normalize();
-                normal.extend_from_slice(&[(nv.x * 127.5 + 127.5) as u8, (nv.y * 127.5 + 127.5) as u8, (nv.z * 127.5 + 127.5) as u8, 255]);
-                let trans = 255 - surface[i + 3];
-                sees |= trans as f32 / 255.0 > 0.02;
-                extra.extend_from_slice(&[colour[i + 3], 0, trans, 255]);
-            }
-        }
-        // Glow, sheen and subsurface from the material's effects map, when it has one: glow
-        // rides in the colour's alpha, as a layer's does.
         let fx = px.effects.as_ref().map(small);
-        let colour: Vec<u8> = colour.chunks_exact(4).enumerate().flat_map(|(i, p)| [p[0], p[1], p[2], fx.as_ref().map_or(0, |f| f[i * 4])]).collect();
-        let effects: Vec<u8> = match &fx {
-            Some(f) => f.chunks_exact(4).flat_map(|e| [e[1], e[2], 0, 0]).collect(),
-            None => vec![0u8; texels * 4],
-        };
+        let maps = BallMaps::build(n, &small(&px.colour), &small(&px.height), fx.as_deref(), px.rough_map, px.metal_map, 0.0, 0.0);
+        self.render_ball(rs, &maps, light, size)
+    }
+
+    /// [`Self::render_preview`] from maps already made, for a ball that follows the brush's
+    /// settings (see [`BallMaps`]).
+    pub fn render_ball(&mut self, rs: &egui_wgpu::RenderState, maps: &BallMaps, light: &Lighting, size: u32) -> egui::ColorImage {
+        let (device, queue) = (&rs.device, &rs.queue);
+        let n = maps.n;
+        let sees = maps.sees;
         let upload = |label, format: wgpu::TextureFormat, bytes: &[u8], bpp: u32| {
             device
                 .create_texture_with_data(
@@ -1412,12 +1476,12 @@ impl ViewportRenderer {
                 )
                 .create_view(&Default::default())
         };
-        let colour_view = upload("preview colour", wgpu::TextureFormat::Rgba8UnormSrgb, &colour, 4);
-        let mat_view = upload("preview material", wgpu::TextureFormat::Rgba16Float, &mat, 8);
-        let normal_view = upload("preview normal", wgpu::TextureFormat::Rgba8Unorm, &normal, 4);
-        let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &extra, 4);
-        let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &effects, 4);
-        let no_aniso = upload("preview anisotropy", wgpu::TextureFormat::Rgba8Unorm, &vec![0u8; texels * 4], 4);
+        let colour_view = upload("preview colour", wgpu::TextureFormat::Rgba8UnormSrgb, &maps.colour, 4);
+        let mat_view = upload("preview material", wgpu::TextureFormat::Rgba16Float, &maps.mat, 8);
+        let normal_view = upload("preview normal", wgpu::TextureFormat::Rgba8Unorm, &maps.normal, 4);
+        let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &maps.extra, 4);
+        let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &maps.effects, 4);
+        let no_aniso = upload("preview anisotropy", wgpu::TextureFormat::Rgba8Unorm, &maps.aniso, 4);
         let no_live_views: Vec<&wgpu::TextureView> = vec![&self.no_overlay; crate::live::slots(device)];
         let preview_glass = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("preview glass"),
@@ -1446,13 +1510,17 @@ impl ViewportRenderer {
             .collect::<Vec<_>>(),
         });
         // A sphere, the texture round it twice so its texels stay square at the equator.
-        let mut sphere = crate::mesh::sphere(96, 48);
-        for v in &mut sphere.vertices {
-            v.uv[0] *= 2.0;
-        }
-        crate::mesh::compute_tangents(&mut sphere.vertices, &sphere.indices);
-        let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("preview sphere"), contents: bytemuck::cast_slice(&sphere.vertices), usage: wgpu::BufferUsages::VERTEX });
-        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("preview sphere"), contents: bytemuck::cast_slice(&sphere.indices), usage: wgpu::BufferUsages::INDEX });
+        let (vertex, index, indices) = self.ball_sphere.get_or_insert_with(|| {
+            let mut sphere = crate::mesh::sphere(96, 48);
+            for v in &mut sphere.vertices {
+                v.uv[0] *= 2.0;
+            }
+            crate::mesh::compute_tangents(&mut sphere.vertices, &sphere.indices);
+            let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("preview sphere"), contents: bytemuck::cast_slice(&sphere.vertices), usage: wgpu::BufferUsages::VERTEX });
+            let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("preview sphere"), contents: bytemuck::cast_slice(&sphere.indices), usage: wgpu::BufferUsages::INDEX });
+            (vertex, index, sphere.indices.len() as u32)
+        });
+        let (vertex, index, indices) = (vertex.clone(), index.clone(), *indices);
 
         // Far enough back that the sphere fills about 85% of the picture.
         let eye = Vec3::new(0.0, 1.5, 4.7);
@@ -1465,6 +1533,7 @@ impl ViewportRenderer {
             light: Lighting { background: false, shadow: 0.0, ..*light },
             view_mode: ViewMode::Lit,
             flat: None,
+            tiles: Vec::new(),
             overlay: Overlay::Off,
             relief: 2.0 * 3f32.sqrt() * 0.04,
             occlusion: false,
@@ -1516,13 +1585,13 @@ impl ViewportRenderer {
                 let behind = self.preview_backdrop(rs, size);
                 pass.set_bind_group(3, &behind, &[]);
                 pass.set_pipeline(&self.behind_pipeline);
-                pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+                pass.draw_indexed(0..indices, 0, 0..1);
                 pass.set_pipeline(&self.see_pipeline);
-                pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+                pass.draw_indexed(0..indices, 0, 0..1);
             } else {
                 pass.set_bind_group(3, &self.no_behind, &[]);
                 pass.set_pipeline(&self.pipeline);
-                pass.draw_indexed(0..sphere.indices.len() as u32, 0, 0..1);
+                pass.draw_indexed(0..indices, 0, 0..1);
             }
         }
         queue.submit([encoder.finish()]);
@@ -1573,6 +1642,7 @@ impl ViewportRenderer {
             light: Lighting { env: false, background: false, shadow: 0.0, ..p.light },
             view_mode: ViewMode::Colour,
             flat: p.flat,
+            tiles: p.tiles.clone(),
             overlay: Overlay::Off,
             // What's painted where it lies on the texture, so clone and smudge line up.
             relief: 0.0,

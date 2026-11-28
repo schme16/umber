@@ -192,22 +192,31 @@ impl History {
     /// Record any stack that changed since the last call. Call once a frame, only while no
     /// pointer button is held.
     pub fn record_stack_changes(&mut self, sets: &mut [TextureSet]) {
-        for (i, set) in sets.iter_mut().enumerate() {
-            if !same_stack(&set.layers, &set.committed) {
-                let before = std::mem::replace(&mut set.committed, set.layers.clone());
-                let label = describe_stack(&before, &set.layers);
-                self.push_as(label, Change::Stack { set: i, layers: before, selected: set.selected });
-            }
-        }
+        self.record_stacks(sets, None);
     }
 
     /// Like [`Self::record_stack_changes`], under a name of its own for the step.
     pub fn record_stack_named(&mut self, sets: &mut [TextureSet], label: String) {
+        self.record_stacks(sets, Some(label));
+    }
+
+    /// Every stack that differs from the last recorded one, as one step: the tiles of a UDIM
+    /// material change together, and so undo together.
+    fn record_stacks(&mut self, sets: &mut [TextureSet], label: Option<String>) {
+        let mut steps = Vec::new();
+        let mut first_label = None;
         for (i, set) in sets.iter_mut().enumerate() {
             if !same_stack(&set.layers, &set.committed) {
                 let before = std::mem::replace(&mut set.committed, set.layers.clone());
-                self.push_as(label.clone(), Change::Stack { set: i, layers: before, selected: set.selected });
+                first_label.get_or_insert_with(|| describe_stack(&before, &set.layers));
+                steps.push(Change::Stack { set: i, layers: before, selected: set.selected });
             }
+        }
+        let label = label.or(first_label).unwrap_or_default();
+        match steps.len() {
+            0 => {}
+            1 => self.push_as(label, steps.pop().expect("one step")),
+            _ => self.push_as(label, Change::Group(steps)),
         }
     }
 

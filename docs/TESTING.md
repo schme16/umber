@@ -120,6 +120,16 @@ UMBER_DECAL_SHEET=/tmp/sheet.png UMBER_DECAL_ONLY="Road cracks;Manhole cover" \
     cargo test --release decal_sheet -- --ignored   # built-ins on one sheet, lit
 ```
 
+Baking from a high-poly model by mesh name: `scripts/make-fingers-test.py target/models` writes five close
+fingers (`Finger1_low`.. and `Finger1_high`..), a cage, and a bevelled plate for the anti-aliasing;
+`scripts/captures/bake-names.sh` bakes them and exports the maps (`UMBER_CAGE_FILE` presets the cage).
+
+`umber --export project.umber` opens the project on a hidden window and writes the export, so it
+checks export end to end: run it under `xvfb-run -a` and compare the files with Export to Godot's
+(they come out byte for byte the same). The Blender add-on in `tools/blender` is tried by
+`scripts/captures/blender-send.sh` (install it into a scratch profile with `BLENDER_USER_RESOURCES`
+first); the bridge folder it drops sends in is under `UMBER_CONFIG_DIR`.
+
 Material from a photo takes its photo from `UMBER_PHOTO_FILE`, so the picker doesn't open on the
 real desktop. A test photo of bricks (Poly Haven's CC0 Brick Wall 005, with a lit side, shadows
 and camera noise added, cut off the brick pattern so it doesn't tile) is made in

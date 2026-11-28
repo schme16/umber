@@ -874,6 +874,61 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A rigged model whose UVs reach into tile 1002 keeps its rig whether it leaves with a material
+    /// to each tile (for Godot) or in UDIM space as one (for Blender and Unreal): the split keeps the
+    /// triangles in their order, so the file's own is what the export is made from.
+    #[test]
+    fn a_rigged_udim_model_keeps_its_rig_either_way() {
+        let dir = temp("udim");
+        let mut mesh = load(&write_rigged_quad(&dir)).unwrap();
+        assert_eq!(mesh.materials.len(), 1);
+        // The quad's second triangle goes a tile along: its corners are made again where the first shares them.
+        let two = mesh.indices[3..6].to_vec();
+        let mut fresh = std::collections::HashMap::new();
+        for k in 0..3 {
+            let v = two[k];
+            let n = *fresh.entry(v).or_insert_with(|| {
+                let mut c = mesh.vertices[v as usize];
+                c.uv[0] += 1.0;
+                mesh.vertices.push(c);
+                mesh.vertices.len() as u32 - 1
+            });
+            mesh.indices[3 + k] = n;
+        }
+        assert_eq!(crate::mesh::split_udim_tiles(&mut mesh), 2);
+        let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Skin 1001", "Skin 1002"]);
+        assert_eq!(mesh.parts.len(), 1, "the nodes' triangles are still where they were");
+        // One material to each tile, as for Godot.
+        let split = crate::export::write_glb(&dir.join("split"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, buffers, _) = gltf::import(&split).unwrap();
+        assert_eq!((doc.skins().count(), doc.animations().count()), (1, 1), "the rig survives a split");
+        assert_eq!(doc.materials().count(), 2);
+        let mut top = 0.0f32;
+        for p in doc.meshes().flat_map(|m| m.primitives()) {
+            top = top.max(p.reader(|b| Some(&buffers[b.index()])).read_tex_coords(0).unwrap().into_f32().map(|uv| uv[0]).fold(0.0, f32::max));
+        }
+        assert!(top <= 1.0, "each tile's UVs are in its own square");
+        // One material, UVs 1 to 2 for 1002, as for the tools that read UDIMs.
+        let (whole, stand_for) = crate::tiles::true_udims(&mesh, &[true, true]);
+        let maps: Vec<_> = flat_maps(&mesh).into_iter().enumerate().filter(|(i, _)| stand_for.contains(i)).map(|(_, m)| m).collect();
+        let udim = crate::export::write_glb(&dir.join("udim"), "quad", &whole, &maps).unwrap();
+        let (doc, buffers, _) = gltf::import(&udim).unwrap();
+        assert_eq!((doc.skins().count(), doc.animations().count()), (1, 1), "the rig survives UDIM UVs");
+        assert_eq!(doc.materials().count(), 1);
+        assert_eq!(doc.materials().next().unwrap().name(), Some("Skin"));
+        let mut top = 0.0f32;
+        let mut joints = 0;
+        for p in doc.meshes().flat_map(|m| m.primitives()) {
+            let r = p.reader(|b| Some(&buffers[b.index()]));
+            top = top.max(r.read_tex_coords(0).unwrap().into_f32().map(|uv| uv[0]).fold(0.0, f32::max));
+            joints += r.read_joints(0).map_or(0, |j| j.into_u16().count());
+        }
+        assert!(top > 1.5, "1002's UVs are 1 to 2, not {top}");
+        assert!(joints >= 4, "with their weights");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_cut_seam_copies_the_vertex_with_its_weights() {
         let dir = temp("seam");

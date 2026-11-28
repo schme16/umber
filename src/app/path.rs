@@ -249,17 +249,23 @@ impl UmberApp {
     /// Keep the path as it is now, as one undo step. One with fewer than two points paints
     /// nothing, so it's taken away.
     pub(super) fn set_down_path(&mut self) {
-        let Some(st) = self.path.take() else { return };
+        let Some(mut st) = self.path.take() else { return };
         if st.curve.anchors.len() < 2 {
             self.drop_path(st);
             return;
         }
+        // The other tiles of a joined UDIM material took the stroke too: each is a step of the one.
+        let siblings = st.stroke.as_mut().map(|s| std::mem::take(&mut s.siblings)).unwrap_or_default();
         let laid = self.brush_engine.end(&self.rs.device, &self.rs.queue);
-        let painted = laid.is_some();
+        let mut steps: Vec<Change> = laid.into_iter().map(|tiles| Change::Pixels { set: st.set, tiles }).collect();
+        steps.extend(self.end_siblings(siblings, false));
+        let painted = !steps.is_empty();
         let from = self.history.undo_len();
         let label = self.step_label("Path", st.set, st.mask);
-        if let Some(tiles) = laid {
-            self.history.push_as(label.clone(), Change::Pixels { set: st.set, tiles });
+        match steps.len() {
+            0 => {}
+            1 => self.history.push_as(label.clone(), steps.pop().expect("one step")),
+            _ => self.history.push_as(label.clone(), Change::Group(steps)),
         }
         if let Some(p) = &mut self.practice {
             p.saw(practice::Done::Stroke);
@@ -282,8 +288,10 @@ impl UmberApp {
 
     /// Esc: the path goes, and the layer made for it, or the one being edited goes back as it
     /// was.
-    fn drop_path(&mut self, st: PathState) {
+    fn drop_path(&mut self, mut st: PathState) {
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
+        let siblings = st.stroke.as_mut().map(|s| std::mem::take(&mut s.siblings)).unwrap_or_default();
+        self.end_siblings(siblings, true);
         if let Some(set) = self.sets.get_mut(st.set) {
             set.touch();
             if let Painted::Layer(pixels) = &st.target
@@ -333,6 +341,11 @@ impl UmberApp {
             self.toast = Some((way.into(), self.now));
             return;
         }
+        if tiles::group(&self.sets, self.active_set).len() > 1 {
+            self.toast = Some(("A path on a UDIM material that's joined across tiles can't be edited again yet: flatten it, or draw it afresh.".into(), self.now));
+            return;
+        }
+        let Some(layer) = self.sets.get(self.active_set).and_then(|s| s.selected_layer()) else { return };
         let Some(old) = layer.pixels().cloned() else { return };
         let fresh = Rc::new(texset::PaintPixels::new(&self.rs.device, old.size()));
         let set_index = self.active_set;
@@ -548,6 +561,16 @@ impl UmberApp {
     /// Lay the path afresh over the layer as it was when it began.
     fn lay_path(&mut self, rect: Rect, ppp: f32, cam: &brush::View) {
         self.brush_engine.restart(&self.rs.device, &self.rs.queue);
+        // And the same on the other tiles of a joined material.
+        let mut siblings = self.path.as_mut().and_then(|p| p.stroke.as_mut()).map(|s| std::mem::take(&mut s.siblings)).unwrap_or_default();
+        for sib in &mut siblings {
+            self.brush_engine.swap_slot(&mut sib.slot);
+            self.brush_engine.restart(&self.rs.device, &self.rs.queue);
+            self.brush_engine.swap_slot(&mut sib.slot);
+        }
+        if let Some(s) = self.path.as_mut().and_then(|p| p.stroke.as_mut()) {
+            s.siblings = siblings;
+        }
         let Some(st) = self.path.as_ref() else { return };
         let (set, mask, space) = (st.set, st.mask, st.curve.space);
         if st.curve.anchors.len() < 2 {

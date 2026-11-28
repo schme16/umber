@@ -93,6 +93,7 @@ impl UmberApp {
             pointer: pos,
             across: None,
             profile: None,
+            siblings: Vec::new(),
         });
         let _ = rect;
         true

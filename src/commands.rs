@@ -209,6 +209,8 @@ pub enum Cmd {
     HideSeams,
     /// The material's islands shared out over several UDIM tiles.
     PackOverTiles,
+    /// UDIM tiles opened as separate materials share one stack of layers.
+    JoinTiles,
     SeamTrace,
     ExportGraphShader,
     MirrorCentre,
@@ -641,6 +643,7 @@ pub const COMMANDS: &[Command] = &[
     c(Cmd::MatchDensity, "Match texel density", G::Uv, &[], "texel density same equal resolution scale islands even consistent", "Scale the picked islands to the density of the one picked first, or with one picked, to the rest of the model's"),
     c(Cmd::HideSeams, "Hide seams when unwrapping", G::Uv, &[], "hide hidden seams seam cuts cut invisible unseen back underside underneath crease creases auto unwrap visible place where", "Auto unwrap cuts in creases, underneath and round the back (away from where you're looking), so a player won't see the seams"),
     c(Cmd::MoveToNewTile, "Move islands to a new UDIM tile", G::Uv, &[], "udim tile tiles new move send picked islands texture set material 1002 resolution texels", "The picked islands, and their paint on every layer, go to a new UDIM tile: a texture set of its own (Body 1002), packed to fill it"),
+    c(Cmd::JoinTiles, "Join UDIM tiles into one material", G::Layers, &[], "udim tile tiles join one material share stack layers combine together merge separate split 1001 1002 old project", "Make the tiles of a material (Body 1001, Body 1002) share one stack of layers, so a layer, fill or adjustment reaches every tile and a stroke carries on over a tile's border. Each tile keeps its own paint"),
     c(Cmd::PackOverTiles, "Pack over several UDIM tiles", G::Uv, &[], "udim tile tiles pack spread share over across several many more resolution texture sets materials repack split", "Share this material's islands out over 2, 3 or 4 UDIM tiles, about the same surface on each, and pack each tile to fill its own texture set. The paint goes with them"),
     c(Cmd::PackIntoSpace, "Pack islands into empty space", G::Uv, &[], "pack place fit picked islands empty space gap room without moving rest repack", "Lay the picked islands out again in the room the others leave, and leave the others where they are"),
     c(Cmd::ArrangeIslands, "Arrange UV islands", G::Uv, &[], "uv island move pick select edit layout rearrange straighten pin flip rotate", "Pick UV islands in the texture view to move, straighten, turn, flip or pin them; the paint moves with them"),
@@ -988,6 +991,8 @@ mod tests {
         ("move to udim tile", Cmd::MoveToNewTile),
         ("seams on the back", Cmd::HideSeams),
         ("spread over udim tiles", Cmd::PackOverTiles),
+        ("join udim tiles", Cmd::JoinTiles),
+        ("one material for the tiles", Cmd::JoinTiles),
         ("snap to edges", Cmd::SelectShape(Shape::Magnetic)),
         ("magnetic lasso", Cmd::SelectShape(Shape::Magnetic)),
         ("symmetry centre", Cmd::MirrorCentre),

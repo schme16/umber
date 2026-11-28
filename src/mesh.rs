@@ -428,6 +428,70 @@ pub fn udim_of(name: &str) -> Option<u32> {
     (1001..=1100).contains(&n).then_some(n)
 }
 
+/// Most draws a UDIM model's triangles, left in their order, may be split into.
+const MAX_TILE_RUNS: usize = 4096;
+
+/// [`split_udim_tiles`] without moving a triangle: each tile of each material (`groups`, with the
+/// triangles in each) is a material, the triangles' runs of one of them its submeshes, and a
+/// vertex used in two tiles is made again for the second, with the tile's UVs. Its first use keeps
+/// its place, so vertices and triangles are as the file had them but for the UVs.
+fn split_in_order(mesh: &mut Mesh, groups: &[((usize, (i32, i32)), Vec<usize>)], tiles: &[(i32, i32)], found: usize) -> usize {
+    let mut materials = Vec::new();
+    let mut index_of: std::collections::HashMap<(usize, (i32, i32)), usize> = std::collections::HashMap::new();
+    for ((m, (c, r)), _) in groups {
+        let udim = 1001 + *c as u32 + 10 * *r as u32;
+        let mut material = mesh.materials.get(*m).cloned().unwrap_or_else(|| Material::named("Material"));
+        material.name = format!("{} {udim}", material.name);
+        index_of.insert((*m, (*c, *r)), materials.len());
+        materials.push(material);
+    }
+    let tris = mesh.indices.len() / 3;
+    let mut owner = vec![0usize; tris];
+    for ((m, tile), list) in groups {
+        for &t in list {
+            owner[t] = index_of[&(*m, *tile)];
+        }
+    }
+    let shift = |uv: [f32; 2], (c, r): (i32, i32)| [uv[0] - c as f32, uv[1] + r as f32];
+    let mut vertices = mesh.vertices.clone();
+    let mut first: Vec<Option<(i32, i32)>> = vec![None; vertices.len()];
+    let mut extra: std::collections::HashMap<(u32, (i32, i32)), u32> = std::collections::HashMap::new();
+    let mut indices = mesh.indices.clone();
+    for t in 0..tris {
+        for k in 0..3 {
+            let old = mesh.indices[t * 3 + k];
+            match first[old as usize] {
+                None => {
+                    first[old as usize] = Some(tiles[t]);
+                    vertices[old as usize].uv = shift(mesh.vertices[old as usize].uv, tiles[t]);
+                }
+                Some(tile) if tile == tiles[t] => {}
+                Some(_) => {
+                    let new = *extra.entry((old, tiles[t])).or_insert_with(|| {
+                        let mut v = mesh.vertices[old as usize];
+                        v.uv = shift(v.uv, tiles[t]);
+                        vertices.push(v);
+                        vertices.len() as u32 - 1
+                    });
+                    indices[t * 3 + k] = new;
+                }
+            }
+        }
+    }
+    let mut submeshes: Vec<Submesh> = Vec::new();
+    for t in 0..tris {
+        match submeshes.last_mut() {
+            Some(last) if last.material == owner[t] => last.index_count += 3,
+            _ => submeshes.push(Submesh { material: owner[t], index_start: t as u32 * 3, index_count: 3 }),
+        }
+    }
+    mesh.vertices = vertices;
+    mesh.indices = indices;
+    mesh.submeshes = submeshes;
+    mesh.materials = materials;
+    found
+}
+
 /// A model whose UVs spread over several UDIM tiles (u past 1, or v past the top) gets each
 /// tile of each material as a material of its own ("Body 1001", "Body 1002"), its UVs brought
 /// back into the square, so every tile is painted and exported as its own texture set, which
@@ -466,6 +530,18 @@ pub fn split_udim_tiles(mesh: &mut Mesh) -> usize {
         }
     }
     groups.sort_by_key(|((m, (c, r)), _)| (*m, *r, *c));
+    // Triangles stay in the order the file had them, each run of one material and tile a
+    // submesh, unless the tiles are mixed up so much that that is a draw for nearly every
+    // triangle. Then they are grouped, as a glTF's rig can't follow (see `gltf_keep`).
+    let mut runs = 0;
+    for t in 0..tris {
+        if t == 0 || (material_of(t), tiles[t]) != (material_of(t - 1), tiles[t - 1]) {
+            runs += 1;
+        }
+    }
+    if runs <= MAX_TILE_RUNS {
+        return split_in_order(mesh, &groups, &tiles, distinct.len());
+    }
     let mut vertices = Vec::new();
     let mut indices = Vec::with_capacity(mesh.indices.len());
     let mut submeshes = Vec::new();
@@ -1289,12 +1365,17 @@ mod udim_tests {
             mesh.vertices[v].uv[0] += 1.0;
         }
         let tris = mesh.triangle_count();
+        let before = mesh.indices.clone();
         assert_eq!(split_udim_tiles(&mut mesh), 2);
         assert_eq!(mesh.triangle_count(), tris);
         let names: Vec<&str> = mesh.materials.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["Default 1001", "Default 1002"]);
         assert!(mesh.vertices.iter().all(|v| (0.0..=1.0).contains(&v.uv[0]) && (0.0..=1.0).contains(&v.uv[1])));
-        assert_eq!(mesh.submeshes[1].index_count, 12);
+        let in_tile = |mesh: &Mesh, m: usize| mesh.submeshes.iter().filter(|s| s.material == m).map(|s| s.index_count).sum::<u32>();
+        assert_eq!(in_tile(&mesh, 1), 12);
+        assert_eq!(in_tile(&mesh, 0), mesh.indices.len() as u32 - 12);
+        // The triangles are where the file had them, so a rig can follow them.
+        assert!(mesh.indices.iter().zip(&before).all(|(a, b)| a == b || *a as usize >= 24), "only a vertex both tiles use is made again");
         assert_eq!(udim_of("Default 1002"), Some(1002));
         assert_eq!(udim_of("Crate 2"), None);
         // One tile only: nothing changes.

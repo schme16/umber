@@ -541,8 +541,19 @@ impl Mask {
     }
 }
 
+/// A number no other layer has had this run.
+pub fn fresh_uid() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct Layer {
+    /// Names the layer across the UDIM tiles of a material: its twins in the other tiles' stacks
+    /// have the same one (see [`crate::tiles`]). Copies get a new one.
+    pub uid: u64,
+    /// The layer this one was copied from, so its twins in the other tiles can be copies too.
+    pub from: Option<u64>,
     pub name: String,
     pub kind: LayerKind,
     pub blend: BlendMode,
@@ -701,6 +712,10 @@ pub struct Placement {
     pub turn: f32,
     /// Shift across and up, in repeats.
     pub offset: [f32; 2],
+    /// Where the UDIM tile it is laid in starts in the UVs the pattern runs over (right, and
+    /// down in Umber's v), so the pattern carries on across the tiles instead of starting again
+    /// in each. Nothing for a material of one tile.
+    pub origin: [f32; 2],
 }
 
 /// A layer's colour, adjusted: hue turned, saturation and contrast scaled, brightness added.
@@ -883,7 +898,12 @@ impl Placement {
     /// The texture as it lies now: how it was first laid, at the size, turn and shift it has
     /// been given since.
     pub fn laid(&self) -> Option<crate::brush::TexturePaint> {
-        self.paint.texture.map(|t| crate::brush::TexturePaint { tile: self.base_tile * self.scale, rotation: self.turn.to_radians(), offset: self.offset, ..t })
+        let (tile, rotation) = (self.base_tile * self.scale, self.turn.to_radians());
+        let (cs, sn) = (rotation.cos(), rotation.sin());
+        // Reading the pattern further along, as the tile is: the same as shifting it back.
+        let o = [self.origin[0] / tile.max(1e-6), self.origin[1] / tile.max(1e-6)];
+        let offset = [self.offset[0] - (o[0] * cs - o[1] * sn), self.offset[1] - (o[0] * sn + o[1] * cs)];
+        self.paint.texture.map(|t| crate::brush::TexturePaint { tile, rotation, offset, ..t })
     }
 
     /// Whether a fill laid like this can be left as settings and laid by the compositor: a
@@ -927,6 +947,8 @@ impl Layer {
     /// A paint layer holding `pixels`.
     pub fn paint_from(name: impl Into<String>, pixels: PaintPixels) -> Self {
         Self {
+            uid: fresh_uid(),
+            from: None,
             name: name.into(),
             kind: LayerKind::Paint,
             blend: BlendMode::Normal,
@@ -1041,6 +1063,8 @@ impl Layer {
 
     pub fn fill(name: impl Into<String>, fill: Fill) -> Self {
         Self {
+            uid: fresh_uid(),
+            from: None,
             name: name.into(),
             kind: LayerKind::Fill(fill),
             blend: BlendMode::Normal,
@@ -1130,6 +1154,8 @@ impl Layer {
     /// A copy with its own textures (pixels copied on the GPU).
     pub fn duplicate(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let mut copy = self.clone();
+        copy.uid = fresh_uid();
+        copy.from = Some(self.uid);
         copy.name = format!("{} copy", self.name);
         // A fill laid from its settings is copied as settings: the copy has no pixels either.
         if let Some(src) = self.raster() {
@@ -1387,6 +1413,9 @@ impl Imported {
 
 pub struct TextureSet {
     pub name: String,
+    /// One of the UDIM tiles of a material that share a layer stack (see [`crate::tiles`]):
+    /// a layer made, changed or painted on in one is the same layer in all of them.
+    pub joined: bool,
     /// How the material's see-through parts bend and hold light.
     pub glass: Glass,
     /// Whether any layer shown has transmission painted: set when the set is composited.
@@ -2178,6 +2207,7 @@ impl Compositor {
         let selected = selected.min(layers.len().saturating_sub(1));
         TextureSet {
             name,
+            joined: false,
             glass: Glass::default(),
             transmissive: false,
             size,
@@ -3782,7 +3812,7 @@ fn layer_texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat
     })
 }
 
-fn write_full(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bpp: u32) {
+pub(crate) fn write_full(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bpp: u32) {
     let size = texture.size();
     queue.write_texture(
         texture.as_image_copy(),

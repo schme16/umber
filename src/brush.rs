@@ -1000,6 +1000,27 @@ pub struct CopyCounts {
     pub most_bytes: u64,
 }
 
+/// A stroke's state on one target (see [`BrushEngine::swap_slot`]): a stroke over the border
+/// between UDIM tiles paints each tile's texture, each in a slot of its own, the engine
+/// working on whichever is swapped in.
+pub struct StrokeSlot {
+    sized: Sized,
+    active: Option<Active>,
+    whole_next: bool,
+    missed: bool,
+    stroke_way: [f32; 2],
+    stroke_from: Option<[f32; 2]>,
+    live_id: u32,
+    locked: bool,
+    selection: Option<wgpu::TextureView>,
+}
+
+impl StrokeSlot {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self { sized: Sized::new(device, texset::size()), active: None, whole_next: true, missed: false, stroke_way: [0.0; 2], stroke_from: None, live_id: 0, locked: false, selection: None }
+    }
+}
+
 pub struct BrushEngine {
     /// What strokes have copied since this was last reset.
     pub counts: CopyCounts,
@@ -1332,6 +1353,20 @@ impl BrushEngine {
             stroke_way: [0.0; 2],
             stroke_from: None,
         }
+    }
+
+    /// Swap the stroke state the engine works on with `other`'s: begin, paint and end a stroke on
+    /// the target of each slot in turn, as many at once as there are tiles to paint.
+    pub fn swap_slot(&mut self, other: &mut StrokeSlot) {
+        std::mem::swap(&mut self.sized, &mut other.sized);
+        std::mem::swap(&mut self.active, &mut other.active);
+        std::mem::swap(&mut self.whole_next, &mut other.whole_next);
+        std::mem::swap(&mut self.missed, &mut other.missed);
+        std::mem::swap(&mut self.stroke_way, &mut other.stroke_way);
+        std::mem::swap(&mut self.stroke_from, &mut other.stroke_from);
+        std::mem::swap(&mut self.live_id, &mut other.live_id);
+        std::mem::swap(&mut self.locked, &mut other.locked);
+        std::mem::swap(&mut self.selection, &mut other.selection);
     }
 
     /// The texture strokes paint with when [`Paint::texture`] is set.
@@ -3045,5 +3080,137 @@ mod tests {
         let colour = &copy.base[0].as_ref().expect("made again").0;
         assert_eq!(colour.height(), rows * 2 * TILE);
         assert_eq!(read_texel(&device, &queue, colour, 300, rows * TILE - 1, 4), texel.to_vec(), "the held texel came back");
+    }
+
+    /// Two tiles side by side, as UDIM tiles 1001 and 1002 lie, each with its own texture: a dab on
+    /// the line between them paints both, each the same distance from the line, so the stroke
+    /// carries on over the border with no seam.
+    #[test]
+    fn a_dab_over_a_tile_border_paints_both_tiles_alike() {
+        const N: u32 = 512;
+        let (device, queue) = gpu();
+        let v = |x: f32, y: f32, u: f32| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        // Tile 1001 is the left half of the strip and 1002 the right, each with UVs in its own square.
+        let verts = [v(-2.0, -1.0, 0.0), v(0.0, -1.0, 1.0), v(0.0, 1.0, 1.0), v(-2.0, 1.0, 0.0), v(0.0, -1.0, 0.0), v(2.0, -1.0, 1.0), v(2.0, 1.0, 1.0), v(0.0, 1.0, 0.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let view = View { view_proj: Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 0.1, 10.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [512, 256], along: None, flat: false };
+        let draw = |range: std::ops::Range<u32>| MeshDraw { vertices: &vb, indices: &ib, ranges: vec![range], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
+        let (left, right) = (texset::PaintPixels::new(&device, N), texset::PaintPixels::new(&device, N));
+        let mut engine = BrushEngine::new(&device, &queue);
+        let mut slot = StrokeSlot::new(&device);
+        engine.begin(&device, &queue, Target::Layer(&left));
+        engine.swap_slot(&mut slot);
+        engine.begin(&device, &queue, Target::Layer(&right));
+        engine.swap_slot(&mut slot);
+        // Three dabs along the line: one on it, one either side.
+        let dabs: Vec<Dab> = [200.0, 256.0, 312.0].iter().map(|&x| Dab { center: [x, 128.0], axis: [1.0, 0.0], radius: 40.0, squash: 1.0, strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] }).collect();
+        engine.paint(&device, &queue, &draw(0..6), &view, &paint(), &dabs);
+        engine.swap_slot(&mut slot);
+        engine.paint(&device, &queue, &draw(6..12), &view, &paint(), &dabs);
+        engine.swap_slot(&mut slot);
+        let first = engine.end(&device, &queue);
+        engine.swap_slot(&mut slot);
+        let second = engine.end(&device, &queue);
+        engine.swap_slot(&mut slot);
+        assert!(first.is_some() && second.is_some(), "each tile has its own undo step");
+        let red = |p: &texset::PaintPixels, x: u32, y: u32| read_texel(&device, &queue, &p.color, x, y, 4)[0];
+        let mid = N / 2;
+        // Beside the line on each side, as strong as each other and as strong as a dab's middle.
+        for k in [0, 5, 20, 60] {
+            let (a, b) = (red(&left, N - 1 - k, mid), red(&right, k, mid));
+            assert!(a > 200 && a.abs_diff(b) <= 2, "{k} texels either side of the border: {a} and {b}");
+        }
+        // The dabs reach 40 + 56 pixels (about 100 texels) from the line, and no further.
+        assert_eq!(red(&left, N - 1 - 200, mid), 0);
+        assert_eq!(red(&right, 200, mid), 0);
+        // Down the line the same: the rows either side match.
+        for y in [mid - 30, mid + 30] {
+            assert!(red(&left, N - 1, y).abs_diff(red(&right, 0, y)) <= 2);
+        }
+    }
+
+    /// A fill over a UDIM material's tiles covers all of each: laid once for the material, every
+    /// tile's own texture is filled to its edges.
+    #[test]
+    fn a_fill_covers_every_tile_of_a_material() {
+        const N: u32 = 256;
+        let (device, queue) = gpu();
+        let v = |x: f32, y: f32, u: f32| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(-2.0, -1.0, 0.0), v(0.0, -1.0, 1.0), v(0.0, 1.0, 1.0), v(-2.0, 1.0, 0.0), v(0.0, -1.0, 0.0), v(2.0, -1.0, 1.0), v(2.0, 1.0, 1.0), v(0.0, 1.0, 0.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let view = View { view_proj: Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 0.1, 10.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [512, 256], along: None, flat: false };
+        let tiles = [texset::PaintPixels::new(&device, N), texset::PaintPixels::new(&device, N)];
+        let mut engine = BrushEngine::new(&device, &queue);
+        for (k, pixels) in tiles.iter().enumerate() {
+            let draw = MeshDraw { vertices: &vb, indices: &ib, ranges: vec![k as u32 * 6..k as u32 * 6 + 6], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
+            engine.begin(&device, &queue, Target::Layer(pixels));
+            engine.paint(&device, &queue, &draw, &view, &Paint { mode: Mode::Fill, ..paint() }, &[]);
+            assert!(engine.end(&device, &queue).is_some());
+        }
+        for (k, pixels) in tiles.iter().enumerate() {
+            let (_, bytes) = texset::read_level(&device, &queue, &pixels.color, 0, 4);
+            let missing = bytes.chunks_exact(4).filter(|t| t[0] < 250).count();
+            assert_eq!(missing, 0, "tile {k}: {missing} texels of {} unfilled", N * N);
+        }
+    }
+
+    /// What a stroke over a tile border costs next to one in a tile (run with --ignored --nocapture):
+    /// each frame paints the other tile too, which is the most it can cost.
+    #[test]
+    #[ignore]
+    fn a_stroke_over_a_border_costs_about_two() {
+        const N: u32 = 2048;
+        let (device, queue) = gpu();
+        let v = |x: f32, y: f32, u: f32| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [u, (1.0 - y) * 0.5], tangent: [1.0, 0.0, 0.0, 1.0] };
+        let verts = [v(-2.0, -1.0, 0.0), v(0.0, -1.0, 1.0), v(0.0, 1.0, 1.0), v(-2.0, 1.0, 0.0), v(0.0, -1.0, 0.0), v(2.0, -1.0, 1.0), v(2.0, 1.0, 1.0), v(0.0, 1.0, 0.0)];
+        let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let view = View { view_proj: Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 0.1, 10.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y), eye, size: [1600, 800], along: None, flat: false };
+        let draw = |range: std::ops::Range<u32>| MeshDraw { vertices: &vb, indices: &ib, ranges: vec![range], only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: false };
+        let frames = 120;
+        let dabs = |k: usize| -> Vec<Dab> { (0..6).map(|d| Dab { center: [300.0 + (k * 6 + d) as f32 * 3.0, 400.0], axis: [1.0, 0.0], radius: 40.0, squash: 1.0, strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] }).collect() };
+        let (a, b) = (texset::PaintPixels::new(&device, N), texset::PaintPixels::new(&device, N));
+        let mut engine = BrushEngine::new(&device, &queue);
+        let mut slot = StrokeSlot::new(&device);
+        let wait = || device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let mut run = |both: bool| {
+            engine.begin(&device, &queue, Target::Layer(&a));
+            if both {
+                engine.swap_slot(&mut slot);
+                engine.begin(&device, &queue, Target::Layer(&b));
+                engine.swap_slot(&mut slot);
+            }
+            wait();
+            let start = std::time::Instant::now();
+            for k in 0..frames {
+                engine.paint(&device, &queue, &draw(0..6), &view, &paint(), &dabs(k));
+                if both {
+                    engine.swap_slot(&mut slot);
+                    engine.paint(&device, &queue, &draw(6..12), &view, &paint(), &dabs(k));
+                    engine.swap_slot(&mut slot);
+                }
+            }
+            wait();
+            let took = start.elapsed();
+            engine.end(&device, &queue);
+            if both {
+                engine.swap_slot(&mut slot);
+                engine.end(&device, &queue);
+                engine.swap_slot(&mut slot);
+            }
+            took
+        };
+        run(false);
+        let (one, two) = (run(false), run(true));
+        eprintln!("{frames} frames at {N} texels: one tile {one:.1?}, over a border {two:.1?} ({:.2}x)", two.as_secs_f32() / one.as_secs_f32());
+        assert!(two.as_secs_f32() < one.as_secs_f32() * 2.6, "a stroke over a border cost {two:?} against {one:?}");
     }
 }

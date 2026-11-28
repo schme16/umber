@@ -177,7 +177,7 @@ impl UmberApp {
         if layers.is_empty() {
             return format!("The file had no layers to bring in.{}", notes.iter().fold(String::new(), |a, n| a + " " + n));
         }
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let count = layers.iter().filter(|l| !l.is_folder()).count();
         let s = &mut self.sets[set];

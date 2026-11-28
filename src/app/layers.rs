@@ -46,9 +46,9 @@ impl UmberApp {
     /// Put the selected layer into the one under it.
     pub(super) fn merge_down(&mut self) {
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let Some(set) = self.sets.get_mut(self.active_set) else { return };
+        let Some(set) = self.sets.get(self.active_set) else { return };
         let i = set.selected;
         let Some(lower) = i.checked_sub(1).and_then(|l| set.layers.get(l)) else { return };
         let Some(upper) = set.layers.get(i) else { return };
@@ -56,33 +56,46 @@ impl UmberApp {
             self.toast = Some((why.to_owned(), self.now));
             return;
         }
-        let merged = layer_merge::merge_down(device, queue, set.size, lower, upper);
         let label = format!("Merged {} into {}", upper.name, lower.name);
-        set.layers[i - 1] = merged;
-        set.layers.remove(i);
-        set.selected = i - 1;
+        // Every tile of a UDIM material merges its own paint, into the layer that stays.
+        for tile in tiles::group(&self.sets, self.active_set) {
+            let set = &mut self.sets[tile];
+            let (Some(lower), Some(upper)) = (set.layers.get(i - 1), set.layers.get(i)) else { continue };
+            let mut merged = layer_merge::merge_down(device, queue, set.size, lower, upper);
+            merged.uid = lower.uid;
+            set.layers[i - 1] = merged;
+            set.layers.remove(i);
+            set.selected = i - 1;
+        }
         self.mask_mode = false;
-        self.history.record_stack_named(&mut self.sets, label);
+        self.record_stack_named(label);
     }
 
     /// Make the selected folder one paint layer.
     pub(super) fn flatten_folder(&mut self) {
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let (device, queue) = (&self.rs.device, &self.rs.queue);
-        let Some(set) = self.sets.get_mut(self.active_set) else { return };
+        let Some(set) = self.sets.get(self.active_set) else { return };
         let h = set.selected;
         if let Some(why) = layer_merge::flatten_blocker(&set.layers, h) {
             self.toast = Some((why.to_owned(), self.now));
             return;
         }
-        let Some(flat) = layer_merge::flatten(device, queue, set.size, &set.layers, h) else { return };
         let label = format!("Flattened {}", set.layers[h].name);
-        let at = texset::folder_members(&set.layers, h).start;
-        set.layers.splice(at..=h, [flat]);
-        set.selected = at;
+        for tile in tiles::group(&self.sets, self.active_set) {
+            let set = &mut self.sets[tile];
+            if h >= set.layers.len() {
+                continue;
+            }
+            let Some(mut flat) = layer_merge::flatten(device, queue, set.size, &set.layers, h) else { continue };
+            flat.uid = set.layers[h].uid;
+            let at = texset::folder_members(&set.layers, h).start;
+            set.layers.splice(at..=h, [flat]);
+            set.selected = at;
+        }
         self.mask_mode = false;
-        self.history.record_stack_named(&mut self.sets, label);
+        self.record_stack_named(label);
     }
 
     /// Lock or unlock the selected layer's transparency.
@@ -112,7 +125,7 @@ impl UmberApp {
             return;
         }
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(clip) = &self.layer_clip else { return };
         let Some(set) = self.sets.get(self.active_set) else { return };
         let (size, sel) = (set.size, set.selected);
@@ -141,6 +154,6 @@ impl UmberApp {
         let note = if !same_material && painted { format!(" Paint goes texel for texel, so it fits where {from} and {} share a UV layout", set.name) } else { String::new() };
         self.mask_mode = false;
         self.toast = Some((format!("Pasted {name}.{note}"), self.now));
-        self.history.record_stack_named(&mut self.sets, format!("Pasted {name}"));
+        self.record_stack_named(format!("Pasted {name}"));
     }
 }
