@@ -334,6 +334,82 @@ struct BrushSettings {
     palette_shown: bool,
 }
 
+/// How many materials' settings are kept, the ones used longest ago going first.
+const LOOKS_KEPT: usize = 100;
+/// How many recent materials the shelf shows (two rows of this many at the most).
+const RECENT_KEPT: usize = 40;
+
+/// A material's own settings, remembered for it: how its pattern is laid and which of its
+/// channels the brush paints, and how strongly. The brush's size, opacity, flow and hardness
+/// aren't here; they stay with the brush whatever material it paints.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct MaterialLook {
+    scale: f32,
+    turn: f32,
+    break_up: bool,
+    colour: bool,
+    rough: (bool, f32),
+    metal: (bool, f32),
+    height: (bool, f32),
+    glow: (bool, f32),
+    alpha: (bool, f32),
+    coat: (bool, f32),
+    sheen: (bool, f32),
+    subsurface: (bool, f32),
+    aniso: (bool, f32),
+    transmission: (bool, f32),
+}
+
+impl Default for MaterialLook {
+    fn default() -> Self {
+        Self::of(&BrushSettings::default())
+    }
+}
+
+impl MaterialLook {
+    fn of(b: &BrushSettings) -> Self {
+        Self {
+            scale: b.texture_scale,
+            turn: b.texture_turn,
+            break_up: b.texture_break_up,
+            colour: b.paint_colour,
+            rough: (b.paint_rough, b.rough),
+            metal: (b.paint_metal, b.metal),
+            height: (b.paint_height, b.height),
+            glow: (b.paint_glow, b.glow),
+            alpha: (b.paint_alpha, b.alpha),
+            coat: (b.paint_coat, b.coat),
+            sheen: (b.paint_sheen, b.sheen),
+            subsurface: (b.paint_subsurface, b.subsurface),
+            aniso: (b.paint_aniso, b.aniso),
+            transmission: (b.paint_transmission, b.transmission),
+        }
+    }
+
+    fn apply(&self, b: &mut BrushSettings) {
+        b.texture_scale = self.scale;
+        b.texture_turn = self.turn;
+        b.texture_break_up = self.break_up;
+        b.paint_colour = self.colour;
+        (b.paint_rough, b.rough) = self.rough;
+        (b.paint_metal, b.metal) = self.metal;
+        (b.paint_height, b.height) = self.height;
+        (b.paint_glow, b.glow) = self.glow;
+        (b.paint_alpha, b.alpha) = self.alpha;
+        (b.paint_coat, b.coat) = self.coat;
+        (b.paint_sheen, b.sheen) = self.sheen;
+        (b.paint_subsurface, b.subsurface) = self.subsurface;
+        (b.paint_aniso, b.aniso) = self.aniso;
+        (b.paint_transmission, b.transmission) = self.transmission;
+    }
+}
+
+/// The settings kept for each material by the last session, newest used first.
+fn remembered_looks(tips: &help::Tips) -> Vec<(String, MaterialLook)> {
+    tips.material_looks().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
 /// The brush the last session left, else the default one. A project opened later brings its own.
 fn remembered_brush(tips: &help::Tips) -> BrushSettings {
     let (brush, curve) = tips.brush();
@@ -1097,6 +1173,17 @@ pub struct UmberApp {
     /// (rather than the library).
     graph: graph::Graph,
     graph_open: bool,
+    /// Each material's own settings, newest used first: kept in the project and in the
+    /// preferences, and brought back when the material is picked again.
+    looks: Vec<(String, MaterialLook)>,
+    /// When `looks` last changed, so they're written down once they've settled.
+    looks_change: Option<f64>,
+    /// The picked material's key in `looks`, and its settings as picking it left them (a
+    /// material you haven't changed keeps no entry).
+    look_key: Option<String>,
+    look_base: Option<MaterialLook>,
+    /// Settings kept for the material being picked, for [`Self::choose_texture_pixels`] to bring back.
+    pending_look: Option<MaterialLook>,
     /// A wire being dragged from a node's output.
     graph_wire: Option<(usize, usize)>,
     graph_preview: Option<(graph::Graph, egui::TextureHandle)>,
@@ -1435,6 +1522,11 @@ impl UmberApp {
             view: (Rect::NOTHING, 1.0),
             stroke_end: None,
             brush: remembered_brush(&tips),
+            looks: remembered_looks(&tips),
+            looks_change: None,
+            look_key: None,
+            look_base: None,
+            pending_look: None,
             pen: PenInput::start(cc.egui_ctx.clone()),
             pen_open: false,
             primary: Color32::from_rgb(0x3b, 0x2a, 0x1a),
@@ -3048,6 +3140,17 @@ impl UmberApp {
             }
             self.brush = brush;
         }
+        // The project's own settings for each material, over the ones kept in your preferences.
+        self.look_key = None;
+        if let Some(mut theirs) = s.material_looks.and_then(|v| serde_json::from_value::<Vec<(String, MaterialLook)>>(v).ok()) {
+            for mine in std::mem::take(&mut self.looks) {
+                if !theirs.iter().any(|(k, _)| *k == mine.0) {
+                    theirs.push(mine);
+                }
+            }
+            theirs.truncate(LOOKS_KEPT);
+            self.looks = theirs;
+        }
         let colour = |c: [u8; 4]| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]);
         if let Some(c) = s.primary {
             self.primary = colour(c);
@@ -3107,6 +3210,7 @@ impl UmberApp {
                 project::CameraInfo { target: c.target.into(), distance: c.distance, yaw, pitch, rot: Some(c.rot.to_array()) }
             }),
             brush: serde_json::to_value(&self.brush).unwrap_or_default(),
+            material_looks: serde_json::to_value(&self.looks).ok(),
             primary: Some(self.primary.to_array()),
             secondary: Some(self.secondary.to_array()),
             active_set: self.active_set,
@@ -3374,6 +3478,57 @@ impl UmberApp {
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(BRUSH_SETTLE));
         }
+        self.sync_look();
+        if let Some(at) = self.looks_change {
+            if self.now - at >= BRUSH_SETTLE {
+                if let Ok(v) = serde_json::to_value(&self.looks) {
+                    self.tips.set_material_looks(&v);
+                }
+                self.looks_change = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(BRUSH_SETTLE));
+            }
+        }
+    }
+
+    /// What a material is called in `looks` (and among the recent ones): the shelf's own key for
+    /// it. `None` for one that isn't kept by name, like a graph being built or a pattern drawn.
+    fn look_key_for(&self, source: &Source) -> Option<String> {
+        match source {
+            Source::Material(m) => Some(format!("starter:{}", m.name())),
+            Source::Graph(g) => crate::catalogue::named(g).map(|m| format!("library:{}", m.name)).or_else(|| self.my_materials.iter().find(|m| m.graph == *g).map(|m| format!("mine:{}", m.name))),
+            Source::File(p) => Some(self.my_materials.iter().find(|m| m.maps_path().as_ref() == Some(p)).map_or_else(|| format!("file:{}", p.display()), |m| format!("mine:{}", m.name))),
+            _ => None,
+        }
+    }
+
+    /// Keeps what the picked material is painted with (scale, turn, height, glow...) once it's
+    /// changed from how picking it left it, so picking it again brings it back.
+    fn sync_look(&mut self) {
+        let (Some(key), true) = (&self.look_key, self.brush.use_texture) else { return };
+        let look = MaterialLook::of(&self.brush);
+        match self.looks.iter_mut().find(|(k, _)| k == key) {
+            Some((_, kept)) if *kept == look => return,
+            Some((_, kept)) => *kept = look,
+            None if self.look_base.as_ref() == Some(&look) => return,
+            None => {
+                self.looks.insert(0, (key.clone(), look));
+                self.looks.truncate(LOOKS_KEPT);
+            }
+        }
+        self.looks_change = Some(self.now);
+    }
+
+    /// The picked material back to how it starts: what was kept for it is forgotten, and it's
+    /// picked again as if for the first time.
+    fn reset_material(&mut self) {
+        let Some(source) = self.brush.texture.clone() else { return };
+        if let Some(key) = self.look_key.take() {
+            self.looks.retain(|(k, _)| *k != key);
+            self.looks_change = Some(self.now);
+        }
+        self.brush.texture = None;
+        self.pick_texture(source);
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
@@ -3613,7 +3768,7 @@ impl UmberApp {
             Cmd::UpdateModel if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: the paint is found again through its UVs".into()),
             Cmd::UpdateModel if self.remodeling.is_some() => Some("Already updating the model".into()),
             Cmd::FillNewLayer | Cmd::ImportImages if model.is_none() => no_model(),
-            Cmd::FillNewLayer if self.brush.texture.is_none() => Some("Pick a material or texture for the brush first (the colour circles)".into()),
+            Cmd::FillNewLayer | Cmd::ResetMaterial if self.brush.texture.is_none() => Some("Pick a material or texture for the brush first (the colour circles)".into()),
             Cmd::Bake if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first: bakes are laid out in the UVs".into()),
             Cmd::ExportMaps if !model.is_some_and(|m| m.has_uvs) => Some("Unwrap it first, so its maps line up".into()),
             Cmd::ExportMaps if self.maps_job.is_some() => Some("Already writing maps".into()),
@@ -3966,6 +4121,7 @@ impl UmberApp {
                 self.picking_mirror_centre = false;
             }
             Cmd::FillNewLayer => self.fill_new_layer(),
+            Cmd::ResetMaterial => self.reset_material(),
             Cmd::ImportImages => self.import_dialog(),
             Cmd::Turntable => self.turntable = !self.turntable,
             Cmd::LightingPanel => {
@@ -7455,17 +7611,45 @@ impl UmberApp {
     /// Paint with `source`, picked from the popover or the shelf: a different one starts
     /// unturned at its own scale, so a turn and scale set for the last (denim at -65°, a
     /// quarter size) don't carry over and lay watermelon's stripes slanted and tiny.
+    ///
+    /// One that was painted with before comes back with the settings it had (its scale, turn,
+    /// height, glow and the rest); the brush's size and opacity stay as they are.
     fn pick_texture(&mut self, source: Source) {
         if self.brush.texture.as_ref() != Some(&source) {
-            self.brush.texture_turn = 0.0;
-            self.brush.texture_scale = 1.0;
-            self.brush.texture_break_up = match &source {
-                Source::Material(m) => !crate::starters::aged(*m).regular(),
-                Source::Graph(g) => !g.regular(),
-                _ => false,
-            };
+            // The one being left keeps what it was set to.
+            self.sync_look();
+            let kept = self.look_key_for(&source).and_then(|key| {
+                let at = self.looks.iter().position(|(k, _)| *k == key)?;
+                // Used now, so the ones used longest ago are the ones to go.
+                let entry = self.looks.remove(at);
+                self.looks.insert(0, entry.clone());
+                Some(entry.1)
+            });
+            match kept {
+                Some(look) => {
+                    self.brush.texture_turn = look.turn;
+                    self.brush.texture_scale = look.scale;
+                    self.brush.texture_break_up = look.break_up;
+                    self.pending_look = Some(look);
+                }
+                None => {
+                    self.brush.texture_turn = 0.0;
+                    self.brush.texture_scale = 1.0;
+                    self.brush.texture_break_up = match &source {
+                        Source::Material(m) => !crate::starters::aged(*m).regular(),
+                        Source::Graph(g) => !g.regular(),
+                        _ => false,
+                    };
+                }
+            }
         }
-        self.choose_texture(source);
+        self.choose_texture(source.clone());
+        // On the shelf's recent row from now, if it's one the shelf has.
+        if self.brush.texture.as_ref() == Some(&source)
+            && let Some(key) = self.look_key.clone().filter(|k| !k.starts_with("file:"))
+        {
+            self.tips.remember_material(&key, RECENT_KEPT);
+        }
     }
 
     /// Paint with `source` from now on.
@@ -7476,12 +7660,19 @@ impl UmberApp {
 
     /// [`Self::choose_texture`] with it already drawn.
     fn choose_texture_pixels(&mut self, source: Source, px: anyhow::Result<brush_texture::Chosen>) {
+        let kept = self.pending_look.take();
         match px {
             Ok(px) => {
-                // Say what a texture set brought, when it's newly picked.
                 // Say what a texture set brought, when it's newly picked, and switch on the
-                // channels its maps paint.
-                if !px.found.is_empty() && self.brush.texture.as_ref() != Some(&source) {
+                // channels its maps paint; or, for one painted with before, bring its own
+                // settings back instead.
+                if let Some(look) = kept.filter(|_| self.brush.texture.as_ref() != Some(&source)) {
+                    look.apply(&mut self.brush);
+                    if !px.found.is_empty() {
+                        let name = self.my_materials.iter().find(|m| m.maps_path().map(Source::File).as_ref() == Some(&source)).map_or_else(|| source.name(&[]), |m| m.name.clone());
+                        self.toast = Some((format!("Painting with {name}: {}. Its settings from last time are back; the reset button puts them as they start.", px.found.join(", ")), self.now));
+                    }
+                } else if !px.found.is_empty() && self.brush.texture.as_ref() != Some(&source) {
                     // One of your map materials goes by its own name, not its colour map's file.
                     let name = self.my_materials.iter().find(|m| m.maps_path().map(Source::File).as_ref() == Some(&source)).map_or_else(|| source.name(&[]), |m| m.name.clone());
                     let b = &mut self.brush;
@@ -7535,8 +7726,10 @@ impl UmberApp {
                     self.tips.remember_texture(path, true);
                 }
                 self.brush_texture = Some((source.clone(), thumb, self.mesh_generation));
+                self.look_key = self.look_key_for(&source);
                 self.brush.texture = Some(source);
                 self.brush.use_texture = true;
+                self.look_base = Some(MaterialLook::of(&self.brush));
             }
             Err(e) => {
                 let name = source.name(self.mesh.as_ref().map_or(&[], |m| &m.materials));
@@ -7568,7 +7761,13 @@ impl UmberApp {
             {
                 self.choose_texture(src)
             }
-            Some(_) => {}
+            Some(src) => {
+                // A project just opened with the same one already loaded.
+                if self.look_key.is_none() {
+                    self.look_key = self.look_key_for(&src);
+                    self.look_base = Some(MaterialLook::of(&self.brush));
+                }
+            }
         }
     }
 
@@ -10262,6 +10461,10 @@ impl UmberApp {
                     let c = commands::get(Cmd::FillNewLayer);
                     if widgets::button(ui, "Fill a new layer", false, 26.0).on_hover_text(c.about).clicked() {
                         self.run(Cmd::FillNewLayer);
+                    }
+                    let c = commands::get(Cmd::ResetMaterial);
+                    if widgets::icon_action(ui, icons::RESET, true, 28.0, c.about).clicked() {
+                        self.run(Cmd::ResetMaterial);
                     }
                 });
             });
@@ -13443,7 +13646,7 @@ impl UmberApp {
             cc0_browser::Action::Close => self.cc0.hdri_open = false,
             cc0_browser::Action::Paint(name) => {
                 if let Some(path) = self.my_materials.iter().find(|m| m.name == name).and_then(|m| m.maps_path()) {
-                    self.choose_texture(Source::File(path));
+                    self.pick_texture(Source::File(path));
                     self.cc0.materials_open = false;
                     self.colour_open = false;
                     self.workspace = Workspace::Paint;
@@ -15711,6 +15914,28 @@ mod tests {
         let old: BrushSettings = serde_json::from_value(old).unwrap();
         assert!(old.palette.is_none(), "no palette key means keep the one you have");
         assert!((old.size - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_materials_settings_come_back_without_touching_the_brush() {
+        let mut brush = BrushSettings::default();
+        brush.texture_scale = 2.5;
+        brush.texture_turn = 40.0;
+        brush.paint_glow = true;
+        brush.glow = 0.3;
+        brush.height = 0.9;
+        let look = MaterialLook::of(&brush);
+        // Kept in the project and the preferences as JSON, with older entries missing fields.
+        let kept: Vec<(String, MaterialLook)> = serde_json::from_value(serde_json::to_value(vec![("starter:Wood".to_owned(), look.clone())]).unwrap()).unwrap();
+        assert!(kept[0].1 == look);
+        let partial: MaterialLook = serde_json::from_value(serde_json::json!({ "scale": 3.0 })).unwrap();
+        assert!((partial.scale - 3.0).abs() < 1e-6 && (partial.turn - 0.0).abs() < 1e-6 && !partial.glow.0, "fields that are missing start as the defaults");
+        // Another material, then back: its settings return; the brush's size and opacity stay.
+        let mut other = BrushSettings { size: 20.0, opacity: 0.3, ..BrushSettings::default() };
+        look.apply(&mut other);
+        assert!((other.texture_scale - 2.5).abs() < 1e-6 && (other.texture_turn - 40.0).abs() < 1e-6);
+        assert!(other.paint_glow && (other.glow - 0.3).abs() < 1e-6 && (other.height - 0.9).abs() < 1e-6);
+        assert!((other.size - 20.0).abs() < 1e-6 && (other.opacity - 0.3).abs() < 1e-6, "size and opacity stay with the brush");
     }
 }
 

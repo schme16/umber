@@ -283,6 +283,8 @@ pub struct Settings {
     pub camera: Option<CameraInfo>,
     /// The brush panel's settings, as the app serialises them.
     pub brush: serde_json::Value,
+    /// What each material was last painted with (see the app's `MaterialLook`), newest first.
+    pub material_looks: Option<serde_json::Value>,
     pub primary: Option<[u8; 4]>,
     pub secondary: Option<[u8; 4]>,
     pub active_set: usize,

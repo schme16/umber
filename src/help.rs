@@ -499,6 +499,11 @@ struct Prefs {
     /// pressure curve, so a new session picks up where the last one stopped.
     brush: Option<serde_json::Value>,
     pen_curve: Option<crate::pen::PressureCurve>,
+    /// What each material was last painted with (scale, turn, height, glow and the rest), as the
+    /// app serialises them, so picking one again brings them back in any project.
+    material_looks: Option<serde_json::Value>,
+    /// The shelf materials used last, newest first, by their keys on the shelf.
+    recent_materials: Vec<String>,
     /// Keys the person changed, by command name.
     bindings: Vec<(String, Vec<String>)>,
     /// How big the interface is drawn (1 is normal), for small tablets and big monitors.
@@ -595,6 +600,8 @@ impl Tips {
             last_folder: self.prefs.last_folder.take(),
             brush: self.prefs.brush.take(),
             pen_curve: self.prefs.pen_curve,
+            material_looks: self.prefs.material_looks.take(),
+            recent_materials: std::mem::take(&mut self.prefs.recent_materials),
             bindings: std::mem::take(&mut self.prefs.bindings),
             ui_scale: self.prefs.ui_scale,
             panels_hidden: self.prefs.panels_hidden,
@@ -688,6 +695,34 @@ impl Tips {
     /// The brush settings and pressure curve last left, if any were.
     pub fn brush(&self) -> (Option<&serde_json::Value>, Option<crate::pen::PressureCurve>) {
         (self.prefs.brush.as_ref(), self.prefs.pen_curve)
+    }
+
+    /// Each material's own settings, as last kept.
+    pub fn material_looks(&self) -> Option<&serde_json::Value> {
+        self.prefs.material_looks.as_ref()
+    }
+
+    pub fn set_material_looks(&mut self, looks: &serde_json::Value) {
+        if self.prefs.material_looks.as_ref() != Some(looks) {
+            self.prefs.material_looks = Some(looks.clone());
+            self.write();
+        }
+    }
+
+    /// The shelf materials used last, newest first.
+    pub fn recent_materials(&self) -> &[String] {
+        &self.prefs.recent_materials
+    }
+
+    /// Put a shelf material first among the recent ones, keeping the last `keep`.
+    pub fn remember_material(&mut self, key: &str, keep: usize) {
+        if self.prefs.recent_materials.first().is_some_and(|k| k == key) {
+            return;
+        }
+        self.prefs.recent_materials.retain(|k| k != key);
+        self.prefs.recent_materials.insert(0, key.to_owned());
+        self.prefs.recent_materials.truncate(keep);
+        self.write();
     }
 
     pub fn set_brush(&mut self, brush: &serde_json::Value, curve: crate::pen::PressureCurve) {
