@@ -12,6 +12,8 @@ env_logger = "0.11.11"
 glam = { version = "0.30", features = ["bytemuck"] }
 half = "2.7.1"
 gltf = "1.4"
+# MikkTSpace tangents, the basis Godot, Unreal, Unity and Blender bake and shade with. Safe Rust, no dependencies.
+bevy_mikktspace = "1.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "exr", "hdr", "webp", "gif"] }
 log = "0.4.35"
 rfd = "0.18.0"

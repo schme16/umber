@@ -604,7 +604,8 @@ fn godot_see_through(maps: &SetMaps) -> String {
 
 /// A binary glTF of the whole model: one mesh, one primitive per material, its maps embedded.
 /// No tangents: glTF readers (Godot included) generate MikkTSpace ones, which is what the spec
-/// asks for when a file has none.
+/// asks for when a file has none. Umber's own are MikkTSpace too, run on this same vertex list
+/// (`mesh::compute_tangents_split`), so a bake made here reads flat there.
 fn glb(plan: &Plan, mesh: &Mesh, maps: &[SetMaps], pngs: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut bin: Vec<u8> = Vec::new();
     let mut views = Vec::new();
