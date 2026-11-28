@@ -34,6 +34,7 @@ mod mesh;
 mod palette;
 mod photo_material;
 mod pen;
+mod pick;
 mod practice;
 mod project;
 mod psd;
@@ -42,6 +43,8 @@ mod render_out;
 mod renderer;
 mod selection;
 mod smart;
+mod smart_mask;
+mod smart_recipe;
 mod ssao;
 mod starters;
 #[cfg(test)]
@@ -73,8 +76,9 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut desc = base(adapter);
-            desc.required_features |= stats::wanted_features(adapter);
+            desc.required_features |= stats::wanted_features(adapter) | live::wanted_features(adapter);
             texset::raise_limits(adapter, &mut desc.required_limits);
+            live::raise_limits(adapter, &mut desc.required_limits);
             // Small memory blocks. Layers (64 to 128 MB each at 4K) get memory of their own,
             // and the many small things (egui's buffers, brush textures, SSAO) share blocks
             // that big ones would leave mostly empty: 4 to 16 MB blocks waste about 600 MB less

@@ -13,7 +13,7 @@
 @group(1) @binding(6) var extra_tex: texture_2d<f32>;
 @group(1) @binding(7) var effects_tex: texture_2d<f32>;
 @group(1) @binding(8) var aniso_tex: texture_2d<f32>;
-@group(1) @binding(9) var<uniform> glass: vec4<f32>;
+@group(1) @binding(9) var<storage, read> glass: vec4<f32>;
 
 struct Full {
     @builtin(position) clip: vec4<f32>,
@@ -110,7 +110,7 @@ fn fs_live(i: Flat) -> Up3 {
     let ld = live_sharpen(live_detail(i.world, i.normal, uv, dw_dx, dw_dy, duv_dx, duv_dy));
     let lh_dx = dpdxFine(ld.height);
     let lh_dy = dpdyFine(ld.height);
-    let lid = f32(ld.id + ld.id2 * 8u);
+    let lid = f32(ld.id + ld.id2 * 16u);
     let same_id = dpdxFine(lid) == 0.0 && dpdyFine(lid) == 0.0;
     if (any(ld.colour != vec3<f32>(0.0)) || any(ld.surface != vec3<f32>(0.0)) || any(ld.ws != ld.bs)) {
         albedo = from_srgb(clamp(live_relay(to_srgb(albedo), ld.coarse, ld.coarse2, ld) + ld.colour, vec3<f32>(0.0), vec3<f32>(1.0)));

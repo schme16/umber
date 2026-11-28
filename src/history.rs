@@ -311,6 +311,8 @@ pub fn describe_stack(before: &[Layer], after: &[Layer]) -> String {
         format!("Blend of {n}")
     } else if b.mask.is_some() != a.mask.is_some() {
         format!("{} mask on {n}", if a.mask.is_some() { "Added a" } else { "Took the" })
+    } else if b.smart.as_ref().map(|s| s.recipe) != a.smart.as_ref().map(|s| s.recipe) {
+        format!("Smart mask of {n}")
     } else if b.mask_invert != a.mask_invert || b.follows != a.follows || !same_opt_rc(&b.mask, &a.mask) {
         format!("Mask of {n}")
     } else if b.adjust != a.adjust {

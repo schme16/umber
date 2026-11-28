@@ -46,6 +46,8 @@ use crate::project;
 use crate::stats::{self, Stats};
 use crate::renderer::{FrameParams, LightPreset, Lighting, Overlay, ViewMode, ViewportRenderer};
 use crate::selection::{self, Combine, Selection, Shape};
+use crate::smart_mask;
+use crate::smart_recipe;
 use crate::texset::{self, BlendMode, Channels, Compositor, Fill, Layer, LayerKind, Mask, TextureSet};
 use crate::theme::{self, *};
 use crate::uv_edit;
@@ -182,6 +184,48 @@ pub(crate) enum Reach {
     /// Only the face the stroke starts on: triangles that bend less than the edge angle from
     /// their neighbours.
     Face,
+    /// Fills only: the one triangle clicked.
+    Triangle,
+    /// Fills only: the quad a clicked triangle is half of.
+    Quad,
+    /// Fills only: the whole separate piece of the mesh clicked.
+    Part,
+}
+
+impl Reach {
+    /// The fills' choices, with what each does.
+    const FILLS: [(Reach, &'static str, &'static str); 5] = [
+        (Reach::All, "UV island", "The island of the UV layout under the click"),
+        (Reach::Face, "One face", "The flat face under the click: triangles that bend less than the edge angle"),
+        (Reach::Triangle, "Triangle", "Just the triangle under the click"),
+        (Reach::Quad, "Quad", "The quad under the click: a triangle and the flat one it was cut from"),
+        (Reach::Part, "Mesh part", "The whole separate piece of the model under the click"),
+    ];
+}
+
+/// A lasso being drawn with the Select tool.
+struct Lasso {
+    shape: Shape,
+    combine: Combine,
+    /// The outline so far, in view points: every point of a freehand drag, the corners of a
+    /// polygon, or the snapped line of a magnetic lasso.
+    points: Vec<Pos2>,
+    /// A magnetic lasso: how many of `points` are fixed by clicks, and the line from there to
+    /// the pointer as it would be if you clicked now.
+    fixed: usize,
+    live: Vec<Pos2>,
+    /// Where the pointer was when `live` was worked out, in pixels.
+    live_for: Option<[i32; 2]>,
+    /// When and where the last click was, to take a double click as closing the loop.
+    last_click: (f64, Pos2),
+}
+
+/// What a magnetic lasso follows: how much each pixel of the view looks like an edge.
+struct Magnet {
+    edge: Vec<f32>,
+    size: [u32; 2],
+    /// The camera it was worked out for; it is made again if the view moves.
+    view: glam::Mat4,
 }
 
 /// How wide the Blur tool's softening reaches, in points, for its 0 to 1 slider: it grows
@@ -319,6 +363,10 @@ struct BrushSettings {
     /// How the Select tool picks, and what a new pick does to the selection there.
     select_shape: selection::Shape,
     select_combine: selection::Combine,
+    /// What the Object select takes in with a click.
+    select_unit: selection::Unit,
+    /// How big the Materials shelf's balls are, across in points (see [`BALL_SIDE_RANGE`]).
+    shelf_ball: f32,
     /// Texels of soft edge round a new selection.
     feather: f32,
     /// 0..1: how alike a colour must be for the wand and quick select to take it in.
@@ -487,6 +535,8 @@ impl Default for BrushSettings {
             radial_count: 6,
             select_shape: selection::Shape::Rectangle,
             select_combine: selection::Combine::New,
+            select_unit: selection::Unit::Part,
+            shelf_ball: BALL_SIDE_DEFAULT,
             feather: 0.0,
             similarity: 0.85,
             contiguous: true,
@@ -598,7 +648,9 @@ enum Painted {
 /// set, the undo steps from before it, where it goes, the brush settings to put back, and the
 /// layers made so far.
 struct SmartJob {
-    index: usize,
+    recipe: Rc<smart_recipe::Recipe>,
+    /// The texture settings to put back: projection, size, turn, break up repeats.
+    kept_place: (Projection, f32, f32, bool),
     set: usize,
     from: usize,
     start: usize,
@@ -1040,6 +1092,16 @@ pub struct UmberApp {
     /// A rectangle or ellipse being dragged out: where the drag started and is now, in points,
     /// and what it will do to the selection.
     marquee: Option<(Pos2, Pos2, Combine)>,
+    /// A smart mask whose recipe changed and is to be worked out again: texture set, layer, and
+    /// when the last one was (so a slider being dragged doesn't redo it every frame).
+    smart_dirty: Option<(usize, usize)>,
+    smart_last: f64,
+    /// A lasso being drawn, and the edges a magnetic one follows.
+    lasso: Option<Lasso>,
+    magnet: Option<Magnet>,
+    /// The Fill tool's press: where it started and is now, in points, and whether Shift was
+    /// held (fill the whole material). Let go, it fills what was clicked or boxed in.
+    fill_drag: Option<(Pos2, Pos2, bool)>,
     /// A quick select stroke: its texture set, the map it paints, and what it will do.
     quick: Option<(usize, Rc<Mask>, Combine)>,
     /// What Copy or Cut took last.
@@ -1158,6 +1220,12 @@ pub struct UmberApp {
     /// Mesh maps being baked on the GPU and a worker, and what to do once they're in.
     baking: Option<Baking>,
     smart_job: Option<SmartJob>,
+    /// Smart materials and masks you saved, shown on the shelf beside the built-in ones.
+    saved_smart: Vec<smart_recipe::Recipe>,
+    /// Asked for from the layer panel; begun once it's done drawing.
+    pending_smart_save: Option<smart_recipe::Kind>,
+    /// The window naming one about to be saved, and what it leaves out.
+    smart_saving: Option<(smart_recipe::Recipe, Vec<String>)>,
     /// A texture size change waiting for its new textures (see [`UmberApp::start_resize`]).
     resizing: Option<Resizing>,
     /// Old work let go of a piece a frame (see [`UmberApp::take_out_trash`]).
@@ -1536,6 +1604,11 @@ impl UmberApp {
             renaming: None,
             mask_alone: false,
             marquee: None,
+            smart_dirty: None,
+            smart_last: 0.0,
+            lasso: None,
+            magnet: None,
+            fill_drag: None,
             quick: None,
             clipboard: None,
             pasting: None,
@@ -1628,6 +1701,9 @@ impl UmberApp {
             graph_wire: None,
             graph_preview: None,
             graph_gpu: Default::default(),
+            saved_smart: smart_recipe::load(),
+            pending_smart_save: None,
+            smart_saving: None,
             my_materials: library::load(),
             offered_materials: Vec::new(),
             shader_live: None,
@@ -2388,6 +2464,10 @@ impl UmberApp {
         self.keep_pins(keeps);
         self.history.push(Change::Mesh { mesh: Box::new(old), stacks, by_hand, tail: Vec::new() });
         self.mesh_to_gpu(same_shape, by_hand);
+        // Smart masks read the bakes, so a changed model bakes again and they follow it.
+        if self.sets.iter().any(|s| s.layers.iter().any(|l| l.smart.is_some())) {
+            self.bake_pending = true;
+        }
         let moved = if carry { " Paint moved with it; Ctrl+Z puts it back." } else { "" };
         self.toast = Some((format!("{what}{moved}"), self.now));
     }
@@ -3885,6 +3965,8 @@ impl UmberApp {
             Cmd::MaterialAge(_) | Cmd::MaterialWear(_) if self.layer_starter().is_none() => {
                 Some("Select a layer filled with a starter material (from the shelf, with New material layer)".into())
             }
+            Cmd::SaveSmartMaterial if !layer.is_some() => Some("Select a folder of layers first".into()),
+            Cmd::SaveSmartMask if !layer.is_some_and(|l| l.smart.is_some() && l.mask.is_some()) => Some("Needs a layer with a smart mask: Mask, From…, then Edges, Crevices or another".into()),
             Cmd::Smart(_) | Cmd::Wetness if model.is_none() => no_model(),
             Cmd::Smart(_) if !model.is_some_and(|m| m.has_uvs) => Some("Needs UVs. Unwrap makes them".into()),
             Cmd::MaskFollowsPaint if layer.is_none() => Some("Select a layer first".into()),
@@ -3924,6 +4006,8 @@ impl UmberApp {
         Some(match cmd {
             Cmd::Tool(t) => self.tool == t,
             Cmd::SelectShape(shape) => self.tool == Tool::Select && self.brush.select_shape == shape,
+            Cmd::ObjectUnit(u) => self.brush.select_unit == u,
+            Cmd::FillReach(r) => self.brush.fill_reach == r,
             Cmd::MaskMode => self.mask_mode,
             Cmd::Turntable => self.turntable,
             Cmd::FlatView => self.flat.is_some() && self.split.is_none(),
@@ -4250,6 +4334,16 @@ impl UmberApp {
             Cmd::SelectShape(shape) => {
                 self.tool = Tool::Select;
                 self.brush.select_shape = shape;
+                self.lasso = None;
+            }
+            Cmd::ObjectUnit(unit) => {
+                self.tool = Tool::Select;
+                self.brush.select_shape = Shape::Object;
+                self.brush.select_unit = unit;
+            }
+            Cmd::FillReach(reach) => {
+                self.tool = Tool::Fill;
+                self.brush.fill_reach = reach;
             }
             Cmd::SelectAll => self.select_all(),
             Cmd::Deselect => self.deselect(),
@@ -4347,6 +4441,9 @@ impl UmberApp {
             Cmd::Parallax => self.parallax = !self.parallax,
             Cmd::Occlusion => self.occlusion = !self.occlusion,
             Cmd::Smart(i) => self.apply_smart(i as usize),
+            Cmd::SaveSmartMaterial => self.begin_save_smart(smart_recipe::Kind::Material),
+            Cmd::SaveSmartMask => self.begin_save_smart(smart_recipe::Kind::Mask),
+            Cmd::ImportSmart => self.import_smart(),
             Cmd::MaterialAge(i) | Cmd::MaterialWear(i) => {
                 if let Some(mut st) = self.layer_starter() {
                     let level = commands::LEVELS[i as usize % 3];
@@ -4941,6 +5038,8 @@ impl UmberApp {
             || self.seam_drag.is_some()
             || self.seam_trace.is_some()
             || self.marquee.is_some()
+            || self.lasso.is_some()
+            || self.fill_drag.is_some()
             || self.split_dragging;
         if (!down || pressed) && !busy
             && let Some(p) = pos
@@ -5422,7 +5521,10 @@ impl UmberApp {
                             self.stroke_frame(&[origin], rect, ppp, &cam);
                         }
                     }
-                    Tool::Fill => self.fill_at(origin, rect, shift, &cam),
+                    // Shift fills the whole material at once; otherwise a click or a dragged box
+                    // fills once it's let go.
+                    Tool::Fill if shift => self.fill_at(origin, rect, true, &cam),
+                    Tool::Fill => self.fill_drag = Some((origin, origin, false)),
                     Tool::Gradient => {
                         if self.begin_stroke(origin, rect) {
                             self.stroke_frame(&[origin], rect, ppp, &cam);
@@ -5582,6 +5684,28 @@ impl UmberApp {
         if self.marquee.is_some() {
             self.marquee_frame(hover, primary_down && in_paint, rect, ppp, &cam);
         }
+        if self.lasso.is_some() {
+            if self.tool == Tool::Select {
+                self.lasso_frame(ui, hover, primary_down && in_paint, rect, ppp);
+            } else {
+                self.lasso = None;
+            }
+        }
+        if let Some((from, to, whole)) = self.fill_drag {
+            if primary_down && in_paint && self.tool == Tool::Fill {
+                self.fill_drag = Some((from, hover.unwrap_or(to), whole));
+            } else {
+                self.fill_drag = None;
+                let r = Rect::from_two_pos(from, to);
+                if self.tool == Tool::Fill {
+                    if r.width() < 4.0 && r.height() < 4.0 {
+                        self.fill_at(from, rect, whole, &cam);
+                    } else {
+                        self.fill_boxed(r, rect, ppp, &cam);
+                    }
+                }
+            }
+        }
         self.stats.cpu("Painting", painting.elapsed());
 
         let compositing = std::time::Instant::now();
@@ -5662,6 +5786,42 @@ impl UmberApp {
                 _ => Color32::WHITE,
             };
             p.add(shape(Stroke::new(1.2, colour)));
+        }
+        if let Some((a, b, _)) = self.fill_drag
+            && a.distance(b) >= 4.0
+        {
+            let p = ui.painter_at(rect);
+            let r = Rect::from_two_pos(a, b);
+            p.add(egui::Shape::rect_stroke(r, CornerRadius::ZERO, Stroke::new(3.0, Color32::from_black_alpha(170)), egui::StrokeKind::Middle));
+            p.add(egui::Shape::rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.2, pal().accent), egui::StrokeKind::Middle));
+        }
+        if let Some(l) = &self.lasso {
+            let p = ui.painter_at(rect);
+            let mut outline = l.points.clone();
+            if l.shape == Shape::Magnetic {
+                outline.extend(l.live.iter().skip(1));
+            } else if l.shape == Shape::Polygon
+                && let Some(h) = hover
+            {
+                outline.push(h);
+            }
+            let colour = match l.combine {
+                Combine::Remove => Color32::from_rgb(0xf0, 0x9a, 0x8a),
+                _ => Color32::WHITE,
+            };
+            if outline.len() >= 2 {
+                p.add(egui::Shape::line(outline.clone(), Stroke::new(3.0, Color32::from_black_alpha(170))));
+                p.add(egui::Shape::line(outline.clone(), Stroke::new(1.2, colour)));
+                // How it will close.
+                if let (Some(&first), Some(&last)) = (outline.first(), outline.last()) {
+                    p.extend(egui::Shape::dashed_line(&[last, first], Stroke::new(1.0, colour.gamma_multiply(0.7)), 5.0, 4.0));
+                }
+            }
+            if let Some(&first) = l.points.first() {
+                let near = l.points.len() >= 3 && hover.is_some_and(|h| h.distance(first) < 9.0);
+                p.circle_stroke(first, if near { 7.0 } else { 4.0 }, Stroke::new(3.0, Color32::from_black_alpha(170)));
+                p.circle_stroke(first, if near { 7.0 } else { 4.0 }, Stroke::new(1.2, if near { pal().accent } else { colour }));
+            }
         }
         self.uv_overlays(&ui.painter_at(rect), rect, hover.filter(|_| response.hovered()), seam_mode);
         // Where the Clone stamp copies from: the spot chosen, and while painting, the spot
@@ -8777,10 +8937,89 @@ impl UmberApp {
         }
     }
 
-    /// Fill the UV island under `pos` (or with `whole`, the whole material) on the selected
-    /// paint layer.
+    /// Fill what's under `pos` on the selected paint layer: the unit the Fill tool is set to
+    /// (a UV island, a face, a triangle, a quad or a mesh part), or with `whole`, the whole
+    /// material.
     fn fill_at(&mut self, pos: Pos2, rect: Rect, whole: bool, cam: &brush::View) {
         let Some(hit) = self.activate_set_at(pos, rect) else { return };
+        let members = if whole { None } else { Some(self.unit_members(&[hit.triangle], self.brush.fill_reach)) };
+        self.fill_triangles(members, cam);
+    }
+
+    /// Fill every unit the Fill tool is set to that has a triangle showing inside `boxed` (in
+    /// points), on the selected paint layer: a marquee of triangles, quads, parts or islands.
+    fn fill_boxed(&mut self, boxed: Rect, rect: Rect, ppp: f32, cam: &brush::View) {
+        let seeds = self.visible_in(boxed, rect, ppp);
+        if seeds.is_empty() {
+            return;
+        }
+        // The material the box starts on is the one that's worked in.
+        if let Some(mesh) = &self.mesh
+            && let Some(&first) = seeds.first()
+        {
+            let set = mesh.material_of(first as usize);
+            if set != self.active_set && set < self.sets.len() {
+                self.active_set = set;
+            }
+        }
+        let members = self.unit_members(&seeds.iter().map(|&t| t as usize).collect::<Vec<_>>(), self.brush.fill_reach);
+        self.fill_triangles(Some(members), cam);
+    }
+
+    /// The triangles showing inside `boxed` (in points), nearest only, as the camera sees them
+    /// now.
+    fn visible_in(&self, boxed: Rect, rect: Rect, ppp: f32) -> Vec<u32> {
+        let Some(mesh) = &self.mesh else { return Vec::new() };
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let aspect = rect.width() / rect.height().max(1.0);
+        let ids = crate::pick::triangle_buffer(mesh, self.camera.projection(aspect) * self.camera.view(), size);
+        let r = (boxed.translate(-rect.min.to_vec2())) * ppp;
+        crate::pick::triangles_in(&ids, size, [r.min.x, r.min.y, r.max.x, r.max.y])
+    }
+
+    /// Every triangle of the units (as `reach` cuts them up) the `seeds` are in: a flag for
+    /// each triangle of the mesh.
+    fn unit_members(&mut self, seeds: &[usize], reach: Reach) -> Vec<bool> {
+        let Some(mesh) = &self.mesh else { return Vec::new() };
+        let tris = mesh.triangle_count();
+        let mut out = vec![false; tris];
+        let by = |labels: &[u32], out: &mut Vec<bool>| {
+            let wanted: std::collections::HashSet<u32> = seeds.iter().filter_map(|&t| labels.get(t).copied()).collect();
+            for (t, l) in labels.iter().enumerate() {
+                out[t] = wanted.contains(l);
+            }
+        };
+        match reach {
+            Reach::Triangle => seeds.iter().filter(|&&t| t < tris).for_each(|&t| out[t] = true),
+            Reach::Quad => {
+                for &t in seeds.iter().filter(|&&t| t < tris) {
+                    out[t] = true;
+                    if let Some(p) = mesh.quad_partner(t) {
+                        out[p] = true;
+                    }
+                }
+            }
+            Reach::Part => by(&mesh.parts(), &mut out),
+            Reach::Face => {
+                let angle = self.brush.edge_angle;
+                if self.faces.as_ref().is_none_or(|(a, _)| *a != angle) {
+                    self.faces = Some((angle, mesh.faces(angle)));
+                }
+                if let Some((_, faces)) = &self.faces {
+                    by(faces, &mut out);
+                }
+            }
+            Reach::All => {
+                let islands = self.islands.get_or_insert_with(|| mesh.uv_islands());
+                by(islands, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Fill the triangles flagged in `members` (all of the material with `None`) on the selected
+    /// paint layer, or its mask in mask mode.
+    fn fill_triangles(&mut self, members: Option<Vec<bool>>, cam: &brush::View) {
         self.history.record_stack_changes(&mut self.sets);
         let Some((mask, paint)) = self.prepare_layer() else { return };
         self.history.record_stack_changes(&mut self.sets);
@@ -8792,29 +9031,22 @@ impl UmberApp {
 
         let island_buffer;
         let island_boxes;
-        let face_buffer;
-        let draw = if whole {
-            draw
-        } else if self.brush.fill_reach == Reach::Face {
-            let mut draw = draw;
-            face_buffer = Self::face_index_buffer(mesh, &mut self.faces, self.brush.edge_angle, hit.triangle, &draw.ranges, device);
-            draw.only = face_buffer.as_ref().map(|(b, n)| (b, *n));
-            draw
-        } else {
-            let islands = self.islands.get_or_insert_with(|| mesh.uv_islands());
-            let island = islands[hit.triangle];
+        let draw = if let Some(members) = &members {
             let mut indices = Vec::new();
             for r in &draw.ranges {
                 for tri in (r.start / 3)..(r.end / 3) {
-                    if islands[tri as usize] == island {
+                    if members.get(tri as usize).copied().unwrap_or(false) {
                         indices.extend_from_slice(&mesh.indices[tri as usize * 3..tri as usize * 3 + 3]);
                     }
                 }
             }
+            if indices.is_empty() {
+                return;
+            }
             island_buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
                 device,
                 &eframe::egui_wgpu::wgpu::util::BufferInitDescriptor {
-                    label: Some("fill island"),
+                    label: Some("fill triangles"),
                     contents: bytemuck::cast_slice(&indices),
                     usage: eframe::egui_wgpu::wgpu::BufferUsages::INDEX,
                 },
@@ -8822,6 +9054,8 @@ impl UmberApp {
             island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
             brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
+        } else {
+            draw
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
@@ -8880,7 +9114,9 @@ impl UmberApp {
     /// What a new pick does to the selection: Shift adds, Ctrl takes away, otherwise the
     /// brush bar's choice.
     fn select_combine(&self, shift: bool, ctrl: bool) -> Combine {
-        if shift {
+        if shift && ctrl {
+            Combine::Intersect
+        } else if shift {
             Combine::Add
         } else if ctrl {
             Combine::Remove
@@ -8892,7 +9128,7 @@ impl UmberApp {
     /// A press with the Select tool. Returns whether it started a stroke (quick select).
     fn select_press(&mut self, pos: Pos2, rect: Rect, combine: Combine) -> bool {
         match self.brush.select_shape {
-            Shape::Rectangle | Shape::Ellipse => {
+            Shape::Rectangle | Shape::Ellipse | Shape::Object => {
                 self.marquee = Some((pos, pos, combine));
                 false
             }
@@ -8901,10 +9137,173 @@ impl UmberApp {
                 false
             }
             Shape::Quick => self.begin_quick(pos, rect, combine),
+            Shape::Lasso => {
+                self.lasso = Some(Lasso { shape: Shape::Lasso, combine, points: vec![pos], fixed: 1, live: Vec::new(), live_for: None, last_click: (0.0, pos) });
+                false
+            }
+            Shape::Polygon | Shape::Magnetic => {
+                self.lasso_click(pos, rect, combine);
+                false
+            }
         }
     }
 
-    /// Follow a rectangle or ellipse being dragged, and select with it once let go.
+    /// A click of a polygon or magnetic lasso: the first starts it, the next add a corner, and
+    /// a click on the first corner (or a double click) closes it.
+    fn lasso_click(&mut self, pos: Pos2, rect: Rect, combine: Combine) {
+        let shape = self.brush.select_shape;
+        let ppp = self.view.1;
+        let now = self.now;
+        let Some(l) = self.lasso.as_mut() else {
+            self.lasso = Some(Lasso { shape, combine, points: vec![pos], fixed: 1, live: Vec::new(), live_for: None, last_click: (now, pos) });
+            if shape == Shape::Magnetic {
+                self.refresh_magnet(rect, ppp);
+            }
+            return;
+        };
+        let (when, was) = l.last_click;
+        l.last_click = (now, pos);
+        let closes = l.points.len() >= 3 && (pos.distance(l.points[0]) < 9.0 || (now - when < 0.4 && pos.distance(was) < 6.0));
+        if closes {
+            self.finish_lasso(rect, ppp);
+            return;
+        }
+        if l.shape == Shape::Magnetic && !l.live.is_empty() {
+            let live = std::mem::take(&mut l.live);
+            l.points.extend(live.into_iter().skip(1));
+        } else {
+            l.points.push(pos);
+        }
+        l.fixed = l.points.len();
+        l.live_for = None;
+    }
+
+    /// Work out how much each pixel of the view looks like an edge, for a magnetic lasso to
+    /// follow: the shading, and where one piece of the model gives way to another or to the
+    /// background. Again if the camera has moved since.
+    fn refresh_magnet(&mut self, rect: Rect, ppp: f32) {
+        let view = self.camera.projection(rect.width() / rect.height().max(1.0)) * self.camera.view();
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        if self.magnet.as_ref().is_some_and(|m| m.view == view && m.size == size) {
+            return;
+        }
+        let Some(mesh) = &self.mesh else { return };
+        let ids = crate::pick::triangle_buffer(mesh, view, size);
+        let pieces = mesh.parts();
+        let islands = mesh.uv_islands();
+        // What a pixel shows: nothing, or a piece and its UV island, so a seam counts as an edge too.
+        let shows: Vec<u32> = ids.iter().map(|&t| if t == crate::pick::NONE { 0 } else { 1 + pieces[t as usize].wrapping_mul(7919) ^ islands[t as usize].wrapping_mul(104729) }).collect();
+        let params = self.frame_params(rect);
+        self.renderer.sync(&self.rs.device, &self.sets, None);
+        let rgba = self.renderer.render_offscreen(&self.rs, size, &params, Some(Color32::from_gray(128)));
+        self.renderer.release_offscreen(&self.rs);
+        let edge = selection::edge_strength(&rgba, &shows, size[0] as usize, size[1] as usize);
+        self.magnet = Some(Magnet { edge, size, view });
+    }
+
+    /// Follow a lasso being drawn: a freehand one grows while the pen is down and closes when
+    /// it lifts; a polygon or magnetic one takes Enter to close, Backspace to take back a corner
+    /// and Esc to give up.
+    fn lasso_frame(&mut self, ui: &egui::Ui, hover: Option<Pos2>, down: bool, rect: Rect, ppp: f32) {
+        let (esc, enter, back) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Backspace)));
+        if esc {
+            self.lasso = None;
+            return;
+        }
+        let Some(shape) = self.lasso.as_ref().map(|l| l.shape) else { return };
+        match shape {
+            Shape::Lasso => {
+                if down {
+                    if let (Some(h), Some(l)) = (hover, self.lasso.as_mut())
+                        && l.points.last().is_none_or(|p| p.distance(h) > 2.0)
+                    {
+                        l.points.push(h);
+                    }
+                } else {
+                    self.finish_lasso(rect, ppp);
+                }
+            }
+            _ => {
+                if enter {
+                    self.finish_lasso(rect, ppp);
+                    return;
+                }
+                if back
+                    && let Some(l) = self.lasso.as_mut()
+                {
+                    if l.points.len() <= 1 {
+                        self.lasso = None;
+                        return;
+                    }
+                    // A magnetic corner takes its snapped line with it: back to the last one clicked.
+                    l.points.pop();
+                    if let Some(i) = l.points.iter().rposition(|p| *p == l.last_click.1) {
+                        l.points.truncate(i + 1);
+                    }
+                    l.fixed = l.points.len();
+                    l.live.clear();
+                    l.live_for = None;
+                }
+                if shape == Shape::Magnetic {
+                    self.refresh_magnet(rect, ppp);
+                    self.magnet_follow(hover, rect, ppp);
+                }
+            }
+        }
+    }
+
+    /// The magnetic line from the last click to the pointer.
+    fn magnet_follow(&mut self, hover: Option<Pos2>, rect: Rect, ppp: f32) {
+        let (Some(h), Some(m), Some(l)) = (hover, self.magnet.as_ref(), self.lasso.as_mut()) else { return };
+        let px = |p: Pos2| {
+            let v = (p - rect.min) * ppp;
+            [v.x.round() as i32, v.y.round() as i32]
+        };
+        let to = px(h);
+        if l.live_for == Some(to) {
+            return;
+        }
+        l.live_for = Some(to);
+        let from = l.points.last().copied().unwrap_or(h);
+        let path = selection::snap_path(&m.edge, m.size[0] as usize, m.size[1] as usize, px(from), to, 48);
+        l.live = path.into_iter().map(|p| rect.min + egui::vec2(p[0] as f32, p[1] as f32) / ppp).collect();
+    }
+
+    /// Close the lasso (a magnetic one snaps its last stretch back to the start) and select what
+    /// it holds.
+    fn finish_lasso(&mut self, rect: Rect, ppp: f32) {
+        let Some(mut l) = self.lasso.take() else { return };
+        if l.shape == Shape::Magnetic
+            && let (Some(m), Some(&last), Some(&first)) = (self.magnet.as_ref(), l.points.last(), l.points.first())
+        {
+            let px = |p: Pos2| {
+                let v = (p - rect.min) * ppp;
+                [v.x.round() as i32, v.y.round() as i32]
+            };
+            let path = selection::snap_path(&m.edge, m.size[0] as usize, m.size[1] as usize, px(last), px(first), 48);
+            l.points.extend(path.into_iter().skip(1).map(|p| rect.min + egui::vec2(p[0] as f32, p[1] as f32) / ppp));
+        }
+        if l.points.len() < 3 {
+            // A click that went nowhere lets go of the selection, as the marquee does.
+            if l.combine == Combine::New {
+                self.deselect();
+            }
+            return;
+        }
+        let pts: Vec<[f32; 2]> = l.points.iter().map(|p| [(p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp]).collect();
+        let step = 2.0;
+        // A strip a little taller than its step, so neighbours overlap and never leave a seam.
+        let height = step * 2.0;
+        let dabs: Vec<Dab> = selection::polygon_spans(&pts, step)
+            .into_iter()
+            .map(|s| Dab { center: [(s.x0 + s.x1) * 0.5, s.y], axis: [1.0, 0.0], radius: height * 0.5, squash: (s.x1 - s.x0) / height, strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] })
+            .collect();
+        let size = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+        let cam = self.brush_view(rect, size);
+        self.select_by_dabs(&dabs, true, l.combine, &cam);
+    }
+
+    /// Follow a rectangle, ellipse or object box being dragged, and select with it once let go.
     fn marquee_frame(&mut self, hover: Option<Pos2>, down: bool, rect: Rect, ppp: f32, cam: &brush::View) {
         let Some((from, to, combine)) = self.marquee else { return };
         if down {
@@ -8914,16 +9313,31 @@ impl UmberApp {
         }
         self.marquee = None;
         let r = Rect::from_two_pos(from, to);
+        let object = self.brush.select_shape == Shape::Object;
         if r.width() < 3.0 && r.height() < 3.0 {
-            // A click without a drag lets go of the selection, as in other painting apps.
-            if combine == Combine::New {
+            if object {
+                // A tap picks the piece under it.
+                self.object_select(&[], from, rect, combine);
+            } else if combine == Combine::New {
+                // A click without a drag lets go of the selection, as in other painting apps.
                 self.deselect();
             }
+            return;
+        }
+        if object {
+            let seeds = self.visible_in(r, rect, ppp);
+            self.object_select(&seeds, from, rect, combine);
             return;
         }
         let (w, h) = (r.width() * ppp, r.height() * ppp);
         let c = (r.center() - rect.min) * ppp;
         let dab = Dab { center: [c.x, c.y], axis: [1.0, 0.0], radius: (h * 0.5).max(1.0), squash: w / h.max(1.0), strength: 1.0, flow: 1.0, turn: [1.0, 0.0], _pad: [0.0; 2] };
+        self.select_by_dabs(&[dab], self.brush.select_shape == Shape::Rectangle, combine, cam);
+    }
+
+    /// Select what `dabs` (rectangles or ellipses in view pixels) cover on the model, as every
+    /// material's selection, as one undo step.
+    fn select_by_dabs(&mut self, dabs: &[Dab], square: bool, combine: Combine, cam: &brush::View) {
         let paint = brush::Paint {
             mode: brush::Mode::Paint,
             colour: [1.0; 3],
@@ -8942,7 +9356,7 @@ impl UmberApp {
             stamped: false,
             grain: None,
             decal: false,
-            square: self.brush.select_shape == Shape::Rectangle,
+            square,
             source: None,
             smear: false,
             blur: None,
@@ -8959,10 +9373,72 @@ impl UmberApp {
             }
             let scratch = Mask::black(device, queue, self.sets[i].size);
             self.brush_engine.begin(device, queue, brush::Target::Mask(&scratch));
-            self.brush_engine.paint(device, queue, &draw, cam, &paint, &[dab]);
+            self.brush_engine.paint(device, queue, &draw, cam, &paint, dabs);
             self.brush_engine.end(device, queue);
             let (_, px) = scratch.read_rgba(device, queue);
             shapes.push((i, px.chunks_exact(4).map(|c| c[0]).collect()));
+        }
+        self.commit_selection(shapes, combine);
+    }
+
+    /// Select whole pieces of the model: the units the Object select is set to that the `seeds`
+    /// (triangles) are in, or with none, the one under `at`. A colour ID takes every part the
+    /// bake gave that ID, on the material under `at`.
+    fn object_select(&mut self, seeds: &[u32], at: Pos2, rect: Rect, combine: Combine) {
+        let hit = self.pick(at, rect);
+        if seeds.is_empty() && hit.is_none() {
+            if combine == Combine::New {
+                self.deselect();
+            }
+            return;
+        }
+        let unit = self.brush.select_unit;
+        if unit == selection::Unit::ColourId {
+            let Some(hit) = hit else { return };
+            let Some(mesh) = &self.mesh else { return };
+            let set = mesh.material_of(hit.triangle);
+            let Some(s) = self.sets.get(set) else { return };
+            let Some(bakes) = s.bakes.as_ref() else {
+                self.toast = Some(("Colour IDs come from a bake. Bake from a high-poly model in the UV workspace first.".into(), self.now));
+                return;
+            };
+            let uv = mesh.uv_at(&hit);
+            let n = bakes.size as usize;
+            let (x, y) = ((uv.x.rem_euclid(1.0) * n as f32) as usize, (uv.y.rem_euclid(1.0) * n as f32) as usize);
+            let id = bakes.ids[y.min(n - 1) * n + x.min(n - 1)];
+            if id == highpoly::NO_ID {
+                self.toast = Some(("No colour ID there. Bake again from Mesh maps in the UV workspace.".into(), self.now));
+                return;
+            }
+            let shape = selection::from_ids(&bakes.ids, id);
+            self.active_set = set;
+            self.commit_selection(vec![(set, shape)], combine);
+            return;
+        }
+        let reach = match unit {
+            selection::Unit::Part => Reach::Part,
+            selection::Unit::Island => Reach::All,
+            _ => Reach::Face,
+        };
+        let seeds: Vec<usize> = if seeds.is_empty() { hit.iter().map(|h| h.triangle).collect() } else { seeds.iter().map(|&t| t as usize).collect() };
+        let members = self.unit_members(&seeds, reach);
+        let Some(mesh) = &self.mesh else { return };
+        let mut by_set: Vec<Vec<[[f32; 2]; 3]>> = vec![Vec::new(); self.sets.len()];
+        for (t, _) in members.iter().enumerate().filter(|(_, m)| **m) {
+            let set = mesh.material_of(t);
+            if let Some(list) = by_set.get_mut(set) {
+                let idx = &mesh.indices[t * 3..t * 3 + 3];
+                list.push([0, 1, 2].map(|k| mesh.vertices[idx[k] as usize].uv));
+            }
+        }
+        let shapes: Vec<(usize, Vec<u8>)> = by_set
+            .into_iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty())
+            .map(|(i, l)| (i, selection::triangles_mask(l.into_iter(), self.sets[i].size as usize)))
+            .collect();
+        if let Some(first) = shapes.first() {
+            self.active_set = first.0;
         }
         self.commit_selection(shapes, combine);
     }
@@ -9180,6 +9656,10 @@ impl UmberApp {
                 set.bakes = Some(Rc::new(bakes));
                 set.touch();
             }
+        }
+        // Smart masks read the bakes, so they're worked out again from the new ones.
+        for i in 0..self.sets.len() {
+            self.refresh_smart_set(i);
         }
         log::info!("baked mesh maps in {:.2}s", b.started.elapsed().as_secs_f32());
         let missed = self.sets.iter().filter_map(|s| s.bakes.as_ref()?.high.as_ref().map(|h| h.missed)).fold(0.0f32, f32::max);
@@ -9454,12 +9934,17 @@ impl UmberApp {
     /// The selected layer gets a mask from the model's shape: its edges, crevices or thin
     /// parts. Bakes first if there's nothing baked yet.
     fn mask_from_bake(&mut self, from: bake::MaskFrom) {
+        self.mask_from_recipe(smart_mask::MaskRecipe::new(from));
+    }
+
+    /// The selected layer gets a smart mask made by `recipe`: see [`Self::mask_from_bake`].
+    fn mask_from_recipe(&mut self, recipe: smart_mask::MaskRecipe) {
         if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
             // Once baked, on the layer chosen now (if it still is).
             let (set, layer) = (self.active_set, self.sets[self.active_set].selected);
             self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
                 if app.active_set == set && app.sets.get(set).is_some_and(|s| s.selected == layer && s.bakes.is_some()) {
-                    app.mask_from_bake(from);
+                    app.mask_from_recipe(recipe);
                 }
             })));
             return;
@@ -9469,9 +9954,56 @@ impl UmberApp {
         let Some(bakes) = set.bakes.clone() else { return };
         let size = set.size;
         let Some(layer) = set.layers.get_mut(set.selected) else { return };
-        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &from.mask(&bakes))));
+        // Kept as a recipe, so its sliders can change it later (see smart_mask.rs).
+        let made = recipe.evaluate(&bakes.inputs());
+        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
+        layer.smart = Some(smart_mask::SmartMask { recipe, last: Some(Rc::new(made)) });
         layer.mask_invert = false;
         set.touch();
+    }
+
+    /// Work out the smart mask of layer `index` in texture set `set` again from its recipe,
+    /// keeping what's been painted on the mask.
+    fn refresh_smart(&mut self, set: usize, index: usize) {
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(s) = self.sets.get_mut(set) else { return };
+        let Some(bakes) = s.bakes.clone() else { return };
+        let size = s.size;
+        let Some(layer) = s.layers.get_mut(index) else { return };
+        let (Some(sm), Some(mask)) = (layer.smart.as_mut(), layer.mask.clone()) else { return };
+        let generated = sm.recipe.evaluate(&bakes.inputs());
+        let (_, current) = texset::read_level(device, queue, &mask.texture, 0, 1);
+        // With nothing known of the last result (a project just opened), what's there is the
+        // recipe's own unless it differs a lot.
+        let made = match &sm.last {
+            Some(last) => smart_mask::with_paint(&generated, last, &current),
+            None => smart_mask::with_paint(&generated, &generated, &current),
+        };
+        layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
+        sm.last = Some(Rc::new(generated));
+        s.touch();
+    }
+
+    /// Work out every smart mask of a texture set again (its bakes are new).
+    fn refresh_smart_set(&mut self, set: usize) {
+        let layers: Vec<usize> = self.sets.get(set).map(|s| s.layers.iter().enumerate().filter(|(_, l)| l.smart.is_some()).map(|(i, _)| i).collect()).unwrap_or_default();
+        for i in layers {
+            self.refresh_smart(set, i);
+        }
+    }
+
+    /// Once a frame: redo a smart mask whose sliders moved, at most every tenth of a second
+    /// while a slider is held, and at once when it's let go.
+    fn step_smart_refresh(&mut self) {
+        let Some((set, index)) = self.smart_dirty else { return };
+        let held = self.ctx.input(|i| i.pointer.any_down());
+        if held && self.now - self.smart_last < 0.1 {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        self.smart_dirty = None;
+        self.smart_last = self.now;
+        self.refresh_smart(set, index);
     }
 
     /// The colour ID under `pos` on the model, in the selected material's bakes.
@@ -9545,18 +10077,157 @@ impl UmberApp {
         self.toast = Some((format!("Masked to that part ({} of the material).", pct(share)), self.now));
     }
 
+    /// Start keeping the selected folder (or the selected layer's smart mask) as a smart
+    /// material (or mask) of your own: asks for a name first, and says what it leaves out.
+    fn begin_save_smart(&mut self, kind: smart_recipe::Kind) {
+        let Some(s) = self.sets.get(self.active_set) else { return };
+        let Some(layer) = s.layers.get(s.selected) else { return };
+        let made = match kind {
+            smart_recipe::Kind::Material => {
+                let unit = texset::stack_units(&s.layers).into_iter().find(|u| u.contains(&s.selected));
+                let name = unit.and_then(|u| s.layers.get(u.end - 1)).map_or(layer.name.clone(), |l| l.name.clone());
+                smart_recipe::recipe_from_stack(&name, &s.layers, s.selected)
+            }
+            smart_recipe::Kind::Mask => {
+                let name = layer.smart.as_ref().map_or_else(|| "Smart mask".to_owned(), |sm| format!("{} mask", sm.recipe.from.name()));
+                smart_recipe::mask_recipe_of(&name, layer).map(|r| (r, Vec::new()))
+            }
+        };
+        match made {
+            Some((mut r, left_out)) => {
+                r.name = smart_recipe::free_name(&r.name, &self.saved_smart);
+                self.smart_saving = Some((r, left_out));
+            }
+            None => {
+                let why = match kind {
+                    smart_recipe::Kind::Material => "Nothing in that folder can be kept: hand-painted layers, filters and image-file fills don't travel to another model. Fill layers with a material do.",
+                    smart_recipe::Kind::Mask => "That layer has no smart mask to keep. Mask, From… makes one.",
+                };
+                self.toast = Some((why.into(), self.now));
+            }
+        }
+    }
+
+    /// The window that names a smart material or mask about to be kept.
+    fn smart_save_modal(&mut self, ctx: &egui::Context) {
+        let Some((recipe, left_out)) = &mut self.smart_saving else { return };
+        let mut choice = None;
+        let what = if recipe.kind == smart_recipe::Kind::Mask { "Smart Mask" } else { "Smart Material" };
+        let modal = egui::Modal::new(egui::Id::unique("save-smart")).frame(theme::panel_frame().inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new(format!("Save as {what}")).font(theme::semibold(17.0)));
+            ui.add_space(6.0);
+            let n = recipe.parts.len();
+            let note = match recipe.kind {
+                smart_recipe::Kind::Mask => "Keeps the generator and its sliders. It goes on the Materials shelf, ready for any model.".to_owned(),
+                smart_recipe::Kind::Material => format!("Keeps {n} layer{} with their materials, blend modes and smart masks. It goes on the Materials shelf, ready for any model.", if n == 1 { "" } else { "s" }),
+            };
+            ui.label(egui::RichText::new(note).color(pal().text_2));
+            if !left_out.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(format!("Left out, since it can't move to another model's UVs: {}.", left_out.join(", "))).color(pal().text_2));
+            }
+            ui.add_space(10.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut recipe.name).desired_width(f32::INFINITY).hint_text("Name"));
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            let named = !recipe.name.trim().is_empty();
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && named {
+                choice = Some(true);
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui.add_enabled_ui(named, |ui| widgets::button(ui, "Save", true, 36.0)).inner.clicked() {
+                    choice = Some(true);
+                }
+                if widgets::button(ui, "Cancel", false, 36.0).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                if let Some((mut r, _)) = self.smart_saving.take() {
+                    r.name = r.name.trim().to_owned();
+                    match smart_recipe::save(&r) {
+                        Ok(()) => {
+                            self.toast = Some((format!("Saved {}. It's on the Materials shelf under Smart materials.", r.name), self.now));
+                            self.saved_smart = smart_recipe::load();
+                        }
+                        Err(e) => self.toast = Some((format!("Couldn't save it: {e}"), self.now)),
+                    }
+                }
+            }
+            Some(false) => self.smart_saving = None,
+            None => {}
+        }
+    }
+
+    /// Smart materials and masks from `.umbersmart` files, kept like your own.
+    fn import_smart(&mut self) {
+        let dialog = self.dialog().set_title("Import smart materials or masks").add_filter("Umber smart material or mask", &[smart_recipe::EXTENSION]);
+        let preset = std::env::var("UMBER_IMPORT_FILES").ok().map(|v| v.split(':').map(PathBuf::from).collect::<Vec<_>>());
+        let Some(paths) = preset.or_else(|| dialog.pick_files()) else { return };
+        let (mut got, mut failed) = (Vec::new(), Vec::new());
+        for p in paths {
+            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| smart_recipe::parse(&b)) {
+                Ok(mut r) => {
+                    r.name = smart_recipe::free_name(&r.name, &self.saved_smart);
+                    if smart_recipe::save(&r).is_ok() {
+                        got.push(r.name.clone());
+                        self.saved_smart.push(r);
+                    }
+                }
+                Err(e) => failed.push(format!("{}: {e}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+            }
+        }
+        self.saved_smart = smart_recipe::load();
+        let text = match (got.len(), failed.first()) {
+            (0, Some(f)) => format!("Couldn't read {f}"),
+            (0, None) => return,
+            (_, None) => format!("Added {} to the shelf.", got.join(", ")),
+            (_, Some(f)) => format!("Added {}; couldn't read {f}", got.join(", ")),
+        };
+        self.toast = Some((text, self.now));
+    }
+
+    /// Write a saved smart material or mask to a file to share.
+    fn export_smart(&mut self, index: usize) {
+        let Some(r) = self.saved_smart.get(index) else { return };
+        let dialog = self.dialog().set_title("Share smart material").add_filter("Umber smart material or mask", &[smart_recipe::EXTENSION]).set_file_name(format!("{}.{}", r.name, smart_recipe::EXTENSION));
+        let Some(path) = std::env::var("UMBER_EXPORT_FILE").ok().map(PathBuf::from).or_else(|| dialog.save_file()) else { return };
+        let text = smart_recipe::export_text(r);
+        match text.and_then(|t| Ok(std::fs::write(&path, t)?)) {
+            Ok(()) => self.toast = Some((format!("Saved {} to share.", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), self.now)),
+            Err(e) => self.toast = Some((format!("Couldn't write it: {e}"), self.now)),
+        }
+    }
+
     /// A smart material: its materials filled into new layers, each masked from the bakes,
     /// all in a folder above the selected layer (or its folder), as one undo step.
     fn apply_smart(&mut self, index: usize) {
-        if crate::smart::ALL.get(index).is_none() {
+        if let Some(r) = smart_recipe::builtin(index) {
+            self.apply_recipe(Rc::new(r));
+        }
+    }
+
+    /// A smart material (built in, or one of yours): see [`Self::apply_smart`].
+    fn apply_recipe(&mut self, recipe: Rc<smart_recipe::Recipe>) {
+        if recipe.kind == smart_recipe::Kind::Mask {
+            self.apply_smart_mask(&recipe);
             return;
         }
-        if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+        if recipe.parts.iter().any(|p| p.mask.is_some()) && self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
             // Its masks come from the bakes: lay it once they're in.
             let set = self.active_set;
             self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
                 if app.active_set == set && app.sets.get(set).is_some_and(|s| s.bakes.is_some()) {
-                    app.apply_smart(index);
+                    app.apply_recipe(recipe);
                 }
             })));
             return;
@@ -9579,16 +10250,41 @@ impl UmberApp {
         // Each part fills at full strength, every channel, whatever the brush is set to.
         let b = &self.brush;
         let kept = (b.texture.clone(), b.use_texture, b.opacity, [b.paint_colour, b.paint_rough, b.paint_metal, b.paint_height]);
-        self.smart_job = Some(SmartJob { index, set, from, start, folder_unit_end, kept, made: Vec::new() });
+        let kept_place = (b.projection, b.texture_scale, b.texture_turn, b.texture_break_up);
+        self.smart_job = Some(SmartJob { recipe, kept_place, set, from, start, folder_unit_end, kept, made: Vec::new() });
         self.step_smart();
+    }
+
+    /// A smart mask on the selected layer: its recipe, worked out from the bakes.
+    fn apply_smart_mask(&mut self, recipe: &smart_recipe::Recipe) {
+        let Some(part) = recipe.parts.first() else { return };
+        let Some(mask) = part.mask else { return };
+        if self.sets.get(self.active_set).is_some_and(|s| s.bakes.is_none()) {
+            let (set, layer) = (self.active_set, self.sets[self.active_set].selected);
+            let again = recipe.clone();
+            self.bake_then(Some(Box::new(move |app: &mut UmberApp| {
+                if app.active_set == set && app.sets.get(set).is_some_and(|s| s.selected == layer && s.bakes.is_some()) {
+                    app.apply_smart_mask(&again);
+                }
+            })));
+            return;
+        }
+        self.history.record_stack_changes(&mut self.sets);
+        self.mask_from_recipe(mask);
+        let s = &mut self.sets[self.active_set];
+        if let Some(l) = s.layers.get_mut(s.selected) {
+            l.mask_invert = part.invert;
+        }
+        self.history.record_stack_changes(&mut self.sets);
+        self.toast = Some((format!("{} is the mask of the selected layer now. Its sliders are under Mask.", recipe.name), self.now));
     }
 
     /// Lay the next part of a smart material, one a frame so the screen keeps drawing, and
     /// gather them into a folder after the last.
     fn step_smart(&mut self) {
         let Some(job) = self.smart_job.take() else { return };
-        let Some(recipe) = crate::smart::ALL.get(job.index) else { return };
-        let SmartJob { set, from, start, folder_unit_end, ref kept, .. } = job;
+        let recipe = job.recipe.clone();
+        let SmartJob { set, from, start, folder_unit_end, ref kept, kept_place, .. } = job;
         if set >= self.sets.len() {
             return;
         }
@@ -9597,25 +10293,40 @@ impl UmberApp {
             self.brush.opacity = 1.0;
             (self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height) = (true, true, true, true);
             self.active_set = set;
-            // Drawn once: its average colour is the layer's picture in the list, and it's
-            // loaded onto the GPU now, so the fill lays the material rather than plain colour.
-            let source = Source::Material(part.material.into());
-            let px = self.texture_chosen(&source);
-            let swatch = px.as_ref().ok().map(brush_texture::Chosen::mean);
-            self.choose_texture_pixels(source, px);
-            self.fill_new_layer();
-            if let Some((mask, invert)) = part.mask {
-                self.mask_from_bake(mask);
-                let s = &mut self.sets[set];
-                if let Some(l) = s.layers.get_mut(s.selected) {
-                    l.mask_invert = invert;
+            let mut swatch = None;
+            match &part.look {
+                Some(smart_recipe::Look::Material { source, projection, scale, turn, break_up }) => {
+                    (self.brush.projection, self.brush.texture_scale, self.brush.texture_turn, self.brush.texture_break_up) = (*projection, *scale, *turn, *break_up);
+                    // Drawn once: its average colour is the layer's picture in the list, and it's
+                    // loaded onto the GPU now, so the fill lays the material rather than plain colour.
+                    let px = self.texture_chosen(source);
+                    swatch = px.as_ref().ok().map(brush_texture::Chosen::mean);
+                    self.choose_texture_pixels(source.clone(), px);
+                    self.fill_new_layer();
                 }
+                Some(smart_recipe::Look::Colour { colour, rough, metal, height, channels }) => {
+                    let s = &mut self.sets[set];
+                    let at = (s.selected + 1).min(s.layers.len());
+                    s.layers.insert(at, Layer::fill(part.name.clone(), smart_recipe::fill_of(*colour, *rough, *metal, *height, *channels)));
+                    s.selected = at;
+                    s.touch();
+                    swatch = Some(Color32::from_rgb(colour[0], colour[1], colour[2]));
+                }
+                None => {}
+            }
+            if let Some(mask) = part.mask {
+                self.mask_from_recipe(mask);
             }
             let s = &mut self.sets[set];
             match s.layers.get_mut(s.selected) {
                 Some(l) => {
-                    l.name = part.name.to_owned();
+                    l.name = part.name.clone();
                     l.opacity = part.opacity;
+                    l.blend = part.blend_mode();
+                    l.visible = part.visible;
+                    l.adjust = part.adjust;
+                    l.follows = part.follows;
+                    l.mask_invert = part.invert && l.mask.is_some();
                     l.swatch = swatch;
                     job.made.push(s.selected);
                 }
@@ -9628,6 +10339,7 @@ impl UmberApp {
         }
         (self.brush.texture, self.brush.use_texture, self.brush.opacity) = (kept.0.clone(), kept.1, kept.2);
         [self.brush.paint_colour, self.brush.paint_rough, self.brush.paint_metal, self.brush.paint_height] = kept.3;
+        (self.brush.projection, self.brush.texture_scale, self.brush.texture_turn, self.brush.texture_break_up) = kept_place;
         // Gather them into a folder, in the order made, just above where they started.
         let mut made = job.made;
         let s = &mut self.sets[set];
@@ -9641,7 +10353,7 @@ impl UmberApp {
         for l in &mut layers {
             l.in_folder = true;
         }
-        layers.push(Layer::folder(recipe.name));
+        layers.push(Layer::folder(recipe.name.clone()));
         let at = folder_unit_end.min(s.layers.len());
         let n = layers.len();
         s.layers.splice(at..at, layers);
@@ -10858,7 +11570,7 @@ impl UmberApp {
                             widgets::vdivider(ui, 24.0);
                             self.reach_controls(ui, true);
                             widgets::vdivider(ui, 24.0);
-                            hint(ui, "Shift+click fills the whole material");
+                            hint(ui, "Click, or drag a box over several; Shift+click fills the whole material");
                         }
                         Tool::Gradient => self.gradient_controls(ui),
                         Tool::Picker => hint(ui, "Click the model to pick up its colour and material"),
@@ -10919,9 +11631,28 @@ impl UmberApp {
     /// The Select tool's shapes, and what a new pick does to the selection.
     fn select_shape_controls(&mut self, ui: &mut egui::Ui) {
         let b = &mut self.brush;
-        widgets::segmented(ui, &mut b.select_shape, &[(Shape::Rectangle, "Rectangle"), (Shape::Ellipse, "Ellipse"), (Shape::Wand, "Wand"), (Shape::Quick, "Quick")], 30.0);
+        let shapes = [
+            (Shape::Rectangle, "Rectangle"),
+            (Shape::Ellipse, "Ellipse"),
+            (Shape::Lasso, "Freehand lasso"),
+            (Shape::Polygon, "Polygonal lasso"),
+            (Shape::Magnetic, "Magnetic lasso"),
+            (Shape::Wand, "Magic wand"),
+            (Shape::Quick, "Quick select"),
+            (Shape::Object, "Object select"),
+        ]
+        .map(|(s, n)| (s, n, commands::get(Cmd::SelectShape(s)).about));
+        let before = b.select_shape;
+        choice_menu(ui, "Shape", &mut b.select_shape, &shapes);
+        if b.select_shape == Shape::Object {
+            let units = selection::Unit::ALL.map(|u| (u, u.name(), commands::get(Cmd::ObjectUnit(u)).about));
+            choice_menu(ui, "Takes", &mut b.select_unit, &units);
+        }
         widgets::vdivider(ui, 24.0);
-        widgets::segmented(ui, &mut b.select_combine, &[(Combine::New, "New"), (Combine::Add, "Add"), (Combine::Remove, "Remove")], 30.0);
+        widgets::segmented(ui, &mut b.select_combine, &[(Combine::New, "New"), (Combine::Add, "Add"), (Combine::Remove, "Subtract"), (Combine::Intersect, "Intersect")], 30.0);
+        if b.select_shape != before {
+            self.lasso = None;
+        }
     }
 
     /// Feather, and for the wand and quick select how alike colours must be.
@@ -10940,7 +11671,14 @@ impl UmberApp {
         }
         widgets::vdivider(ui, 24.0);
         let key = |c| commands::key_label(c).unwrap_or_default();
-        hint(ui, &format!("Shift adds, Ctrl takes away, {} lets go", key(Cmd::Deselect)));
+        let how = match b.select_shape {
+            Shape::Polygon => "Click the corners; click the first one, double-click or Enter closes. Backspace takes one back, Esc gives up. ",
+            Shape::Magnetic => "Click along the outline and it snaps to edges. Click the start, double-click or Enter closes. Backspace takes one back. ",
+            Shape::Lasso => "Draw round it and let go. ",
+            Shape::Object => "Click a piece, or drag a box over several. ",
+            _ => "",
+        };
+        hint(ui, &format!("{how}Shift adds, Ctrl takes away, Shift+Ctrl keeps what's in both, {} lets go", key(Cmd::Deselect)));
     }
 
     /// The Decal tool's row of the brush bar: picture, size, turn, opacity, then what it
@@ -11462,12 +12200,14 @@ impl UmberApp {
     fn reach_controls(&mut self, ui: &mut egui::Ui, fill: bool) {
         widgets::caps_label(ui, if fill { "Fills" } else { "Paints on" });
         let b = &mut self.brush;
-        let (reach, options) = if fill {
-            (&mut b.fill_reach, [(Reach::All, "UV island"), (Reach::Face, "One face")])
+        let reach = if fill {
+            let options = Reach::FILLS.map(|(r, n, _)| (r, n, commands::get(Cmd::FillReach(r)).about));
+            choice_menu(ui, "", &mut b.fill_reach, &options);
+            &mut b.fill_reach
         } else {
-            (&mut b.stroke_reach, [(Reach::All, "Everything"), (Reach::Face, "One face")])
+            widgets::segmented(ui, &mut b.stroke_reach, &[(Reach::All, "Everything"), (Reach::Face, "One face")], 30.0);
+            &mut b.stroke_reach
         };
-        widgets::segmented(ui, reach, &options, 30.0);
         if *reach == Reach::Face {
             slider_with_value(ui, "Edge", &mut b.edge_angle, BrushSettings::default().edge_angle, 5.0..=90.0, 64.0, |v| format!("{v:.0}°"), "Where one face ends: a bend sharper than this. Lower keeps to flatter parts; higher follows rounder ones");
         } else if !fill && self.flat.is_some() {
@@ -12363,6 +13103,7 @@ impl UmberApp {
         // A mask made from a bake (or from the selection, with None), once the layer is let go.
         let mut mask_from: Option<Option<bake::MaskFrom>> = None;
         let mut pick_id = false;
+        let mut saved_mask: Option<usize> = None;
         let mut follow = false;
         let mask_key = commands::key_label(Cmd::MaskMode).unwrap_or_default();
         ui.horizontal(|ui| {
@@ -12372,6 +13113,7 @@ impl UmberApp {
                 if layer.mask.is_some() {
                     if widgets::icon_action(ui, icons::TRASH, true, 28.0, "Remove the mask").clicked() {
                         layer.mask = None;
+                        layer.smart = None;
                     }
                     widgets::chip(ui, "Invert", &mut layer.mask_invert).on_hover_text("Swap what the mask hides and shows");
                     let mut on = self.mask_mode;
@@ -12400,6 +13142,12 @@ impl UmberApp {
                             ui.close();
                         }
                     }
+                    for (i, r) in self.saved_smart.iter().enumerate().filter(|(_, r)| r.kind == smart_recipe::Kind::Mask) {
+                        if ui.button(format!("{} (yours)", r.name)).on_hover_text("One of your saved smart masks").clicked() {
+                            saved_mask = Some(i);
+                            ui.close();
+                        }
+                    }
                     if !layer.is_folder() && layer.filter_settings().is_none() && ui.button("The paint under it").on_hover_text(commands::get(Cmd::MaskFollowsPaint).about).clicked() {
                         follow = true;
                         ui.close();
@@ -12425,6 +13173,38 @@ impl UmberApp {
             if fo.amount < 0.0 {
                 layer.follows = None;
             }
+        }
+        let mut smart_changed = false;
+        let mut smart_baked = false;
+        let mut save_smart_mask = false;
+        let mut save_smart_folder = false;
+        if let Some(sm) = &mut layer.smart
+            && layer.mask.is_some()
+        {
+            let (changed, bake_in, save) = smart_mask_settings(ui, &mut sm.recipe, w);
+            smart_changed = changed;
+            smart_baked = bake_in;
+            save_smart_mask = save;
+        }
+        if layer.is_folder() {
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "Save as Smart Material…", false, 28.0).on_hover_text(commands::get(Cmd::SaveSmartMaterial).about).clicked() {
+                    save_smart_folder = true;
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if smart_baked {
+            layer.smart = None;
+        }
+        if save_smart_mask {
+            self.pending_smart_save = Some(smart_recipe::Kind::Mask);
+        }
+        if save_smart_folder {
+            self.pending_smart_save = Some(smart_recipe::Kind::Material);
+        }
+        if smart_changed {
+            self.smart_dirty = Some((self.active_set, i));
         }
         if let Some(on) = mask_mode {
             self.mask_mode = on;
@@ -12475,6 +13255,9 @@ impl UmberApp {
         }
         if pick_id {
             self.run(Cmd::MaskFromId);
+        }
+        if let Some(r) = saved_mask.and_then(|i| self.saved_smart.get(i).cloned()) {
+            self.apply_smart_mask(&r);
         }
         if relay {
             let first = !self.placing;
@@ -14850,6 +15633,7 @@ impl UmberApp {
         // Tags or a folder to change: the material's name, the text, and whether it's the folder.
         let mut retag: Option<(String, String, bool)> = None;
         let mut smart: Option<Cmd> = None;
+        let (mut saved_apply, mut saved_export, mut saved_delete, mut import_smart): (Option<usize>, Option<usize>, Option<usize>, bool) = (None, None, None, false);
         // The whole view, less the frame's margin on each side.
         let width = (vp.width() - 48.0).max(320.0);
         // How wide the panel came out last frame: a row of buttons can push it past `width`,
@@ -14863,6 +15647,10 @@ impl UmberApp {
                 ui.allocate_ui_with_layout(egui::vec2(wide, 28.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_width(wide);
                     ui.label(egui::RichText::new("Materials").font(theme::semibold(15.0)));
+                    // How big the balls are, drawn again at the new size as it moves.
+                    ui.add_space(16.0);
+                    widgets::track_slider(ui, &mut self.brush.shelf_ball, BALL_SIDE_RANGE, 90.0).on_hover_text("How big the material balls are, 32 to 128 px across");
+                    ui.add_sized([40.0, 18.0], egui::Label::new(egui::RichText::new(format!("{:.0} px", self.brush.shelf_ball)).font(theme::mono(12.0))));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = widgets::icon_button(ui, icons::X, false, 28.0, "Close, back to painting (Esc)").clicked();
                         photo = widgets::button(ui, "Material from a photo…", false, 28.0).on_hover_text(commands::get(Cmd::PhotoMaterial).about).clicked();
@@ -14887,6 +15675,46 @@ impl UmberApp {
                         if r.clicked() {
                             smart = Some(cmd);
                         }
+                    }
+                    // Your own, on the same shelf: click to lay one, right-click to share or delete it.
+                    for (i, recipe) in self.saved_smart.iter().enumerate() {
+                        let masks = recipe.kind == smart_recipe::Kind::Mask;
+                        let has_layer = self.sets.get(self.active_set).is_some_and(|s| s.selected_layer().is_some());
+                        let cmd = Cmd::Smart(0);
+                        let why = if self.mesh.is_none() {
+                            Some("Open a model first".to_owned())
+                        } else if masks && !has_layer {
+                            Some("Select a layer first: this is a mask for one".to_owned())
+                        } else {
+                            self.unavailable(cmd).filter(|_| !masks)
+                        };
+                        let label = if masks { format!("{} (mask)", recipe.name) } else { recipe.name.clone() };
+                        let r = ui.add_enabled_ui(why.is_none(), |ui| widgets::button(ui, &label, false, 30.0)).inner;
+                        let tip = if masks {
+                            "Your smart mask. Click to make it the selected layer's mask; right-click to share or delete it".to_owned()
+                        } else {
+                            format!("Your smart material, {} layer{}. Added as a folder above the selected one; right-click to share or delete it", recipe.parts.len(), if recipe.parts.len() == 1 { "" } else { "s" })
+                        };
+                        let r = match &why {
+                            None => r.on_hover_text(tip),
+                            Some(w) => r.on_disabled_hover_text(w.clone()),
+                        };
+                        if r.clicked() {
+                            saved_apply = Some(i);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Share as a file…").clicked() {
+                                saved_export = Some(i);
+                                ui.close();
+                            }
+                            if ui.button("Delete").clicked() {
+                                saved_delete = Some(i);
+                                ui.close();
+                            }
+                        });
+                    }
+                    if widgets::button(ui, "Import…", false, 30.0).on_hover_text(commands::get(Cmd::ImportSmart).about).clicked() {
+                        import_smart = true;
                     }
                 });
                 ui.add_space(10.0);
@@ -15223,6 +16051,24 @@ impl UmberApp {
             self.run(cmd);
             // To see the folder it adds: the shelf covers the model.
             self.workspace = Workspace::Paint;
+        }
+        if let Some(i) = saved_apply
+            && let Some(r) = self.saved_smart.get(i).cloned()
+        {
+            self.apply_recipe(Rc::new(r));
+            self.workspace = Workspace::Paint;
+        }
+        if let Some(i) = saved_export {
+            self.export_smart(i);
+        }
+        if let Some(i) = saved_delete
+            && let Some(r) = self.saved_smart.get(i)
+        {
+            smart_recipe::delete(&r.name);
+            self.saved_smart = smart_recipe::load();
+        }
+        if import_smart {
+            self.import_smart();
         }
         if let Some(name) = forget {
             if let Err(e) = library::remove(&name) {
@@ -15697,6 +16543,8 @@ impl eframe::App for UmberApp {
             self.bake_maps();
         }
         self.poll_baking();
+        self.step_smart_refresh();
+        set_ball_side(self.brush.shelf_ball);
         self.bake_shelf(false);
         self.step_smart();
         self.take_out_trash();
@@ -15783,6 +16631,10 @@ impl eframe::App for UmberApp {
         }
         self.render_out_ui(&ctx);
         self.save_changes_modal(&ctx);
+        if let Some(kind) = self.pending_smart_save.take() {
+            self.begin_save_smart(kind);
+        }
+        self.smart_save_modal(&ctx);
         self.offered_material_modal(&ctx);
         self.shader_live_modal(&ctx);
         self.poll_shader_job();
@@ -15887,6 +16739,61 @@ fn slider_with_value(
 
 /// A mask following the paint under the layer: what it reads, where it shows, and how. Taking
 /// it off sets the amount below 0.
+/// A smart mask's sliders: the ones that matter always, the rest under More. Whether any moved,
+/// and whether it was asked to stop being live (keep the mask as it is, as paint).
+fn smart_mask_settings(ui: &mut egui::Ui, r: &mut smart_mask::MaskRecipe, w: f32) -> (bool, bool, bool) {
+    let d = smart_mask::MaskRecipe::new(r.from);
+    let mut changed = false;
+    let mut bake_in = false;
+    let mut save = false;
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Smart mask").color(pal().text_2))
+            .on_hover_text("Made from the model's shape and worked out again as you change these, or when the model is baked again. What you paint on the mask stays on top");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if widgets::button(ui, "Keep as paint", false, 26.0).on_hover_text("Stop it being live: the mask stays as it is now, to paint on like any other").clicked() {
+                bake_in = true;
+            }
+            let was = r.from;
+            egui::ComboBox::from_id_salt("smart_from").selected_text(r.from.name()).width(100.0).show_ui(ui, |ui| {
+                for f in bake::MaskFrom::ALL {
+                    ui.selectable_value(&mut r.from, f, f.name()).on_hover_text(f.about());
+                }
+            });
+            changed |= r.from != was;
+        });
+    });
+    let pct = |v: f32| format!("{:+.0}%", v * 100.0);
+    changed |= row_slider(ui, "Amount", &mut r.amount, d.amount, -1.0..=1.0, w, pct).on_hover_text("How much of the layer shows: up for more, down for less").changed();
+    changed |= row_slider(ui, "Contrast", &mut r.contrast, d.contrast, 0.25..=6.0, w, |v| format!("{v:.1}")).on_hover_text("How hard the edge between shown and hidden is").changed();
+    changed |= row_slider(ui, "Spread", &mut r.spread, d.spread, 0.0..=64.0, w, |v| format!("{v:.0} px")).on_hover_text("Grow the mask outwards and soften it").changed();
+    changed |= row_slider(ui, "Breakup", &mut r.breakup, d.breakup, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Noise that roughens the edge, so wear isn't a clean line").changed();
+    let more = ui.collapsing("More", |ui| {
+        if r.breakup > 0.0 {
+            changed |= row_slider(ui, "Grain size", &mut r.breakup_scale, d.breakup_scale, 2.0..=64.0, w, |v| format!("{v:.0}")).on_hover_text("Blobs of the noise across the texture: lower is bigger").changed();
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "New noise", false, 26.0).on_hover_text("Roughen it a different way").clicked() {
+                    r.seed = r.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    changed = true;
+                }
+            });
+        }
+        changed |= row_slider(ui, "Black", &mut r.levels[0], 0.0, 0.0..=0.95, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Levels: everything darker than this is hidden").changed();
+        changed |= row_slider(ui, "White", &mut r.levels[1], 1.0, 0.05..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("Levels: everything lighter than this is fully shown").changed();
+        changed |= row_slider(ui, "Midtones", &mut r.levels[2], 1.0, 0.3..=3.0, w, |v| format!("{v:.2}")).on_hover_text("Levels: above 1 lifts the greys").changed();
+        changed |= row_slider(ui, "Blur", &mut r.blur, d.blur, 0.0..=32.0, w, |v| format!("{v:.0} px")).on_hover_text("Soften the finished mask").changed();
+        ui.horizontal(|ui| {
+            if widgets::button(ui, "Save as Smart Mask…", false, 26.0).on_hover_text(commands::get(Cmd::SaveSmartMask).about).clicked() {
+                save = true;
+            }
+        });
+    });
+    let _ = more;
+    ui.add_space(4.0);
+    (changed, bake_in, save)
+}
+
 fn follows_settings(ui: &mut egui::Ui, fo: &mut texset::Follows, has_mask: bool, w: f32) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -16079,6 +16986,28 @@ fn take_default(r: &mut egui::Response, reset: bool, value: &mut f32, default: f
 }
 
 /// A quiet line of help text in a bar.
+/// A button showing the current choice that opens a list of all of them, each with what it does
+/// in its hover; for a choice with too many options to sit in the bar side by side. Whether
+/// the choice changed.
+fn choice_menu<T: PartialEq + Copy>(ui: &mut egui::Ui, caption: &str, value: &mut T, options: &[(T, &str, &str)]) -> bool {
+    let now = options.iter().find(|o| o.0 == *value).map_or("", |o| o.1);
+    let label = if caption.is_empty() { format!("{now} \u{25be}") } else { format!("{caption}: {now} \u{25be}") };
+    let mut lit = true;
+    let r = widgets::chip(ui, &label, &mut lit);
+    let mut changed = false;
+    egui::Popup::menu(&r).show(|ui| {
+        ui.set_min_width(220.0);
+        for (v, name, about) in options {
+            if ui.selectable_label(*value == *v, *name).on_hover_text(*about).clicked() {
+                *value = *v;
+                changed = true;
+                ui.close();
+            }
+        }
+    });
+    changed
+}
+
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(pal().text_3).size(12.0));
 }
@@ -16474,15 +17403,31 @@ mod tests {
 /// [`UmberApp::ball_pixels`]).
 const BALL_GRAPH_SIZE: u32 = 512;
 
-/// How big the shelf's balls are, as a share of what they were (88 points across): 1.0 the old
-/// size, 0.5 half, one third a third. Switch it here, or try one with UMBER_BALL_SCALE=0.333.
-const BALL_SCALE: f32 = 0.5;
+/// How big the shelf's balls are, across in points, as the slider on the shelf sets it.
+const BALL_SIDE_RANGE: std::ops::RangeInclusive<f32> = 32.0..=128.0;
+/// What they started at: half the old 88.
+const BALL_SIDE_DEFAULT: f32 = 44.0;
 /// The old size, across, in points.
 const BALL_SIDE: f32 = 88.0;
 
+static BALL_SIDE_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Take the slider's size, for the shelf and the balls it draws.
+fn set_ball_side(points: f32) {
+    BALL_SIDE_NOW.store(points.clamp(*BALL_SIDE_RANGE.start(), *BALL_SIDE_RANGE.end()).to_bits(), Ordering::Relaxed);
+}
+
+/// How big a ball is, across, in points.
+fn ball_side() -> f32 {
+    match BALL_SIDE_NOW.load(Ordering::Relaxed) {
+        0 => BALL_SIDE_DEFAULT,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// How big the shelf's balls are, as a share of what they were (88 points across).
 fn ball_scale() -> f32 {
-    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var("UMBER_BALL_SCALE").ok().and_then(|v| v.parse().ok()).filter(|s: &f32| (0.2..=1.5).contains(s)).unwrap_or(BALL_SCALE))
+    ball_side() / BALL_SIDE
 }
 
 /// The room between balls: the old 10, less as they get smaller.

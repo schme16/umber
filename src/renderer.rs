@@ -340,7 +340,7 @@ impl ViewportRenderer {
         let device = &rs.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport shader"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/viewport.wgsl"), include_str!("shaders/live_view.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(crate::live::shader(device, include_str!("shaders/viewport.wgsl")).into()),
         });
 
         // The frame's camera and lights, and the environment image with its sampler.
@@ -406,6 +406,13 @@ impl ViewportRenderer {
             },
             count: None,
         };
+        // The live materials' textures (see crate::live): an array of colours and one of surfaces,
+        // or four pairs.
+        let live_entries: Vec<wgpu::BindGroupLayoutEntry> = if crate::live::binds_arrays(device) {
+            [12, 13].map(|binding| wgpu::BindGroupLayoutEntry { count: std::num::NonZeroU32::new(crate::live::SLOTS as u32), ..texture_entry(binding) }).to_vec()
+        } else {
+            (12..20).map(texture_entry).collect()
+        };
         // Colour, sampler, material (rough, metal, height, AO), normal, and a mask to show
         // over it (grey in red; alpha 0 where none is shown).
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -428,7 +435,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 9,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
                 // Live materials (see crate::live): which shows at each texel, what each is,
@@ -442,18 +449,14 @@ impl ViewportRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 11,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                texture_entry(12),
-                texture_entry(13),
-                texture_entry(14),
-                texture_entry(15),
-                texture_entry(16),
-                texture_entry(17),
-                texture_entry(18),
-                texture_entry(19),
-            ],
+            ]
+            .iter()
+            .cloned()
+            .chain(live_entries)
+            .collect::<Vec<_>>(),
         });
         // What's behind see-through surfaces.
         let behind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("behind layout"), entries: &[texture_entry(0)] });
@@ -762,7 +765,7 @@ impl ViewportRenderer {
             uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("no live materials"),
                 contents: bytemuck::bytes_of(&crate::live::LiveUniform::default()),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::STORAGE,
             }),
         };
         Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, wire_pipeline: wire_model, wire_flat_pipeline: wire_flat, wire_layout, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
@@ -856,6 +859,9 @@ impl ViewportRenderer {
     fn material_bg(&self, device: &wgpu::Device, set: &TextureSet, glass: &wgpu::Buffer, overlay: Option<&wgpu::TextureView>, selection: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
         let live = set.live.as_ref();
         let live_tex = |i: usize, surface: bool| live.and_then(|l| l.sources.get(i)).map_or(&self.no_overlay, |t| if surface { &t.height } else { &t.colour });
+        let slots = crate::live::slots(device);
+        let colours: Vec<&wgpu::TextureView> = (0..slots).map(|i| live_tex(i, false)).collect();
+        let surfaces: Vec<&wgpu::TextureView> = (0..slots).map(|i| live_tex(i, true)).collect();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material bg"),
             layout: &self.material_layout,
@@ -872,15 +878,10 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 9, resource: glass.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(live.map_or(&self.no_live.texture, |l| &l.view)) },
                 wgpu::BindGroupEntry { binding: 11, resource: live.map_or(&self.no_live.uniform, |l| &l.uniform).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(live_tex(0, false)) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(live_tex(0, true)) },
-                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(live_tex(1, false)) },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(live_tex(1, true)) },
-                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(live_tex(2, false)) },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(live_tex(2, true)) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(live_tex(3, false)) },
-                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(live_tex(3, true)) },
-            ],
+            ]
+            .into_iter()
+            .chain(live_bind_entries(crate::live::binds_arrays(device), &colours, &surfaces))
+            .collect::<Vec<_>>(),
         })
     }
 
@@ -919,7 +920,7 @@ impl ViewportRenderer {
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("live bake"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/live_bake.wgsl"), include_str!("shaders/live_view.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(crate::live::shader(device, include_str!("shaders/live_bake.wgsl")).into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("live bake"), bind_group_layouts: &[None, Some(&self.material_layout)], ..Default::default() });
         let pipeline = |label: &str, vs: &str, fs: &str, formats: &[F], buffers: &[Option<wgpu::VertexBufferLayout>]| {
@@ -1026,7 +1027,7 @@ impl ViewportRenderer {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("glass"),
                     contents: bytemuck::cast_slice(&[set.glass.ior, set.glass.depth, 0.0, 0.0]),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 })
             })
             .collect();
@@ -1396,10 +1397,11 @@ impl ViewportRenderer {
         let extra_view = upload("preview alpha", wgpu::TextureFormat::Rgba8Unorm, &extra, 4);
         let effects_view = upload("preview effects", wgpu::TextureFormat::Rgba8Unorm, &effects, 4);
         let no_aniso = upload("preview anisotropy", wgpu::TextureFormat::Rgba8Unorm, &vec![0u8; texels * 4], 4);
+        let no_live_views: Vec<&wgpu::TextureView> = vec![&self.no_overlay; crate::live::slots(device)];
         let preview_glass = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("preview glass"),
             contents: bytemuck::cast_slice(&[1.5f32, 0.05, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::STORAGE,
         });
         let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview material"),
@@ -1417,15 +1419,10 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 9, resource: preview_glass.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.no_live.texture) },
                 wgpu::BindGroupEntry { binding: 11, resource: self.no_live.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.no_overlay) },
-            ],
+            ]
+            .into_iter()
+            .chain(live_bind_entries(crate::live::binds_arrays(device), &no_live_views, &no_live_views))
+            .collect::<Vec<_>>(),
         });
         // A sphere, the texture round it twice so its texels stay square at the equator.
         let mut sphere = crate::mesh::sphere(96, 48);
@@ -1740,6 +1737,23 @@ fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, si
     let mut out = Vec::with_capacity((row * size[1]) as usize);
     for y in 0..size[1] as usize {
         out.extend_from_slice(&mapped[y * padded as usize..y * padded as usize + row as usize]);
+    }
+    out
+}
+
+/// The live materials' textures as bind group entries from 12: each list is one array bound
+/// whole, or (without arrays) a pair for each material.
+fn live_bind_entries<'a>(arrays: bool, colours: &'a [&'a wgpu::TextureView], surfaces: &'a [&'a wgpu::TextureView]) -> Vec<wgpu::BindGroupEntry<'a>> {
+    if arrays {
+        return vec![
+            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureViewArray(colours) },
+            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureViewArray(surfaces) },
+        ];
+    }
+    let mut out = Vec::new();
+    for (i, (c, s)) in colours.iter().zip(surfaces).enumerate() {
+        out.push(wgpu::BindGroupEntry { binding: 12 + i as u32 * 2, resource: wgpu::BindingResource::TextureView(c) });
+        out.push(wgpu::BindGroupEntry { binding: 13 + i as u32 * 2, resource: wgpu::BindingResource::TextureView(s) });
     }
     out
 }

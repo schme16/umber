@@ -115,6 +115,9 @@ struct LayerInfo {
     /// A mask following what's painted under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follows: Option<crate::texset::Follows>,
+    /// A mask kept as a recipe from the bakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    smart: Option<crate::smart_mask::MaskRecipe>,
     #[serde(default)]
     adjust: crate::texset::Adjust,
     /// What filled it and how it was laid, so it can be changed and laid again.
@@ -772,6 +775,7 @@ fn layer_info(layer: &Layer) -> LayerInfo {
         has_mask: layer.mask.is_some(),
         mask_invert: layer.mask_invert,
         follows: layer.follows,
+        smart: layer.smart.as_ref().map(|s| s.recipe),
         adjust: layer.adjust,
         placed: layer.placed.as_ref().and_then(PlacedInfo::of),
         folder: layer.is_folder(),
@@ -1167,6 +1171,8 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, l: LoadedLayer, mad
     layer.mask = mask.or_else(|| l.mask.map(|rgba| Mask::upload(device, queue, size, &rgba))).map(std::rc::Rc::new);
     layer.mask_invert = info.mask_invert;
     layer.follows = info.follows;
+    // Worked out again once the bakes are back (see the app's refresh of smart masks).
+    layer.smart = info.smart.filter(|_| layer.mask.is_some()).map(|recipe| crate::smart_mask::SmartMask { recipe, last: None });
     layer.adjust = info.adjust;
     layer.in_folder = info.in_folder;
     layer.collapsed = info.collapsed;

@@ -554,6 +554,9 @@ pub struct Layer {
     pub mask_invert: bool,
     /// A mask that follows what's painted under the layer, worked out live as it's blended.
     pub follows: Option<Follows>,
+    /// The mask is made from a bake by this recipe, and worked out again when it changes (see
+    /// [`crate::smart_mask`]); what's painted on the mask stays on top.
+    pub smart: Option<crate::smart_mask::SmartMask>,
     /// Colour adjustments laid over what the layer paints.
     pub adjust: Adjust,
     /// How a texture filled this layer, so it can be moved, sized and turned again. Gone once
@@ -734,6 +737,7 @@ impl Layer {
             mask: None,
             mask_invert: false,
             follows: None,
+            smart: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -775,6 +779,7 @@ impl Layer {
             mask: None,
             mask_invert: false,
             follows: None,
+            smart: None,
             adjust: Adjust::default(),
             placed: None,
             in_folder: false,
@@ -799,6 +804,7 @@ impl Layer {
             && self.visible == o.visible
             && self.mask_invert == o.mask_invert
             && self.follows == o.follows
+            && self.smart.as_ref().map(|s| s.recipe) == o.smart.as_ref().map(|s| s.recipe)
             && self.adjust == o.adjust
             && self.in_folder == o.in_folder
             && self.blends_alone == o.blends_alone
@@ -2630,14 +2636,14 @@ impl Compositor {
         // lowest live one up over which shows where (see crate::live).
         // A paint layer's own materials (see crate::live::LayerIds) take what room is left,
         // its latest first, and share a live material with any layer laying the same.
-        let live_ids: Vec<(u32, [u32; crate::live::MAX_SOURCES])> = {
-            let mut ids = vec![(0u32, [0u32; crate::live::MAX_SOURCES]); steps.len()];
+        let live_ids: Vec<(u32, [u32; crate::live::SLOTS])> = {
+            let mut ids = vec![(0u32, [0u32; crate::live::SLOTS]); steps.len()];
             let mut list: Vec<(crate::live::SourceGpu, crate::brush_texture::GpuTexture)> = Vec::new();
             let slot_for = |list: &mut Vec<(crate::live::SourceGpu, crate::brush_texture::GpuTexture)>, src: (crate::live::SourceGpu, crate::brush_texture::GpuTexture)| {
                 if let Some(k) = list.iter().position(|(g, t)| *g == src.0 && t.colour == src.1.colour && t.height == src.1.height) {
                     return Some(k as u32 + 1);
                 }
-                (list.len() < crate::live::MAX_SOURCES).then(|| {
+                (list.len() < crate::live::limit(device)).then(|| {
                     list.push(src);
                     list.len() as u32
                 })
@@ -2663,7 +2669,7 @@ impl Compositor {
             }
             // UMBER_LIVE_OFF draws every material as its texels, to compare.
             if list.is_empty() || std::env::var_os("UMBER_LIVE_OFF").is_some() {
-                ids.fill((0, [0; crate::live::MAX_SOURCES]));
+                ids.fill((0, [0; crate::live::SLOTS]));
                 set.live = None;
             } else {
                 set.live.get_or_insert_with(|| crate::live::Live::new(device, size)).set_sources(queue, size, list);
@@ -3461,6 +3467,8 @@ pub(crate) mod tests {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("a GPU adapter");
         let mut desc = wgpu::DeviceDescriptor::default();
         raise_limits(&adapter, &mut desc.required_limits);
+        desc.required_features |= crate::live::wanted_features(&adapter);
+        crate::live::raise_limits(&adapter, &mut desc.required_limits);
         pollster::block_on(adapter.request_device(&desc)).expect("a GPU device")
     }
 
@@ -4031,15 +4039,15 @@ pub(crate) mod tests {
         let live = set.live.as_ref().expect("live");
         assert_eq!(live.now.len(), 2, "rust shared by both layers, then moss");
         let at = |x, y| u32::from_le_bytes(read_texel(&device, &queue, &live.texture, x, y, 4).try_into().unwrap());
-        // Two materials a texel, 16 bits each: the material in the top 3, how much shows in 13.
-        let (rust_id, moss_id) = (1u32 << 13 | 8191, 2u32 << 13 | 8191);
+        // Two materials a texel, 16 bits each: the material in the top 4, how much shows in 12.
+        let (rust_id, moss_id) = (1u32 << 12 | 4095, 2u32 << 12 | 4095);
         assert_eq!(at(5, size() / 2), rust_id, "the top layer's rust on the left");
         assert_eq!(at(size() - 5, size() / 2), moss_id, "its moss on the right");
         assert_eq!(at(size() - 5, 5), rust_id, "the bottom layer's rust where the top has nothing");
         let half = at(size() - 5, size() / 4 + 2);
         let (first, second) = (half & 0xffff, half >> 16);
-        assert_eq!((first >> 13, second >> 13), (2, 1), "moss, showing a little more, then the rust under it");
-        let w = |h: u32| (h & 0x1fff) as f32 / 8191.0;
+        assert_eq!((first >> 12, second >> 12), (2, 1), "moss, showing a little more, then the rust under it");
+        let w = |h: u32| (h & 0xfff) as f32 / 4095.0;
         assert!((w(first) - 128.0 / 255.0).abs() < 0.002 && (w(second) - 127.0 / 255.0).abs() < 0.002, "{} {}", w(first), w(second));
     }
 
@@ -4474,6 +4482,68 @@ pub(crate) mod tests {
         assert_eq!(at(0, 0), 0, "other tiles untouched");
         redo.restore(&device, &queue);
         assert_eq!(at(TILE + 5, 2 * TILE + 5), 200, "redo puts the change back");
+    }
+
+    /// What a material fill layer's textures take (run with --ignored --nocapture): the number
+    /// quoted for keeping fills as settings instead.
+    #[test]
+    #[ignore]
+    fn fill_layer_video_memory() {
+        let (device, _queue) = gpu();
+        for size in [2048u32, 4096] {
+            let l = Layer::paint(&device, "fill", size);
+            let mb = l.pixels.as_ref().expect("pixels").bytes() as f64 / (1 << 20) as f64;
+            eprintln!("{size}: one material fill layer holds {mb:.0} MiB (colour, material, coverage)");
+        }
+    }
+
+    /// A fill laying material `k`, as a project would give it back, with a texture of its own.
+    fn placed_for_test(device: &wgpu::Device, queue: &wgpu::Queue, k: usize) -> Placement {
+        let info: crate::project::PlacedInfo = serde_json::from_value(serde_json::json!({
+            "source": {"Model": k}, "colour": [1.0, 1.0, 1.0], "material": [0.5, 0.0, 0.5], "channels": [true, true, true, true],
+            "hardness": 1.0, "fill_opacity": 1.0, "projection": "Uv", "tile": 1.0, "rotation": 0.0, "break_up": false, "base_tile": 1.0,
+            "scale": 1.0, "turn": 0.0, "offset": [0.0, 0.0], "view_proj": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "eye": [0.0, 0.0, 1.0], "size": [64, 64], "along": null, "flat": false
+        }))
+        .expect("a placement");
+        let tex = crate::brush_texture::GpuTexture::upload(device, queue, &crate::brush_texture::Pixels::from_image(mesh::Image { width: 1, height: 1, rgba: vec![k as u8 * 10 + 5; 4] }));
+        info.placement(tex)
+    }
+
+    /// Past four materials, none of the live ones fall back to their texels: every material
+    /// laid over its own band of the set shows in the live map, the top layer as 1.
+    #[test]
+    fn more_than_four_live_materials_all_stay_live() {
+        let (device, queue) = gpu();
+        let mut comp = Compositor::new(&device, &queue);
+        let n = 512;
+        let mut set = comp.new_set(&device, &queue, &mesh::Material::named("t"), n);
+        let count = crate::live::limit(&device).min(9);
+        let band = n as usize / count;
+        let mut layers = vec![Layer::fill("base", Fill { colour: Color32::GRAY, rough: 0.5, metal: 0.0, height: 0.5, channels: Channels::ALL })];
+        for k in 0..count {
+            let mut l = Layer::paint(&device, "band", n);
+            let data: Vec<u8> = (0..(n * n) as usize).flat_map(|i| if i / n as usize / band == k { [200, 100, 50, 255] } else { [0; 4] }).collect();
+            write_full(&queue, &l.pixels.as_ref().unwrap().color, &data, 4);
+            l.placed = Some(placed_for_test(&device, &queue, k));
+            layers.push(l);
+        }
+        set.layers = layers;
+        comp.update(&device, &queue, &mut set);
+        let live = set.live.as_ref().expect("live materials");
+        assert_eq!(live.sources.len(), count, "every material gets a slot");
+        let mut seen = Vec::new();
+        for k in 0..count {
+            let texel = read_texel(&device, &queue, &live.texture, 7, (k * band + band / 2) as u32, 4);
+            let v = u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]);
+            let (id, weight) = ((v >> 12) & 15, v & 0xfff);
+            assert_eq!(id as usize, count - k, "band {k} shows the material of the layer that paints it (the top layer is 1)");
+            assert!(weight > 4000, "and shows it all: {weight}");
+            seen.push(id);
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), count);
     }
 }
 

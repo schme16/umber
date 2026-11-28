@@ -19,8 +19,51 @@
 use crate::texset::Layer;
 use eframe::egui_wgpu::wgpu;
 
-/// Live materials the view can draw in one texture set; others show as their texels.
-pub const MAX_SOURCES: usize = 4;
+/// Live materials one texture set can hold: the live map keeps which shows in 4 bits.
+pub const MAX_SOURCES: usize = 15;
+
+/// Places the uniform keeps a live material in, 16 so the shader's index needs no check.
+pub const SLOTS: usize = 16;
+
+/// What the view's shader reads live materials with: an array of textures, each at its own
+/// size, where the device can bind one (see [`binds_arrays`]), or four pairs of textures.
+const FALLBACK_SOURCES: usize = 4;
+
+/// The features the device asks for, where the adapter has them, to bind every live material's
+/// textures as one array.
+pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let want = wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+    if adapter.features().contains(want) && adapter.limits().max_binding_array_elements_per_shader_stage >= 2 * SLOTS as u32 { want } else { wgpu::Features::empty() }
+}
+
+/// Raise the limit on a binding array's size to what [`wanted_features`] needs.
+pub fn raise_limits(adapter: &wgpu::Adapter, limits: &mut wgpu::Limits) {
+    if !wanted_features(adapter).is_empty() {
+        limits.max_binding_array_elements_per_shader_stage = limits.max_binding_array_elements_per_shader_stage.max(2 * SLOTS as u32);
+    }
+}
+
+/// Whether the live materials' textures are bound as an array.
+pub fn binds_arrays(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING) && device.limits().max_binding_array_elements_per_shader_stage >= 2 * SLOTS as u32
+}
+
+/// How many live materials the view can draw in one texture set (more show as their texels).
+pub fn limit(device: &wgpu::Device) -> usize {
+    if binds_arrays(device) { MAX_SOURCES } else { FALLBACK_SOURCES }
+}
+
+/// How many entries the shader's source list and texture arrays have.
+pub fn slots(device: &wgpu::Device) -> usize {
+    if binds_arrays(device) { SLOTS } else { FALLBACK_SOURCES }
+}
+
+/// A shader that draws live materials: `head`, then live_view.wgsl and the way to read the
+/// textures that suits the device.
+pub fn shader(device: &wgpu::Device, head: &str) -> String {
+    let (enable, slots) = if binds_arrays(device) { ("enable wgpu_binding_array;\n", include_str!("shaders/live_slots_array.wgsl")) } else { ("", include_str!("shaders/live_slots_four.wgsl")) };
+    [enable, head, include_str!("shaders/live_view.wgsl"), slots].concat().replace("LIVE_N", &self::slots(device).to_string())
+}
 
 /// Texels the live pass works on at once, matching the compositor's.
 pub const LIVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -43,7 +86,7 @@ pub struct SourceGpu {
 pub struct LiveUniform {
     /// Live materials in use, then the texture set's size in texels.
     pub count: [f32; 4],
-    pub sources: [SourceGpu; MAX_SOURCES],
+    pub sources: [SourceGpu; SLOTS],
 }
 
 /// A material laid this way, as the view looks it up: `None` when it can't be live (fixed to
@@ -178,8 +221,8 @@ impl LayerIds {
 /// What a texture set's view needs to draw its live materials.
 pub struct Live {
     /// For every texel, the two live materials showing most, in 16 bits each, the one showing
-    /// more in the low half: the material (1..=MAX_SOURCES, 0 none) in its top 3 bits and how
-    /// much of it shows (0..8191) in its low 13 (see live.wgsl).
+    /// more in the low half: the material (1..=MAX_SOURCES, 0 none) in its top 4 bits and how
+    /// much of it shows (0..4095) in its low 12 (see live.wgsl).
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub uniform: wgpu::Buffer,
@@ -206,7 +249,7 @@ impl Live {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live materials"),
             size: size_of::<LiveUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         Self { texture, view, uniform, sources: Vec::new(), now: Vec::new(), id: next_id() }
@@ -253,5 +296,5 @@ pub struct StepParams {
     pub fill_cov: f32,
     pub _pad: [u32; 2],
     /// A paint layer's own materials: for each live material, the layer's id for it (0 none).
-    pub locals: [u32; MAX_SOURCES],
+    pub locals: [u32; SLOTS],
 }

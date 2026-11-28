@@ -251,7 +251,7 @@ impl Mesh {
             }
             x
         }
-        let min_dot = edge_degrees.to_radians().cos();
+        let min_dot = if edge_degrees >= 180.0 { -2.0 } else { edge_degrees.to_radians().cos() };
         for list in by_edge.values() {
             for (i, &a) in list.iter().enumerate() {
                 for &b in &list[i + 1..] {
@@ -268,6 +268,44 @@ impl Mesh {
             }
         }
         (0..tris as u32).map(|t| find(&mut parent, t)).collect()
+    }
+
+    /// A number for every triangle saying which separate piece of the mesh it is in: triangles
+    /// sharing an edge in space are one piece, however they bend or are unwrapped.
+    pub fn parts(&self) -> Vec<u32> {
+        self.faces(180.0)
+    }
+
+    /// The other triangle of the quad `triangle` was cut from: the flat neighbour across its
+    /// longest edge (a quad cut in two shares its diagonal, the longest edge of both halves).
+    /// `None` where it has no such partner, as for a triangle that was always a triangle.
+    pub fn quad_partner(&self, triangle: usize) -> Option<usize> {
+        use std::collections::HashMap;
+        let mut welded: HashMap<[u32; 3], u32> = HashMap::new();
+        let corner: Vec<u32> = self
+            .vertices
+            .iter()
+            .map(|v| {
+                let next = welded.len() as u32;
+                *welded.entry(v.pos.map(f32::to_bits)).or_insert(next)
+            })
+            .collect();
+        let pos = |i: u32| Vec3::from(self.vertices[i as usize].pos);
+        let corners = |t: usize| [self.indices[t * 3], self.indices[t * 3 + 1], self.indices[t * 3 + 2]];
+        // The longest edge of a triangle, as the welded numbers of its ends.
+        let longest = |t: usize| {
+            let c = corners(t);
+            let (k, _) = (0..3).map(|k| (k, (pos(c[(k + 1) % 3]) - pos(c[k])).length_squared())).max_by(|a, b| a.1.total_cmp(&b.1))?;
+            let (a, b) = (corner[c[k] as usize], corner[c[(k + 1) % 3] as usize]);
+            Some((a.min(b), a.max(b)))
+        };
+        let normal = |t: usize| {
+            let c = corners(t);
+            (pos(c[1]) - pos(c[0])).cross(pos(c[2]) - pos(c[0])).normalize_or_zero()
+        };
+        let edge = longest(triangle)?;
+        let n = normal(triangle);
+        (0..self.triangle_count()).filter(|&t| t != triangle).find(|&t| longest(t) == Some(edge) && n != Vec3::ZERO && normal(t).dot(n) > 0.999)
     }
 }
 
@@ -969,6 +1007,36 @@ mod udim_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parts_and_quad_partners() {
+        let mut m = super::cube();
+        let one = m.parts();
+        assert!(one.iter().all(|&p| p == one[0]), "a cube is one piece");
+        // Each triangle of a cube's face has the other half of that face as its partner.
+        for t in 0..12 {
+            let p = m.quad_partner(t).expect("every cube triangle is half a square");
+            assert_eq!(m.faces(40.0)[t], m.faces(40.0)[p], "the same face");
+            assert_eq!(m.quad_partner(p), Some(t), "and each is the other's partner");
+        }
+        // A second cube moved away is a second piece.
+        let (vs, is) = (m.vertices.clone(), m.indices.clone());
+        let base = m.vertices.len() as u32;
+        m.vertices.extend(vs.into_iter().map(|mut v| {
+            v.pos[0] += 10.0;
+            v
+        }));
+        m.indices.extend(is.into_iter().map(|i| i + base));
+        let parts = m.parts();
+        let mut distinct = parts.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 2);
+        assert_ne!(parts[0], parts[12]);
+        // A lone triangle has no partner.
+        let lone = super::Mesh::test_mesh(m.vertices[..3].to_vec(), vec![0, 1, 2]);
+        assert_eq!(lone.quad_partner(0), None);
+    }
 
     #[test]
     fn faces_split_at_corners_and_follow_shallow_curves() {

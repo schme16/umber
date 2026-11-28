@@ -3,8 +3,10 @@
 // longest along Z).
 
 // Live materials (see live.rs): the two that show most at each texel and how much of each (see
-// live.wgsl); what each one is; and their colour and surface (height, roughness, metalness)
-// textures.
+// live.wgsl); and what each one is. Their colour and surface (height, roughness, metalness)
+// textures, and `live_one` that reads them, come from live_slots_array.wgsl (any number, each at
+// its own size) or live_slots_four.wgsl (four, where the device can't bind an array of textures);
+// `LIVE_N` is how many sources the uniform holds.
 struct LiveSource {
     tex: vec4<f32>,      // projection (1 surface, 2 UV), repeats per unit, cos and sin of the turn
     shift: vec4<f32>,    // shift across and up (repeats), break up repeats (0 or 1), maps (1 rough, 2 metal)
@@ -12,51 +14,15 @@ struct LiveSource {
 };
 struct LiveUniform {
     count: vec4<f32>,    // live materials, texture set size
-    sources: array<LiveSource, 4>,
+    sources: array<LiveSource, LIVE_N>,
 };
 @group(1) @binding(10) var live_at: texture_2d<u32>;
-@group(1) @binding(11) var<uniform> live: LiveUniform;
-@group(1) @binding(12) var live_c0: texture_2d<f32>;
-@group(1) @binding(13) var live_s0: texture_2d<f32>;
-@group(1) @binding(14) var live_c1: texture_2d<f32>;
-@group(1) @binding(15) var live_s1: texture_2d<f32>;
-@group(1) @binding(16) var live_c2: texture_2d<f32>;
-@group(1) @binding(17) var live_s2: texture_2d<f32>;
-@group(1) @binding(18) var live_c3: texture_2d<f32>;
-@group(1) @binding(19) var live_s3: texture_2d<f32>;
-
+@group(1) @binding(11) var<storage, read> live: LiveUniform;
 /// A live material's colour (sRGB) and surface at a point in its own repeats.
 struct LiveInk {
     colour: vec4<f32>,
     surface: vec4<f32>,
 };
-
-fn live_one(id: u32, at: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> LiveInk {
-    var k: LiveInk;
-    switch id {
-        case 0u: {
-            k.colour = textureSampleGrad(live_c0, samp, at, dx, dy);
-            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s0)), dx, dy);
-            k.surface = textureSampleGrad(live_s0, samp, at, dx * g, dy * g);
-        }
-        case 1u: {
-            k.colour = textureSampleGrad(live_c1, samp, at, dx, dy);
-            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s1)), dx, dy);
-            k.surface = textureSampleGrad(live_s1, samp, at, dx * g, dy * g);
-        }
-        case 2u: {
-            k.colour = textureSampleGrad(live_c2, samp, at, dx, dy);
-            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s2)), dx, dy);
-            k.surface = textureSampleGrad(live_s2, samp, at, dx * g, dy * g);
-        }
-        default: {
-            k.colour = textureSampleGrad(live_c3, samp, at, dx, dy);
-            let g = live_surface_grad(vec2<f32>(textureDimensions(live_s3)), dx, dy);
-            k.surface = textureSampleGrad(live_s3, samp, at, dx * g, dy * g);
-        }
-    }
-    return k;
-}
 
 /// How much wider to read a material's surface than the pixel: over at least two of its
 /// texels. Its height comes in 256 steps, and up close each step, lit as a slope, drew a
@@ -306,8 +272,8 @@ fn live_mat(id: u32, world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, along: 
 
 /// How much of live material `id` a row of four texels of the live map shows (0 where it has none).
 fn live_has(p: vec4<u32>, id: u32) -> vec4<f32> {
-    let a = select(vec4<f32>(0.0), vec4<f32>(p & vec4<u32>(0x1fffu)) / 8191.0, ((p >> vec4<u32>(13u)) & vec4<u32>(7u)) == vec4<u32>(id));
-    let b = select(vec4<f32>(0.0), vec4<f32>((p >> vec4<u32>(16u)) & vec4<u32>(0x1fffu)) / 8191.0, (p >> vec4<u32>(29u)) == vec4<u32>(id));
+    let a = select(vec4<f32>(0.0), vec4<f32>(p & vec4<u32>(0xfffu)) / 4095.0, ((p >> vec4<u32>(12u)) & vec4<u32>(15u)) == vec4<u32>(id));
+    let b = select(vec4<f32>(0.0), vec4<f32>((p >> vec4<u32>(16u)) & vec4<u32>(0xfffu)) / 4095.0, (p >> vec4<u32>(28u)) == vec4<u32>(id));
     return a + b;
 }
 
@@ -356,25 +322,51 @@ fn live_detail(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dw_dx: vec3<f
     let fr = f - corner;
     let c0 = vec2<i32>(corner);
     let bl = array<f32, 4>((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
-    let ids = vec4<u32>(1u, 2u, 3u, 4u);
-    var acc = vec4<f32>(0.0);
+    // Up to eight (material, share) pairs: two a texel, four texels. A material in more than one
+    // adds up. The two with most are kept; the second only where it shows a little at least.
+    var cand_id: array<u32, 8>;
+    var cand_w: array<f32, 8>;
     for (var k = 0; k < 4; k++) {
         let at = (c0 + vec2<i32>(k & 1, k >> 1) + vec2<i32>(n)) % vec2<i32>(n);
         let packed = textureLoad(live_at, at, 0).r;
-        acc += select(vec4<f32>(0.0), vec4<f32>(f32(packed & 0x1fffu) / 8191.0 * bl[k]), ids == vec4<u32>((packed >> 13u) & 7u));
-        acc += select(vec4<f32>(0.0), vec4<f32>(f32((packed >> 16u) & 0x1fffu) / 8191.0 * bl[k]), ids == vec4<u32>(packed >> 29u));
+        cand_id[k * 2] = (packed >> 12u) & 15u;
+        cand_w[k * 2] = f32(packed & 0xfffu) / 4095.0 * bl[k];
+        cand_id[k * 2 + 1] = packed >> 28u;
+        cand_w[k * 2 + 1] = f32((packed >> 16u) & 0xfffu) / 4095.0 * bl[k];
     }
-    // The two showing most here; the second only where it shows a little at least.
-    let top = max(max(acc.x, acc.y), max(acc.z, acc.w));
-    if (top <= 0.0) {
+    var id = 0u;
+    var best = 0.0;
+    for (var k = 0; k < 8; k++) {
+        if (cand_id[k] == 0u) {
+            continue;
+        }
+        var w = 0.0;
+        for (var j = 0; j < 8; j++) {
+            w += select(0.0, cand_w[j], cand_id[j] == cand_id[k]);
+        }
+        if (w > best) {
+            best = w;
+            id = cand_id[k];
+        }
+    }
+    if (id == 0u) {
         return d;
     }
-    let first = select(select(select(4u, 3u, acc.z == top), 2u, acc.y == top), 1u, acc.x == top);
-    let rest = select(acc, vec4<f32>(-1.0), ids == vec4<u32>(first));
-    let best2 = max(max(rest.x, rest.y), max(rest.z, rest.w));
-    let id = first;
-    var id2 = select(select(select(4u, 3u, rest.z == best2), 2u, rest.y == best2), 1u, rest.x == best2);
-    let best = top;
+    var id2 = 0u;
+    var best2 = 0.0;
+    for (var k = 0; k < 8; k++) {
+        if (cand_id[k] == 0u || cand_id[k] == id) {
+            continue;
+        }
+        var w = 0.0;
+        for (var j = 0; j < 8; j++) {
+            w += select(0.0, cand_w[j], cand_id[j] == cand_id[k]);
+        }
+        if (w > best2) {
+            best2 = w;
+            id2 = cand_id[k];
+        }
+    }
     if (best2 < 0.002) {
         id2 = 0u;
     }
@@ -489,7 +481,7 @@ fn live_sharpen(d0: LiveDetail) -> LiveDetail {
     let a1 = live_has(p1, d.id);
     let a2 = live_has(p2, d.id);
     let a3 = live_has(p3, d.id);
-    let id2 = select(7u, d.id2, d.id2 != 0u);
+    let id2 = d.id2;
     let t0 = a0 + live_has(p0, id2);
     let t1 = a1 + live_has(p1, id2);
     let t2 = a2 + live_has(p2, id2);
