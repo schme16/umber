@@ -800,28 +800,102 @@ impl LayerPixels {
 }
 
 /// What it takes to make a lazy fill's pixels when they're needed: the GPU's own, so no site
-/// that needs them has to carry any, and the size of the set it lies in.
+/// that needs them has to carry any, the size of the set it lies in, and the set's model.
 #[derive(Clone)]
 pub struct LazyFill {
     gpu: Rc<LayGpu>,
     size: u32,
+    /// The model of the set the fill lies in, for one laid from the model's own points. Taken
+    /// from the set each time it is composited, so a fill copied into another set (a tile
+    /// of a UDIM material) lays on that set's model.
+    surface: std::cell::RefCell<Rc<SurfaceSlot>>,
+    /// A fill laid inside a selection keeps it: the selection's own mask (a selection that is
+    /// changed is made again, never edited, so this stays what it was), and the settings, which
+    /// the layer's `placed` doesn't hold since a fill like this can't be moved or sized again.
+    within: Option<Rc<(Placement, Rc<Mask>)>>,
 }
 
 impl LazyFill {
     /// The same fill for a set of another size.
     pub fn resized(&self, size: u32) -> Self {
-        Self { gpu: self.gpu.clone(), size }
+        Self { gpu: self.gpu.clone(), size, surface: self.surface.clone(), within: None }
+    }
+
+    /// The same fill, laid inside `mask` with `placed`'s settings.
+    pub fn within(mut self, placed: Placement, mask: Rc<Mask>) -> Self {
+        self.within = Some(Rc::new((placed, mask)));
+        self
     }
 
     /// The fill's own pixels, laid as the compositor lays it.
     fn lay(&self, placed: Option<&Placement>) -> PaintPixels {
         let pixels = PaintPixels::new(&self.gpu.device, self.size);
+        let (placed, mask) = match (&self.within, placed) {
+            (Some(w), None) => (Some(&w.0), Some(w.1.view())),
+            _ => (placed, None),
+        };
         if let Some(p) = placed
             && let Some(consts) = p.lay_consts()
         {
-            self.gpu.lay_into(&pixels, &p.texture, &consts);
+            self.gpu.lay_into(&pixels, &p.texture, &consts, &self.surface.borrow(), mask);
         }
         pixels
+    }
+}
+
+/// A set's model as the lay pass needs it to lay a texture wrapped round the model or fixed to
+/// the view: the mesh's own buffers, and a map of which triangle the brush's pass draws at
+/// each texel, made when a fill needs it and dropped when none does.
+#[derive(Default)]
+pub struct SurfaceSlot {
+    inner: std::cell::RefCell<SurfaceInner>,
+}
+
+#[derive(Default)]
+struct SurfaceInner {
+    mesh: Option<SetMesh>,
+    map: Option<SurfaceMap>,
+}
+
+#[derive(Clone)]
+struct SetMesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    ranges: Vec<std::ops::Range<u32>>,
+    long_z: bool,
+}
+
+struct SurfaceMap {
+    size: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// A set's model, ready for the lay pass.
+#[derive(Clone)]
+struct Surface {
+    triangles: wgpu::TextureView,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    long_z: bool,
+}
+
+impl SurfaceSlot {
+    /// The set's model has changed (or been loaded): what was worked out from the old one goes.
+    pub fn set_mesh(&self, vertices: &wgpu::Buffer, indices: &wgpu::Buffer, ranges: &[std::ops::Range<u32>], long_z: bool) {
+        let mut inner = self.inner.borrow_mut();
+        inner.mesh = Some(SetMesh { vertices: vertices.clone(), indices: indices.clone(), ranges: ranges.to_vec(), long_z });
+        inner.map = None;
+    }
+
+    /// Drop the map of triangles, to be made again if a fill needs it.
+    fn release(&self) {
+        self.inner.borrow_mut().map = None;
+    }
+
+    /// Video memory the map takes.
+    pub fn bytes(&self) -> u64 {
+        self.inner.borrow().map.as_ref().map_or(0, |m| crate::stats::texture_bytes(&m.texture))
     }
 }
 
@@ -829,11 +903,21 @@ impl LazyFill {
 pub struct LayGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    module: wgpu::ShaderModule,
     pipeline: wgpu::ComputePipeline,
+    /// The same, for a fill that lays alpha, coat, sheen, subsurface, anisotropy or transmission;
+    /// seven storage textures a pass, so only made when one does.
+    extras_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
+    /// Draws the number of the model's triangle at each texel (see [`SurfaceMap`]).
+    triangles_pipeline: std::cell::OnceCell<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
+    /// Stand-ins for what a fill doesn't use: one white texel, one empty texel, a buffer.
+    white: wgpu::TextureView,
+    none: wgpu::TextureView,
+    buffer: wgpu::Buffer,
 }
 
-/// A fill's settings as the shaders read them (see `lay.wgsl`).
+/// A fill's settings as the shaders read them (see `LayConsts` in `lay.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LayConsts {
@@ -841,15 +925,57 @@ pub struct LayConsts {
     tex: [f32; 4],
     /// The shift across and up, then whether the texture's roughness and metalness stand in for the sliders.
     shift: [f32; 4],
-    /// The roughness, metalness and height sliders.
+    /// The roughness, metalness and height sliders, then the glow.
     mat: [f32; 4],
     channels: [f32; 4],
-    /// The coverage it lays.
+    /// The coverage it lays, then the alpha it paints.
     opacity: [f32; 4],
+    /// The projection (1 surface, 2 UV, 3 view), whether the model is longer front to back than across, the texture's grain.
+    look: [f32; 4],
+    /// The view's width and height in pixels.
+    view: [f32; 4],
+    /// Whether it lays glow, alpha and clear coat, then the coat's amount.
+    fx: [f32; 4],
+    /// The sheen, subsurface, anisotropy and transmission it lays (-1 for none).
+    fx2: [f32; 4],
+    /// Whether the texture's surface alpha is its transmission, the effects it brings, whether a selection limits it, whether it lays anything for the further textures.
+    tex2: [f32; 4],
+    view_proj: [[f32; 4]; 4],
+}
+
+impl LayConsts {
+    /// Whether it lays something the layer keeps in its further textures (alpha, coat, sheen,
+    /// subsurface, anisotropy, transmission).
+    pub fn has_extras(&self) -> bool {
+        self.fx[1] > 0.5 || self.fx[2] > 0.5 || self.fx2.iter().any(|&v| v >= 0.0)
+    }
+
+    /// Whether it lays transmission, which the view draws what's behind see-through surfaces for.
+    pub fn has_transmission(&self) -> bool {
+        self.fx2[3] >= 0.0
+    }
+
+    /// Whether it needs the model's own points, not just the UVs.
+    pub fn needs_surface(&self) -> bool {
+        self.look[0] != 2.0
+    }
+
+    /// The same for a model longer front to back than across (what the shader's surface projection turns by).
+    fn with_model(mut self, long_z: bool) -> Self {
+        self.look[1] = long_z as u32 as f32;
+        self
+    }
+
+    /// The same, with a selection limiting it.
+    fn with_selection(mut self) -> Self {
+        self.tex2[2] = 1.0;
+        self
+    }
 }
 
 impl LayGpu {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, sampler: wgpu::Sampler) -> Self {
+        use wgpu::util::DeviceExt as _;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lay fill"),
             source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/lay.wgsl"), include_str!("shaders/lay_fill.wgsl")).into()),
@@ -862,30 +988,181 @@ impl LayGpu {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { device: device.clone(), queue: queue.clone(), pipeline, sampler }
+        let texel = |label, format, bytes: &[u8]| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    bytes,
+                )
+                .create_view(&Default::default())
+        };
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lay stand-in"), size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            module,
+            pipeline,
+            extras_pipeline: Default::default(),
+            triangles_pipeline: Default::default(),
+            sampler,
+            white: texel("lay selection stand-in", MASK_FORMAT, &[255]),
+            none: texel("lay triangles stand-in", COLOR_FORMAT, &[0; 4]),
+            buffer,
+        }
     }
 
-    /// Write the fill into `pixels` (empty, at the size of the set).
-    fn lay_into(&self, pixels: &PaintPixels, texture: &crate::brush_texture::GpuTexture, consts: &LayConsts) {
-        use wgpu::util::DeviceExt as _;
-        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("lay fill"), contents: bytemuck::bytes_of(consts), usage: wgpu::BufferUsages::UNIFORM });
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lay fill"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&texture.colour) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&texture.height) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&pixels.color_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&pixels.mat_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pixels.cov_view) },
-            ],
+    /// The model's triangles for the lay pass: the buffers, and the map of which triangle shows
+    /// at each texel of a set `size` texels across, made now if it isn't there. `None` while
+    /// the slot has no model.
+    fn surface(&self, slot: &SurfaceSlot, size: u32) -> Option<Surface> {
+        let mut inner = slot.inner.borrow_mut();
+        let mesh = inner.mesh.clone()?;
+        if inner.map.as_ref().is_none_or(|m| m.size != size) {
+            inner.map = Some(self.draw_triangles(&mesh, size));
+        }
+        let map = inner.map.as_ref()?;
+        Some(Surface { triangles: map.view.clone(), vertices: mesh.vertices, indices: mesh.indices, long_z: mesh.long_z })
+    }
+
+    /// Draw the model into the UV square the way the brush's fill pass does (same corners, same
+    /// triangles, the earlier one where two overlap), each texel holding its triangle's number
+    /// plus one in four bytes.
+    fn draw_triangles(&self, mesh: &SetMesh, size: u32) -> SurfaceMap {
+        let pipeline = self.triangles_pipeline.get_or_init(|| {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lay triangles"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lay_triangles.wgsl").into()) });
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("lay triangles"),
+                layout: None,
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
         });
+        let make = |label, format, usage| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let texture = make("model triangles", COLOR_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        let view = texture.create_view(&Default::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lay triangles"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: mesh.vertices.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: mesh.indices.as_entire_binding() }],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lay triangles") });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lay triangles"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            // Last to draw wins a texel, so the triangles go in the other order to the brush's: the
+            // shader turns each range round, by the sum of its first and last triangle (the instance).
+            for r in mesh.ranges.iter().rev() {
+                let turn = r.start / 3 + r.end / 3 - 1;
+                pass.draw(r.clone(), turn..turn + 1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+        SurfaceMap { size, texture, view }
+    }
+
+    /// Write the fill into `pixels` (empty, at the size of the set), with the selection's mask
+    /// if one limits it.
+    fn lay_into(&self, pixels: &PaintPixels, texture: &crate::brush_texture::GpuTexture, consts: &LayConsts, surface: &SurfaceSlot, mask: Option<&wgpu::TextureView>) {
+        use wgpu::util::DeviceExt as _;
+        let found = if consts.needs_surface() { self.surface(surface, pixels.size()) } else { None };
+        if consts.needs_surface() && found.is_none() {
+            log::warn!("a fill laid from the model's own points has no model to lay it from");
+            return;
+        }
+        let mut consts = found.as_ref().map_or(*consts, |s| consts.with_model(s.long_z));
+        if mask.is_some() {
+            consts = consts.with_selection();
+        }
+        let extras = consts.has_extras().then(|| pixels.extras.get_or_init(|| Extras::new(&self.device, pixels.size())));
+        if let Some(x) = extras
+            && consts.has_transmission()
+        {
+            x.trans_used.set(true);
+        }
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("lay fill"), contents: bytemuck::bytes_of(&consts), usage: wgpu::BufferUsages::UNIFORM });
+        let pipeline = match extras {
+            Some(_) => self.extras_pipeline.get_or_init(|| {
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("lay fill with extras"),
+                    layout: None,
+                    module: &self.module,
+                    entry_point: Some("lay_fill_extras"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            }),
+            None => &self.pipeline,
+        };
+        let view = wgpu::BindingResource::TextureView;
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: view(&texture.colour) },
+            wgpu::BindGroupEntry { binding: 2, resource: view(&texture.height) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            wgpu::BindGroupEntry { binding: 4, resource: view(&pixels.color_view) },
+            wgpu::BindGroupEntry { binding: 5, resource: view(&pixels.mat_view) },
+            wgpu::BindGroupEntry { binding: 6, resource: view(&pixels.cov_view) },
+            wgpu::BindGroupEntry { binding: 7, resource: view(found.as_ref().map_or(&self.none, |s| &s.triangles)) },
+            wgpu::BindGroupEntry { binding: 8, resource: view(&texture.effects) },
+            wgpu::BindGroupEntry { binding: 9, resource: view(mask.unwrap_or(&self.white)) },
+            wgpu::BindGroupEntry { binding: 47, resource: found.as_ref().map_or(&self.buffer, |s| &s.vertices).as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 48, resource: found.as_ref().map_or(&self.buffer, |s| &s.indices).as_entire_binding() },
+        ];
+        if let Some(x) = extras {
+            entries.extend([
+                wgpu::BindGroupEntry { binding: 10, resource: view(&x.extra_view) },
+                wgpu::BindGroupEntry { binding: 11, resource: view(&x.effects_view) },
+                wgpu::BindGroupEntry { binding: 12, resource: view(&x.aniso_view) },
+                wgpu::BindGroupEntry { binding: 13, resource: view(&x.trans_view) },
+            ]);
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("lay fill"), layout: &pipeline.get_bind_group_layout(0), entries: &entries });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lay fill") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("lay fill"), timestamp_writes: None });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
             let n = pixels.size().div_ceil(8);
             pass.dispatch_workgroups(n, n, 1);
@@ -907,13 +1184,14 @@ impl Placement {
     }
 
     /// Whether a fill laid like this can be left as settings and laid by the compositor: a
-    /// texture tiled across the UVs, solid all over, laying only colour, roughness, metalness and
-    /// height, with nothing else on the brush that would change a texel.
+    /// texture laid over the model (across the UVs, wrapped round it or fixed to the view), solid
+    /// all over, with nothing else on the brush that would change a texel.
     pub fn lays_from_settings(&self) -> bool {
         let (p, t) = (&self.paint, &self.texture);
-        matches!(p.texture, Some(x) if x.projection == crate::brush_texture::Projection::Uv)
+        // Laid on the texture flat, the view places UVs and not the model's points: not something
+        // a fill is laid from here.
+        matches!(p.texture, Some(x) if x.projection == crate::brush_texture::Projection::Uv || !self.view.flat)
             && p.mode == crate::brush::Mode::Fill
-            && [p.glow, p.alpha, p.coat, p.sheen, p.subsurface, p.aniso, p.transmission].iter().all(Option::is_none)
             && p.grain.is_none()
             && !p.decal
             && !p.square
@@ -921,20 +1199,29 @@ impl Placement {
             && p.blur.is_none()
             && p.gradient.is_none()
             && t.opaque
-            && !t.trans
-            && t.fx == [false; 4]
     }
 
     /// The settings as the shaders read them, for a fill that [`Placement::lays_from_settings`].
     pub fn lay_consts(&self) -> Option<LayConsts> {
         let t = self.laid()?;
         let p = &self.paint;
+        let fx: f32 = self.texture.fx.iter().enumerate().map(|(k, &on)| ((on as u32) << k) as f32).sum();
         Some(LayConsts {
             tex: [1.0 / t.tile.max(1e-6), t.rotation.cos(), t.rotation.sin(), t.break_up as u32 as f32],
             shift: [t.offset[0], t.offset[1], self.texture.maps[0] as u32 as f32, self.texture.maps[1] as u32 as f32],
-            mat: [p.material[0], p.material[1], p.material[2], 0.0],
+            mat: [p.material[0], p.material[1], p.material[2], p.glow.unwrap_or(0.0)],
             channels: p.channels.map(|c| c as u32 as f32),
-            opacity: [p.fill_opacity, 0.0, 0.0, 0.0],
+            opacity: [p.fill_opacity, p.alpha.unwrap_or(1.0), 0.0, 0.0],
+            look: [t.projection.code() as f32, 0.0, self.texture.grain.code() as f32, 0.0],
+            view: [self.view.size[0].max(1) as f32, self.view.size[1].max(1) as f32, 0.0, 0.0],
+            fx: [p.glow.is_some() as u32 as f32, p.alpha.is_some() as u32 as f32, p.coat.is_some() as u32 as f32, p.coat.unwrap_or(0.0)],
+            fx2: [p.sheen.unwrap_or(-1.0), p.subsurface.unwrap_or(-1.0), p.aniso.unwrap_or(-1.0), p.transmission.unwrap_or(-1.0)],
+            tex2: [self.texture.trans as u32 as f32, fx, 0.0, 0.0],
+            view_proj: self.view.view_proj.to_cols_array_2d(),
+        })
+        .map(|mut c| {
+            c.tex2[3] = c.has_extras() as u32 as f32;
+            c
         })
     }
 }
@@ -992,6 +1279,15 @@ impl Layer {
         Some(slot.made.get_or_init(|| Rc::new(lazy.lay(self.placed.as_ref()))))
     }
 
+    /// Tell a fill laid from the model's points which model it lies on (the set's own).
+    pub fn bind_surface(&self, surface: &Rc<SurfaceSlot>) {
+        if let Some(lazy) = self.px.slot.as_ref().and_then(|s| s.lazy.as_ref())
+            && !Rc::ptr_eq(&lazy.surface.borrow(), surface)
+        {
+            *lazy.surface.borrow_mut() = surface.clone();
+        }
+    }
+
     /// The pixels only if they're already there: not for a fill nothing has needed the pixels of
     /// yet, which has none. For sites that count or look at what exists (memory, a table of live
     /// materials) and would only be made to wait by making them.
@@ -1013,7 +1309,15 @@ impl Layer {
     /// The placement a lazy fill is laid from, while it is one.
     pub fn lazy_placement(&self) -> Option<&Placement> {
         let slot = self.px.slot.as_ref()?;
-        if slot.made.get().is_none() && slot.lazy.is_some() { self.placed.as_ref().filter(|p| p.lays_from_settings()) } else { None }
+        let lazy = slot.lazy.as_ref().filter(|_| slot.made.get().is_none())?;
+        self.placed.as_ref().or(lazy.within.as_ref().map(|w| &w.0)).filter(|p| p.lays_from_settings())
+    }
+
+    /// The selection a lazy fill was laid inside, while it is one.
+    pub fn lazy_mask(&self) -> Option<&Rc<Mask>> {
+        let slot = self.px.slot.as_ref()?;
+        let lazy = slot.lazy.as_ref().filter(|_| slot.made.get().is_none())?;
+        lazy.within.as_ref().map(|w| &w.1)
     }
 
     /// A fill laid from its settings with the settings still to come (a project being opened
@@ -1026,7 +1330,8 @@ impl Layer {
     /// A fill laid from its settings, for a set of another size: laid again there, not resampled.
     pub fn lazy_resized(&self, size: u32) -> Option<LayerPixels> {
         let slot = self.px.slot.as_ref()?;
-        slot.lazy.as_ref().filter(|_| slot.made.get().is_none()).map(|l| LayerPixels::lazy(l.resized(size)))
+        // Inside a selection of the old size, it would have to be laid again with the selection resampled: it gets pixels.
+        slot.lazy.as_ref().filter(|l| slot.made.get().is_none() && l.within.is_none()).map(|l| LayerPixels::lazy(l.resized(size)))
     }
 
     /// The fill's settings (`placed`) have changed and nothing has needed its pixels: it is a
@@ -1454,6 +1759,8 @@ pub struct TextureSet {
     padding_cpu: std::cell::OnceCell<Option<std::rc::Rc<Vec<u32>>>>,
     /// Which UV island covers each texel (0 where none does), made with the padding map.
     islands: Option<wgpu::TextureView>,
+    /// The model, for the fills laid from it (see [`SurfaceSlot`]). Shared with those fills.
+    pub surface: Rc<SurfaceSlot>,
     /// The live materials the view draws sharp (see [`crate::live`]); `None` while no layer
     /// shown has one.
     pub live: Option<crate::live::Live>,
@@ -1670,7 +1977,8 @@ impl TextureSet {
     pub fn map_bytes(&self) -> u64 {
         let o = &self.outputs;
         let extras = if o.extras { [&o.extra, &o.effects, &o.aniso].into_iter().map(crate::stats::texture_bytes).sum() } else { 0 };
-        [&o.color, &o.mat, &o.normal].into_iter().map(crate::stats::texture_bytes).sum::<u64>() + extras
+        // The map of the model's triangles, while a fill laid from the model's points needs it.
+        [&o.color, &o.mat, &o.normal].into_iter().map(crate::stats::texture_bytes).sum::<u64>() + extras + self.surface.bytes()
     }
 
     /// Changes whenever the set's maps are made again (when alpha, effects or anisotropy are
@@ -1744,6 +2052,12 @@ impl TextureSet {
         self.padding_texture.as_ref()
     }
 
+    /// The alpha and coat, sheen and subsurface, and anisotropy maps, when some layer has any of them.
+    #[cfg(test)]
+    pub fn extra_textures(&self) -> Option<[&wgpu::Texture; 3]> {
+        self.outputs.extras.then_some([&self.outputs.extra, &self.outputs.effects, &self.outputs.aniso])
+    }
+
     pub fn output_textures(&self) -> [&wgpu::Texture; 3] {
         [&self.outputs.color, &self.outputs.mat, &self.outputs.normal]
     }
@@ -1807,9 +2121,8 @@ struct LayerParams {
     _pad4: [u32; 3],
     /// Width (texels), amount, softness, unused.
     follow: [f32; 4],
-    /// A fill laid from its settings (kind 3): see [`LayConsts`], and `lay_tex` and `lay_shift` in composite.wgsl.
-    lay_tex: [f32; 4],
-    lay_shift: [f32; 4],
+    /// A fill laid from its settings (kind 3): see [`LayConsts`].
+    lay: LayConsts,
 }
 
 /// A filter step's settings (see `shaders/filter.wgsl`).
@@ -1833,7 +2146,7 @@ struct FilterParams {
     _pad: u32,
 }
 
-const PARAM_STRIDE: u64 = 256;
+const PARAM_STRIDE: u64 = 512;
 
 /// Shared GPU state for flattening layer stacks. One per app; works on any texture set.
 /// Whose stack a size's accumulators hold: the set (by address), how many steps it took, and
@@ -2153,8 +2466,8 @@ impl Compositor {
 
     /// What a fill laid from its settings needs to make its pixels once something does, for a
     /// set `size` texels across.
-    pub fn lazy_fill(&self, size: u32) -> LazyFill {
-        LazyFill { gpu: self.lay.clone(), size }
+    pub fn lazy_fill(&self, size: u32, surface: &Rc<SurfaceSlot>) -> LazyFill {
+        LazyFill { gpu: self.lay.clone(), size, surface: std::cell::RefCell::new(surface.clone()), within: None }
     }
 
     fn params_buffer(device: &wgpu::Device, layers: u64) -> wgpu::Buffer {
@@ -2227,6 +2540,7 @@ impl Compositor {
             padding_texture: None,
             padding_cpu: Default::default(),
             islands: None,
+            surface: Default::default(),
             live: None,
         }
     }
@@ -2326,7 +2640,9 @@ impl Compositor {
         island_ids: &wgpu::Buffer,
         indices: &wgpu::Buffer,
         ranges: &[std::ops::Range<u32>],
+        long_z: bool,
     ) {
+        set.surface.set_mesh(vertices, indices, ranges, long_z);
         let size = set.size;
         let make = |label| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -2583,6 +2899,9 @@ impl Compositor {
         if !set.needs_composite() && !(self.patchy(set) && self.painting.is_none()) {
             return false;
         }
+        for l in &set.layers {
+            l.bind_surface(&set.surface);
+        }
         // What to draw, bottom first. A pass-through folder's layers go straight onto the stack,
         // with the folder's visibility, opacity and mask on each. A folder that blends as one
         // builds its layers up on their own first, then goes onto the stack like one layer.
@@ -2674,6 +2993,31 @@ impl Compositor {
                 _ => None,
             })
             .collect();
+        // What each lays, and the model it needs to lay it (a texture wrapped round the model or
+        // fixed to the view). A set with no model yet lays nothing of them.
+        let mut lazy = lazy;
+        let mut surfaces: Vec<Option<Surface>> = vec![None; steps.len()];
+        let mut lay_consts: Vec<Option<LayConsts>> = vec![None; steps.len()];
+        for i in 0..steps.len() {
+            let Some(mut c) = lazy[i].and_then(Placement::lay_consts) else { continue };
+            if matches!(steps[i], Step::Layer(l, ..) if l.lazy_mask().is_some()) {
+                c = c.with_selection();
+            }
+            if c.needs_surface() {
+                match self.lay.surface(&set.surface, set.size) {
+                    Some(s) => {
+                        lay_consts[i] = Some(c.with_model(s.long_z));
+                        surfaces[i] = Some(s);
+                    }
+                    None => lazy[i] = None,
+                }
+            } else {
+                lay_consts[i] = Some(c);
+            }
+        }
+        if !surfaces.iter().any(Option::is_some) {
+            set.surface.release();
+        }
 
         // Which layer the top step blends, when it goes straight onto the stack (on its own or
         // through a pass-through folder, whose opacity and mask are part of the stack).
@@ -2683,8 +3027,8 @@ impl Compositor {
         };
         // Whether any layer shown has alpha, effects or anisotropy: if not, the stack doesn't
         // keep them, and the set's maps for them are 1x1 stand-ins.
-        let stack_extras = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.raster().is_some_and(|p| p.extras().is_some())));
-        set.transmissive = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.raster().and_then(|p| p.extras()).is_some_and(|x| x.trans_used.get())));
+        let stack_extras = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.raster().is_some_and(|p| p.extras().is_some()))) || lay_consts.iter().flatten().any(LayConsts::has_extras);
+        set.transmissive = steps.iter().any(|st| matches!(st, Step::Layer(l, ..) if l.raster().and_then(|p| p.extras()).is_some_and(|x| x.trans_used.get()))) || lay_consts.iter().flatten().any(LayConsts::has_transmission);
         if set.outputs.extras != stack_extras {
             set.outputs = self.outputs(device, set.size, stack_extras);
             set.outputs_id = next_outputs_id();
@@ -2768,7 +3112,7 @@ impl Compositor {
         // Bit 2: the stack keeps alpha and the like; bit 4: and transmission, which is left alone
         // (nothing read or written) while no layer has any.
         let stack_bit = if stack_extras { 2 } else { 0 } | if set.transmissive { 4 } else { 0 };
-        let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool, warp: Option<usize>| {
+        let layer_params = |layer: &Layer, folder: Option<&Layer>, group: bool, warp: Option<usize>, lay: Option<LayConsts>| {
             let has = layer.raster().is_some_and(|p| p.extras().is_some());
             let mut p = LayerParams {
                 extras: stack_bit | has as u32,
@@ -2795,15 +3139,9 @@ impl Compositor {
                 p.warp_mask_invert = wl.mask_invert as u32;
                 p.warp_folder_mask_invert = wf.is_some_and(|x| x.mask_invert) as u32;
             }
-            if warp.is_none()
-                && let Some(c) = layer.lazy_placement().and_then(Placement::lay_consts)
-            {
+            if let Some(c) = lay {
                 p.kind = 3;
-                p.fill_color = [0.0, 0.0, 0.0, c.opacity[0]];
-                p.fill_mat = c.mat;
-                p.channels = c.channels;
-                p.lay_tex = c.tex;
-                p.lay_shift = c.shift;
+                p.lay = c;
             }
             if let LayerKind::Fill(f) = &layer.kind {
                 p.kind = 2;
@@ -2842,11 +3180,11 @@ impl Compositor {
                     // the stack on as it is.
                     Some(filter) if lowest_warp.contains(&Some(i)) => bytemuck::bytes_of(&FilterParams { opacity: 0.0, ..filter_params(l, filter, *f, *group) }).to_vec(),
                     Some(filter) => bytemuck::bytes_of(&filter_params(l, filter, *f, *group)).to_vec(),
-                    None => bytemuck::bytes_of(&layer_params(l, *f, *group, warp_over[i])).to_vec(),
+                    None => bytemuck::bytes_of(&layer_params(l, *f, *group, warp_over[i], lay_consts[i])).to_vec(),
                 },
                 // The folder built, laid on like one layer, with the folder's own colour
                 // adjustments over all of it (and its alpha, effects and anisotropy, if kept).
-                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 } | if set.transmissive { 4 } else { 0 }, ..layer_params(f, None, false, warp_over[i]) }).to_vec(),
+                Step::Folder(f) => bytemuck::bytes_of(&LayerParams { extras: if stack_extras { 3 } else { 0 } | if set.transmissive { 4 } else { 0 }, ..layer_params(f, None, false, warp_over[i], None) }).to_vec(),
             })
             .collect();
         if params.len() as u64 > self.params_capacity {
@@ -2947,12 +3285,14 @@ impl Compositor {
                     let px = l.raster().map(|p| &**p);
                     // A fill laid from its settings brings its texture where the layer's colour and material go.
                     let laid = lazy[i].map(|p| &p.texture);
+                    // Its other bindings are free for what it needs: the model's triangles where the
+                    // coverage goes, the texture's own effects where the layer's go.
                     (
                         laid.map(|t| &t.colour).or(px.map(|p| &p.color_view)).unwrap_or(&self.empty_color),
                         laid.map(|t| &t.height).or(px.map(|p| &p.mat_view)).unwrap_or(&self.empty_mat),
-                        px.map(|p| &p.cov_view).unwrap_or(&self.empty_color),
-                        px.and_then(|p| p.extras()).map(|x| &x.extra_view).unwrap_or(&self.empty_color),
-                        px.and_then(|p| p.extras()).map(|x| &x.effects_view).unwrap_or(&self.empty_color),
+                        surfaces[i].as_ref().map(|s| &s.triangles).or(px.map(|p| &p.cov_view)).unwrap_or(&self.empty_color),
+                        l.lazy_mask().filter(|_| lazy[i].is_some()).map(|m| m.view()).or(px.and_then(|p| p.extras()).map(|x| &x.extra_view)).unwrap_or(&self.empty_color),
+                        laid.map(|t| &t.effects).or(px.and_then(|p| p.extras()).map(|x| &x.effects_view)).unwrap_or(&self.empty_color),
                         px.and_then(|p| p.extras()).map(|x| &x.aniso_view).unwrap_or(&self.empty_color),
                         px.and_then(|p| p.extras()).map(|x| &x.trans_view).unwrap_or(&self.empty_color),
                         l.mask.as_deref().map(|m| &m.view).unwrap_or(&self.white),
@@ -3074,6 +3414,8 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 37, resource: view(islands) },
                     wgpu::BindGroupEntry { binding: 40, resource: list.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 46, resource: wgpu::BindingResource::Sampler(&self.lay.sampler) },
+                    wgpu::BindGroupEntry { binding: 47, resource: surfaces[i].as_ref().map_or(&self.lay.buffer, |s| &s.vertices).as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 48, resource: surfaces[i].as_ref().map_or(&self.lay.buffer, |s| &s.indices).as_entire_binding() },
                 ],
             })), args));
         }
@@ -4143,7 +4485,7 @@ pub(crate) mod tests {
         let vb = init(bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX);
         let ids = init(bytemuck::cast_slice(&[1u32, 1, 1, 1, 2, 2, 2, 2]), wgpu::BufferUsages::VERTEX);
         let ib = init(bytemuck::cast_slice(&idx), wgpu::BufferUsages::INDEX);
-        comp.set_islands(device, queue, set, &vb, &ids, &ib, &[0..12]);
+        comp.set_islands(device, queue, set, &vb, &ids, &ib, &[0..12], false);
     }
 
     #[test]
@@ -4273,7 +4615,7 @@ pub(crate) mod tests {
         let vb = init(bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX);
         let ids = init(bytemuck::cast_slice(&m.uv_island_of_vertices()), wgpu::BufferUsages::VERTEX);
         let ib = init(bytemuck::cast_slice(&m.indices), wgpu::BufferUsages::INDEX);
-        comp.set_islands(&device, &queue, &mut set, &vb, &ids, &ib, &[0..m.indices.len() as u32]);
+        comp.set_islands(&device, &queue, &mut set, &vb, &ids, &ib, &[0..m.indices.len() as u32], false);
         // Blue on the body's three strips, white on everything else.
         let paint = Layer::paint(&device, "blue body", n);
         let px: Vec<u8> = (0..n * n).flat_map(|i| if (i % n) < n * 430 / 1000 { [0, 0, 255, 255] } else { [255, 255, 255, 255] }).collect();

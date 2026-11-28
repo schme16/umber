@@ -42,12 +42,10 @@ struct LayerParams {
     _pad5: u32,
     _pad6: u32,
     follow: vec4<f32>,         // width (texels), amount, softness, unused
-    // A fill laid from its settings (kind 3, see lay.wgsl), whose texture is bound as the layer's
-    // colour and material: repeats per unit, the turn's cosine and sine, 1 to break up repeats;
-    // then the shift across and up, and whether the texture's roughness and metalness stand in
-    // for the sliders (fill_mat). Its channels are `channels`, its coverage `fill_color.w`.
-    lay_tex: vec4<f32>,
-    lay_shift: vec4<f32>,
+    // A fill laid from its settings (kind 3, see lay.wgsl). Its texture is bound as the layer's
+    // colour and material, the texture's effects as the layer's effects, the model's triangles
+    // (surface and view fills) as its coverage, and the selection it was laid inside as its alpha.
+    lay: LayConsts,
 };
 
 fn layer_extras() -> bool {
@@ -407,10 +405,27 @@ fn blend_layer(@builtin(global_invocation_id) g: vec3<u32>) {
         gcov = lv.w;
     } else if (p.kind == 3u) {
         // The fill the brush would have written into a layer, worked out here instead.
-        let t = lay_texel(c, vec2<i32>(dims), layer_color, layer_mat, lay_sampler, p.lay_tex, p.lay_shift, p.fill_mat, p.channels, p.fill_color.w);
+        var tri = 0u;
+        if (u32(p.lay.look.x) != 2u) {
+            tri = lay_triangle_of(textureLoad(layer_cov, c, 0));
+        }
+        var sel = 1.0;
+        if (p.lay.tex2.z > 0.5) {
+            sel = textureLoad(layer_extra, min(c, vec2<i32>(textureDimensions(layer_extra)) - vec2<i32>(1)), 0).r;
+        }
+        let t = lay_texel(c, vec2<i32>(dims), tri, sel, layer_color, layer_mat, layer_effects, lay_sampler, p.lay);
         sc = t.colour.rgb;
         sm = t.mat.xyz;
         cov = vec4<f32>(t.colour.a, t.cov.xyz);
+        sg = t.mat.w;
+        gcov = t.cov.w;
+        sx = t.extra.r;
+        xcov = t.extra.g;
+        sk = t.extra.b;
+        kcov = t.extra.a;
+        le = t.effects;
+        lan = t.aniso;
+        ltr = t.trans;
     } else {
         sc = p.fill_color.rgb;
         sm = p.fill_mat.xyz;

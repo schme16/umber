@@ -2408,7 +2408,7 @@ impl UmberApp {
         );
         for (i, set) in self.sets.iter_mut().enumerate() {
             if let Some(draw) = self.renderer.mesh_draw(i) {
-                self.compositor.set_islands(device, queue, set, draw.vertices, &island_ids, draw.indices, &draw.ranges);
+                self.compositor.set_islands(device, queue, set, draw.vertices, &island_ids, draw.indices, &draw.ranges, draw.long_z);
             }
         }
         self.islands = None;
@@ -13906,7 +13906,7 @@ impl UmberApp {
         let paint = brush::Paint { mode: brush::Mode::Fill, ..self.paint_values() };
         // Laid over everything (not inside a selection), it can be moved, sized and turned again.
         let origin = self.sets.get(set).map_or([0.0; 2], tiles::origin);
-        let placement = self.sets.get(set).filter(|s| s.selection.is_none()).and_then(|_| paint.texture).map(|t| texset::Placement {
+        let placed_now = paint.texture.map(|t| texset::Placement {
             source: source.clone(),
             texture: self.brush_engine.texture(),
             paint,
@@ -13917,16 +13917,24 @@ impl UmberApp {
             offset: [0.0; 2],
             origin,
         });
-        // A texture tiled across the UVs, with nothing but colour, roughness, metalness and
-        // height, is kept as its settings and laid by the compositor: it takes no video memory
-        // until something needs its pixels.
+        let selected = self.sets.get(set).is_some_and(|s| s.selection.is_some());
+        let placement = placed_now.clone().filter(|_| !selected);
+        // A texture laid over the model (across the UVs, round it or from the view), solid all
+        // over, is kept as its settings and laid by the compositor: it takes no video memory until
+        // something needs its pixels. Inside a selection too, which it keeps (but it can't then be
+        // moved or sized again, as any fill inside one can't), on a material of one tile.
         // UMBER_LAZY_OFF makes every fill pixels, to compare.
-        if let Some(placed) = placement.clone().filter(|p| p.lays_from_settings() && std::env::var_os("UMBER_LAZY_OFF").is_none())
+        let within = self.sets.get(set).and_then(|s| s.selection.as_ref()).filter(|_| tiles::group(&self.sets, set).len() == 1).map(|x| x.mask.clone());
+        if let Some(placed) = placement.clone().or(placed_now.filter(|_| within.is_some())).filter(|p| p.lays_from_settings() && std::env::var_os("UMBER_LAZY_OFF").is_none())
             && self.renderer.mesh_draw(set).is_some()
             && let Some(s) = self.sets.get(set)
         {
-            let lazy = self.compositor.lazy_fill(s.size);
-            self.insert_layer(Layer::fill_lazy(source.name(&names), lazy, placed));
+            let lazy = self.compositor.lazy_fill(s.size, &s.surface);
+            let layer = match within {
+                Some(mask) if selected => Layer::paint_lazy(source.name(&names), lazy.within(placed, mask)),
+                _ => Layer::fill_lazy(source.name(&names), lazy, placed),
+            };
+            self.insert_layer(layer);
             self.record_stack_changes();
             self.sets[set].touch();
             return;

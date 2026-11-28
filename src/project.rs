@@ -230,6 +230,10 @@ pub struct PlacedInfo {
     size: [u32; 2],
     along: Option<[f32; 3]>,
     flat: bool,
+    /// What else the fill laid: glow, alpha, coat, sheen, subsurface, anisotropy, transmission
+    /// (older projects: none).
+    #[serde(default)]
+    effects: [Option<f32>; 7],
 }
 
 impl PlacedInfo {
@@ -255,6 +259,7 @@ impl PlacedInfo {
             size: p.view.size,
             along: p.view.along.map(|a| a.to_array()),
             flat: p.view.flat,
+            effects: [p.paint.glow, p.paint.alpha, p.paint.coat, p.paint.sheen, p.paint.subsurface, p.paint.aniso, p.paint.transmission],
         })
     }
 
@@ -269,13 +274,13 @@ impl PlacedInfo {
                 colour: self.colour,
                 material: self.material,
                 channels: self.channels,
-                glow: None,
-                alpha: None,
-                coat: None,
-                sheen: None,
-                subsurface: None,
-                aniso: None,
-                transmission: None,
+                glow: self.effects[0],
+                alpha: self.effects[1],
+                coat: self.effects[2],
+                sheen: self.effects[3],
+                subsurface: self.effects[4],
+                aniso: self.effects[5],
+                transmission: self.effects[6],
                 hardness: self.hardness,
                 fill_opacity: self.fill_opacity,
                 texture: Some(TexturePaint { projection: self.projection, tile: self.tile, rotation: self.rotation, offset: [0.0; 2], break_up: self.break_up }),
@@ -1229,8 +1234,10 @@ impl Loaded {
                         placed.push((si, li, p.clone()));
                     }
                 }
-                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size)).collect();
+                let surface = std::rc::Rc::new(crate::texset::SurfaceSlot::default());
+                let layers: Vec<Layer> = set.layers.into_iter().enumerate().map(|(li, l)| restore_layer(device, queue, compositor, l, made.remove(&(si, li)), masks.remove(&(si, li)), set.size, &surface)).collect();
                 let mut made = compositor.set_with(device, set.name, layers, set.selected, set.size);
+                made.surface = surface;
                 made.glass = set.glass;
                 made.joined = set.joined;
                 if set.imported.0.is_some() || set.imported.1.is_some() {
@@ -1243,7 +1250,7 @@ impl Loaded {
     }
 }
 
-fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32) -> Layer {
+fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compositor, l: LoadedLayer, made: Option<PaintPixels>, mask: Option<Mask>, size: u32, surface: &std::rc::Rc<crate::texset::SurfaceSlot>) -> Layer {
     let info = l.info;
     let mut layer = match (info.fill, made) {
         _ if info.folder => Layer::folder(info.name),
@@ -1260,7 +1267,7 @@ fn restore_layer(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &Compos
         ),
         (None, Some(pixels)) => Layer::paint_from(info.name, pixels),
         // Laid from its settings again once the app has drawn its texture (it sets `placed`).
-        (None, None) if info.lazy => Layer::paint_lazy(info.name, compositor.lazy_fill(size)),
+        (None, None) if info.lazy => Layer::paint_lazy(info.name, compositor.lazy_fill(size, surface)),
         (None, None) => Layer::paint(device, info.name, size),
     };
     layer.blend = BlendMode::ALL.into_iter().find(|b| format!("{b:?}") == info.blend).unwrap_or(BlendMode::Normal);
