@@ -196,23 +196,42 @@ struct Doc {
 }
 
 impl Doc {
-    /// Accessor `i`'s elements, or `None` for one this doesn't read (sparse, matrices, no data).
+    /// Accessor `i`'s elements (a sparse one made whole), or `None` for one this doesn't read.
     fn read(&self, i: usize) -> Option<Raw> {
         let a = self.json["accessors"].get(i)?;
-        if a.get("sparse").is_some() {
-            return None;
-        }
         let ctype = a["componentType"].as_u64()?;
         let kind = a["type"].as_str()?.to_owned();
         let elem = component_size(ctype)? * components(&kind)?;
         let count = a["count"].as_u64()? as usize;
-        let view = self.json["bufferViews"].get(a["bufferView"].as_u64()? as usize)?;
-        let stride = view["byteStride"].as_u64().map_or(elem, |s| s as usize);
-        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let mut data = Vec::with_capacity(count * elem);
-        for k in 0..count {
-            let at = start + k * stride;
-            data.extend_from_slice(self.bin.get(at..at + elem)?);
+        let mut data = vec![0u8; count * elem];
+        // Without a view the elements start as zeros (as every sparse accessor's own do).
+        if let Some(v) = a["bufferView"].as_u64() {
+            let view = self.json["bufferViews"].get(v as usize)?;
+            let stride = view["byteStride"].as_u64().map_or(elem, |s| s as usize);
+            let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+            for k in 0..count {
+                let at = start + k * stride;
+                data[k * elem..(k + 1) * elem].copy_from_slice(self.bin.get(at..at + elem)?);
+            }
+        }
+        if let Some(sparse) = a.get("sparse") {
+            let n = sparse["count"].as_u64()? as usize;
+            let bytes = |part: &Value, size: usize| -> Option<Vec<u8>> {
+                let view = self.json["bufferViews"].get(part["bufferView"].as_u64()? as usize)?;
+                let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + part["byteOffset"].as_u64().unwrap_or(0) as usize;
+                Some(self.bin.get(start..start + n * size)?.to_vec())
+            };
+            let isize = component_size(sparse["indices"]["componentType"].as_u64()?)?;
+            let idx = bytes(&sparse["indices"], isize)?;
+            let vals = bytes(&sparse["values"], elem)?;
+            for k in 0..n {
+                let at = match isize {
+                    1 => idx[k] as usize,
+                    2 => u16::from_le_bytes([idx[k * 2], idx[k * 2 + 1]]) as usize,
+                    _ => u32::from_le_bytes([idx[k * 4], idx[k * 4 + 1], idx[k * 4 + 2], idx[k * 4 + 3]]) as usize,
+                };
+                data.get_mut(at * elem..(at + 1) * elem)?.copy_from_slice(&vals[k * elem..(k + 1) * elem]);
+            }
         }
         Some(Raw { ctype, kind, normalized: a["normalized"].as_bool().unwrap_or(false), count, elem, data })
     }
@@ -881,6 +900,41 @@ pub(crate) mod tests {
         assert_eq!(w[2], [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(w[1], [0.5, 0.5, 0.0, 0.0]);
         assert_eq!(r.read_tex_coords(1).unwrap().into_f32().count(), 6, "the second UVs follow");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Blender writes shape keys as sparse accessors: they come through whole.
+    #[test]
+    fn a_sparse_morph_target_comes_through_whole() {
+        let dir = temp("sparse");
+        let path = write_rigged_quad(&dir);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut bin = std::fs::read(dir.join("rig.bin")).unwrap();
+        // The morph target moves only vertex 2, by (0, 0, 1).
+        let (at_idx, at_val) = (bin.len(), bin.len() + 4);
+        bin.extend_from_slice(&2u16.to_le_bytes());
+        bin.extend_from_slice(&[0, 0]);
+        bin.extend(0.0f32.to_le_bytes());
+        bin.extend(0.0f32.to_le_bytes());
+        bin.extend(1.0f32.to_le_bytes());
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({ "buffer": 0, "byteOffset": at_idx, "byteLength": 2 }));
+        views.push(json!({ "buffer": 0, "byteOffset": at_val, "byteLength": 12 }));
+        let (vi, vv) = (views.len() - 2, views.len() - 1);
+        let morph = doc["meshes"][0]["primitives"][0]["targets"][0]["POSITION"].as_u64().unwrap() as usize;
+        doc["accessors"][morph] = json!({ "componentType": 5126, "count": 4, "type": "VEC3",
+            "sparse": { "count": 1, "indices": { "bufferView": vi, "componentType": 5123 }, "values": { "bufferView": vv } } });
+        doc["buffers"][0]["byteLength"] = json!(bin.len());
+        std::fs::write(dir.join("rig.bin"), &bin).unwrap();
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let mesh = load(&path).unwrap();
+        let glb = crate::export::write_glb(&dir.join("out"), "quad", &mesh, &flat_maps(&mesh)).unwrap();
+        let (doc, buffers, _) = gltf::import(&glb).unwrap();
+        let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let r = prim.reader(|b| Some(&buffers[b.index()]));
+        let (moves, _, _) = r.read_morph_targets().next().unwrap();
+        assert_eq!(moves.unwrap().collect::<Vec<_>>(), [[0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0; 3]]);
+        assert_eq!(doc.skins().count(), 1, "and the rig is still there");
         let _ = std::fs::remove_dir_all(dir);
     }
 
