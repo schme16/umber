@@ -46,6 +46,8 @@ pub(super) struct PathState {
     smart: bool,
     /// Being edited: what it was, and the paint the layer held, to put back on Remove.
     edit: Option<(PathObject, Rc<texset::PaintPixels>)>,
+    /// Being edited on a joined UDIM material: the paint the layer held in each other tile.
+    edit_tiles: Vec<(usize, Option<Rc<texset::PaintPixels>>)>,
     /// The brush's stroke, kept to lay along the curve again and again.
     stroke: Option<StrokeState>,
     /// What it was last laid as, to lay it afresh only when something changed.
@@ -169,7 +171,7 @@ impl UmberApp {
         if self.sets.len() > 1 {
             self.activate_set_at(pos, rect);
         }
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let own = self.brush.path_keep && !self.mask_mode;
         if own {
             self.add_path_layer();
@@ -193,6 +195,7 @@ impl UmberApp {
             grip: None,
             smart: own,
             edit: None,
+            edit_tiles: Vec::new(),
             stroke: Some(stroke),
             laid: None,
         });
@@ -275,7 +278,7 @@ impl UmberApp {
         }
         if st.smart && (painted || st.edit.is_some()) {
             self.keep_path_object(&st);
-            self.history.record_stack_changes(&mut self.sets);
+            self.record_stack_changes();
             self.history.merge_since(from, label);
         }
     }
@@ -292,6 +295,7 @@ impl UmberApp {
         self.brush_engine.cancel(&self.rs.device, &self.rs.queue);
         let siblings = st.stroke.as_mut().map(|s| std::mem::take(&mut s.siblings)).unwrap_or_default();
         self.end_siblings(siblings, true);
+        let mut twins = None;
         if let Some(set) = self.sets.get_mut(st.set) {
             set.touch();
             if let Painted::Layer(pixels) = &st.target
@@ -300,7 +304,8 @@ impl UmberApp {
                 match st.edit {
                     Some((object, old)) => {
                         set.layers[at].set_pixels(Some(old));
-                        set.layers[at].path = Some(object);
+                        set.layers[at].path = Some(object.clone());
+                        twins = Some((set.layers[at].uid, object));
                     }
                     None if st.smart => {
                         set.layers.remove(at);
@@ -309,6 +314,10 @@ impl UmberApp {
                     None => {}
                 }
             }
+        }
+        // And in the other tiles, the paint their layers held.
+        if let Some((uid, object)) = twins {
+            tiles::restore_twins(&mut self.sets, std::mem::take(&mut st.edit_tiles), uid, Some(&object));
         }
     }
 
@@ -333,16 +342,12 @@ impl UmberApp {
         self.set_down_decal();
         self.set_down_path();
         self.end_stroke();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(layer) = self.sets.get(self.active_set).and_then(|s| s.selected_layer()) else { return };
         let Some(object) = layer.path.clone() else { return };
         if (object.path.space == Space::Uv) != self.flat.is_some() {
             let way = if object.path.space == Space::Uv { "It was drawn flat on the texture: turn the Texture view on (Tab) to edit it." } else { "It was drawn on the model: stand it back up (Tab) to edit it." };
             self.toast = Some((way.into(), self.now));
-            return;
-        }
-        if tiles::group(&self.sets, self.active_set).len() > 1 {
-            self.toast = Some(("A path on a UDIM material that's joined across tiles can't be edited again yet: flatten it, or draw it afresh.".into(), self.now));
             return;
         }
         let Some(layer) = self.sets.get(self.active_set).and_then(|s| s.selected_layer()) else { return };
@@ -356,7 +361,10 @@ impl UmberApp {
             layer.placed = None;
             layer.path = None;
         }
-        self.history.record_stack_named(&mut self.sets, "Edit a path".to_owned());
+        // The same layer in the other tiles of a joined material is cleared for it too.
+        let uid = self.sets[set_index].layers.get(selected).map_or(0, |l| l.uid);
+        let edit_tiles = tiles::clear_twins(&mut self.sets, set_index, uid, &self.rs.device, true, true);
+        self.record_stack_named("Edit a path".to_owned());
 
         // Its brush is the brush now, so the bar and the tip popover show and change it.
         if let Ok(mut now) = serde_json::to_value(&self.brush) {
@@ -411,6 +419,7 @@ impl UmberApp {
             grip: None,
             smart: true,
             edit: Some((object, old)),
+            edit_tiles,
             stroke: Some(stroke),
             laid: None,
         });
@@ -420,14 +429,14 @@ impl UmberApp {
     /// Make the selected path layer plain paint: it can't be edited after.
     pub(super) fn flatten_path(&mut self) {
         self.set_down_path();
-        self.history.record_stack_changes(&mut self.sets);
+        self.record_stack_changes();
         let Some(layer) = self.sets.get_mut(self.active_set).and_then(|s| s.layers.get_mut(s.selected)) else { return };
         if layer.path.take().is_none() {
             return;
         }
         let name = layer.name.clone();
         self.toast = Some((format!("Flattened {name} into paint. Undo brings the path back."), self.now));
-        self.history.record_stack_named(&mut self.sets, format!("Flattened {name}"));
+        self.record_stack_named(format!("Flattened {name}"));
     }
 
     // ------------------------------------------------------------ the pointer
