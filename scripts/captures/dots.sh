@@ -2,11 +2,11 @@
 # Material), then swapping the dots with a material in the front one.
 #   BIN=target/release/umber scripts/capture.sh scripts/captures/dots.sh
 # Stills: dots-1-colour, dots-2-texture, dots-3-material, dots-4-swapped. Video: dots-swap.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
-click 41 587         # the front dot
+rail_colour         # the front dot
 pause 1.5
 shot dots-1-colour
 click 204 236        # Texture
@@ -17,7 +17,7 @@ shot dots-2-texture
 click 279 236        # Material
 pause 0.8
 shot dots-3-material
-click 41 587         # the dot again closes it
+rail_colour         # the dot again closes it
 pause 0.5
 move 800 800
 pause 0.5

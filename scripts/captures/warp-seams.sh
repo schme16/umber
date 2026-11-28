@@ -9,7 +9,7 @@ click 744 304        # Smart material: Worn painted metal, from the card
 pause 4
 click 864 200        # close the card
 pause 0.5
-click 838 277        # Got it, on the tip
+click_text "Got it" 838 277        # Got it, on the tip
 pause 0.5
 cmd "New filter: Warp"
 drag 1313 877 1480 877 20      # Amount well up

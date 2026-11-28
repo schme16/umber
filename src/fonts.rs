@@ -4,12 +4,17 @@
 //! reordering come out right). cosmic-text does the layout and the drawing, over fontdb's
 //! list of what's installed; WOFF files are unpacked to plain font data by wuff.
 //!
+//! A font file's bytes are kept in the project (see [`keep`] and [`restore`]), once per font
+//! however many pieces of text use it, so lettering stays editable when the file moves, or the
+//! project is opened on another computer. A project's own copy is used before the file at the
+//! path it remembers.
+//!
 //! One font system is kept for the whole run, made the first time it's asked for (it reads
 //! the list of installed fonts, which takes a moment), so [`warm`] starts that early.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
@@ -43,8 +48,25 @@ impl Font {
 struct Store {
     fs: FontSystem,
     swash: SwashCache,
-    /// The family each font file brought in, by path.
-    files: HashMap<PathBuf, String>,
+    /// Every font file brought in, by the hash of its bytes.
+    kept: HashMap<String, KeptFont>,
+    /// Which of them a path means: what the project holds for it, or what the file held when
+    /// it was first read.
+    paths: HashMap<PathBuf, String>,
+}
+
+struct KeptFont {
+    /// The file as it was, before any unpacking.
+    bytes: Arc<Vec<u8>>,
+    /// The family it gave, once it's been given to the font system.
+    family: Option<String>,
+}
+
+/// A font file the project keeps: where it was, and the hash that names its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub path: PathBuf,
+    pub hash: String,
 }
 
 fn store() -> MutexGuard<'static, Store> {
@@ -53,7 +75,7 @@ fn store() -> MutexGuard<'static, Store> {
         .get_or_init(|| {
             let mut fs = FontSystem::new();
             fs.db_mut().load_font_data(INTER.to_vec());
-            Mutex::new(Store { fs, swash: SwashCache::new(), files: HashMap::new() })
+            Mutex::new(Store { fs, swash: SwashCache::new(), kept: HashMap::new(), paths: HashMap::new() })
         })
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -87,21 +109,113 @@ pub fn sfnt(bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Bring a font file in, and say which family it gave. A file that's been brought in already
-/// gives the same family again.
+/// The hash that names a font file's bytes in a project: 128 bits of SipHash, which is fixed
+/// from one Umber to the next.
+pub fn hash_of(bytes: &[u8]) -> String {
+    use siphasher::sip128::{Hasher128, SipHasher24};
+    use std::hash::Hasher;
+    let mut h = SipHasher24::new_with_keys(0x756d_6265_7266_6f6e, 0x7473_2d6b_6570_7421);
+    h.write(bytes);
+    format!("{:032x}", h.finish128().as_u128())
+}
+
+/// Bring a font file in, and say which family it gave. A file that's been brought in already,
+/// or that the project holds a copy of, gives the same family again, and the copy is used
+/// even if the file has gone.
 pub fn load_file(path: &Path) -> Result<String> {
-    if let Some(family) = store().files.get(path) {
-        return Ok(family.clone());
-    }
-    let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
+    let known = store().paths.get(path).cloned();
+    let hash = match known {
+        Some(hash) => hash,
+        None => {
+            let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
+            sfnt(&bytes)?;
+            let hash = hash_of(&bytes);
+            let mut s = store();
+            s.kept.entry(hash.clone()).or_insert_with(|| KeptFont { bytes: Arc::new(bytes), family: None });
+            s.paths.insert(path.to_owned(), hash.clone());
+            hash
+        }
+    };
+    family_of(&hash)
+}
+
+/// Use the font file at `path` as it is on disk now, even if a project's copy was held for the
+/// path: what someone picks is what they get.
+pub fn pick_file(path: &Path) -> Result<String> {
+    store().paths.remove(path);
+    load_file(path)
+}
+
+/// The family a kept font gives, handing it to the font system the first time.
+fn family_of(hash: &str) -> Result<String> {
+    let bytes = {
+        let s = store();
+        let Some(k) = s.kept.get(hash) else { bail!("the font isn't in the project") };
+        if let Some(family) = &k.family {
+            return Ok(family.clone());
+        }
+        k.bytes.clone()
+    };
     let data = sfnt(&bytes)?;
     let mut s = store();
     let before: Vec<_> = s.fs.db_mut().faces().map(|f| f.id).collect();
     s.fs.db_mut().load_font_data(data);
     let family = s.fs.db_mut().faces().find(|f| !before.contains(&f.id)).and_then(|f| f.families.first().map(|(n, _)| n.clone()));
     let Some(family) = family else { bail!("there's no font in it") };
-    s.files.insert(path.to_owned(), family.clone());
+    if let Some(k) = s.kept.get_mut(hash) {
+        k.family = Some(family.clone());
+    }
     Ok(family)
+}
+
+/// The font files `paths` name, ready to save in a project: each path with its hash, and each
+/// font's bytes once however many paths (or pieces of text) share it. A file nobody has read
+/// yet (an older project's) is read now, if it's still there; one that's gone is left out.
+pub fn keep(paths: &BTreeSet<PathBuf>) -> (Vec<Kept>, Vec<(String, Arc<Vec<u8>>)>) {
+    let (mut files, mut fonts) = (Vec::new(), Vec::<(String, Arc<Vec<u8>>)>::new());
+    for path in paths {
+        let known = store().paths.contains_key(path);
+        if !known && load_file(path).is_err() {
+            continue;
+        }
+        let s = store();
+        let Some(hash) = s.paths.get(path) else { continue };
+        let Some(k) = s.kept.get(hash) else { continue };
+        if !fonts.iter().any(|(h, _)| h == hash) {
+            fonts.push((hash.clone(), k.bytes.clone()));
+        }
+        files.push(Kept { path: path.clone(), hash: hash.clone() });
+    }
+    (files, fonts)
+}
+
+/// Fonts a project held, as it opens: from now on, the paths they were at mean these. A copy
+/// whose bytes don't match its hash is left out, so the file at the path is used instead.
+pub fn restore(files: Vec<(Kept, Vec<u8>)>) {
+    let mut s = store();
+    s.paths.clear();
+    for (kept, bytes) in files {
+        if hash_of(&bytes) != kept.hash {
+            continue;
+        }
+        s.kept.entry(kept.hash.clone()).or_insert_with(|| KeptFont { bytes: Arc::new(bytes), family: None });
+        s.paths.insert(kept.path, kept.hash);
+    }
+}
+
+/// Forget every font file brought in, as a program just started has: for tests that check
+/// what a project holds.
+#[cfg(test)]
+pub fn forget_all() {
+    let mut s = store();
+    s.kept.clear();
+    s.paths.clear();
+}
+
+/// Whether the font at `path` is being drawn from a project's copy because the file isn't
+/// there any more.
+pub fn kept_without_file(path: &Path) -> bool {
+    store().paths.contains_key(path) && !path.exists()
 }
 
 /// Lettering drawn: how solid each texel is, and the colour of any texel a font drew in its

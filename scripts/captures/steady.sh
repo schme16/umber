@@ -3,9 +3,9 @@
 # Shift+click line on from its end. Stills: steady-$SHOT-1-wobble, steady-$SHOT-2-line;
 # video: steady-$SHOT-3-string.
 S=${SHOT:-off}
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 # A shaky hand: a line from (x1,y1) to (x2,y2) with a wobble across it.
 shaky() {

@@ -33,11 +33,15 @@ pub enum ViewMode {
     Curvature = 11,
     Thickness = 12,
     BakedOcclusion = 13,
+    /// The world-space normal the bake made, in its own colours.
+    BakedNormal = 14,
+    /// The colour each part of the bake was given, in its own colours.
+    ColourId = 15,
 }
 
 impl ViewMode {
     /// Every view, in the order the cycle key steps through them.
-    pub const ALL: [ViewMode; 14] = [
+    pub const ALL: [ViewMode; 16] = [
         ViewMode::Lit,
         ViewMode::Colour,
         ViewMode::Roughness,
@@ -50,6 +54,8 @@ impl ViewMode {
         ViewMode::Curvature,
         ViewMode::Thickness,
         ViewMode::BakedOcclusion,
+        ViewMode::BakedNormal,
+        ViewMode::ColourId,
         ViewMode::UvCheck,
         ViewMode::Stretch,
     ];
@@ -70,6 +76,8 @@ impl ViewMode {
             ViewMode::Curvature => "Curvature",
             ViewMode::Thickness => "Thickness",
             ViewMode::BakedOcclusion => "Baked occlusion",
+            ViewMode::BakedNormal => "Baked normal",
+            ViewMode::ColourId => "Colour ID",
         }
     }
 
@@ -81,7 +89,12 @@ impl ViewMode {
 
     /// A view that shows one map of what was baked, which the app binds as the overlay.
     pub fn is_bake(self) -> bool {
-        matches!(self, ViewMode::Curvature | ViewMode::Thickness | ViewMode::BakedOcclusion)
+        matches!(self, ViewMode::Curvature | ViewMode::Thickness | ViewMode::BakedOcclusion | ViewMode::BakedNormal | ViewMode::ColourId)
+    }
+
+    /// A bake shown in colours of its own rather than grey.
+    pub fn is_colour_bake(self) -> bool {
+        matches!(self, ViewMode::BakedNormal | ViewMode::ColourId)
     }
 
     /// What the shader draws: a bake is the colour view with the bake laid over it.
@@ -303,6 +316,8 @@ pub enum Overlay {
     Islands = 4,
     /// The heat map, with nothing where the value is 0 (outside the islands).
     Density = 5,
+    /// The map in its own colours, as they are in the file: a world normal, a colour ID.
+    Colour = 6,
 }
 
 struct GpuMesh {

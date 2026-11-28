@@ -1,6 +1,6 @@
 # The command palette, the shortcut sheet and the first tip, on the sphere.
 # Stills: help-tip, help-palette, help-search, help-reason, help-sheet, help-uv-tip.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
 shot help-tip
 key ctrl+k

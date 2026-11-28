@@ -3,7 +3,7 @@
 # gradient map of three stops.
 #   UMBER_GRAPH_IMAGE=bricks.jpg BIN=target/release/umber scripts/capture.sh scripts/captures/graph-nodes.sh
 pal() { key ctrl+k; pause 0.4; xdotool type --delay 30 "$1"; pause 0.8; key Return; pause 0.5; key Return; pause 1; }
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
 click 839 278
 pal "Materials workspace"

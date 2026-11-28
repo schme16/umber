@@ -54,7 +54,13 @@ impl PenInput {
         let thread_shared = shared.clone();
         let spawned = std::thread::Builder::new().name("pen-xi2".into()).spawn(move || {
             if let Err(e) = run(&thread_shared, &ctx) {
-                log::warn!("pen input stopped: {e:#}");
+                // On Wayland the pen comes through the compositor instead (see `status`), so
+                // there being no X11 display is nothing to warn about.
+                if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    log::debug!("no X11 pen input on Wayland: {e:#}");
+                } else {
+                    log::warn!("pen input stopped: {e:#}");
+                }
                 thread_shared.lock().unwrap().problem = Some(format!("{e:#}"));
             }
         });

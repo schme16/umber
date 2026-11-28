@@ -2,13 +2,13 @@
 # taper it, set it down as a path layer, then edit it again.
 #   BIN=target/release/umber scripts/capture.sh scripts/captures/path.sh
 # Stills: path-1-curve, path-2-taper, path-3-layer, path-4-edit. Video: path-use.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 key l                # the Path tool
 pause 0.8
-click 839 278        # Got it, on the Path tip
+click_text "Got it" 839 278        # Got it, on the Path tip
 pause 0.3
 record path-use
 click 640 640
@@ -32,7 +32,7 @@ shot path-2-taper
 key Return           # set down
 pause 1
 shot path-3-layer
-click 1320 379       # Edit path, on its layer
+click_text "Edit path" 1320 379       # Edit path, on its layer
 pause 1
 shot path-4-edit
 drag 930 560 975 500 20   # a point moved: the stroke is laid again

@@ -42,7 +42,7 @@ impl UmberApp {
     }
 
     /// Whether the stencil is on the view now.
-    fn stencil_on(&self) -> bool {
+    pub(super) fn stencil_on(&self) -> bool {
         self.stencil_available() && self.workspace == Workspace::Paint && self.flat.is_none() && self.mesh.is_some() && matches!(self.tool, Tool::Brush | Tool::Fill)
     }
 

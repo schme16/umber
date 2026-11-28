@@ -161,10 +161,64 @@ impl Visibility {
     }
 }
 
+/// A selection (one grey byte a texel, `size` across) for painting through, with the texels of
+/// triangles that are hidden taken out, so a stroke or a fill inside it can't land on something
+/// you can't see. A texel a shown triangle also covers (overlapping UVs, a seam) stays. `None`
+/// when nothing of `material` is hidden, so the selection is used as it is. The selection itself
+/// isn't changed: show the part again and the cut-out texels are selected as they were.
+pub fn cut_selection(mesh: &Mesh, shown: &[bool], material: usize, bytes: &[u8], size: usize) -> Option<Vec<u8>> {
+    let (mut hidden, mut showing) = (Vec::new(), Vec::new());
+    for t in 0..mesh.indices.len() / 3 {
+        if mesh.material_of(t) != material {
+            continue;
+        }
+        let idx = &mesh.indices[t * 3..t * 3 + 3];
+        let uvs = [0, 1, 2].map(|k| mesh.vertices[idx[k] as usize].uv);
+        if shown.get(t).copied().unwrap_or(true) { showing.push(uvs) } else { hidden.push(uvs) }
+    }
+    if hidden.is_empty() || bytes.len() != size * size {
+        return None;
+    }
+    let (hidden, showing) = (crate::selection::triangles_mask(hidden.into_iter(), size), crate::selection::triangles_mask(showing.into_iter(), size));
+    Some(bytes.iter().zip(hidden.iter().zip(&showing)).map(|(&v, (&h, &s))| if h > 0 && s == 0 { 0 } else { v }).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::{Material, Part, Submesh, Vertex};
+
+    /// Select across the two halves of the cube, hide one: the selection painted through has
+    /// none of the hidden half's texels; show it again and it's as it was.
+    #[test]
+    fn a_selection_leaves_out_hidden_triangles_and_gets_them_back() {
+        let mesh = crate::mesh::cube();
+        let size = 64;
+        let all = vec![255u8; size * size];
+        let n = mesh.indices.len() / 3;
+        let none_hidden = vec![true; n];
+        assert!(cut_selection(&mesh, &none_hidden, 0, &all, size).is_none(), "nothing hidden: the selection is used as it is");
+        let mut shown = vec![true; n];
+        shown[..n / 2].fill(false);
+        let cut = cut_selection(&mesh, &shown, 0, &all, size).expect("half the cube is hidden");
+        let uvs = |range: std::ops::Range<usize>| -> Vec<[[f32; 2]; 3]> { range.map(|t| [0, 1, 2].map(|k| mesh.vertices[mesh.indices[t * 3 + k] as usize].uv)).collect() };
+        let hidden_mask = crate::selection::triangles_mask(uvs(0..n / 2).into_iter(), size);
+        let shown_mask = crate::selection::triangles_mask(uvs(n / 2..n).into_iter(), size);
+        let (mut gone, mut kept) = (0, 0);
+        for i in 0..size * size {
+            if hidden_mask[i] > 0 && shown_mask[i] == 0 {
+                assert_eq!(cut[i], 0, "texel {i} belongs to a hidden triangle only");
+                gone += 1;
+            } else {
+                assert_eq!(cut[i], 255, "texel {i} isn't only a hidden triangle's");
+                kept += 1;
+            }
+        }
+        assert!(gone > 50 && kept > 50, "{gone} cut, {kept} kept");
+        // The selection's own bytes weren't touched, and with everything shown again nothing is cut.
+        assert!(all.iter().all(|&v| v == 255));
+        assert!(cut_selection(&mesh, &none_hidden, 0, &all, size).is_none());
+    }
 
     /// Six triangles: parts "Body" (two primitives, 0..2 and 4..6) and "Lid" (2..4 under
     /// "Chest"), in two materials.

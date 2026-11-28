@@ -187,7 +187,6 @@ Press **?** in the app for the full sheet; click any key there to change it.
   the same fills as pixels at 4K; strokes and idle frames don't. Too many 4K paint layers can run a card out.
 - **Live materials:** one texture set holds 15 live materials, and 4 on a GPU that can't bind arrays of textures.
   Past that, a material falls back to its texels.
-- **Hidden parts:** a selection made before you hide a part can still hold the hidden triangles.
 - **Unmatched areas:** **Update model…** says how much of the model the paint followed onto, but it doesn't mark the
   unmatched areas on the model.
 - **Missed tiles:** a stroke now and then misses a tile it reaches, leaving a patch unpainted. It's rare, only seen

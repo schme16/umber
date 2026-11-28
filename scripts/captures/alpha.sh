@@ -1,12 +1,12 @@
 # Painting alpha: Alpha on (at 0, cut away), a stroke across the sphere cuts a hole through it.
 # Stills: alpha-1-popover, alpha-2-cut.
-click 763 574        # Sphere on the welcome card
+click_text "Sphere" 763 574        # Sphere on the welcome card
 pause 1.5
-click 839 278        # Got it, on the first tip
+click_text "Got it" 839 278        # Got it, on the first tip
 pause 0.3
 cmd() { key ctrl+k; pause 0.4; xdotool type --delay 20 "$1"; pause 0.6; key Return; pause 1; }
 cmd "Paint alpha"
-click 41 490         # the colour circle: Brush paints
+rail_colour         # the colour circle: Brush paints
 pause 0.6
 move 900 700
 pause 0.3

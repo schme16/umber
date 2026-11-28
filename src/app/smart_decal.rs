@@ -114,7 +114,8 @@ impl UmberApp {
         // The same layer in the other tiles of the material is cleared for it too.
         let uid = self.sets[set_index].layers.get(sel).map_or(0, |l| l.uid);
         let olds: Vec<Option<Rc<texset::PaintPixels>>> = tiles::clear_twins(&mut self.sets, set_index, uid, &self.rs.device, !in_place, false).into_iter().map(|(_, old)| old).collect();
-        self.brush_engine.set_selection(self.sets[set_index].selection.as_ref().map(|s| s.mask.view()));
+        let selection = self.paint_selection(set_index);
+        self.brush_engine.set_selection(selection.as_ref().map(|m| m.view()));
         self.brush_engine.begin(&self.rs.device, &self.rs.queue, brush::Target::Layer(&fresh));
         let is_text = object.is_text();
         let siblings = self.begin_decal_tiles(set_index, false, olds);

@@ -1323,10 +1323,11 @@ pub(crate) mod picture_node_tests {
         let height = |x: usize, y: usize| px.height.rgba[(y * 8 + x) * 4];
         assert_eq!(height(2, 0), 255, "solid where red");
         assert!((height(6, 0) as i32 - 128).abs() <= 2, "half see-through on the right");
-        // And at any other size it's drawn stretched over the square.
+        // And at any other size it is drawn stretched over the square, smoothly between its texels and
+        // wrapping, so the top row blends towards the bottom one (which is why the right side is read a row down).
         let big = picture_graph(None).render(32);
         assert_eq!(texel(&big, 4, 0), [255, 0, 0]);
-        assert_eq!(texel(&big, 28, 0), [20, 20, 20]);
+        assert_eq!(texel(&big, 28, 4), [20, 20, 20]);
     }
 
     #[test]
@@ -1459,6 +1460,9 @@ mod new_node_tests {
             ("Fibres", chain(vec![Node::Fibres { count: 160, length: 0.5, seed: 2 }, Node::Colourise { dark: [60, 40, 28], light: [210, 180, 140] }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
             ("Rust run down by noise", chain(vec![Node::Material(crate::materials::Material::Rust), Node::Noise { scale: 3, detail: 4, seed: 6 }, Node::SlopeBlur { length: 0.12 }], vec![((0, 0), (2, 0)), ((1, 0), (2, 1)), ((2, 0), (out(3), 0))])),
             ("Edges of Voronoi cells", chain(vec![Node::Voronoi { scale: 6, seed: 2 }, Node::Edges { width: 0.006 }, Node::Colourise { dark: [30, 30, 34], light: [230, 200, 120] }], vec![((0, 2), (1, 0)), ((1, 0), (2, 0)), ((2, 0), (out(3), 0))])),
+            ("A picture", super::picture_node_tests::picture_graph(None)),
+            ("A picture tiled and turned", super::picture_node_tests::picture_graph(Some(Node::Transform2D { tile: [3, 2], offset: [0.1, 0.0], rotate: 90.0 }))),
+            ("Noise through a gradient map", chain(vec![Node::Noise { scale: 4, detail: 4, seed: 7 }, Node::GradientMap { stops: vec![Stop { at: 0.0, colour: [20, 30, 90] }, Stop { at: 0.35, colour: [40, 160, 120] }, Stop { at: 0.7, colour: [240, 200, 60] }, Stop { at: 1.0, colour: [250, 250, 240] }] }], vec![((0, 0), (1, 0)), ((1, 0), (out(2), 0))])),
         ]
     }
 
