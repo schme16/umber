@@ -1,6 +1,7 @@
-//! A material from one photo: the photo is made to tile (its edges blended into each other),
-//! its lighting is taken out, and a height map, a normal map and a roughness map are worked
-//! out from what's left. Each step has a slider, the preview follows them as you drag, and
+//! A material from one photo: the photo is made to tile (cut along the seam where its edges
+//! agree best, so bricks and planks don't ghost), its lighting is taken out, and a height map,
+//! a normal map, a roughness map and an ambient occlusion map are worked out from what's left,
+//! with a metalness map when the material is metal. Each step has a slider, the preview follows them as you drag, and
 //! Add keeps the four maps as one of your materials, the same as any other texture set.
 //!
 //! All of it is plain per-pixel work on the CPU, spread over every core: blurs are running
@@ -26,7 +27,8 @@ const KEEP: u32 = 2048;
 pub struct Settings {
     /// Which part of a photo that isn't square the square is cut from, 0 to 1 along its long side.
     pub slide: f32,
-    /// How much of the photo is blended across its edges so it repeats, 0 for not at all.
+    /// How deep the overlap is where the photo is cut and joined to itself so it repeats, 0 for
+    /// not at all.
     pub blend: f32,
     /// How much of the lighting (the bright side, shadows, vignette) is taken out.
     pub lighting: f32,
@@ -44,11 +46,15 @@ pub struct Settings {
     pub rough: f32,
     /// How much busy patches are rougher than calm ones.
     pub variation: f32,
+    /// How dark the pits and cracks are in the ambient occlusion map, 0 for none.
+    pub ao: f32,
+    /// How metal the material is, all over: 0 is no metalness map at all.
+    pub metal: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { slide: 0.5, blend: 0.5, lighting: 0.8, light_is_high: true, detail: 0.5, smooth: 0.3, contrast: 1.0, normal: 1.5, rough: 0.7, variation: 0.5 }
+        Self { slide: 0.5, blend: 0.5, lighting: 0.8, light_is_high: true, detail: 0.5, smooth: 0.3, contrast: 1.0, normal: 1.5, rough: 0.7, variation: 0.5, ao: 0.5, metal: 0.0 }
     }
 }
 
@@ -221,13 +227,8 @@ fn seen(c: [f32; 3]) -> f32 {
     luma(c).max(0.0).powf(1.0 / 2.2)
 }
 
-fn smooth_step(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Take the lighting out and make it tile: the first half of the work, which only the
-/// photo, the crop, Blend edges and Lighting change.
+/// photo, the crop, Join edges and Lighting change.
 pub fn flatten(square: &[[f32; 3]], n: usize, s: &Settings) -> Vec<[f32; 3]> {
     let mut rgb = square.to_vec();
     if s.lighting > 0.001 {
@@ -250,34 +251,162 @@ pub fn flatten(square: &[[f32; 3]], n: usize, s: &Settings) -> Vec<[f32; 3]> {
     rgb
 }
 
-/// Cross-fade the picture into itself shifted by half its width and height: the weight is 0
-/// at every edge (where the shifted copy is already seamless) and 1 in the middle, so the
-/// blend only ever sits at the edges. `blend` is how far in from them it reaches. Mixing two
-/// different patches washes the contrast out, so the mix is stretched back to what it was.
+/// Make the picture tile by cutting it along its cheapest seam, the way image quilting joins
+/// patches: the picture continues past its right edge with its own left edge, and where the
+/// two overlap a path is cut through the overlap that wanders wherever the two pictures
+/// already agree best (down a mortar line between bricks, along the joint between planks).
+/// Left of the cut comes the continuation, right of it the picture as it was, so nothing is
+/// mixed: there are no ghosted double lines, only a join where the picture can't tell. Done
+/// across and then down, it leaves a smaller square that repeats, which is stretched back to
+/// the size it was. `blend` is how deep the overlap is, up to a fifth of the picture.
 fn tile(rgb: &mut Vec<[f32; 3]>, n: usize, blend: f32) {
-    let b = blend.clamp(0.05, 1.0);
-    let half = n as f32 / 2.0;
-    let w: Vec<f32> = (0..n).map(|i| smooth_step((i.min(n - 1 - i) as f32 + 0.5) / half / b)).collect();
-    let mut mean = [0.0f64; 3];
-    for c in rgb.iter() {
-        for k in 0..3 {
-            mean[k] += c[k] as f64;
+    let ov = ((blend.clamp(0.05, 1.0) * 0.2 * n as f32).round() as usize).clamp(4, n / 4);
+    if n < 16 {
+        return;
+    }
+    // Across: n rows of m = n - ov columns that wrap. Then the same down, on the turned picture.
+    let m = n - ov;
+    let across = cut_wrap(rgb, n, n, ov);
+    let turned = transpose_rgb(&across, m, n);
+    let down = cut_wrap(&turned, n, m, ov);
+    // `down` is the turned square, m by m.
+    let square = transpose_rgb(&down, m, m);
+    *rgb = resize_wrap(&square, m, n);
+}
+
+/// A picture `w` wide and `h` tall (as rows of `w`) made to wrap across, `ov` columns narrower:
+/// see [`tile`].
+fn cut_wrap(img: &[[f32; 3]], w: usize, h: usize, ov: usize) -> Vec<[f32; 3]> {
+    let m = w - ov;
+    // How badly the continuation (columns m.. ) and the picture's own first columns disagree.
+    let cost = |y: usize, x: usize| -> f32 {
+        let (a, b) = (img[y * w + m + x], img[y * w + x]);
+        (0..3).map(|c| (a[c] - b[c]) * (a[c] - b[c])).sum::<f32>()
+    };
+    // The cheapest way down through the overlap, one column either side per row. The cut sits
+    // inside the overlap, so the continuation always starts the picture and the picture always
+    // ends the overlap.
+    // Not in the first half of the overlap, so there's always room to even out the light.
+    let (lo, hi) = ((ov / 2).max(1), ov - 1);
+    let mut total = vec![f32::MAX; h * ov];
+    let mut from = vec![0u8; h * ov];
+    for x in lo..=hi {
+        total[x] = cost(0, x);
+    }
+    for y in 1..h {
+        for x in lo..=hi {
+            let mut best = (f32::MAX, 1u8);
+            for (k, dx) in [(0u8, -1i32), (1, 0), (2, 1)] {
+                let px = x as i32 + dx;
+                if px < lo as i32 || px > hi as i32 {
+                    continue;
+                }
+                let t = total[(y - 1) * ov + px as usize];
+                if t < best.0 {
+                    best = (t, k);
+                }
+            }
+            total[y * ov + x] = best.0 + cost(y, x);
+            from[y * ov + x] = best.1;
         }
     }
-    let mean = mean.map(|m| (m / rgb.len() as f64) as f32);
-    let src = rgb.clone();
-    let shift = n / 2;
-    par_rows(rgb, n, |y, row| {
-        let wy = w[y];
-        let sy = ((y + shift) % n) * n;
-        for (x, out) in row.iter_mut().enumerate() {
-            let k = wy * w[x];
-            let a = src[y * n + x];
-            let s = src[sy + (x + shift) % n];
-            let norm = (k * k + (1.0 - k) * (1.0 - k)).sqrt();
-            *out = std::array::from_fn(|c| (mean[c] + (k * a[c] + (1.0 - k) * s[c] - mean[c]) / norm).max(0.0));
+    let mut at = (lo..=hi).min_by(|&a, &b| total[(h - 1) * ov + a].total_cmp(&total[(h - 1) * ov + b])).unwrap_or(lo);
+    let mut cut = vec![0usize; h];
+    for y in (0..h).rev() {
+        cut[y] = at;
+        at = (at as i32 + from[y * ov + at] as i32 - 1) as usize;
+    }
+    // Where the two pictures are lit differently the cut would show as a step, so the
+    // continuation is brightened or darkened to meet the picture at the cut, by nothing at the
+    // edge it joins and the whole step at the cut. A gain, not a blend: nothing is mixed.
+    let at = |y: usize, x: usize, k: usize| luma_of(img[y * w + if k == 0 { m + x } else { x }]);
+    let step: Vec<f32> = (0..h)
+        .map(|y| {
+            let c = cut[y];
+            // How the light differs a little way either side of the cut, over a wide enough patch
+            // that a brick against a joint doesn't pass for a change in the light.
+            let reach = (ov / 2).max(3);
+            let (mut a, mut b) = (0.0, 0.0);
+            for k in 0..reach {
+                a += at(y, c.saturating_sub(1 + k), 0);
+                b += at(y, (c + k).min(m - 1), 1);
+            }
+            ((b + 0.01) / (a + 0.01)).clamp(0.5, 2.0).ln()
+        })
+        .collect();
+    let gain: Vec<f32> = (0..h)
+        .map(|y| {
+            let (lo, hi) = (y.saturating_sub(16), (y + 16).min(h - 1));
+            (step[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32).exp()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(m * h);
+    for y in 0..h {
+        for x in 0..m {
+            let c = if x < ov && x < cut[y] {
+                let g = gain[y].powf((x + 1) as f32 / cut[y] as f32);
+                img[y * w + m + x].map(|v| v * g)
+            } else {
+                img[y * w + x]
+            };
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn luma_of(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// `src` (`w` wide, `h` tall) turned over its diagonal.
+fn transpose_rgb(src: &[[f32; 3]], w: usize, h: usize) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0; 3]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[x * h + y] = src[y * w + x];
+        }
+    }
+    out
+}
+
+/// A square picture of side `m` that wraps, drawn `n` by `n` (cubic, so it stays sharp, and
+/// wrapping, so it still tiles).
+fn resize_wrap(src: &[[f32; 3]], m: usize, n: usize) -> Vec<[f32; 3]> {
+    if m == n {
+        return src.to_vec();
+    }
+    let k = m as f32 / n as f32;
+    let weight = |t: f32| -> f32 {
+        // Catmull-Rom.
+        let t = t.abs();
+        if t < 1.0 { 1.5 * t * t * t - 2.5 * t * t + 1.0 } else if t < 2.0 { -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0 } else { 0.0 }
+    };
+    let mut out = vec![[0.0f32; 3]; n * n];
+    par_rows(&mut out, n, |y, row| {
+        let fy = (y as f32 + 0.5) * k - 0.5;
+        let y0 = fy.floor() as i32;
+        let wy: [f32; 4] = std::array::from_fn(|i| weight(fy - (y0 - 1 + i as i32) as f32));
+        for (x, px) in row.iter_mut().enumerate() {
+            let fx = (x as f32 + 0.5) * k - 0.5;
+            let x0 = fx.floor() as i32;
+            let wx: [f32; 4] = std::array::from_fn(|i| weight(fx - (x0 - 1 + i as i32) as f32));
+            let mut acc = [0.0f32; 3];
+            for (j, wyj) in wy.iter().enumerate() {
+                let sy = (y0 - 1 + j as i32).rem_euclid(m as i32) as usize;
+                for (i, wxi) in wx.iter().enumerate() {
+                    let sx = (x0 - 1 + i as i32).rem_euclid(m as i32) as usize;
+                    let c = src[sy * m + sx];
+                    let wgt = wxi * wyj;
+                    for q in 0..3 {
+                        acc[q] += c[q] * wgt;
+                    }
+                }
+            }
+            *px = acc.map(|v| v.max(0.0));
         }
     });
+    out
 }
 
 /// Whether lighter should be higher. Mortar between bricks, grout between tiles and the
@@ -317,6 +446,10 @@ pub struct Maps {
     pub height: Vec<u8>,
     pub normal: Vec<u8>,
     pub rough: Vec<u8>,
+    /// Ambient occlusion: white is open, dark is a pit or a crack that holds shadow.
+    pub ao: Vec<u8>,
+    /// Metalness: one value all over, from the Metalness slider.
+    pub metal: Vec<u8>,
 }
 
 /// Height, normal and roughness from the flattened, tiling colour: the second half of the work.
@@ -380,6 +513,23 @@ pub fn surfaces(flat: &[[f32; 3]], n: usize, s: &Settings) -> Maps {
         }
     });
 
+    // Occlusion: where the height is lower than what's round it, light is shut out. Looked at
+    // at two sizes, a pit and a wide groove, and stretched so the deepest cavities are the
+    // darkest whatever the photo's contrast.
+    let small = gauss(&h, n, nf * 0.01, true);
+    let wide = gauss(&h, n, nf * 0.04, true);
+    let mut cavity: Vec<f32> = (0..n * n).map(|i| ((small[i] - h[i]) * 0.6 + (wide[i] - h[i]) * 0.4).max(0.0)).collect();
+    let deep = {
+        let mut sorted: Vec<f32> = cavity.iter().step_by(7).copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        sorted.get(sorted.len() * 98 / 100).copied().unwrap_or(0.0).max(1e-5)
+    };
+    for v in &mut cavity {
+        *v = (*v / deep).min(1.0);
+    }
+    let ao: Vec<u8> = cavity.iter().map(|c| ((1.0 - s.ao.clamp(0.0, 1.0) * c * c.sqrt()) * 255.0).round() as u8).collect();
+    let metal = vec![(s.metal.clamp(0.0, 1.0) * 255.0).round() as u8; n * n];
+
     let mut colour = vec![0u8; n * n * 3];
     par_rows(&mut colour, n * 3, |y, row| {
         for x in 0..n {
@@ -389,7 +539,7 @@ pub fn surfaces(flat: &[[f32; 3]], n: usize, s: &Settings) -> Maps {
         }
     });
     let height: Vec<u8> = h.iter().map(|v| (v * 255.0).round() as u8).collect();
-    Maps { n, colour, height, normal, rough }
+    Maps { n, colour, height, normal, rough, ao, metal }
 }
 
 /// A look at the material lit from the top left, for the preview: the colour under the normal
@@ -440,7 +590,12 @@ fn keep(photo: &Photo, s: &Settings, size: usize, name: &str, mine: &[library::S
         (dir.join("photo_height.png"), &maps.height, false),
         (dir.join("photo_normal.png"), &maps.normal, true),
         (dir.join("photo_roughness.png"), &maps.rough, false),
+        (dir.join("photo_ao.png"), &maps.ao, false),
+        (dir.join("photo_metalness.png"), &maps.metal, false),
     ];
+    // Occlusion and metalness only when there's something in them.
+    let wanted = [true, true, true, true, s.ao > 0.01, s.metal > 0.01];
+    let files: Vec<_> = files.into_iter().zip(wanted).filter(|(_, w)| *w).map(|(f, _)| f).collect();
     let result = (|| {
         for (path, data, colour) in &files {
             write_png(path, data, size, *colour)?;
@@ -463,6 +618,8 @@ pub fn write_maps(photo: &Photo, s: &Settings, size: usize, dir: &Path) -> anyho
     write_png(&dir.join("photo_height.png"), &maps.height, size, false)?;
     write_png(&dir.join("photo_normal.png"), &maps.normal, size, true)?;
     write_png(&dir.join("photo_roughness.png"), &maps.rough, size, false)?;
+    write_png(&dir.join("photo_ao.png"), &maps.ao, size, false)?;
+    write_png(&dir.join("photo_metalness.png"), &maps.metal, size, false)?;
     write_png(&dir.join("photo_lit.png"), &lit(&maps), size, true)?;
     Ok(())
 }
@@ -476,6 +633,7 @@ enum Show {
     Height,
     Normal,
     Rough,
+    Occlusion,
 }
 
 struct Panel {
@@ -639,7 +797,7 @@ impl Panel {
             }
             self.maps = None;
         }
-        if self.maps.as_ref().is_none_or(|(m, _)| (m.light_is_high, m.detail, m.smooth, m.contrast, m.normal, m.rough, m.variation) != (s.light_is_high, s.detail, s.smooth, s.contrast, s.normal, s.rough, s.variation)) {
+        if self.maps.as_ref().is_none_or(|(m, _)| (m.light_is_high, m.detail, m.smooth, m.contrast, m.normal, m.rough, m.variation, m.ao, m.metal) != (s.light_is_high, s.detail, s.smooth, s.contrast, s.normal, s.rough, s.variation, s.ao, s.metal)) {
             if let Some((_, flat)) = &self.flat {
                 self.maps = Some((s.clone(), surfaces(flat, n, &s)));
                 self.version += 1;
@@ -654,6 +812,7 @@ impl Panel {
                 Show::Normal => egui::ColorImage::from_rgb(size, &m.normal),
                 Show::Height => egui::ColorImage::from_gray(size, &m.height),
                 Show::Rough => egui::ColorImage::from_gray(size, &m.rough),
+                Show::Occlusion => egui::ColorImage::from_gray(size, &m.ao),
             };
             let options = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR };
             match &mut self.texture {
@@ -680,6 +839,7 @@ impl Panel {
                 (Show::Height, "Height", "Height: light is high, dark is low"),
                 (Show::Normal, "Normal", "The normal map worked out from the height"),
                 (Show::Rough, "Rough", "Roughness: light is rough, dark is shiny"),
+                (Show::Occlusion, "AO", "Ambient occlusion: dark where pits and cracks hold shadow. Kept with the other maps as photo_ao"),
             ] {
                 let mut on = self.show == what;
                 if widgets::chip(ui, label, &mut on).on_hover_text(tip).clicked() {
@@ -702,7 +862,7 @@ impl Panel {
             row_slider(ui, "Which part", &mut s.slide, d.slide, 0.0..=1.0, w, |v| format!("{:.0}%", v * 100.0)).on_hover_text("The material is a square, so a wide or tall photo is cut down to one. This slides the square along it");
         }
         widgets::caps_label(ui, "Tiling and light");
-        row_slider(ui, "Blend edges", &mut s.blend, d.blend, 0.0..=1.0, w, pct).on_hover_text("Fades the photo into itself across its edges so it repeats without a seam. More hides the join better and ghosts a little more. Turn it off for a photo that already tiles");
+        row_slider(ui, "Join edges", &mut s.blend, d.blend, 0.0..=1.0, w, pct).on_hover_text("Joins the photo to itself along the seam where its edges agree best (down a mortar line, between two planks), so it repeats with nothing mixed and no ghosted double lines. More gives the seam more room to find a good path, and cuts a little more off the picture. Turn it off for a photo that already tiles");
         row_slider(ui, "Lighting", &mut s.lighting, d.lighting, 0.0..=1.0, w, pct).on_hover_text("Takes out the bright side, the shadows and the dark corners, so the colour is evenly lit and the model's own lighting does the rest");
         ui.add_space(4.0);
         widgets::caps_label(ui, "Height");
@@ -728,6 +888,10 @@ impl Panel {
         widgets::caps_label(ui, "Roughness");
         row_slider(ui, "Level", &mut s.rough, d.rough, 0.0..=1.0, w, pct).on_hover_text("How rough a calm patch is: low is shiny, high is matt");
         row_slider(ui, "Variation", &mut s.variation, d.variation, 0.0..=1.0, w, pct).on_hover_text("How much busier patches (a lot of contrast close together) are rougher than calm ones");
+        ui.add_space(4.0);
+        widgets::caps_label(ui, "Occlusion and metal");
+        row_slider(ui, "Occlusion", &mut s.ao, d.ao, 0.0..=1.0, w, pct).on_hover_text("How dark the pits and cracks are in the ambient occlusion map, which is kept with the others. 0 leaves it out");
+        row_slider(ui, "Metalness", &mut s.metal, d.metal, 0.0..=1.0, w, pct).on_hover_text("How metal the material is all over. 0 leaves the metalness map out, which is right for brick, wood and stone"); 
     }
 }
 
@@ -790,6 +954,64 @@ mod tests {
         assert!(after < before * 0.4, "seam before {before}, after {after}");
     }
 
+    /// Cutting along the seam mixes nothing: a picture of pure red and pure green squares comes
+    /// out with no texel that's a bit of both, so a brick wall can't ghost, and the join across
+    /// the edge is quieter than it was.
+    #[test]
+    fn the_seam_cut_mixes_nothing_and_closes_the_join() {
+        let n = 100;
+        let square: Vec<[f32; 3]> = (0..n * n).map(|i| { let (x, y) = (i % n, i / n); if (x / 9 + y / 7) % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] } }).collect();
+        let ov = 14;
+        let cut = cut_wrap(&square, n, n, ov);
+        let m = n - ov;
+        assert_eq!(cut.len(), m * n);
+        assert!(cut.iter().all(|c| c[0] * c[1] < 1e-6), "every texel is pure red or pure green");
+        let join = |p: &[[f32; 3]], w: usize| -> f32 { (0..n).map(|y| (0..3).map(|c| (p[y * w + w - 1][c] - p[y * w][c]).abs()).sum::<f32>()).sum::<f32>() / n as f32 };
+        assert!(join(&cut, m) < join(&square, n) * 0.6, "the wrap-round join: {} then {}", join(&square, n), join(&cut, m));
+    }
+
+    /// A picture lit differently at its two edges is brought level at the cut: the brightness
+    /// along a row never jumps where the continuation meets the picture.
+    #[test]
+    fn the_cut_does_not_leave_a_step_in_the_light() {
+        let n = 96;
+        // Dark on the left, bright on the right, with a little texture so there's a path to find.
+        let square: Vec<[f32; 3]> = (0..n * n).map(|i| { let (x, y) = (i % n, i / n); let v = 0.4 + 0.4 * x as f32 / n as f32 + 0.02 * (((x * 7 + y * 13) % 5) as f32); [v, v, v] }).collect();
+        let ov = 16;
+        let cut = cut_wrap(&square, n, n, ov);
+        let m = n - ov;
+        let col = |x: usize| (0..n).map(|y| cut[y * m + x][0]).sum::<f32>() / n as f32;
+        let biggest = (1..m).map(|x| (col(x) - col(x - 1)).abs()).fold(0.0, f32::max);
+        // The step it would be left with is 0.4 * 80 / 96, a third of the brightness.
+        assert!(biggest < 0.1, "a jump of {biggest} in brightness");
+    }
+
+    #[test]
+    fn tiling_keeps_the_size_and_the_colours() {
+        let n = 128;
+        let photo = test_photo(n as u32, n as u32);
+        let square = photo.square(n, 0.5);
+        let mut tiled = square.clone();
+        tile(&mut tiled, n, 0.5);
+        assert_eq!(tiled.len(), n * n);
+        // Colours stay in the picture's own range: nothing washed out, nothing blown.
+        let max = |p: &[[f32; 3]]| p.iter().map(|c| c[0]).fold(0.0f32, f32::max);
+        assert!(max(&tiled) <= max(&square) * 1.5, "{} then {}", max(&square), max(&tiled));
+    }
+
+    #[test]
+    fn occlusion_is_dark_in_pits_and_metalness_is_off_until_asked_for() {
+        let n = 128;
+        let photo = test_photo(n as u32, n as u32);
+        let flat = flatten(&photo.square(n, 0.5), n, &Settings::default());
+        let maps = surfaces(&flat, n, &Settings::default());
+        assert!(maps.ao.iter().any(|&a| a < 200) && maps.ao.iter().any(|&a| a > 250), "some of it is shut in, most is open");
+        assert!(maps.metal.iter().all(|&m| m == 0));
+        let shiny = surfaces(&flat, n, &Settings { metal: 0.8, ao: 0.0, ..Settings::default() });
+        assert!(shiny.metal.iter().all(|&m| m == 204));
+        assert!(shiny.ao.iter().all(|&a| a == 255), "no occlusion asked for, so a fully open map");
+    }
+
     #[test]
     fn lighting_comes_out() {
         let n = 128;
@@ -808,7 +1030,8 @@ mod tests {
     fn maps_are_sound() {
         let n = 128;
         let photo = test_photo(n as u32, n as u32);
-        let flat = flatten(&photo.square(n, 0.5), n, &Settings::default());
+        // Not tiled, so the bricks are where this test looks for them.
+        let flat = flatten(&photo.square(n, 0.5), n, &Settings { blend: 0.0, ..Settings::default() });
         let m = surfaces(&flat, n, &Settings::default());
         assert_eq!(m.colour.len(), n * n * 3);
         assert_eq!(m.height.len(), n * n);
