@@ -120,6 +120,8 @@ pub struct Mesh {
 pub struct Part {
     /// The node's name, or its mesh's when it has none.
     pub name: String,
+    /// The names of the nodes it hangs under, outermost first: a lid under a chest.
+    pub parents: Vec<String>,
     /// Its triangles' indices in `Mesh::indices`, as opened.
     pub index_start: u32,
     pub index_count: u32,
@@ -151,10 +153,14 @@ impl Mesh {
         ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-4))
     }
 
-    /// The nearest triangle the ray hits, both sides counted.
-    pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<Hit> {
+    /// The nearest triangle the ray hits, both sides counted, through the triangles `shown`
+    /// says are showing (hidden ones aren't there to hit); `None` is all of them.
+    pub fn raycast_shown(&self, origin: Vec3, dir: Vec3, shown: Option<&[bool]>) -> Option<Hit> {
         let mut best: Option<Hit> = None;
         for (tri, idx) in self.indices.chunks_exact(3).enumerate() {
+            if shown.is_some_and(|s| !s.get(tri).copied().unwrap_or(true)) {
+                continue;
+            }
             let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(self.vertices[idx[k] as usize].pos));
             // Moller-Trumbore.
             let (e1, e2) = (b - a, c - a);
@@ -451,6 +457,8 @@ pub fn split_udim_tiles(mesh: &mut Mesh) -> usize {
     mesh.indices = indices;
     mesh.submeshes = submeshes;
     mesh.materials = materials;
+    // The triangles are in another order now, so the parts' ranges no longer mean anything.
+    mesh.parts.clear();
     distinct.len()
 }
 
@@ -476,6 +484,13 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
 
     // Each node's mesh, primitive by primitive, in the order the export will look for them.
     let instances = crate::gltf_keep::instances_of(&doc);
+    let mut parent_of: std::collections::HashMap<usize, usize> = Default::default();
+    for n in doc.nodes() {
+        for c in n.children() {
+            parent_of.insert(c.index(), n.index());
+        }
+    }
+    let node_name = |i: usize| doc.nodes().nth(i).and_then(|n| n.name().map(str::to_owned)).unwrap_or_else(|| format!("Node {i}"));
     for gmesh in doc.meshes() {
         if gmesh.primitives().any(|p| p.mode() != gltf::mesh::Mode::Triangles) {
             log::warn!("Skipping non-triangle primitives in {}", gmesh.name().unwrap_or("mesh"));
@@ -524,8 +539,16 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
                 out.materials.push(gltf_material(&material, n, &mut picture));
                 n
             });
+            let mut parents = Vec::new();
+            let mut at = node.index();
+            while let Some(&p) = parent_of.get(&at) {
+                parents.push(node_name(p));
+                at = p;
+            }
+            parents.reverse();
             out.parts.push(Part {
                 name: node.name().or(gmesh.name()).map(str::to_owned).unwrap_or_else(|| format!("Node {}", node.index())),
+                parents,
                 index_start: out.indices.len() as u32,
                 index_count: idx.len() as u32,
             });
@@ -665,7 +688,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
             out.materials.push(out_mat);
             out.materials.len() - 1
         });
-        out.parts.push(Part { name: model.name.clone(), index_start: out.indices.len() as u32, index_count: m.indices.len() as u32 });
+        out.parts.push(Part { name: model.name.clone(), parents: Vec::new(), index_start: out.indices.len() as u32, index_count: m.indices.len() as u32 });
         out.submeshes.push(Submesh {
             material: slot,
             index_start: out.indices.len() as u32,
@@ -891,7 +914,16 @@ fn load_fbx(path: &Path) -> Result<Mesh> {
             if !fmesh.vertex_normal.exists {
                 compute_normals(&mut out.vertices[base..], &idx);
             }
-            out.parts.push(Part { name: node.element.name.to_string(), index_start: out.indices.len() as u32, index_count: idx.len() as u32 });
+            let mut parents = Vec::new();
+            let mut up = node.parent.as_ref();
+            while let Some(p) = up {
+                if !p.is_root {
+                    parents.push(p.element.name.to_string());
+                }
+                up = p.parent.as_ref();
+            }
+            parents.reverse();
+            out.parts.push(Part { name: node.element.name.to_string(), parents, index_start: out.indices.len() as u32, index_count: idx.len() as u32 });
             out.submeshes.push(Submesh { material: slot, index_start: out.indices.len() as u32, index_count: idx.len() as u32 });
             out.indices.extend(idx.into_iter().map(|i| i + base as u32));
         }

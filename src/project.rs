@@ -78,6 +78,8 @@ struct MeshInfo {
 #[derive(Serialize, Deserialize)]
 struct SubmeshInfoNamed {
     name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<String>,
     index_start: u32,
     index_count: u32,
 }
@@ -332,6 +334,11 @@ pub struct Settings {
     /// The material graph being built.
     pub graph: Option<crate::graph::Graph>,
     pub exposure: Option<f32>,
+    /// Parts and materials hidden from the view (see [`crate::parts`]); the export has them all.
+    #[serde(default)]
+    pub hidden_parts: Vec<usize>,
+    #[serde(default)]
+    pub hidden_materials: Vec<usize>,
     /// The file the model was first opened from.
     pub model_path: Option<PathBuf>,
     pub export_dir: Option<PathBuf>,
@@ -637,7 +644,7 @@ impl Snapshot {
                     .iter()
                     .map(|m| MaterialInfo { name: m.name.clone(), base_color: m.base_color, roughness: m.roughness, metallic: m.metallic })
                     .collect(),
-                parts: mesh.parts.iter().map(|p| SubmeshInfoNamed { name: p.name.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
+                parts: mesh.parts.iter().map(|p| SubmeshInfoNamed { name: p.name.clone(), parents: p.parents.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
             },
             sets: set_infos,
             settings,
@@ -910,7 +917,7 @@ pub fn read(path: &Path, progress: &AtomicU32) -> Result<Loaded> {
             .iter()
             .map(|mi| Material { base_color: mi.base_color, roughness: mi.roughness, metallic: mi.metallic, ..Material::named(mi.name.clone()) })
             .collect(),
-        parts: m.parts.iter().map(|p| crate::mesh::Part { name: p.name.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
+        parts: m.parts.iter().map(|p| crate::mesh::Part { name: p.name.clone(), parents: p.parents.clone(), index_start: p.index_start, index_count: p.index_count }).collect(),
         // A model whose file can't be read again just exports as one static mesh.
         source: entry_bytes(&mut zip, SOURCE).ok().and_then(|b| crate::gltf_keep::ModelSource::from_glb(&b).ok()).map(Arc::new),
     };

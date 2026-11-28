@@ -21,6 +21,7 @@ use crate::camera::{CameraPrefs, OrbitCamera, Pivot, Turning};
 use crate::commands::{self, Cmd};
 use crate::decal;
 use crate::palette;
+use crate::parts;
 use crate::udim;
 use crate::decal_library;
 use crate::bake;
@@ -1145,6 +1146,13 @@ pub struct UmberApp {
     /// The middle of the model the turntable swings round, found the first time it turns.
     turntable_centre: Option<Vec3>,
     light_open: bool,
+    /// Which parts and materials are hidden from the view (see [`parts`]), the triangles that
+    /// show as a result (`None`: all), and the Parts list.
+    visibility: parts::Visibility,
+    shown: Option<Arc<Vec<bool>>>,
+    parts_open: bool,
+    /// The next tap on the model hides, or isolates, the part it lands on.
+    part_pick: Option<PartPick>,
     /// Thumbnails of the active material's bakes, and which bake they show.
     bake_thumbs: Option<(usize, Vec<(&'static str, egui::TextureHandle)>)>,
     /// A project that had bakes was opened: bake again once its mesh is drawn.
@@ -1595,6 +1603,10 @@ impl UmberApp {
             turntable: false,
             turntable_centre: None,
             light_open: false,
+            visibility: parts::Visibility::default(),
+            shown: None,
+            parts_open: false,
+            part_pick: None,
             bake_thumbs: None,
             bake_pending: false,
             baking: None,
@@ -1978,6 +1990,7 @@ impl UmberApp {
         self.no_uv_offer_dismissed = false;
         self.high_poly = None;
         self.high_loading = None;
+        self.visibility.show_all();
         self.stroke_end = None;
         self.mesh = Some(Arc::new(mesh));
         self.check_uv_trouble();
@@ -2021,6 +2034,10 @@ impl UmberApp {
         let Some(mesh) = &self.mesh else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         self.renderer.set_mesh(&self.rs, mesh, &self.sets);
+        self.visibility.trim(mesh);
+        let (shown, drawn) = visibility_views(&self.visibility, mesh);
+        self.shown = shown;
+        self.renderer.set_drawn(drawn);
         // Which island each vertex is on, so filters keep to the island they're on.
         let island_ids = egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
             device,
@@ -2907,6 +2924,209 @@ impl UmberApp {
         }
     }
 
+    // ---------------------------------------------------------------- parts
+
+    /// The triangles that show, for the ray casts that skip what's hidden.
+    fn shown_slice(&self) -> Option<&[bool]> {
+        self.shown.as_ref().map(|v| v.as_slice())
+    }
+
+    /// Hide or show parts of the view as [`Self::visibility`] says: what's drawn, and what a
+    /// stroke or a pick can reach. The export and the bakes never read this.
+    fn apply_visibility(&mut self) {
+        let Some(mesh) = &self.mesh else { return };
+        self.visibility.trim(mesh);
+        let (shown, drawn) = visibility_views(&self.visibility, mesh);
+        self.shown = shown;
+        self.renderer.set_drawn(drawn);
+    }
+
+    /// Whether the next click picks a part, as a tap armed by the command or the key held down:
+    /// `Some(true)` to isolate it, `Some(false)` to hide it.
+    fn part_pick_wanted(&mut self, ui: &egui::Ui) -> Option<bool> {
+        if let Some(p) = self.part_pick.take() {
+            return Some(p.isolate);
+        }
+        ui.input(|i| i.key_down(egui::Key::J).then_some(i.modifiers.shift))
+    }
+
+    /// Hide, or show only, the part under `pos` (its material when the model has no parts).
+    fn hide_at(&mut self, pos: Pos2, rect: Rect, isolate: bool) {
+        let Some(mesh) = self.mesh.clone() else { return };
+        let Some(hit) = self.pick(pos, rect) else {
+            self.toast = Some(("There's no part there to pick.".into(), self.now));
+            return;
+        };
+        let msg;
+        if parts::usable(&mesh) {
+            let at = hit.triangle as u32 * 3;
+            let part = mesh.parts.partition_point(|p| p.index_start + p.index_count <= at).min(mesh.parts.len() - 1);
+            let Some(group) = parts::groups(&mesh).into_iter().find(|g| g.parts.contains(&part)) else { return };
+            if isolate {
+                if self.visibility.is_isolated_parts(&mesh, &group.parts) {
+                    self.visibility.show_all();
+                    msg = "Every part is showing.".to_owned();
+                } else {
+                    self.visibility.isolate_parts(&mesh, &group.parts);
+                    msg = format!("Only {} is showing. Tap it with Show only again to bring the rest back.", group.name);
+                }
+            } else {
+                self.visibility.toggle_parts(&group.parts);
+                msg = format!("Hid {}. {} brings everything back.", group.name, commands::tip(Cmd::ShowAllParts));
+            }
+        } else {
+            let m = mesh.material_of(hit.triangle);
+            let name = mesh.materials.get(m).map_or("it", |m| m.name.as_str()).to_owned();
+            if isolate {
+                if self.visibility.is_isolated_material(&mesh, m) {
+                    self.visibility.show_all();
+                    msg = "Every material is showing.".to_owned();
+                } else {
+                    self.visibility.isolate_material(&mesh, m);
+                    msg = format!("Only {name} is showing.");
+                }
+            } else {
+                self.visibility.toggle_material(m);
+                msg = format!("Hid {name}. {} brings everything back.", commands::tip(Cmd::ShowAllParts));
+            }
+        }
+        self.apply_visibility();
+        self.toast = Some((msg, self.now));
+    }
+
+    /// The list of the model's parts and materials, opened from the view bar: an eye to hide
+    /// each and a Solo to show only it.
+    fn parts_popover(&mut self, ctx: &egui::Context, button: Rect) {
+        let Some(mesh) = self.mesh.clone() else {
+            self.parts_open = false;
+            return;
+        };
+        let groups = parts::groups(&mesh);
+        let mut changed = false;
+        let popover = egui::Area::new(egui::Id::unique("parts_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(button.center_top() - egui::vec2(0.0, 18.0))
+            .show(ctx, |ui| {
+                theme::panel_frame().inner_margin(Margin::same(12)).show(ui, |ui| {
+                    let w = 300.0;
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        widgets::caps_label(ui, "Parts");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::icon_button(ui, icons::X, false, 28.0, "Close").clicked() {
+                                self.parts_open = false;
+                            }
+                            let clear = self.visibility.is_clear();
+                            if ui.add_enabled_ui(!clear, |ui| widgets::button(ui, "Show all", false, 28.0)).inner.on_hover_text(commands::get(Cmd::ShowAllParts).about).clicked() {
+                                self.visibility.show_all();
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.label(egui::RichText::new("Hiding is only the view: strokes skip hidden parts, and the export still has them all.").color(pal().text_3));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let (mut hide, mut solo) = (self.part_pick.is_some_and(|p| !p.isolate), self.part_pick.is_some_and(|p| p.isolate));
+                        if widgets::chip(ui, "Tap to hide", &mut hide).on_hover_text(commands::tip(Cmd::HidePart) + ": " + commands::get(Cmd::HidePart).about).clicked() {
+                            self.part_pick = hide.then_some(PartPick { isolate: false });
+                        }
+                        if widgets::chip(ui, "Tap to show only", &mut solo).on_hover_text(commands::tip(Cmd::IsolatePart) + ": " + commands::get(Cmd::IsolatePart).about).clicked() {
+                            self.part_pick = solo.then_some(PartPick { isolate: true });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.5).clamp(160.0, 420.0)).auto_shrink([false, true]).show(ui, |ui| {
+                        if mesh.materials.len() > 1 {
+                            widgets::caps_label(ui, "Materials");
+                            ui.add_space(2.0);
+                            for (m, material) in mesh.materials.iter().enumerate() {
+                                let hidden = self.visibility.materials.contains(&m);
+                                let solo = self.visibility.is_isolated_material(&mesh, m);
+                                match parts_row(ui, 0, &material.name, hidden, solo) {
+                                    Some(PartClick::Eye) => {
+                                        self.visibility.toggle_material(m);
+                                        changed = true;
+                                    }
+                                    Some(PartClick::Solo) => {
+                                        if solo {
+                                            self.visibility.show_all();
+                                        } else {
+                                            self.visibility.isolate_material(&mesh, m);
+                                        }
+                                        changed = true;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+                        widgets::caps_label(ui, "Parts");
+                        ui.add_space(2.0);
+                        if groups.is_empty() {
+                            let why = if mesh.materials.len() > 1 { "This model's file doesn't name separate parts; the materials above are what you can hide." } else { "This model is one piece: nothing to hide separately." };
+                            ui.label(egui::RichText::new(why).color(pal().text_3));
+                        }
+                        let mut shown_parents: Vec<String> = Vec::new();
+                        for g in &groups {
+                            let common = shown_parents.iter().zip(&g.parents).take_while(|(a, b)| a == b).count();
+                            shown_parents.truncate(common);
+                            for k in common..g.parents.len() {
+                                // A node with others under it: one row for the lot.
+                                let prefix = &g.parents[..=k];
+                                let all: Vec<usize> = groups.iter().filter(|h| h.parents.starts_with(prefix)).flat_map(|h| h.parts.clone()).collect();
+                                let hidden = self.visibility.all_hidden(&all);
+                                let solo = self.visibility.is_isolated_parts(&mesh, &all);
+                                match parts_row(ui, k, &g.parents[k], hidden, solo) {
+                                    Some(PartClick::Eye) => {
+                                        self.visibility.toggle_parts(&all);
+                                        changed = true;
+                                    }
+                                    Some(PartClick::Solo) => {
+                                        if solo {
+                                            self.visibility.show_all();
+                                        } else {
+                                            self.visibility.isolate_parts(&mesh, &all);
+                                        }
+                                        changed = true;
+                                    }
+                                    None => {}
+                                }
+                                shown_parents.push(g.parents[k].clone());
+                            }
+                            let hidden = self.visibility.all_hidden(&g.parts);
+                            let solo = self.visibility.is_isolated_parts(&mesh, &g.parts);
+                            match parts_row(ui, g.parents.len(), &g.name, hidden, solo) {
+                                Some(PartClick::Eye) => {
+                                    self.visibility.toggle_parts(&g.parts);
+                                    changed = true;
+                                }
+                                Some(PartClick::Solo) => {
+                                    if solo {
+                                        self.visibility.show_all();
+                                    } else {
+                                        self.visibility.isolate_parts(&mesh, &g.parts);
+                                    }
+                                    changed = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    });
+                });
+            });
+        if changed {
+            self.apply_visibility();
+        }
+        let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        if press.is_some_and(|p| !popover.response.rect.contains(p) && !button.contains(p)) && self.part_pick.is_none() {
+            // Tapping the model to pick a part keeps the list open beside it.
+            if !ctx.input(|i| i.key_down(egui::Key::J)) {
+                self.parts_open = false;
+            }
+        }
+    }
+
     /// The engine's tonemapper: an export setting (it's saved with the project, and the Godot
     /// export writes it into an environment), shown here and in Lighting since it changes how
     /// the model looks in the viewport.
@@ -3445,6 +3665,8 @@ impl UmberApp {
             self.load_environment(&path, s.env_on.unwrap_or(true));
         }
         self.exposure = s.exposure.unwrap_or(self.exposure);
+        self.visibility = parts::Visibility { parts: s.hidden_parts.iter().copied().collect(), materials: s.hidden_materials.iter().copied().collect() };
+        self.apply_visibility();
         self.model_path = s.model_path;
         if s.export_dir.is_some() {
             self.export_dir = s.export_dir;
@@ -3511,6 +3733,8 @@ impl UmberApp {
             },
             graph: Some(self.graph.clone()),
             exposure: Some(self.exposure),
+            hidden_parts: self.visibility.parts.iter().copied().collect(),
+            hidden_materials: self.visibility.materials.iter().copied().collect(),
             model_path: self.model_path.clone(),
             export_dir: self.export_dir.clone(),
             export_size: Some(self.export_size),
@@ -4051,6 +4275,8 @@ impl UmberApp {
             Cmd::SetDownDecal | Cmd::RemoveDecal if self.decal.is_none() => Some("No decal is being placed. Click the model with the Decal tool to place one".into()),
             Cmd::Redo if !self.history.can_redo() => Some("Nothing to redo".into()),
             Cmd::Frame if model.is_none() => no_model(),
+            Cmd::PartsPanel | Cmd::HidePart | Cmd::IsolatePart | Cmd::ShowAllParts if model.is_none() => no_model(),
+            Cmd::ShowAllParts if self.visibility.is_clear() => Some("Every part is showing already".into()),
             Cmd::NewPaintLayer | Cmd::NewFillLayer | Cmd::NewFilter(_) if set.is_none() => no_model(),
             Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if set.is_none() => no_model(),
             Cmd::AddMask | Cmd::MaskMode | Cmd::DuplicateLayer | Cmd::RenameLayer | Cmd::DeleteLayer | Cmd::LayerUp | Cmd::LayerDown if layer.is_none() => {
@@ -4201,6 +4427,10 @@ impl UmberApp {
                 | Cmd::PaintAniso
                 | Cmd::DecalPicture
                 | Cmd::Frame
+                | Cmd::PartsPanel
+                | Cmd::HidePart
+                | Cmd::IsolatePart
+                | Cmd::ShowAllParts
                 | Cmd::CameraSettings
                 | Cmd::TurnAbout(_)
                 | Cmd::Turning(_)
@@ -4402,6 +4632,23 @@ impl UmberApp {
             Cmd::LightingPanel => {
                 self.light_open = !self.light_open;
                 self.camera_open = false;
+                self.parts_open = false;
+            }
+            Cmd::PartsPanel => {
+                self.parts_open = !self.parts_open;
+                self.light_open = false;
+                self.camera_open = false;
+            }
+            Cmd::HidePart | Cmd::IsolatePart => {
+                let isolate = cmd == Cmd::IsolatePart;
+                self.part_pick = Some(PartPick { isolate });
+                let what = if isolate { "show only" } else { "hide" };
+                self.toast = Some((format!("Tap the model to {what} the part you tap. Esc changes your mind."), self.now));
+            }
+            Cmd::ShowAllParts => {
+                self.visibility.show_all();
+                self.apply_visibility();
+                self.toast = Some(("Every part is showing.".into(), self.now));
             }
             Cmd::Light(p) => {
                 self.light_preset = p;
@@ -5430,6 +5677,9 @@ impl UmberApp {
                 i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
             (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.press_origin(), moves)
         });
+        if self.part_pick.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.part_pick = None;
+        }
         if self.stroke.is_some() && (!primary_down || !in_paint) {
             // With Steady and Catch up, the brush finishes the stroke to where the pen lifted.
             if in_paint && self.brush.steady > 0.005 && self.brush.catch_up {
@@ -5455,8 +5705,10 @@ impl UmberApp {
             self.toast = Some(("This model has no UVs yet, so there's nowhere for paint to go. Auto-unwrap it first.".into(), self.now));
         } else if in_paint && pressed && !hand && response.hovered() && self.stroke.is_none() && !self.colour_open && !self.tip_open && !self.decal_open && self.radial.is_none() {
             if let Some(origin) = origin {
+                let part_tap = self.part_pick_wanted(ui);
                 let ctrl = ui.input(|i| i.modifiers.command);
                 match self.tool {
+                    _ if part_tap.is_some() => self.hide_at(origin, rect, part_tap == Some(true)),
                     _ if self.picking_id => {
                         self.picking_id = false;
                         self.mask_from_id_at(origin, rect);
@@ -6080,7 +6332,7 @@ impl UmberApp {
         let centre = self.mesh.as_ref().map_or(self.camera.target, |m| m.bounding_sphere().0);
         let grabbed = at.and_then(|p| {
             let (origin, dir) = self.ray(p, rect);
-            self.mesh.as_ref()?.raycast(origin, dir).map(|h| origin + dir * h.t)
+            self.mesh.as_ref()?.raycast_shown(origin, dir, self.shown_slice()).map(|h| origin + dir * h.t)
         });
         self.nav.pivot = match self.cam_prefs.pivot {
             Pivot::Cursor => grabbed.unwrap_or(centre),
@@ -6102,7 +6354,7 @@ impl UmberApp {
             }
         }
         let (origin, dir) = self.ray(at, rect);
-        let hit = self.mesh.as_ref().and_then(|m| m.raycast(origin, dir)).map(|h| origin + dir * h.t);
+        let hit = self.mesh.as_ref().and_then(|m| m.raycast_shown(origin, dir, self.shown_slice())).map(|h| origin + dir * h.t);
         let eye = self.camera.eye();
         let w = hit.unwrap_or_else(|| eye + dir * (self.camera.distance / dir.dot(self.camera.forward()).max(1e-3)));
         self.nav.zoom_at = Some((at, w));
@@ -6186,15 +6438,19 @@ impl UmberApp {
             return self.uv_hit(glam::Vec2::new(uv.x, uv.y));
         }
         let (origin, dir) = self.ray(pos, rect);
-        self.mesh.as_ref()?.raycast(origin, dir)
+        self.mesh.as_ref()?.raycast_shown(origin, dir, self.shown_slice())
     }
 
     /// The triangle of the active material whose UVs cover `uv`, as if it had been clicked.
     fn uv_hit(&self, uv: glam::Vec2) -> Option<mesh::Hit> {
         let mesh = self.mesh.as_ref()?;
         let draw = self.renderer.mesh_draw(self.active_set)?;
+        let shown = self.shown_slice();
         for r in &draw.ranges {
             for tri in (r.start / 3)..(r.end / 3) {
+                if shown.is_some_and(|s| !s[tri as usize]) {
+                    continue;
+                }
                 let idx = &mesh.indices[tri as usize * 3..tri as usize * 3 + 3];
                 let [a, b, c] = [0, 1, 2].map(|k| glam::Vec2::from(mesh.vertices[idx[k] as usize].uv));
                 let (v0, v1, v2) = (b - a, c - a, uv - a);
@@ -8607,7 +8863,7 @@ impl UmberApp {
             _pad: [0.0; 2],
         };
         let boxes = self.tile_boxes(set);
-        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.reach = boxes.as_deref();
             self.brush_engine.restart(&self.rs.device, &self.rs.queue);
             self.brush_engine.paint(&self.rs.device, &self.rs.queue, &draw, cam, &paint, &[dab]);
@@ -8775,7 +9031,7 @@ impl UmberApp {
         let boxes = self.tile_boxes(set);
         let Some(st) = self.stroke.as_ref() else { return };
         let only = st.only.as_ref().map(|(b, n)| (b, *n));
-        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.only = only;
             draw.stand_ins = st.across.as_ref().map(|(b, n, _)| (&**b, *n));
             draw.stand_in_reach = st.across.as_ref().map(|(.., r)| &**r);
@@ -8863,7 +9119,7 @@ impl UmberApp {
             );
             island_boxes = brush::TileBoxes::new(self.sets[set].size, &mesh.vertices, indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
             #[allow(clippy::single_range_in_vec_init)] // One range, in a list of them.
-            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, long_z: draw.long_z }
+            brush::MeshDraw { vertices: draw.vertices, indices: &island_buffer, ranges: vec![0..indices.len() as u32], only: None, stand_ins: None, reach: Some(&island_boxes), stand_in_reach: None, occluders: draw.occluders.clone(), long_z: draw.long_z }
         };
         let Some(layer) = self.sets[set].selected_layer() else { return };
         let live = layer.pixels.as_ref().filter(|_| !mask).map_or(0, |p| self.live_id(p, &paint));
@@ -9919,7 +10175,7 @@ impl UmberApp {
     fn surface_at(&self, pos: Pos2, rect: Rect) -> Option<(Vec3, Vec3, mesh::Hit)> {
         let (origin, dir) = self.ray(pos, rect);
         let mesh = self.mesh.as_ref()?;
-        let hit = mesh.raycast(origin, dir)?;
+        let hit = mesh.raycast_shown(origin, dir, self.shown_slice())?;
         let n = mesh.normal_at(&hit);
         Some((origin + dir * hit.t, if n.dot(dir) > 0.0 { -n } else { n }, hit))
     }
@@ -10257,7 +10513,7 @@ impl UmberApp {
         // Wrapping round edges: each copy paints only through its faces unfolded into its plane.
         let near = if self.brush.decal_wrap { self.model_neighbours() } else { None };
         let boxes = self.tile_boxes(set);
-        if let Some(mut draw) = self.renderer.mesh_draw(set) {
+        if let Some(mut draw) = self.renderer.paint_draw(set) {
             draw.reach = boxes.as_deref();
             let (device, queue) = (&self.rs.device, &self.rs.queue);
             self.brush_engine.restart(device, queue);
@@ -10265,7 +10521,7 @@ impl UmberApp {
                 let view = copy.view(self.model_size() * 2.0);
                 let wrapped = near.as_ref().zip(self.mesh.as_ref()).and_then(|(near, mesh)| {
                     let reach = copy.size.max(1e-4);
-                    let hit = mesh.raycast(copy.at + copy.normal * reach, -copy.normal).filter(|h| h.t < reach * 2.0)?;
+                    let hit = mesh.raycast_shown(copy.at + copy.normal * reach, -copy.normal, self.shown_slice()).filter(|h| h.t < reach * 2.0)?;
                     let corners = copy.wrapped(mesh, near, hit.triangle, DECAL_WRAP_ANGLE);
                     let buffer = eframe::egui_wgpu::wgpu::util::DeviceExt::create_buffer_init(
                         device,
@@ -10275,7 +10531,7 @@ impl UmberApp {
                 });
                 match &wrapped {
                     Some((buffer, n, reach)) => {
-                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), long_z: draw.long_z };
+                        let only_wrapped = brush::MeshDraw { vertices: draw.vertices, indices: draw.indices, ranges: Vec::new(), only: None, stand_ins: Some((buffer, *n)), reach: None, stand_in_reach: Some(reach), occluders: draw.occluders.clone(), long_z: draw.long_z };
                         self.brush_engine.paint(device, queue, &only_wrapped, &view, &paint, &[decal::Placed::dab(strength)]);
                     }
                     None => self.brush_engine.paint(device, queue, &draw, &view, &paint, &[decal::Placed::dab(strength)]),
@@ -10308,7 +10564,7 @@ impl UmberApp {
             .into_iter()
             .filter_map(|offset| {
                 let from = placed.at + offset + placed.normal * reach;
-                let hit = mesh.raycast(from, -placed.normal)?;
+                let hit = mesh.raycast_shown(from, -placed.normal, self.shown_slice())?;
                 if hit.t > reach * 2.0 {
                     return None;
                 }
@@ -13119,6 +13375,7 @@ impl UmberApp {
         let free_center_x = (vp.left() + 92.0 + vp.right() - 352.0) * 0.5;
         let mut camera_button = None;
         let mut light_button = None;
+        let mut parts_button = None;
         egui::Area::new(egui::Id::unique("view_bar"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -13160,14 +13417,22 @@ impl UmberApp {
                         if b.clicked() {
                             self.camera_open = !self.camera_open;
                             self.light_open = false;
+                            self.parts_open = false;
                         }
                         camera_button = Some(b.rect);
                         let l = widgets::icon_button(ui, icons::SUN, self.light_open, 36.0, &self.tip(Cmd::LightingPanel));
                         if l.clicked() {
                             self.light_open = !self.light_open;
                             self.camera_open = false;
+                            self.parts_open = false;
                         }
                         light_button = Some(l.rect);
+                        let hiding = !self.visibility.is_clear();
+                        let b = widgets::icon_button(ui, icons::BOX, self.parts_open || hiding, 36.0, &self.tip(Cmd::PartsPanel));
+                        if b.clicked() {
+                            self.run(Cmd::PartsPanel);
+                        }
+                        parts_button = Some(b.rect);
                     });
                 });
             });
@@ -13176,6 +13441,9 @@ impl UmberApp {
         }
         if let (true, Some(button)) = (self.light_open, light_button) {
             self.light_popover(ctx, button);
+        }
+        if let (true, Some(button)) = (self.parts_open, parts_button) {
+            self.parts_popover(ctx, button);
         }
     }
 
@@ -15948,6 +16216,51 @@ fn when(seconds: f64) -> String {
         s if s < 172800.0 => "yesterday".to_owned(),
         s => format!("{} days ago", (s / 86400.0) as u32),
     }
+}
+
+/// What the next tap on the model does to the part it lands on.
+#[derive(Clone, Copy)]
+struct PartPick {
+    isolate: bool,
+}
+
+/// What a click on a row of the Parts list was on.
+enum PartClick {
+    Eye,
+    Solo,
+}
+
+/// One row of the Parts list: the eye, the name (dimmed while hidden), a Solo. Tall enough for a pen.
+fn parts_row(ui: &mut egui::Ui, indent: usize, name: &str, hidden: bool, solo: bool) -> Option<PartClick> {
+    let mut click = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        ui.add_space(indent as f32 * 14.0);
+        let (icon, tip) = if hidden { (icons::EYE_OFF, "Show it") } else { (icons::EYE, "Hide it") };
+        if widgets::icon_action(ui, icon, true, 28.0, tip).clicked() {
+            click = Some(PartClick::Eye);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut on = solo;
+            if widgets::chip(ui, "Solo", &mut on).on_hover_text("Show only this; again to bring the rest back").clicked() {
+                click = Some(PartClick::Solo);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let colour = if hidden { pal().text_3 } else { pal().text };
+                ui.add(egui::Label::new(egui::RichText::new(name).color(colour)).truncate());
+            });
+        });
+    });
+    click
+}
+
+/// The triangles that show with these hidden (`None` when nothing is), and the index ranges
+/// the viewport draws.
+fn visibility_views(v: &parts::Visibility, mesh: &Mesh) -> (Option<Arc<Vec<bool>>>, Option<Vec<(std::ops::Range<u32>, usize)>>) {
+    if v.is_clear() {
+        return (None, None);
+    }
+    (Some(Arc::new(v.shown(mesh))), Some(v.drawn(mesh)))
 }
 
 /// A preset of your own being made or changed in the Export panel.

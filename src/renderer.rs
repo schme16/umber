@@ -216,6 +216,9 @@ pub struct ViewportRenderer {
     mesh_sphere: (Vec3, f32),
     /// Whether the model is longer front to back (Z) than across (X).
     long_z: bool,
+    /// What the viewport draws when some parts are hidden: the model's index ranges cut where
+    /// they are, each with its material. `None` draws the whole model.
+    drawn: Option<Vec<(std::ops::Range<u32>, usize)>>,
     mesh_generation: u64,
     pipeline: wgpu::RenderPipeline,
     /// The texture laid flat, for painting in UV space.
@@ -657,7 +660,7 @@ impl ViewportRenderer {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
         };
-        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
+        Self { behind_pipeline, see_pipeline, mip_pipeline, behind_layout, behind_sampler, behind: None, no_behind, glass_now: Vec::new(), see: false, ssao, mesh_sphere: (Vec3::ZERO, 1.0), long_z: false, drawn: None, mesh_generation: 0, pipeline, flat_pipeline, sky_pipeline, ground_pipeline, globals_layout, env_sampler, env_levels: 0, env_sh: [[0.0; 4]; 9], env_spec: no_env, lut, uv_pipeline, globals, globals_bg, material_layout, sampler, mesh: None, targets: None, source_targets: None, side_targets: None, source_pass: false, export_targets: None, clear_override: None, clean_pass: false, no_overlay, no_live, overlay_inverted: false, bound: Vec::new() }
     }
 
     fn globals_group(
@@ -932,13 +935,29 @@ impl ViewportRenderer {
     pub fn mesh_draw(&self, set: usize) -> Option<crate::brush::MeshDraw<'_>> {
         let mesh = self.mesh.as_ref()?;
         let ranges = mesh.submeshes.iter().filter(|(_, m)| *m == set).map(|(r, _)| r.clone()).collect();
-        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None, reach: None, stand_in_reach: None, long_z: self.long_z })
+        Some(crate::brush::MeshDraw { vertices: &mesh.vertex, indices: &mesh.index, ranges, only: None, stand_ins: None, reach: None, stand_in_reach: None, occluders: None, long_z: self.long_z })
+    }
+
+    /// Hide parts of the model from the view: only these index ranges are drawn (`None`: all).
+    pub fn set_drawn(&mut self, drawn: Option<Vec<(std::ops::Range<u32>, usize)>>) {
+        self.drawn = drawn;
+    }
+
+    /// [`Renderer::mesh_draw`] for painting: what's hidden takes no stroke, and no longer hides
+    /// what's behind it from the brush.
+    pub fn paint_draw(&self, set: usize) -> Option<crate::brush::MeshDraw<'_>> {
+        let mut draw = self.mesh_draw(set)?;
+        if let Some(drawn) = &self.drawn {
+            draw.ranges = drawn.iter().filter(|(_, m)| *m == set).map(|(r, _)| r.clone()).collect();
+            draw.occluders = Some(drawn.iter().map(|(r, _)| r.clone()).collect());
+        }
+        Some(draw)
     }
 
     /// What a frame of the viewport draws.
     pub fn draw_counts(&self) -> crate::stats::DrawCounts {
         let Some(mesh) = &self.mesh else { return Default::default() };
-        let drawn = mesh.submeshes.iter().filter(|(_, m)| mesh.materials.get(*m).is_some());
+        let drawn = self.drawn.as_deref().unwrap_or(&mesh.submeshes).iter().filter(|(_, m)| mesh.materials.get(*m).is_some());
         let (triangles, draw_calls) = drawn.fold((0u64, 0u32), |(t, d), (r, _)| (t + (r.len() / 3) as u64, d + 1));
         crate::stats::DrawCounts { triangles, draw_calls }
     }
@@ -1018,7 +1037,7 @@ impl ViewportRenderer {
             self.ssao.run(&rs.device, &rs.queue, &mut encoder, size, &self.globals_bg, &frame, |pass| {
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                for (range, _) in &mesh.submeshes {
+                for (range, _) in self.drawn.as_deref().unwrap_or(&mesh.submeshes) {
                     pass.draw_indexed(range.clone(), 0, 0..1);
                 }
             });
@@ -1067,7 +1086,7 @@ impl ViewportRenderer {
                 pass.set_bind_group(3, &self.no_behind, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                for (range, material) in &mesh.submeshes {
+                for (range, material) in self.drawn.as_deref().unwrap_or(&mesh.submeshes) {
                     if let Some(bg) = mesh.materials.get(*material) {
                         pass.set_bind_group(1, bg, &[]);
                         pass.draw_indexed(range.clone(), 0, 0..1);
@@ -1120,7 +1139,7 @@ impl ViewportRenderer {
             pass.set_bind_group(3, &behind.group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex.slice(..));
             pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-            for (range, material) in &mesh.submeshes {
+            for (range, material) in self.drawn.as_deref().unwrap_or(&mesh.submeshes) {
                 if let Some(bg) = mesh.materials.get(*material) {
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw_indexed(range.clone(), 0, 0..1);

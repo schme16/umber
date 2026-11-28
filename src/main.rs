@@ -34,6 +34,7 @@ mod icons;
 mod import_maps;
 mod mesh;
 mod palette;
+mod parts;
 mod photo_material;
 mod pen;
 mod practice;
