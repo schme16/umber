@@ -284,6 +284,22 @@ mod tests {
         assert_ne!(blurred, plain);
     }
 
+    /// How long a full recipe takes at 2048 and 4096 (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn timing() {
+        for size in [2048u32, 4096] {
+            let b = bakes(size, |i| (i * 7 % 256) as u8);
+            let r = MaskRecipe { amount: 0.2, contrast: 2.0, spread: 12.0, breakup: 0.6, levels: [0.1, 0.9, 1.2], blur: 4.0, ..MaskRecipe::new(MaskFrom::Edges) };
+            let t = std::time::Instant::now();
+            let _ = b.eval(r);
+            eprintln!("{size}: full recipe in {:?}", t.elapsed());
+            let t = std::time::Instant::now();
+            let _ = b.eval(MaskRecipe { amount: 0.2, ..MaskRecipe::new(MaskFrom::Edges) });
+            eprintln!("{size}: amount only in {:?}", t.elapsed());
+        }
+    }
+
     #[test]
     fn paint_survives_a_new_result() {
         let last = vec![10u8, 10, 10, 200];

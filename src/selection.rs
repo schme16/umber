@@ -286,30 +286,79 @@ pub fn feather(bytes: &mut [u8], size: usize, radius: f32) {
     if r == 0 {
         return;
     }
-    let mut buf: Vec<u32> = bytes.iter().map(|&v| v as u32).collect();
-    let mut tmp = vec![0u32; buf.len()];
+    let mut a: Vec<u32> = bytes.iter().map(|&v| v as u32).collect();
+    let mut b = vec![0u32; a.len()];
+    // Box blurs along rows are the same in either order, so all three go along the rows, the map
+    // is turned on its side, and all three go along what were the columns: the passes run a row
+    // at a time, on every core, and never stride across memory.
     for _ in 0..3 {
-        box_pass(&buf, &mut tmp, size, r, true);
-        box_pass(&tmp, &mut buf, size, r, false);
+        box_rows(&a, &mut b, size, r);
+        std::mem::swap(&mut a, &mut b);
     }
-    for (b, v) in bytes.iter_mut().zip(buf) {
-        *b = v.min(255) as u8;
+    transpose(&a, &mut b, size);
+    std::mem::swap(&mut a, &mut b);
+    for _ in 0..3 {
+        box_rows(&a, &mut b, size, r);
+        std::mem::swap(&mut a, &mut b);
+    }
+    transpose(&a, &mut b, size);
+    for (o, v) in bytes.iter_mut().zip(b) {
+        *o = v.min(255) as u8;
     }
 }
 
-/// One box blur along rows (or columns), edges clamped.
-fn box_pass(src: &[u32], dst: &mut [u32], size: usize, r: usize, rows: bool) {
-    let width = 2 * r as u32 + 1;
-    for line in 0..size {
-        let at = |i: usize| if rows { line * size + i } else { i * size + line };
-        let get = |i: isize| src[at(i.clamp(0, size as isize - 1) as usize)];
-        let mut sum: u32 = (-(r as isize)..=r as isize).map(get).sum();
-        for i in 0..size {
-            dst[at(i)] = (sum + width / 2) / width;
-            sum += get(i as isize + r as isize + 1);
-            sum -= get(i as isize - r as isize);
-        }
+/// Run `f` on bands of rows of `dst` (`size` wide, `band` rows to a band: the first row's number
+/// and the band), spread over the cores.
+fn par_bands(dst: &mut [u32], size: usize, band: usize, f: impl Fn(usize, &mut [u32]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    // Bands are dealt out a thread at a time, each thread taking every `threads`th one.
+    let mut bands: Vec<(usize, &mut [u32])> = dst.chunks_mut(band * size).enumerate().map(|(k, c)| (k * band, c)).collect();
+    let mut lanes: Vec<Vec<(usize, &mut [u32])>> = (0..threads).map(|_| Vec::new()).collect();
+    for (k, b) in bands.drain(..).enumerate() {
+        lanes[k % threads].push(b);
     }
+    std::thread::scope(|scope| {
+        for lane in lanes {
+            let f = &f;
+            scope.spawn(move || {
+                for (row, chunk) in lane {
+                    f(row, chunk);
+                }
+            });
+        }
+    });
+}
+
+/// One box blur along every row, edges clamped.
+fn box_rows(src: &[u32], dst: &mut [u32], size: usize, r: usize) {
+    let width = 2 * r as u32 + 1;
+    par_bands(dst, size, 16, |row0, chunk| {
+        for (j, out) in chunk.chunks_mut(size).enumerate() {
+            let line = &src[(row0 + j) * size..(row0 + j + 1) * size];
+            let get = |i: isize| line[i.clamp(0, size as isize - 1) as usize];
+            let mut sum: u32 = (-(r as isize)..=r as isize).map(get).sum();
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = (sum + width / 2) / width;
+                sum += get(i as isize + r as isize + 1);
+                sum -= get(i as isize - r as isize);
+            }
+        }
+    });
+}
+
+/// The map turned on its side, in tiles so both ends of each copy stay close in memory.
+fn transpose(src: &[u32], dst: &mut [u32], size: usize) {
+    const TILE: usize = 32;
+    par_bands(dst, size, TILE, |row0, chunk| {
+        let rows = chunk.len() / size;
+        for x0 in (0..size).step_by(TILE) {
+            for y in 0..rows {
+                for x in x0..(x0 + TILE).min(size) {
+                    chunk[y * size + x] = src[x * size + row0 + y];
+                }
+            }
+        }
+    });
 }
 
 /// How alike two colours are, 0 (opposites) to 1 (the same): the largest channel difference.
