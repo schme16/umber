@@ -10134,8 +10134,9 @@ impl UmberApp {
                 changes.push(Change::Pixels { set: sib.set, tiles });
             }
             self.brush_engine.swap_slot(&mut sib.slot);
+            // Ended or put back, only its selected layer changed.
             if let Some(s) = self.sets.get_mut(sib.set) {
-                s.touch();
+                s.touch_from(s.selected);
             }
             self.spare_slots.push(sib.slot);
         }
@@ -10175,9 +10176,11 @@ impl UmberApp {
             // A stroke over a tile's border is one step, though it painted both tiles.
             _ => self.history.push_as(label, Change::Group(steps)),
         }
-        // Once over, all of it: padding past island edges reaches beyond the tiles painted.
+        // Once over, all of it: padding past island edges reaches beyond the tiles painted. Only
+        // the selected layer was painted (it's the one each frame said), so the stack under it is
+        // as it was and the composite blends from there.
         if let Some(s) = self.sets.get_mut(st.set) {
-            s.touch();
+            s.touch_from(s.selected);
         }
         if !st.mask && st.paint.mode == brush::Mode::Paint && st.paint.channels[0] {
             for set in tiles::group(&self.sets, st.set) {
