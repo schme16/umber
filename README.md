@@ -197,7 +197,7 @@ Press **?** in the app for the full sheet; click any key there to change it.
   see-through (cut-out) colour, or a fill laid while the texture is shown flat, still makes its pixels, and a fill
   inside a selection is saved as pixels. Moving a fill's slider near the top of the stack is quick (about 5 ms at 4K
   with ten fills), but a whole recomposite with many fills is slower than the same fills as pixels: 14 ms against 11
-  for ten flat fills at 4K, and about 24 ms against 11 for fills round the model. Strokes and idle frames aren't. Too many 4K paint layers can run a card out.
+  for ten flat fills at 4K, and about 24 ms against 11 for fills round the model (about 16 for a model of flat faces square to the axes, where a face skips the projections it doesn't face). Strokes and idle frames aren't. Too many 4K paint layers can run a card out.
 - **Live materials:** one texture set holds 15 live materials, and 4 on a GPU that can't bind arrays of textures.
   Past that, a material falls back to its texels.
 - **Unmatched areas:** **Update model…** says how much of the model the paint followed onto, but it doesn't mark the

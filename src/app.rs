@@ -5331,7 +5331,8 @@ impl UmberApp {
                     && let Some(layer) = set.layers.get_mut(set.selected)
                 {
                     layer.follows.get_or_insert_with(Default::default);
-                    set.touch();
+                    let at = set.selected;
+                    set.touch_from(at);
                 }
             }
             Cmd::Parallax => self.parallax = !self.parallax,
@@ -11249,7 +11250,8 @@ impl UmberApp {
         layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
         layer.smart = Some(smart_mask::SmartMask { recipe, last: Some(Rc::new(made)) });
         layer.mask_invert = false;
-        set.touch();
+        let at = set.selected;
+        set.touch_from(at);
     }
 
     /// Work out the smart mask of layer `index` in texture set `set` again from its recipe,
@@ -11271,7 +11273,8 @@ impl UmberApp {
         };
         layer.mask = Some(Rc::new(Mask::upload_grey(device, queue, size, &made)));
         sm.last = Some(Rc::new(generated));
-        s.touch();
+        // Only this layer's mask changed: the stack under it stays as composited.
+        s.touch_from(index);
     }
 
     /// Make the stack changes since the last step one undo step, the tiles of a joined UDIM
@@ -15329,7 +15332,9 @@ impl UmberApp {
                     let before = s.baked_ao;
                     widgets::chip(ui, "Occlusion in the material", &mut s.baked_ao).on_hover_text("Darken creases and corners in the material and its exported maps");
                     if before != s.baked_ao {
-                        s.touch();
+                        // Only the resolve reads it: no layer changed, so none is blended again.
+                        let all = s.layers.len();
+                        s.touch_from(all);
                     }
                 }
             }
