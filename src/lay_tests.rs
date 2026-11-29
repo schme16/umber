@@ -2,7 +2,7 @@
 //! as the same fill made as pixels by the brush (see `shaders/lay.wgsl`).
 
 use crate::brush::{BrushEngine, Dab, Mode, MeshDraw, Paint, Target, TexturePaint, View};
-use crate::brush_texture::{GpuTexture, Pattern, Pixels, Projection, Source};
+use crate::brush_texture::{Grain, GpuTexture, Pattern, Pixels, Projection, Source};
 use crate::mesh::{Image, Vertex};
 use crate::texset::tests::gpu;
 use crate::texset::{read_level, BlendMode, Channels, Compositor, Fill, Layer, PaintPixels, Placement, TextureSet};
@@ -151,13 +151,16 @@ struct Look {
     maps: [bool; 2],
     /// Glow, alpha, coat, sheen, subsurface, anisotropy and transmission, as the brush paints them.
     fx: [Option<f32>; 7],
+    /// Which way the texture's streaks run, which a surface fill keeps across the model's edges (none: as the texture's own).
+    grain: Option<Grain>,
 }
 
-const PLAIN: Look = Look { projection: Projection::Uv, tile: 0.25, turn: 0.0, offset: [0.0; 2], opacity: 1.0, channels: [true; 4], break_up: false, maps: [true, true], fx: [None; 7] };
+const PLAIN: Look = Look { projection: Projection::Uv, tile: 0.25, turn: 0.0, offset: [0.0; 2], opacity: 1.0, channels: [true; 4], break_up: false, maps: [true, true], fx: [None; 7], grain: None };
 
 fn placement(texture: &GpuTexture, quad: &Quad, look: Look) -> Placement {
     let mut texture = texture.clone();
     texture.maps = look.maps;
+    texture.grain = look.grain.unwrap_or(texture.grain);
     let paint = Paint {
         mode: Mode::Fill,
         colour: [1.0, 1.0, 1.0],
@@ -854,6 +857,8 @@ fn model_looks() -> Vec<(&'static str, Look)> {
         ("surface, half opacity, colour and height", Look { opacity: 0.5, channels: [true, false, false, true], ..SURFACE }),
         ("surface, broken up repeats", Look { break_up: true, turn: 11.0, ..SURFACE }),
         ("surface, the sliders' own roughness and metal", Look { maps: [false, false], opacity: 0.8, ..SURFACE }),
+        ("surface, grained along U", Look { grain: Some(Grain::AlongU), ..SURFACE }),
+        ("surface, grained along V, broken up and turned", Look { grain: Some(Grain::AlongV), break_up: true, turn: 19.0, ..SURFACE }),
         ("view", view),
         ("view, turned", Look { turn: 25.0, offset: [0.3, 0.1], ..view }),
     ]
@@ -1391,4 +1396,129 @@ fn changes_at_the_top(effects: bool) {
     assert!(comp.update(&device, &queue, &mut set));
     assert!(!comp.resumed, "touched from a lower layer");
     assert_identical("touched", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+}
+
+/// A smart mask's sliders, the follow mask and the occlusion chip each change one layer (or the
+/// resolve alone): touched from there, they blend from what was kept and make the maps a whole
+/// composite does.
+#[test]
+fn a_change_to_one_layers_mask_or_to_the_resolve_alone_blends_from_what_was_kept() {
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let mut other = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let fill = |comp: &Compositor, k: usize| {
+        let mut l = Layer::fill_lazy(format!("fill {k}"), comp.lazy_fill(N, &Default::default()), placement(&texture, &quad, Look { tile: 0.1 + 0.07 * k as f32, opacity: 0.7, ..PLAIN }));
+        l.blend = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Overlay][k % 3];
+        l
+    };
+    let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), N);
+    comp.set_islands(&device, &queue, &mut set, &quad.vertices, &quad.ids, &quad.indices, &[0..quad.count], quad.long_z);
+    set.layers = vec![base(Color32::from_rgb(90, 120, 60)), fill(&comp, 1), fill(&comp, 2), fill(&comp, 3), fill(&comp, 4)];
+    assert!(comp.update(&device, &queue, &mut set));
+    let mask = |seed: u32| {
+        let rgba: Vec<u8> = (0..N * N).flat_map(|i| [((i % N) * seed % 256) as u8, 128, 255, 255]).collect();
+        std::rc::Rc::new(crate::texset::Mask::upload(&device, &queue, N, &rgba))
+    };
+
+    // A new mask on the top layer, as a smart mask's slider makes one.
+    for (round, seed) in [3u32, 5].into_iter().enumerate() {
+        set.layers[4].mask = Some(mask(seed));
+        set.touch_from(4);
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.resumed, "a new mask on the top layer, round {round}");
+        assert_identical("a new mask on the top layer", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    }
+    // And on the one under it, which keeps nothing under the two to start from.
+    set.layers[3].mask = Some(mask(7));
+    set.touch_from(3);
+    assert!(comp.update(&device, &queue, &mut set));
+    assert_identical("a new mask on the layer under the top", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    // A layer lower down: from there, which is from the bottom of what was kept.
+    set.layers[1].mask = Some(mask(11));
+    set.touch_from(1);
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(!comp.resumed, "a mask lower down");
+    assert_identical("a new mask lower down", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    // Nothing in the stack changed, only what the resolve reads (the occlusion chip): no layer is blended again.
+    let all = set.layers.len();
+    set.touch_from(all);
+    assert!(comp.update(&device, &queue, &mut set));
+    assert!(comp.resumed, "the resolve alone");
+    assert_identical("the resolve alone", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+}
+
+/// A hash of every map a lazy fill's composite makes, for each model and look, to run before and
+/// after a change to lay.wgsl that is meant to make the same bytes (run with --ignored
+/// --nocapture, and compare the lines).
+#[test]
+#[ignore]
+fn hashes_of_what_lazy_fills_composite_to() {
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let texture = material(&device, &queue);
+    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    for (name, quad) in models(&device) {
+        for (what, look) in model_looks() {
+            let (_, set) = model_pair(&device, &queue, &mut comp, &quad, &texture, look);
+            let m = maps(&device, &queue, &set);
+            eprintln!("HASH {name}, {what}: {:016x} {:016x} {:016x}", hash(&m.colour), hash(&m.mat), hash(&m.normal));
+        }
+    }
+}
+
+/// How long a whole composite of ten fills at 4K takes laid from settings and as pixels, round
+/// the model and across the UVs (run with --ignored --nocapture; UMBER_COVER pulls the islands in).
+#[test]
+#[ignore]
+fn ten_fills_whole_composite_time() {
+    use crate::materials::{Material, Starter};
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    // UMBER_MODEL=assets/practice/chest.glb times a real model, UMBER_MODEL=cube a cube; a sphere otherwise.
+    let mut mesh = match std::env::var_os("UMBER_MODEL") {
+        None => crate::mesh::sphere(96, 64),
+        Some(p) if p == "cube" => crate::mesh::cube(),
+        Some(p) => crate::mesh::load(std::path::Path::new(&p)).expect("a model"),
+    };
+    let cover: f32 = std::env::var("UMBER_COVER").ok().and_then(|c| c.parse().ok()).unwrap_or(1.0);
+    for v in &mut mesh.vertices {
+        v.uv = [0.5 + (v.uv[0] - 0.5) * cover, 0.5 + (v.uv[1] - 0.5) * cover];
+    }
+    let tile: f32 = std::env::var("UMBER_TILE").ok().and_then(|c| c.parse().ok()).unwrap_or(2.0);
+    let model = Quad::of(&device, &mesh);
+    let upload = |m: Material| GpuTexture::upload(&device, &queue, &crate::materials::pixels(Starter::new(m)));
+    let shelf: Vec<GpuTexture> = [Material::Steel, Material::Rust, Material::Brass, Material::Cobblestone, Material::Grass].into_iter().map(upload).collect();
+    let size: u32 = std::env::var("UMBER_SIZE").ok().and_then(|c| c.parse().ok()).unwrap_or(4096);
+    for (name, projection) in [("surface", Projection::Surface), ("UV", Projection::Uv)] {
+        for lazy in [false, true] {
+            let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), size);
+            comp.set_islands(&device, &queue, &mut set, &model.vertices, &model.ids, &model.indices, &[0..model.count], model.long_z);
+            set.layers = vec![base(Color32::from_rgb(90, 120, 60))];
+            for k in 0..10 {
+                let look = Look { projection, tile: tile + 0.05 * k as f32, opacity: 0.8, break_up: std::env::var_os("UMBER_NOBREAK").is_none(), ..PLAIN };
+                let placed = placement(&shelf[if std::env::var_os("UMBER_STEEL").is_some() { 0 } else { k % shelf.len() }], &model, look);
+                let layer = Layer::fill_lazy("fill", comp.lazy_fill(size, &set.surface), placed);
+                if !lazy {
+                    layer.pixels();
+                }
+                set.layers.push(layer);
+            }
+            comp.update(&device, &queue, &mut set);
+            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            let mut times = Vec::new();
+            for round in 0..12 {
+                set.touch();
+                let started = std::time::Instant::now();
+                comp.update(&device, &queue, &mut set);
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                if round > 0 {
+                    times.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("4K, ten {name} fills, {}: a whole composite takes {:.2} ms (best {:.2})", if lazy { "settings" } else { "pixels  " }, times[times.len() / 2], times[0]);
+        }
+    }
 }

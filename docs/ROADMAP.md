@@ -427,8 +427,12 @@ On the board now:
   CPU and the GPU differ on the first frame of a stroke, and the cause isn't found.
 - **Lazy fills, cold recomposite round the model (task 172).** Task 165 made a change near the top of the stack blend
   from the stack already made (5.3 ms at 4K with ten fills, not 14), but a whole recomposite of ten fills round the
-  model still takes about 24 ms against 11.5 as pixels. Next: a cheaper exact lookup, or laying runs of fills in one
-  pass. Other settings sliders still recomposite from the bottom.
+  model still takes about 24 ms against 11.5 as pixels. Task 172 found no exact lookup that is cheaper on a curved
+  model: a texel's three projections skip the ones its surface doesn't face at all (exact, 21 to 16 ms on a cube,
+  nothing on the chest), and the rest is a floor of about 10 ms for ten stack read-and-writes plus about 10 ms of
+  lookups and arithmetic that don't overlap it. Laying a run of fills in one pass would save most of the first, but
+  needs each fill's textures bound together (arrays of textures) and a new way to keep the last two steps; not done.
+  Smart mask sliders, the follow mask and the occlusion chip now blend from the layer they changed.
 
 Open notes from finished tasks:
 

@@ -137,7 +137,9 @@ fn lay_ink_at(colour: texture_2d<f32>, surface: texture_2d<f32>, fx: texture_2d<
 
 /// The texture wrapped round the model: three projections, one from each axis, blended by which
 /// way the surface faces (brush.wgsl's `ink`, surface projection). `p` is the point in repeats,
-/// `dpx` and `dpy` how it changes a texel across and down.
+/// `dpx` and `dpy` how it changes a texel across and down. A projection the surface faces not at
+/// all (its weight is exactly 0, as on a flat face square to an axis) adds nothing, so it is not
+/// looked up.
 fn lay_ink_surface(colour: texture_2d<f32>, surface: texture_2d<f32>, fx: texture_2d<f32>, smp: sampler, q: LayConsts, normal: vec3<f32>, p: vec3<f32>, dpx: vec3<f32>, dpy: vec3<f32>) -> LayInk {
     var w = pow(abs(normalize(normal)), vec3<f32>(4.0));
     w = w / max(w.x + w.y + w.z, 1e-5);
@@ -159,17 +161,29 @@ fn lay_ink_surface(colour: texture_2d<f32>, surface: texture_2d<f32>, fx: textur
         let cx = select(vec2<f32>(p.x, -p.y), vec2<f32>(p.z - sz * p.y, -p.x), long);
         let cdx = select(vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpx.z - sz * dpx.y, -dpx.x), long);
         let cdy = select(vec2<f32>(dpy.x, -dpy.y), vec2<f32>(dpy.z - sz * dpy.y, -dpy.x), long);
-        a = lay_ink_at(colour, surface, fx, smp, q, ax, adx, ady);
-        b = lay_ink_at(colour, surface, fx, smp, q, bx, bdx, bdy);
-        c = lay_ink_at(colour, surface, fx, smp, q, cx, cdx, cdy);
-    } else {
-        a = lay_ink_at(colour, surface, fx, smp, q, vec2<f32>(p.z, -p.y), vec2<f32>(dpx.z, -dpx.y), vec2<f32>(dpy.z, -dpy.y));
-        if (long) {
-            b = lay_ink_at(colour, surface, fx, smp, q, vec2<f32>(p.z, -p.x), vec2<f32>(dpx.z, -dpx.x), vec2<f32>(dpy.z, -dpy.x));
-        } else {
-            b = lay_ink_at(colour, surface, fx, smp, q, p.xz, dpx.xz, dpy.xz);
+        if (w.x > 0.0) {
+            a = lay_ink_at(colour, surface, fx, smp, q, ax, adx, ady);
         }
-        c = lay_ink_at(colour, surface, fx, smp, q, vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
+        if (w.y > 0.0) {
+            b = lay_ink_at(colour, surface, fx, smp, q, bx, bdx, bdy);
+        }
+        if (w.z > 0.0) {
+            c = lay_ink_at(colour, surface, fx, smp, q, cx, cdx, cdy);
+        }
+    } else {
+        if (w.x > 0.0) {
+            a = lay_ink_at(colour, surface, fx, smp, q, vec2<f32>(p.z, -p.y), vec2<f32>(dpx.z, -dpx.y), vec2<f32>(dpy.z, -dpy.y));
+        }
+        if (w.y > 0.0) {
+            if (long) {
+                b = lay_ink_at(colour, surface, fx, smp, q, vec2<f32>(p.z, -p.x), vec2<f32>(dpx.z, -dpx.x), vec2<f32>(dpy.z, -dpy.x));
+            } else {
+                b = lay_ink_at(colour, surface, fx, smp, q, p.xz, dpx.xz, dpy.xz);
+            }
+        }
+        if (w.z > 0.0) {
+            c = lay_ink_at(colour, surface, fx, smp, q, vec2<f32>(p.x, -p.y), vec2<f32>(dpx.x, -dpx.y), vec2<f32>(dpy.x, -dpy.y));
+        }
     }
     var k: LayInk;
     k.colour = a.colour * w.x + b.colour * w.y + c.colour * w.z;
