@@ -1496,7 +1496,7 @@ fn ten_fills_whole_composite_time() {
             let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), size);
             comp.set_islands(&device, &queue, &mut set, &model.vertices, &model.ids, &model.indices, &[0..model.count], model.long_z);
             set.layers = vec![base(Color32::from_rgb(90, 120, 60))];
-            for k in 0..10 {
+            for k in 0..std::env::var("UMBER_FILLS").ok().and_then(|c| c.parse().ok()).unwrap_or(10) {
                 let look = Look { projection, tile: tile + 0.05 * k as f32, opacity: 0.8, break_up: std::env::var_os("UMBER_NOBREAK").is_none(), ..PLAIN };
                 let placed = placement(&shelf[if std::env::var_os("UMBER_STEEL").is_some() { 0 } else { k % shelf.len() }], &model, look);
                 let layer = Layer::fill_lazy("fill", comp.lazy_fill(size, &set.surface), placed);
@@ -1520,5 +1520,62 @@ fn ten_fills_whole_composite_time() {
             times.sort_by(|a, b| a.total_cmp(b));
             eprintln!("4K, ten {name} fills, {}: a whole composite takes {:.2} ms (best {:.2})", if lazy { "settings" } else { "pixels  " }, times[times.len() / 2], times[0]);
         }
+    }
+}
+
+/// How a compute shader's write to an 8-bit and a half float storage texture rounds, which is not
+/// how a render target does (see `how_render_targets_round`): anything that blends steps in
+/// registers to make the bytes the accumulators would hold needs these (run with --ignored
+/// --nocapture). On the RTX 4080 a half float is cut off, and 8 bits take the value cut to 12
+/// bits, then the nearest level, the lower one where it is half way.
+#[test]
+#[ignore]
+fn how_storage_writes_round() {
+    let (device, queue) = gpu();
+    for (format, bpp) in [(wgpu::TextureFormat::Rgba8Unorm, 4u32), (wgpu::TextureFormat::Rgba16Float, 8)] {
+        let fmt = if bpp == 4 { "rgba8unorm" } else { "rgba16float" };
+        // Values given by their bits, so these are the very floats the shader writes.
+        let (lo, step) = if bpp == 4 { (0x3a000000u32, 0x1600u32) } else { (0x3e400000, 0x101) };
+        let src = format!(
+            "@group(0) @binding(0) var dst: texture_storage_2d<{fmt}, write>;
+             @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
+                 let i = (g.y * 64u + g.x) * 4u;
+                 let v = vec4<u32>(i, i + 1u, i + 2u, i + 3u) * {step}u + vec4<u32>({lo}u);
+                 textureStore(dst, vec2<i32>(g.xy), min(bitcast<vec4<f32>>(v), vec4<f32>(1.0)));
+             }}"
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+        let view = target.create_view(&Default::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(8, 8, 1);
+        }
+        queue.submit([enc.finish()]);
+        let (_, px) = read_level(&device, &queue, &target, 0, bpp);
+        let cut16 = |v: f32| {
+            let e = (((v.to_bits() >> 23) & 255) as i32 - 127).max(-14);
+            let ulp = 2f32.powi(e - 10);
+            (v / ulp).floor() * ulp
+        };
+        let (mut nearest, mut rule) = (0, 0);
+        for i in 0..64 * 64 * 4u32 {
+            let v = f32::from_bits(i * step + lo).min(1.0);
+            if bpp == 4 {
+                let got = px[i as usize];
+                nearest += (got != (v * 255.0).round() as u8) as usize;
+                rule += (got != (((v * 4096.0).floor() / 4096.0 * 255.0 - 0.5).ceil()) as u8) as usize;
+            } else {
+                let got = u16::from_le_bytes([px[2 * i as usize], px[2 * i as usize + 1]]);
+                nearest += (got != half::f16::from_f32(v).to_bits()) as usize;
+                rule += (got != half::f16::from_f32(cut16(v)).to_bits()) as usize;
+            }
+        }
+        eprintln!("{fmt}: of {} values, {nearest} are not the nearest, {rule} not as the rule says", 64 * 64 * 4);
     }
 }
