@@ -5,7 +5,7 @@ use crate::brush::{BrushEngine, Dab, Mode, MeshDraw, Paint, Target, TexturePaint
 use crate::brush_texture::{Grain, GpuTexture, Pattern, Pixels, Projection, Source};
 use crate::mesh::{Image, Vertex};
 use crate::texset::tests::gpu;
-use crate::texset::{read_level, BlendMode, Channels, Compositor, Fill, Layer, PaintPixels, Placement, TextureSet};
+use crate::texset::{read_level, BlendMode, TILE, Channels, Compositor, Fill, Layer, PaintPixels, Placement, TextureSet};
 use eframe::egui::Color32;
 use eframe::egui_wgpu::wgpu;
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
@@ -1449,6 +1449,70 @@ fn a_change_to_one_layers_mask_or_to_the_resolve_alone_blends_from_what_was_kept
     assert_identical("the resolve alone", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
 }
 
+/// A stroke's end touched from the layer it painted, as end_stroke does, blends from what was kept
+/// under it, and so do the sliders after it, on that layer or one above: each makes the maps a
+/// whole composite does.
+#[test]
+fn a_stroke_ends_from_the_layer_it_painted_and_the_slider_after_it_makes_the_same_maps() {
+    let (device, queue) = gpu();
+    let mut comp = Compositor::new(&device, &queue);
+    let mut other = Compositor::new(&device, &queue);
+    let quad = Quad::new(&device);
+    let texture = material(&device, &queue);
+    let fill = |comp: &Compositor, k: usize| {
+        let mut l = Layer::fill_lazy(format!("fill {k}"), comp.lazy_fill(N, &Default::default()), placement(&texture, &quad, Look { tile: 0.1 + 0.07 * k as f32, opacity: 0.7, ..PLAIN }));
+        l.blend = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Overlay][k % 3];
+        l
+    };
+    let mut set = comp.new_set(&device, &queue, &crate::mesh::Material::named("t"), N);
+    comp.set_islands(&device, &queue, &mut set, &quad.vertices, &quad.ids, &quad.indices, &[0..quad.count], quad.long_z);
+    let paint = Layer::paint(&device, "paint", N);
+    set.layers = vec![base(Color32::from_rgb(90, 120, 60)), fill(&comp, 1), fill(&comp, 2), paint, fill(&comp, 4), fill(&comp, 5)];
+    set.selected = 3;
+    assert!(comp.update(&device, &queue, &mut set));
+    for (round, value) in [40u8, 170].into_iter().enumerate() {
+        // The stroke, in the paint layer's pixels over one row of tiles, composited while it goes
+        // on: only the tiles it marked.
+        let tiles = (N / TILE) as usize;
+        let row = (round + 1) % tiles;
+        let rows = row as u32 * TILE..(row as u32 + 1) * TILE;
+        let colour: Vec<u8> = (0..N * N).flat_map(|i| if (i / N) % 3 == 0 { [value, 200, 255 - value, 160] } else { [0; 4] }).collect();
+        let cov: Vec<u8> = colour.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
+        set.layers[3].pixels().unwrap().write_map_rows(&queue, 0, &colour, rows.clone());
+        set.layers[3].pixels().unwrap().write_map_rows(&queue, 2, &cov, rows);
+        let mut flags = vec![0u32; tiles * tiles];
+        flags[row * tiles..(row + 1) * tiles].fill(1);
+        let marks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&flags), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
+        set.paint_touch(3);
+        comp.painting = Some((N, marks));
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.only_tiles, "the stroke blended only the tiles it marked, round {round}");
+        comp.painting = None;
+        // A last dab, over every tile, with no composite before the stroke ends.
+        let dab: Vec<u8> = (0..N * N).flat_map(|i| if i % N == 7 + round as u32 { [250, 20, value, 255] } else { [0; 4] }).collect();
+        let dab_cov: Vec<u8> = dab.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
+        set.layers[3].pixels().unwrap().write_map(&queue, 0, &dab);
+        set.layers[3].pixels().unwrap().write_map(&queue, 2, &dab_cov);
+        set.paint_touch(3);
+        // Its end.
+        set.touch_from(3);
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.resumed, "the stroke's end, round {round}");
+        assert_identical("the stroke's end", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+        // A slider on the painted layer, then on one above it.
+        set.layers[3].opacity = 0.8 - 0.3 * round as f32;
+        set.touch_from(3);
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.resumed, "a slider on the painted layer, round {round}");
+        assert_identical("a slider on the painted layer", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+        set.layers[5].opacity = 0.4 + 0.3 * round as f32;
+        set.touch_from(5);
+        assert!(comp.update(&device, &queue, &mut set));
+        assert!(comp.resumed, "a slider above it, round {round}");
+        assert_identical("a slider above it", &maps(&device, &queue, &set), &made_afresh(&device, &queue, &mut other, &quad, &set.layers.clone()));
+    }
+}
+
 /// A hash of every map a lazy fill's composite makes, for each model and look, to run before and
 /// after a change to lay.wgsl that is meant to make the same bytes (run with --ignored
 /// --nocapture, and compare the lines).
@@ -1519,6 +1583,28 @@ fn ten_fills_whole_composite_time() {
             }
             times.sort_by(|a, b| a.total_cmp(b));
             eprintln!("4K, ten {name} fills, {}: a whole composite takes {:.2} ms (best {:.2})", if lazy { "settings" } else { "pixels  " }, times[times.len() / 2], times[0]);
+            // A stroke's end on a paint layer over them, touched from the bottom (as it was) and
+            // from the layer painted (as end_stroke does now).
+            set.layers.push(Layer::paint(&device, "paint", size));
+            set.selected = set.layers.len() - 1;
+            comp.update(&device, &queue, &mut set);
+            for from in [false, true] {
+                let mut times = Vec::new();
+                for round in 0..12 {
+                    set.paint_touch(set.selected);
+                    comp.update(&device, &queue, &mut set);
+                    if from { set.touch_from(set.selected) } else { set.touch() }
+                    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                    let started = std::time::Instant::now();
+                    comp.update(&device, &queue, &mut set);
+                    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                    if round > 0 {
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                eprintln!("    a stroke's end on a paint layer over them, {}: {:.2} ms (best {:.2})", if from { "from the layer" } else { "from the bottom" }, times[times.len() / 2], times[0]);
+            }
         }
     }
 }
