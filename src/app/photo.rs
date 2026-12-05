@@ -15,13 +15,10 @@ impl UmberApp {
         }
         let preset = std::env::var_os("UMBER_PHOTO_FILE").map(PathBuf::from);
         let picked = preset.or_else(|| {
-            let mut dialog = self.dialog().set_title("Pick a photo to make a material from").add_filter("Photos", &["jpg", "jpeg", "png", "webp", "tga"]);
-            if let Some(dir) = self.start_folder() {
-                dialog = dialog.set_directory(dir);
-            }
-            dialog.pick_file()
+            self.dialog().set_title("Pick a photo to make a material from").add_filter("Photos", &["jpg", "jpeg", "png", "webp", "tga"]).pick_file()
         });
         let Some(path) = picked else { return };
+        self.tips.remember_folder(&path);
         if let Err(e) = self.photo.open(&path) {
             self.toast = Some((format!("Couldn't open that photo: {e:#}"), self.now));
         }

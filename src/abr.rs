@@ -204,7 +204,7 @@ fn unpack_bits(src: &[u8], want: usize) -> Result<Vec<u8>> {
         } else if n != -128 {
             let Some(&b) = src.get(i) else { bail!("a row of the picture ends early") };
             i += 1;
-            out.extend(std::iter::repeat_n(b, 1 - n as isize as usize));
+            out.extend(std::iter::repeat_n(b, (1 - n as isize) as usize));
         }
     }
     out.truncate(want);

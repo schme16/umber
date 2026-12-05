@@ -65,9 +65,8 @@ impl UmberApp {
             Some(f) => vec![PathBuf::from(f)],
             None => self.dialog().set_title("Import Photoshop brushes").add_filter("Photoshop brushes", &["abr"]).pick_files().unwrap_or_default(),
         };
-        if files.is_empty() {
-            return;
-        }
+        let Some(first) = files.first() else { return };
+        self.tips.remember_folder(first);
         self.workspace = Workspace::Paint;
         if !self.tool.strokes() {
             self.tool = Tool::Brush;
