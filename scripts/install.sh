@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the release and install it for everyday use: the app in lutris-applications/umber, its
+# Build the release and install it for everyday use: the app in applications/umber, its
 # icons beside it, a menu launcher, and .umber projects opening in it (glTF, OBJ and FBX models
 # list it under Open with). scripts/appimage.sh makes a single file for other machines instead.
 #
@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEST=/mnt/109313D2109313D2/lutris-applications/umber
+DEST=/mnt/109313D2109313D2/applications/umber
 THEME=$HOME/.local/share/icons/hicolor
 LAUNCHER=$HOME/.local/share/applications/umber.desktop
 
