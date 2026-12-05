@@ -582,6 +582,9 @@ impl Tip {
     }
 }
 
+/// How many models and projects the welcome card lists.
+pub const RECENT_WORK: usize = 8;
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Prefs {
@@ -597,9 +600,11 @@ struct Prefs {
     stats_open: bool,
     /// How the camera turns, pans and zooms.
     camera: crate::camera::CameraPrefs,
-    /// The folder of the last model or project opened or saved, where the next Open or Save
-    /// as starts.
+    /// The folder of the last file picked or saved in any file dialog, where the next one
+    /// starts.
     last_folder: Option<PathBuf>,
+    /// Models and projects opened or saved, newest first, for the welcome card.
+    recent_work: Vec<PathBuf>,
     /// The brush bar's settings as they were last left, as the app serialises them, and the pen
     /// pressure curve, so a new session picks up where the last one stopped.
     brush: Option<serde_json::Value>,
@@ -703,6 +708,7 @@ impl Tips {
             stats_open: self.prefs.stats_open,
             camera: self.prefs.camera,
             last_folder: self.prefs.last_folder.take(),
+            recent_work: std::mem::take(&mut self.prefs.recent_work),
             brush: self.prefs.brush.take(),
             pen_curve: self.prefs.pen_curve,
             material_looks: self.prefs.material_looks.take(),
@@ -853,13 +859,39 @@ impl Tips {
         self.prefs.last_folder.as_deref().filter(|d| d.is_dir())
     }
 
-    /// Open and Save as start in the folder `file` is in, from now on.
+    /// File dialogs start in the folder `file` is in, from now on.
     pub fn remember_folder(&mut self, file: &std::path::Path) {
-        let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).map(std::path::Path::to_owned);
-        if dir.is_some() && dir != self.prefs.last_folder {
-            self.prefs.last_folder = dir;
+        if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+            self.remember_dir(dir);
+        }
+    }
+
+    /// File dialogs start in `dir`, a folder that was picked, from now on.
+    pub fn remember_dir(&mut self, dir: &std::path::Path) {
+        if self.prefs.last_folder.as_deref() != Some(dir) {
+            self.prefs.last_folder = Some(dir.to_owned());
             self.write();
         }
+    }
+
+    /// The models and projects worked on last, newest first, leaving out any since moved or
+    /// deleted.
+    pub fn recent_work(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.prefs.recent_work.iter().map(PathBuf::as_path).filter(|p| p.is_file())
+    }
+
+    /// Put a model or project first among the recent ones, or take it off (`keep` false) when
+    /// it couldn't be opened.
+    pub fn remember_work(&mut self, path: &std::path::Path, keep: bool) {
+        if !keep && !self.prefs.recent_work.iter().any(|p| p == path) || keep && self.prefs.recent_work.first().is_some_and(|p| p == path) {
+            return;
+        }
+        self.prefs.recent_work.retain(|p| p != path);
+        if keep {
+            self.prefs.recent_work.insert(0, path.to_owned());
+            self.prefs.recent_work.truncate(RECENT_WORK);
+        }
+        self.write();
     }
 
     pub fn recent_textures(&self) -> &[PathBuf] {
@@ -943,6 +975,27 @@ pub fn tip_card(ctx: &egui::Context, pos: egui::Pos2, tip: Tip, tips: &mut Tips)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_work_is_newest_first_without_repeats_or_missing_files() {
+        let dir = std::env::temp_dir().join(format!("umber-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = (0..RECENT_WORK + 2).map(|i| dir.join(format!("m{i}.glb"))).collect();
+        files.iter().for_each(|f| std::fs::write(f, b"").unwrap());
+        let mut tips = Tips { prefs: Prefs::default(), path: None };
+        files.iter().for_each(|f| tips.remember_work(f, true));
+        tips.remember_work(&files[RECENT_WORK], true);
+        let listed: Vec<_> = tips.recent_work().map(std::path::Path::to_owned).collect();
+        assert_eq!(listed.len(), RECENT_WORK);
+        assert_eq!(listed[0], files[RECENT_WORK]);
+        assert_eq!(listed[1], files[RECENT_WORK + 1]);
+        assert!(!listed.contains(&files[0]));
+        std::fs::remove_file(&files[RECENT_WORK + 1]).unwrap();
+        tips.remember_work(&files[RECENT_WORK - 1], false);
+        let listed: Vec<_> = tips.recent_work().map(std::path::Path::to_owned).collect();
+        assert!(!listed.contains(&files[RECENT_WORK + 1]) && !listed.contains(&files[RECENT_WORK - 1]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_udim_topic_is_short_and_in_the_house_voice() {

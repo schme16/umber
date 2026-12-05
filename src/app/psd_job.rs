@@ -60,12 +60,13 @@ impl UmberApp {
         let preset = std::env::var_os("UMBER_PSD_EXPORT").map(PathBuf::from);
         let picked = preset.or_else(|| {
             let mut dialog = self.dialog().set_title(format!("Write {}'s {} layers as a Photoshop file", set.name, map.name())).set_file_name(&name).add_filter("Photoshop files", &["psd"]);
-            if let Some(dir) = self.maps_dir.clone().or_else(|| self.start_folder()) {
+            if let Some(dir) = self.maps_dir.clone() {
                 dialog = dialog.set_directory(dir);
             }
             dialog.save_file()
         });
         let Some(mut file) = picked else { return };
+        self.tips.remember_folder(&file);
         if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("psd")) {
             let mut os = file.into_os_string();
             os.push(".psd");
@@ -96,12 +97,13 @@ impl UmberApp {
         let preset = std::env::var_os("UMBER_PSD_IMPORT").map(PathBuf::from);
         let picked = preset.or_else(|| {
             let mut dialog = self.dialog().set_title(format!("Add a Photoshop file's layers to the {}", map.name())).add_filter("Photoshop files", &["psd"]);
-            if let Some(dir) = self.maps_dir.clone().or_else(|| self.start_folder()) {
+            if let Some(dir) = self.maps_dir.clone() {
                 dialog = dialog.set_directory(dir);
             }
             dialog.pick_file()
         });
         let Some(file) = picked else { return };
+        self.tips.remember_folder(&file);
         let set = self.active_set;
         let size = self.sets[set].size;
         let (device, queue) = (self.rs.device.clone(), self.rs.queue.clone());

@@ -2848,7 +2848,8 @@ impl UmberApp {
         if self.maps_job.is_some() || self.mesh.is_none() {
             return;
         }
-        let start = self.maps_dir.clone().or_else(|| self.export_dir.clone()).or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
+        // This work's maps go where they went last; otherwise the folder of the last dialog.
+        let start = self.maps_dir.clone().or_else(|| self.export_dir.clone());
         let mut dialog = self.dialog().set_title(format!("Export {} maps to which folder?", self.pack_name()));
         if let Some(start) = start {
             dialog = dialog.set_directory(start);
@@ -2856,7 +2857,10 @@ impl UmberApp {
         let dir = match std::env::var_os("UMBER_MAPS_DIR") {
             Some(d) => PathBuf::from(d),
             None => match dialog.pick_folder() {
-                Some(d) => d,
+                Some(d) => {
+                    self.tips.remember_dir(&d);
+                    d
+                }
                 None => return,
             },
         };
@@ -3030,13 +3034,16 @@ impl UmberApp {
         let path = match std::env::var_os("UMBER_RENDER_DIR") {
             Some(d) => PathBuf::from(d).join(&name),
             None => {
-                let start = self.render_out.dir.clone().or_else(|| self.export_dir.clone()).or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
+                let start = self.render_out.dir.clone().or_else(|| self.export_dir.clone());
                 let mut dialog = self.dialog().set_title(format!("Save the {what} as")).set_file_name(name).add_filter(what, &[ext]);
                 if let Some(start) = start {
                     dialog = dialog.set_directory(start);
                 }
                 match dialog.save_file() {
-                    Some(p) => p,
+                    Some(p) => {
+                        self.tips.remember_folder(&p);
+                        p
+                    }
                     None => return,
                 }
             }
@@ -3130,12 +3137,12 @@ impl UmberApp {
     }
 
     fn pick_export_dir(&mut self) -> Option<PathBuf> {
-        let start = self.export_dir.clone().or_else(|| self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)));
         let mut dialog = self.dialog().set_title("Export to which folder? One inside your Godot project works best");
-        if let Some(start) = start {
+        if let Some(start) = self.export_dir.clone() {
             dialog = dialog.set_directory(start);
         }
         let dir = dialog.pick_folder()?;
+        self.tips.remember_dir(&dir);
         self.export_dir = Some(dir.clone());
         Some(dir)
     }
@@ -3862,10 +3869,7 @@ impl UmberApp {
     fn open_dialog(&mut self) {
         let mut extensions = vec![project::EXTENSION];
         extensions.extend_from_slice(mesh::SUPPORTED_EXTENSIONS);
-        let mut dialog = self.dialog().set_title("Open a model or project").add_filter("Models and Umber projects", &extensions);
-        if let Some(dir) = self.start_folder() {
-            dialog = dialog.set_directory(dir);
-        }
+        let dialog = self.dialog().set_title("Open a model or project").add_filter("Models and Umber projects", &extensions);
         if let Some(path) = dialog.pick_file() {
             self.open_path(&path);
         }
@@ -3974,7 +3978,10 @@ impl UmberApp {
                 self.install_model(&job.path, mesh);
             }
             Err(e) => {
-                self.opening = None;
+                // Gone or broken: off the welcome card's list.
+                if let Some(job) = self.opening.take() {
+                    self.tips.remember_work(&job.path, false);
+                }
                 log::error!("{e:#}");
                 self.toast = Some((format!("{e:#}"), self.now));
             }
@@ -3993,6 +4000,9 @@ impl UmberApp {
         });
         self.set_mesh(mesh);
         self.model_path = Some(path.to_owned());
+        if self.practice.is_none() {
+            self.tips.remember_work(path, true);
+        }
         self.toast = note.map(|n| (n, self.now));
     }
 
@@ -4056,6 +4066,9 @@ impl UmberApp {
             self.toast = Some(("Recovered your unsaved work. Save it to keep it (Ctrl+S).".into(), self.now));
         } else {
             self.project_path = Some(path.to_owned());
+            if self.practice.is_none() {
+                self.tips.remember_work(path, true);
+            }
             self.toast = Some((format!("Opened {}", project::display_name(path)), self.now));
         }
         // Tiles saved as separate materials open as they were; joining them is up to you.
@@ -4292,12 +4305,7 @@ impl UmberApp {
             Some(p) => project::display_name(p),
             None => format!("{}.{}", self.work_name(), project::EXTENSION),
         };
-        let dir = self.start_folder();
-        let mut dialog = self.dialog().set_title("Save project").add_filter("Umber project", &[project::EXTENSION]).set_file_name(name);
-        if let Some(dir) = dir {
-            dialog = dialog.set_directory(dir);
-        }
-        let path = dialog.save_file()?;
+        let path = self.dialog().set_title("Save project").add_filter("Umber project", &[project::EXTENSION]).set_file_name(name).save_file()?;
         if project::is_project(&path) {
             return Some(path);
         }
@@ -4394,6 +4402,12 @@ impl UmberApp {
             match outcome {
                 Ok(()) if job.document == self.document => {
                     self.saved_state = job.state;
+                    // A model saved as a project is listed as the project from now on.
+                    if let (None, Some(model)) = (&self.project_path, &self.model_path) {
+                        let model = model.clone();
+                        self.tips.remember_work(&model, false);
+                    }
+                    self.tips.remember_work(&job.path, true);
                     self.project_path = Some(job.path.clone());
                     self.toast = Some((format!("Saved {}", home_relative(&job.path)), self.now));
                     if !self.unsaved() {
@@ -8890,14 +8904,11 @@ impl UmberApp {
     }
 
     fn open_environment(&mut self) {
-        let start = self.env_path.as_ref().and_then(|p| p.parent().map(Path::to_owned));
-        let mut dialog = self.dialog().set_title("Light the model with which environment?").add_filter("HDR panorama", &["hdr", "exr"]);
-        if let Some(start) = start {
-            dialog = dialog.set_directory(start);
-        }
+        let dialog = self.dialog().set_title("Light the model with which environment?").add_filter("HDR panorama", &["hdr", "exr"]);
         // Captures preset the file, since the dialog would open on the real desktop.
         let path = std::env::var_os("UMBER_ENV_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
         if let Some(path) = path {
+            self.tips.remember_folder(&path);
             self.load_environment(&path, true);
         }
     }
@@ -9222,12 +9233,8 @@ impl UmberApp {
     }
 
     fn open_brush_texture(&mut self) {
-        let start = self.tips.recent_textures().first().and_then(|p| p.parent()).map(Path::to_owned);
-        let mut dialog = self.dialog().set_title("Paint with an image").add_filter("Images", &["png", "jpg", "jpeg"]);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(path) = dialog.pick_file() {
+        if let Some(path) = self.dialog().set_title("Paint with an image").add_filter("Images", &["png", "jpg", "jpeg"]).pick_file() {
+            self.tips.remember_folder(&path);
             self.choose_texture(Source::File(path));
             self.workspace = Workspace::Paint;
             self.colour_open = true;
@@ -9279,12 +9286,8 @@ impl UmberApp {
     }
 
     fn open_brush_tip(&mut self) {
-        let start = self.tips.recent_stamps().first().and_then(|p| p.parent()).map(Path::to_owned);
-        let mut dialog = self.dialog().set_title("Use an image as the brush tip").add_filter("Images", &["png", "jpg", "jpeg"]);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(path) = dialog.pick_file() {
+        if let Some(path) = self.dialog().set_title("Use an image as the brush tip").add_filter("Images", &["png", "jpg", "jpeg"]).pick_file() {
+            self.tips.remember_folder(&path);
             self.choose_tip(brush_tip::Tip::File(path));
             self.workspace = Workspace::Paint;
             if !self.tool.strokes() {
@@ -10941,14 +10944,11 @@ impl UmberApp {
             self.toast = Some((why, self.now));
             return;
         }
-        let start = self.model_path.as_ref().and_then(|p| p.parent().map(Path::to_owned)).or_else(|| self.start_folder());
-        let mut dialog = self.dialog().set_title("Update to which version of the model?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
-        if let Some(start) = start {
-            dialog = dialog.set_directory(start);
-        }
+        let dialog = self.dialog().set_title("Update to which version of the model?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
         // Captures preset the file, since the dialog would open on the real desktop.
         let path = std::env::var_os("UMBER_UPDATE_MODEL_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
         if let Some(path) = path {
+            self.tips.remember_folder(&path);
             self.start_remodel(path);
         }
     }
@@ -11122,14 +11122,11 @@ impl UmberApp {
 
     /// Ask for a high-poly model, then read it on a worker thread and bake from it.
     fn choose_high_poly(&mut self) {
-        let start = self.high_poly.as_ref().and_then(|h| h.model.path.parent().map(Path::to_owned)).or_else(|| self.tips.last_folder().map(Path::to_owned));
-        let mut dialog = self.dialog().set_title("Bake from which high-poly model?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
-        if let Some(start) = start {
-            dialog = dialog.set_directory(start);
-        }
+        let dialog = self.dialog().set_title("Bake from which high-poly model?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
         // Captures preset the file, since the dialog would open on the real desktop.
         let path = std::env::var_os("UMBER_HIGHPOLY_FILE").map(PathBuf::from).or_else(|| dialog.pick_file());
         if let Some(path) = path {
+            self.tips.remember_folder(&path);
             self.load_high_poly(path, true);
         }
     }
@@ -11206,13 +11203,10 @@ impl UmberApp {
     }
 
     fn choose_cage(&mut self) {
-        let start = self.high_poly.as_ref().and_then(|h| h.model.path.parent().map(Path::to_owned));
-        let mut dialog = self.dialog().set_title("Which model is the cage?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
-        if let Some(start) = start {
-            dialog = dialog.set_directory(start);
-        }
+        let dialog = self.dialog().set_title("Which model is the cage?").add_filter("3D model", mesh::SUPPORTED_EXTENSIONS);
         // Captures preset the file, since the dialog would open on the real desktop.
         let Some(path) = std::env::var_os("UMBER_CAGE_FILE").map(PathBuf::from).or_else(|| dialog.pick_file()) else { return };
+        self.tips.remember_folder(&path);
         match self.read_cage(&path) {
             Ok(cage) => {
                 self.high_cage = Some(cage);
@@ -11497,6 +11491,9 @@ impl UmberApp {
         let dialog = self.dialog().set_title("Import smart materials or masks").add_filter("Umber smart material or mask", &[smart_recipe::EXTENSION]);
         let preset = std::env::var("UMBER_IMPORT_FILES").ok().map(|v| v.split(':').map(PathBuf::from).collect::<Vec<_>>());
         let Some(paths) = preset.or_else(|| dialog.pick_files()) else { return };
+        if let Some(first) = paths.first() {
+            self.tips.remember_folder(first);
+        }
         let (mut got, mut failed) = (Vec::new(), Vec::new());
         for p in paths {
             match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| smart_recipe::parse(&b)) {
@@ -11525,6 +11522,8 @@ impl UmberApp {
         let Some(r) = self.saved_smart.get(index) else { return };
         let dialog = self.dialog().set_title("Share smart material").add_filter("Umber smart material or mask", &[smart_recipe::EXTENSION]).set_file_name(format!("{}.{}", r.name, smart_recipe::EXTENSION));
         let Some(path) = std::env::var("UMBER_EXPORT_FILE").ok().map(PathBuf::from).or_else(|| dialog.save_file()) else { return };
+        self.tips.remember_folder(&path);
+        let Some(r) = self.saved_smart.get(index) else { return };
         let text = smart_recipe::export_text(r);
         match text.and_then(|t| Ok(std::fs::write(&path, t)?)) {
             Ok(()) => self.toast = Some((format!("Saved {} to share.", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), self.now)),
@@ -11982,13 +11981,10 @@ impl UmberApp {
         }
         // Captures preset the folder, since the dialog would open on the real desktop.
         let folder = std::env::var_os("UMBER_DECALS_DIR").map(PathBuf::from).or_else(|| {
-            let mut dialog = self.dialog().set_title("Add a folder of decals");
-            if let Some(dir) = self.tips.recent_decals().first().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                dialog = dialog.set_directory(dir);
-            }
-            dialog.pick_folder()
+            self.dialog().set_title("Add a folder of decals").pick_folder()
         });
         let Some(folder) = folder else { return };
+        self.tips.remember_dir(&folder);
         let progress = decal_library::Progress::default();
         let p = progress.clone();
         let ctx = self.ctx.clone();
@@ -12037,12 +12033,8 @@ impl UmberApp {
     }
 
     fn open_decal(&mut self) {
-        let start = self.tips.recent_decals().first().and_then(|p| p.parent()).map(Path::to_owned);
-        let mut dialog = self.dialog().set_title("Place an image as a decal").add_filter("Images", &["png", "jpg", "jpeg"]);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(path) = dialog.pick_file() {
+        if let Some(path) = self.dialog().set_title("Place an image as a decal").add_filter("Images", &["png", "jpg", "jpeg"]).pick_file() {
+            self.tips.remember_folder(&path);
             self.workspace = Workspace::Paint;
             self.tool = Tool::Decal;
             self.choose_decal(decal::Source::File(path));
@@ -13918,14 +13910,13 @@ impl UmberApp {
     }
 
     fn import_dialog(&mut self) {
-        let start = self.tips.recent_textures().first().and_then(|p| p.parent()).map(Path::to_owned).or_else(|| self.start_folder());
-        let mut dialog = self.dialog().set_title("Add images as layers").add_filter("Images", &IMAGE_EXTS);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
+        let dialog = self.dialog().set_title("Add images as layers").add_filter("Images", &IMAGE_EXTS);
         // Captures preset the files, since the dialog would open on the real desktop.
         let preset = std::env::var("UMBER_IMPORT_FILES").ok().map(|v| v.split(':').map(PathBuf::from).collect::<Vec<_>>());
         if let Some(paths) = preset.or_else(|| dialog.pick_files()) {
+            if let Some(first) = paths.first() {
+                self.tips.remember_folder(first);
+            }
             self.import_images(paths);
         }
     }
@@ -16034,6 +16025,7 @@ impl UmberApp {
                     }
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(commands::key_label(Cmd::Open).unwrap_or_default()).font(theme::mono(11.0)).color(pal().text_3));
+                    self.recent_list(ui);
                     ui.add_space(14.0);
                     ui.label(egui::RichText::new("or try a shape").color(pal().text_3).size(12.0));
                     ui.add_space(4.0);
@@ -16079,6 +16071,40 @@ impl UmberApp {
                 });
             });
         });
+    }
+
+    /// The models and projects worked on last, one click to open again.
+    fn recent_list(&mut self, ui: &mut egui::Ui) {
+        let recent: Vec<PathBuf> = self.tips.recent_work().map(Path::to_owned).collect();
+        if recent.is_empty() {
+            return;
+        }
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("or carry on with").color(pal().text_3).size(12.0));
+        ui.add_space(4.0);
+        let mut open = None;
+        for path in &recent {
+            let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
+            let response = response.on_hover_text(home_relative(path));
+            if response.hovered() {
+                ui.painter().rect_filled(row, 6.0, pal().hover);
+            }
+            let icon = if project::is_project(path) { icons::BOOKMARK } else { icons::BOX };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let folder = path.parent().map(home_relative).unwrap_or_default();
+            ui.scope_builder(UiBuilder::new().max_rect(row.shrink2(egui::vec2(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(egui::RichText::new(icon).font(theme::icon_font(14.0)).color(pal().accent));
+                ui.add(egui::Label::new(egui::RichText::new(name).color(pal().text)).selectable(false));
+                ui.add(egui::Label::new(egui::RichText::new(folder).color(pal().text_3).size(11.5)).truncate().selectable(false));
+            });
+            if response.clicked() {
+                open = Some(path.clone());
+            }
+        }
+        if let Some(path) = open {
+            self.open_path(&path);
+        }
     }
 
     /// Unsaved work an earlier Umber left behind (it closed without saving, or crashed).
@@ -16192,16 +16218,13 @@ impl UmberApp {
     fn import_material(&mut self) {
         let preset = std::env::var_os("UMBER_MATERIAL_IMPORT").map(PathBuf::from);
         let picked = preset.or_else(|| {
-            let mut dialog = self
-                .dialog()
+            self.dialog()
                 .set_title("Import a material")
-                .add_filter("Materials (Umber, Material Maker, or a texture set's colour map)", &[library::EXTENSION, material_maker::EXTENSION, "png", "jpg", "jpeg", "tga"]);
-            if let Some(dir) = self.start_folder() {
-                dialog = dialog.set_directory(dir);
-            }
-            dialog.pick_file()
+                .add_filter("Materials (Umber, Material Maker, or a texture set's colour map)", &[library::EXTENSION, material_maker::EXTENSION, "png", "jpg", "jpeg", "tga"])
+                .pick_file()
         });
         let Some(path) = picked else { return };
+        self.tips.remember_folder(&path);
         // Picking it is the asking: it goes straight in.
         if material_maker::is_ptex(&path) {
             self.draw_ptex(&path);
@@ -16598,13 +16621,10 @@ impl UmberApp {
         let file = format!("{}.{}", m.name.trim().replace(['/', '\\'], "-"), library::EXTENSION);
         let preset = std::env::var_os("UMBER_MATERIAL_EXPORT").map(PathBuf::from).map(|d| d.join(&file));
         let picked = preset.or_else(|| {
-            let mut dialog = self.dialog().set_title(format!("Export {} to share", m.name)).set_file_name(&file).add_filter("Umber materials", &[library::EXTENSION]);
-            if let Some(dir) = self.start_folder() {
-                dialog = dialog.set_directory(dir);
-            }
-            dialog.save_file()
+            self.dialog().set_title(format!("Export {} to share", m.name)).set_file_name(&file).add_filter("Umber materials", &[library::EXTENSION]).save_file()
         });
         let Some(mut path) = picked else { return };
+        self.tips.remember_folder(&path);
         if !library::is_material_file(&path) {
             path.set_extension(library::EXTENSION);
         }
@@ -16740,7 +16760,10 @@ impl UmberApp {
         let dir = match std::env::var_os("UMBER_SHADER_DIR") {
             Some(d) => PathBuf::from(d),
             None => match dialog.pick_folder() {
-                Some(d) => d,
+                Some(d) => {
+                    self.tips.remember_dir(&d);
+                    d
+                }
                 None => return,
             },
         };
@@ -18598,8 +18621,13 @@ impl UmberApp {
         }
     }
 
+    /// A file dialog over the window, starting in the folder the last one picked from or saved
+    /// to (a caller with a better place for it sets its own).
     fn dialog(&self) -> rfd::FileDialog {
-        let dialog = rfd::FileDialog::new();
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.start_folder() {
+            dialog = dialog.set_directory(dir);
+        }
         match &self.parent {
             Some(p) => dialog.set_parent(p),
             None => dialog,

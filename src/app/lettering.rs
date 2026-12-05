@@ -75,6 +75,7 @@ impl UmberApp {
     fn open_font_file(&mut self) {
         let path = std::env::var_os("UMBER_FONT_FILE").map(PathBuf::from).or_else(|| self.dialog().set_title("Use a font file").add_filter("Fonts", &["ttf", "otf", "ttc", "woff", "woff2"]).pick_file());
         if let Some(path) = path {
+            self.tips.remember_folder(&path);
             self.use_font_file(path);
         }
     }
