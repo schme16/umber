@@ -368,11 +368,21 @@ fn parallax_shift(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng
     if (len > 0.05) {
         shift *= 0.05 / len;
     }
+    // Under a quarter of a pixel the shift can't be seen at all, and shortening it below
+    // never makes it longer: done before the island is looked at.
+    let px_size = max(max(length(dx), length(dy)), 1e-7);
+    if (length(shift) / px_size < 0.25) {
+        return vec3<f32>(0.0);
+    }
     // Shortened so neither end of the ray leaves the island: the shift then goes to nothing
     // smoothly at the edge. Stopping the march where it ran off instead sent every pixel
     // whose ray crossed the edge to the same few texels there, a smeared band along it.
-    let off_top = textureSampleLevel(normal_tex, samp, uv + shift * 0.5, 0.0).a < 0.5;
-    let off_bottom = textureSampleLevel(normal_tex, samp, uv - shift * 0.5, 0.0).a < 0.5;
+    // Where the blurred coverage is whole, the island runs on at least 16 texels every way,
+    // so a ray reaching less far than that needs no look.
+    let half_texels = length(shift) * 0.5 * f32(textureDimensions(normal_tex).x);
+    let inside = near_edge > 0.999 && half_texels < 16.0;
+    let off_top = !inside && textureSampleLevel(normal_tex, samp, uv + shift * 0.5, 0.0).a < 0.5;
+    let off_bottom = !inside && textureSampleLevel(normal_tex, samp, uv - shift * 0.5, 0.0).a < 0.5;
     if (off_top || off_bottom) {
         var ok = 0.0;
         var bad = 1.0;
@@ -392,7 +402,7 @@ fn parallax_shift(uv: vec2<f32>, v: vec3<f32>, t: vec3<f32>, b_up: vec3<f32>, ng
     // finds the crossing between steps), up to 64 at grazing views and 16 face-on. From afar
     // the whole height range is a pixel or two across, and dozens of steps there were spent
     // inside one pixel; under a quarter of a pixel the shift can't be seen at all.
-    let pixels = length(shift) / max(max(length(dx), length(dy)), 1e-7);
+    let pixels = length(shift) / px_size;
     if (pixels < 0.25) {
         return vec3<f32>(0.0);
     }
