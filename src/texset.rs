@@ -26,6 +26,20 @@ use crate::mesh;
 /// ([`TextureSet::size`]), so a crate can paint at 512 beside a hero at 4K.
 static TEXTURE_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2048);
 
+/// Whether a fill kept as settings becomes pixels the first time it's blended. On an integrated
+/// GPU laying fills from their settings at every blend made a whole blend about 4x slower (a 2K
+/// smart material 54 -> 229 ms on a Raphael), and its video memory is the computer's own, so
+/// there the pixels are worth more than the memory they save. Set once the adapter is known.
+static FILLS_AS_PIXELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_fills_as_pixels(on: bool) {
+    FILLS_AS_PIXELS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fills_as_pixels() -> bool {
+    FILLS_AS_PIXELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The texture size now.
 pub fn size() -> u32 {
     TEXTURE_SIZE.load(std::sync::atomic::Ordering::Relaxed)
@@ -3043,12 +3057,14 @@ impl Compositor {
         };
 
         // A fill laid from its settings is laid by the blend itself, except under a warp, which
-        // reads paint from where it pushes: that reads pixels, so it has them made.
+        // reads paint from where it pushes: that reads pixels, so it has them made. On a GPU
+        // that keeps fills as pixels (`fills_as_pixels`) it has them made the first time too.
+        let as_pixels = fills_as_pixels();
         let lazy: Vec<Option<&Placement>> = steps
             .iter()
             .enumerate()
             .map(|(i, st)| match st {
-                Step::Layer(l, ..) if warp_over[i].is_none() => l.lazy_placement(),
+                Step::Layer(l, ..) if warp_over[i].is_none() && !(as_pixels && l.lazy_placement().is_some()) => l.lazy_placement(),
                 Step::Layer(l, ..) => {
                     l.pixels();
                     None

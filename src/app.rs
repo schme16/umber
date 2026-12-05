@@ -1751,6 +1751,8 @@ impl UmberApp {
         };
         let info = rs.adapter.get_info();
         log::info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        // UMBER_LAZY=1 keeps fills as settings on an integrated GPU too, to compare.
+        texset::set_fills_as_pixels(info.device_type == wgpu::DeviceType::IntegratedGpu && std::env::var_os("UMBER_LAZY").is_none());
         stats::install_gpu_timer(&rs.device, &rs.queue);
         // Running out of video memory shouldn't take the work with it: say so and carry on,
         // so it can still be saved. (wgpu's own handler ends the program.)
