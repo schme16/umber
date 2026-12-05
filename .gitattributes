@@ -1,0 +1,2 @@
+assets/decals/**/*.png filter=lfs diff=lfs merge=lfs -text
+assets/environments/*.hdr filter=lfs diff=lfs merge=lfs -text

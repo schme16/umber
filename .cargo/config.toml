@@ -1,0 +1,8 @@
+# Windows builds made here with MinGW carry the C and C++ runtimes inside the .exe, so it runs
+# without libstdc++-6.dll and friends beside it.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static", "-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++", "-L", "native=/usr/lib/gcc/x86_64-w64-mingw32/13-posix"]
+
+# The C++ parts (xatlas, ufbx) link the C++ library statically too.
+[env]
+CXXSTDLIB_x86_64_pc_windows_gnu = "static=stdc++"

@@ -1,0 +1,6 @@
+Three 1K HDR panoramas from Poly Haven (polyhaven.com), released under CC0 1.0 Universal
+(public domain), by way of Material Maker's environments:
+
+  forest.hdr   Epping Forest 01
+  studio.hdr   Photo Studio 01
+  night.hdr    Moonless Golf

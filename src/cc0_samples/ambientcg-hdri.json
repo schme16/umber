@@ -1,0 +1,133 @@
+{
+ "searchQuery": {
+  "forceSpecificAssetId": false,
+  "category": [],
+  "assetId": [
+   "nightenvironmenthdri011"
+  ],
+  "dataType": [],
+  "creationMethod": null,
+  "queryString": "",
+  "sort": "Popular",
+  "createdUsingAssetId": null,
+  "basedOnAssetId": null,
+  "variationsOfAssetId": null,
+  "limit": 100,
+  "offset": 0
+ },
+ "numberOfResults": 1,
+ "currentPageHttp": "https://ambientcg.com/api/v2/full_json?id=nightenvironmenthdri011&sort=popular&limit=100&include=statisticsData%2ClabelData%2CpreviewData%2CtechnicalData%2CfileData",
+ "foundAssets": [
+  {
+   "assetId": "NightEnvironmentHDRI011",
+   "releaseDate": "2026-11-17 13:00:00",
+   "earlyReleaseDate": "2026-10-24 16:00:00",
+   "dataType": "HDRI",
+   "creationMethod": "UnknownOrOther",
+   "category": null,
+   "downloadCount": 765,
+   "downloadCountMonth": 765,
+   "downloadCountWeek": 765,
+   "popularityScore": 104.46365021176408,
+   "tags": [
+    "011",
+    "11",
+    "environment",
+    "forest",
+    "garden",
+    "hdri",
+    "house",
+    "moon",
+    "night",
+    "nightenvironmenthdri011"
+   ],
+   "dataTypeName": "HDRI",
+   "dataTypeDescription": "A photo texture with PBR maps.",
+   "creationMethodName": "Height field photogrammetry",
+   "creationMethodDescription": "Displacement generated using photogrammetry.",
+   "displayName": "Night Environment HDRI 011",
+   "customDisplayName": "",
+   "description": "",
+   "displayCategory": "Night Environment HDRI",
+   "shortLink": "https://ambientcg.com/a/NightEnvironmentHDRI011",
+   "dimensionX": 0,
+   "dimensionY": 0,
+   "dimensionZ": 0,
+   "createdUsing": [],
+   "basedOnThis": [],
+   "variations": [],
+   "nextVariationAssetId": null,
+   "previousVariationAssetId": null,
+   "nextAssetId": null,
+   "previousAssetId": null,
+   "downloadFolders": {
+    "default": {
+     "title": "default",
+     "downloadFiletypeCategories": {
+      "zip": {
+       "title": "zip",
+       "downloads": [
+        {
+         "fullDownloadPath": "https://ambientcg.com/get?file=NightEnvironmentHDRI011_1K.zip",
+         "downloadLink": "https://ambientcg.com/get?file=NightEnvironmentHDRI011_1K.zip",
+         "fileName": "NightEnvironmentHDRI011_1K.zip",
+         "size": 4220841,
+         "filetype": "zip",
+         "attribute": "1K",
+         "zipContent": []
+        },
+        {
+         "fullDownloadPath": "https://ambientcg.com/get?file=NightEnvironmentHDRI011_2K.zip",
+         "downloadLink": "https://ambientcg.com/get?file=NightEnvironmentHDRI011_2K.zip",
+         "fileName": "NightEnvironmentHDRI011_2K.zip",
+         "size": 11632069,
+         "filetype": "zip",
+         "attribute": "2K",
+         "zipContent": []
+        },
+        {
+         "fullDownloadPath": "https://ambientcg.com/get?file=NightEnvironmentHDRI011_4K.zip",
+         "downloadLink": "https://ambientcg.com/get?file=NightEnvironmentHDRI011_4K.zip",
+         "fileName": "NightEnvironmentHDRI011_4K.zip",
+         "size": 41171305,
+         "filetype": "zip",
+         "attribute": "4K",
+         "zipContent": []
+        }
+       ]
+      }
+     }
+    }
+   },
+   "previewType": "Default",
+   "maps": [],
+   "hasUsd": false,
+   "previewImage": {
+    "64-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-PNG/NightEnvironmentHDRI011.png",
+    "128-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-PNG/NightEnvironmentHDRI011.png",
+    "256-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-PNG/NightEnvironmentHDRI011.png",
+    "512-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-PNG/NightEnvironmentHDRI011.png",
+    "1024-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-PNG/NightEnvironmentHDRI011.png",
+    "2048-PNG": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-PNG/NightEnvironmentHDRI011.png",
+    "64-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-JPG-FFFFFF/NightEnvironmentHDRI011.jpg",
+    "128-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-JPG-FFFFFF/NightEnvironmentHDRI011.jpg",
+    "256-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-JPG-FFFFFF/NightEnvironmentHDRI011.jpg",
+    "512-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-JPG-FFFFFF/NightEnvironmentHDRI011.jpg",
+    "1024-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-JPG-FFFFFF/NightEnvironmentHDRI011.jpg",
+    "2048-JPG-FFFFFF": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-JPG-FFFFFF/NightEnvironmentHDRI011.jpg",
+    "64-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-JPG-242424/NightEnvironmentHDRI011.jpg",
+    "128-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-JPG-242424/NightEnvironmentHDRI011.jpg",
+    "256-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-JPG-242424/NightEnvironmentHDRI011.jpg",
+    "512-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-JPG-242424/NightEnvironmentHDRI011.jpg",
+    "1024-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-JPG-242424/NightEnvironmentHDRI011.jpg",
+    "2048-JPG-242424": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-JPG-242424/NightEnvironmentHDRI011.jpg",
+    "64-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/64-WEBP/NightEnvironmentHDRI011.webp",
+    "128-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/128-WEBP/NightEnvironmentHDRI011.webp",
+    "256-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/256-WEBP/NightEnvironmentHDRI011.webp",
+    "512-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/512-WEBP/NightEnvironmentHDRI011.webp",
+    "1024-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/1024-WEBP/NightEnvironmentHDRI011.webp",
+    "2048-WEBP": "https://acg-media.struffelproductions.com/file/ambientCG-Web/media/thumbnail/2048-WEBP/NightEnvironmentHDRI011.webp"
+   }
+  }
+ ]
+}

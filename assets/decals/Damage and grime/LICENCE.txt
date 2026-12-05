@@ -1,0 +1,8 @@
+Damage and grime: 61 decals (blood prints and splashes, rust, road cracks, bullet and glass
+impacts, damaged concrete, graffiti, a manhole cover and a vent).
+
+Released under CC0 1.0 Universal (public domain dedication):
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Umber keeps them cropped to what can be seen and at most 1024 px, as PNGs: colour with its
+opacity in alpha, then height, roughness and metal where the originals had them.

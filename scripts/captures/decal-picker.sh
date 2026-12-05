@@ -1,0 +1,16 @@
+# The decal picker's groups: shots of the top of the list and further down it.
+click 842 641
+pause 1
+click 838 277
+key d
+pause 0.3
+click 180 94
+pause 1
+shot picker-top
+move 250 300
+for i in 1 2 3 4 5; do xdotool click 5; sleep 0.1; done
+pause 0.6
+shot picker-scrolled
+for i in 1 2 3 4 5 6 7 8; do xdotool click 5; sleep 0.1; done
+pause 0.6
+shot picker-end

@@ -1,0 +1,47 @@
+[package]
+name = "umber"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts", "accesskit"] }
+egui = "0.37"
+env_logger = "0.11.11"
+glam = { version = "0.30", features = ["bytemuck"] }
+half = "2.7.1"
+gltf = "1.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "exr", "hdr", "webp", "gif"] }
+log = "0.4.35"
+rfd = "0.18.0"
+raw-window-handle = "0.6"
+tobj = "4"
+x11rb = { version = "0.13", features = ["xinput"] }
+xatlas-rs-v2 = "0.1.4"
+ufbx = "0.11"
+serde_json = "1"
+# Undo keeps painted tiles in main memory, packed with lz4.
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+zip = { version = "9.8.0", default-features = false, features = ["deflate-flate2"] }
+# Photoshop files keep some channels zipped.
+flate2 = "1"
+serde = { version = "1.0.229", features = ["derive"] }
+rustfft = "6"
+ab_glyph = "0.2"
+# Waits on wgpu's shader check, so a material graph that fails to compile falls back to the CPU.
+pollster = "1.0.3"
+
+# Pen pressure and tilt on Wayland, where X11's input extension isn't there to listen to.
+[target.'cfg(target_os = "linux")'.dependencies]
+octotablet = { version = "0.1.0", default-features = false, features = ["wayland-tablet-unstable-v2"] }
+
+# Dependencies (image decoding, wgpu, egui) run optimised even in debug builds, so opening a
+# model with big textures doesn't take seconds while working on Umber itself.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The published wrapper panics on any repack (charts of a UV mesh have no type). Fixed copy,
+# MIT like the original; vendor/xatlas-rs-v2/UMBER-CHANGES.md says what changed.
+[patch.crates-io]
+xatlas-rs-v2 = { path = "vendor/xatlas-rs-v2" }
