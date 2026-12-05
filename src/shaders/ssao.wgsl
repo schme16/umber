@@ -63,6 +63,26 @@ fn on_screen(px: vec2<i32>) -> bool {
     return all(px >= vec2<i32>(0)) && all(px < vec2<i32>(full()));
 }
 
+/// The flat face under a pixel, from the depth of its neighbours (on each axis the one nearer
+/// in depth, so an outline beside it doesn't tip it over), turned towards the eye.
+fn face_normal(px: vec2<i32>, c: vec4<f32>, eye: vec3<f32>) -> vec3<f32> {
+    let p = c.xyz;
+    let hi = vec2<i32>(full()) - vec2<i32>(1);
+    let r = world_at(min(px + vec2<i32>(1, 0), hi));
+    let l = world_at(max(px - vec2<i32>(1, 0), vec2<i32>(0)));
+    let d = world_at(min(px + vec2<i32>(0, 1), hi));
+    let up = world_at(max(px - vec2<i32>(0, 1), vec2<i32>(0)));
+    let dx = select(p - l.xyz, r.xyz - p, abs(r.w - c.w) <= abs(l.w - c.w));
+    let dy = select(p - up.xyz, d.xyz - p, abs(d.w - c.w) <= abs(up.w - c.w));
+    var f = cross(dy, dx);
+    let len = length(f);
+    if (len < 1e-12) {
+        return normalize(eye - p);
+    }
+    f /= len;
+    return select(-f, f, dot(f, eye - p) > 0.0);
+}
+
 @fragment
 fn fs_ssao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = min(vec2<i32>(floor(pos.xy) * 2.0), vec2<i32>(full()) - vec2<i32>(1));
@@ -73,6 +93,7 @@ fn fs_ssao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = c.xyz;
     let n = normalize(textureLoad(normal_tex, px, 0).xyz);
     let eye = u.cam_pos.xyz;
+    let ng = face_normal(px, c, eye);
     let dist = length(p - eye);
     let radius = u.params.x;
     // A different turn of the sample pattern for every pixel; the blur evens it out.
@@ -87,9 +108,16 @@ fn fs_ssao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // A spiral over the hemisphere, nearer samples more often.
         let a = jitter * TAU + fk * 2.39996;
         let r = sqrt((fk + 0.5) / f32(SAMPLES));
-        let dir = t * (cos(a) * r) + b * (sin(a) * r) + n * sqrt(max(1.0 - r * r, 0.0));
+        var dir = t * (cos(a) * r) + b * (sin(a) * r) + n * sqrt(max(1.0 - r * r, 0.0));
+        // Kept on the open side of the triangle itself: near an outline the smooth normal
+        // leans past the flat face, and a sample behind the face finds the face in front of
+        // it, a dark notch on every triangle along a fold.
+        let below = dot(dir, ng);
+        if (below < 0.0) {
+            dir -= ng * (2.0 * below);
+        }
         let reach = mix(0.15, 1.0, fract(fk * 0.618034 + jitter));
-        let s = p + n * radius * 0.02 + dir * radius * reach * reach;
+        let s = p + ng * radius * 0.02 + dir * radius * reach * reach;
         let sp = pixel_of(s);
         let spx = vec2<i32>(sp.xy);
         if (sp.z < 0.5 || !on_screen(spx)) {
