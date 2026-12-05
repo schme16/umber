@@ -433,6 +433,9 @@ On the board now:
   lookups and arithmetic that don't overlap it. Laying a run of fills in one pass would save most of the first, but
   needs each fill's textures bound together (arrays of textures) and a new way to keep the last two steps; not done.
   Smart mask sliders, the follow mask and the occlusion chip now blend from the layer they changed.
+  On an integrated GPU a fill becomes pixels the first time it's blended (task 176): laying it at every blend
+  made a whole blend about 4x slower there, and its video memory is the computer's own. UMBER_LAZY=1 keeps them
+  as settings to compare.
 
 Open notes from finished tasks:
 
