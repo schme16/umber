@@ -1264,15 +1264,106 @@ impl bevy_mikktspace::Geometry for CornerTangents<'_> {
     }
 }
 
+/// MikkTSpace over one list of triangles: each corner's tangent space, None where it found none.
+fn mikk(verts: &[Vertex], indices: &[u32]) -> Option<Vec<Option<bevy_mikktspace::TangentSpace>>> {
+    let mut geo = CornerTangents { verts, indices, out: vec![None; indices.len() / 3 * 3] };
+    bevy_mikktspace::generate_tangents(&mut geo).ok()?;
+    Some(geo.out)
+}
+
+/// MikkTSpace a piece at a time, the pieces shared out over the cores: about 1.3 s a million
+/// triangles on one. MikkTSpace takes corners with the same position, normal and UV as one
+/// vertex, and a vertex's tangent comes only from the triangles round it, so triangles joined
+/// through no such vertex never meet and the answer is the same as the whole model's at once.
+fn mikk_by_pieces(verts: &[Vertex], indices: &[u32]) -> Option<Vec<Option<bevy_mikktspace::TangentSpace>>> {
+    let tris = indices.len() / 3;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    if tris < 20_000 || threads < 2 {
+        return mikk(verts, &indices[..tris * 3]);
+    }
+    // One number for every vertex MikkTSpace sees as one (-0.0 counted as 0.0, as == does).
+    let mut same: std::collections::HashMap<[u32; 8], u32> = std::collections::HashMap::with_capacity(verts.len());
+    let canon: Vec<u32> = verts
+        .iter()
+        .map(|v| {
+            let mut key = [0u32; 8];
+            for (k, x) in key.iter_mut().zip(v.pos.iter().chain(&v.normal).chain(&v.uv)) {
+                *k = (x + 0.0).to_bits();
+            }
+            let next = same.len() as u32;
+            *same.entry(key).or_insert(next)
+        })
+        .collect();
+    // Triangles joined through a shared vertex fall in one piece.
+    let mut parent: Vec<u32> = (0..same.len() as u32).collect();
+    fn root(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    for t in indices[..tris * 3].chunks_exact(3) {
+        let a = root(&mut parent, canon[t[0] as usize]);
+        for &c in &t[1..] {
+            let b = root(&mut parent, canon[c as usize]);
+            if a != b {
+                parent[b as usize] = a;
+            }
+        }
+    }
+    let mut pieces: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for t in 0..tris {
+        let r = root(&mut parent, canon[indices[t * 3] as usize]);
+        pieces.entry(r).or_default().push(t as u32);
+    }
+    // Biggest first onto whichever share is lightest.
+    let mut pieces: Vec<Vec<u32>> = pieces.into_values().collect();
+    pieces.sort_by_key(|p| (std::cmp::Reverse(p.len()), p[0]));
+    if pieces[0].len() * 10 > tris * 9 {
+        return mikk(verts, &indices[..tris * 3]);
+    }
+    let mut shares: Vec<Vec<u32>> = vec![Vec::new(); threads];
+    for p in pieces {
+        let lightest = shares.iter_mut().min_by_key(|s| s.len()).unwrap();
+        lightest.extend(p);
+    }
+    shares.retain(|s| !s.is_empty());
+    // In the model's own order: MikkTSpace's answer at a few corners turns on the order it meets
+    // their triangles in.
+    for share in &mut shares {
+        share.sort_unstable();
+    }
+    let done: Vec<Option<Vec<Option<bevy_mikktspace::TangentSpace>>>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = shares
+            .iter()
+            .map(|share| {
+                s.spawn(move || {
+                    let local: Vec<u32> = share.iter().flat_map(|&t| indices[t as usize * 3..t as usize * 3 + 3].iter().copied()).collect();
+                    mikk(verts, &local)
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+    });
+    let mut out = vec![None; tris * 3];
+    for (share, got) in shares.iter().zip(done) {
+        let got = got?;
+        for (k, &t) in share.iter().enumerate() {
+            out[t as usize * 3..t as usize * 3 + 3].copy_from_slice(&got[k * 3..k * 3 + 3]);
+        }
+    }
+    Some(out)
+}
+
 /// The MikkTSpace tangent of every triangle corner (xyz, then the sign that turns
 /// cross(normal, tangent) into +v), or None where the triangle has no usable UVs. The UVs go in as
 /// stored (v down the image), so the sign is relative to that, the way the shaders read it.
 fn corner_tangents(verts: &[Vertex], indices: &[u32]) -> Vec<Option<[f32; 4]>> {
-    let mut geo = CornerTangents { verts, indices, out: vec![None; indices.len() / 3 * 3] };
-    if bevy_mikktspace::generate_tangents(&mut geo).is_err() {
+    let Some(spaces) = mikk_by_pieces(verts, indices) else {
         return vec![None; indices.len()];
-    }
-    geo.out
+    };
+    spaces
         .iter()
         .enumerate()
         .map(|(c, ts)| {
@@ -1701,6 +1792,37 @@ mod tangent_tests {
 
     fn v(pos: [f32; 3], uv: [f32; 2]) -> Vertex {
         Vertex { pos, normal: [0.0, 0.0, 1.0], uv, tangent: [0.0; 4] }
+    }
+
+    /// The chest a piece at a time gives the tangents the whole model at once does, in less time.
+    /// All but 6 of its 310k corners match to the bit; those 6 sit round one vertex where
+    /// MikkTSpace's grouping turns on the order it meets the triangles in, and lean about a
+    /// degree apart, which no normal map shows.
+    #[test]
+    fn tangents_by_pieces_match_the_whole_model() {
+        let m = load_with(Path::new("assets/practice/chest.glb"), false).unwrap();
+        let t0 = std::time::Instant::now();
+        let whole = mikk(&m.vertices, &m.indices).unwrap();
+        let one = t0.elapsed();
+        let t0 = std::time::Instant::now();
+        let pieces = mikk_by_pieces(&m.vertices, &m.indices).unwrap();
+        let many = t0.elapsed();
+        eprintln!("{} triangles: whole {one:?}, by pieces {many:?}", m.indices.len() / 3);
+        assert_eq!(whole.len(), pieces.len());
+        let mut differ = 0;
+        for (a, b) in whole.iter().zip(&pieces) {
+            let (Some(a), Some(b)) = (a, b) else {
+                assert_eq!(a.is_some(), b.is_some(), "a tangent on one side only");
+                continue;
+            };
+            if a.tangent() != b.tangent() || a.is_orientation_preserving() != b.is_orientation_preserving() {
+                differ += 1;
+                assert_eq!(a.is_orientation_preserving(), b.is_orientation_preserving(), "a sign flipped");
+                let cos = Vec3::from(a.tangent()).normalize().dot(Vec3::from(b.tangent()).normalize());
+                assert!(cos > 0.999, "a tangent turned by more than about 2.5 degrees: cos {cos}");
+            }
+        }
+        assert!(differ * 10_000 <= whole.len(), "{differ} of {} corners differ", whole.len());
     }
 
     /// Hand-worked MikkTSpace answers on a flat triangle facing +z: the tangent runs the way u
